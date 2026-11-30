@@ -109,12 +109,17 @@ export interface OllamaTool
   }
 }
 
+// reasoning depth accepted by hosted providers
+export type HostedEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max'
+
 export interface ChatRequest
 {
   model: string
   messages: ModelRequestMessage[]
   tools?: OllamaTool[]
   think?: boolean | 'low' | 'medium' | 'high'
+  // session override for the configured hosted effort; local transports ignore it
+  effort?: HostedEffort
   keep_alive?: string | number
   // pin the context window sent as options.num_ctx so Ollama does not reload the
   // runner and wipe the KV cache between turns

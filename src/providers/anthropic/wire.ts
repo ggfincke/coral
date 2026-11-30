@@ -13,11 +13,11 @@ import type {
 import type {
   ChatRequest,
   ChatResponse,
+  HostedEffort,
   ModelRequestMessage,
   OllamaToolCall,
   ProviderState,
 } from '../../types/inference.js'
-import type { HostedEffort } from '../config.js'
 import type { BillingUsage } from '../../types/session-cost.js'
 import { isPlainObject } from '../../utils/guards.js'
 import {
@@ -255,7 +255,9 @@ export function toAnthropicRequest(
       display: 'summarized',
       block_binding: { prefix_mismatch_behavior: 'drop_block' },
     },
-    output_config: { effort: effortFor(request.think, effort, shortRequest) },
+    output_config: {
+      effort: effortFor(request.think, request.effort ?? effort, shortRequest),
+    },
     cache_control: { type: 'ephemeral' },
     fallbacks: 'default',
     betas: ANTHROPIC_BETAS,

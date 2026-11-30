@@ -16,6 +16,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   prompt catalog without restricting skill loading.
 - **ACP usage:** hosted sessions report known cumulative estimated USD cost,
   and prompt responses include available cache-read and cache-write tokens.
+- **ACP reasoning effort:** hosted sessions expose a `coral.effort` config
+  option (`low` to `max`) that overrides the `~/.coral.json` provider effort
+  for the session. It can change mid-turn and is not saved. For each hosted
+  model, `coral models --json` lists the default and the levels.
 
 - **Hosted models:** pick `anthropic/<id>` (Anthropic Messages API) or
   `openai/<id>` (OpenAI Responses API) with `-m`, the picker, or `/model` to

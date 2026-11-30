@@ -27,6 +27,10 @@ load that TUI.
   writes are labelled protected and offer no always option.
 - Pick a runtime mode with the `coral.runtime-mode` session config option, even
   mid-turn; the next approval uses the new mode.
+- Pick reasoning effort for a hosted model with the `coral.effort` session
+  config option (`low`, `medium`, `high`, `xhigh`, `max`), even mid-turn; the
+  next model request uses it. Local models do not get the option. It starts
+  at the provider's `~/.coral.json` value and Coral does not save the choice.
 - Cancel an active turn, then continue the same session. Updates the cancelled
   turn already produced still arrive before its response, and any tool call it
   left open ends as `failed`.
