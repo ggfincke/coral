@@ -46,7 +46,8 @@ export interface TokenUsage
 }
 
 // settled turn status is reported independently of onDone and onError;
-// doom_loop_stopped means the host declined to continue a stuck loop
+// doom_loop_stopped means the host declined to continue a stuck loop, &
+// a length_limit reason that the failed reply hit its output token cap
 export type AgentRunOutcome =
   | {
       status:
@@ -56,7 +57,7 @@ export type AgentRunOutcome =
         | 'stopped'
         | 'doom_loop_stopped'
     }
-  | { status: 'failed'; error: Error }
+  | { status: 'failed'; error: Error; reason?: 'length_limit' }
 
 // exec, ACP, and durable tasks cap model rounds per turn; the TUI stays uncapped
 export const SURFACE_MAX_ITERATIONS = 100

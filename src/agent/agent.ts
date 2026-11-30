@@ -1640,12 +1640,12 @@ export class Agent
           : status,
       }
     }
-    const fail = (error: Error): AgentRunOutcome =>
+    const fail = (error: Error, reason?: 'length_limit'): AgentRunOutcome =>
     {
       finalize()
       terminalCallbackStarted = true
       events.onError(error)
-      return { status: 'failed', error }
+      return { status: 'failed', error, ...(reason ? { reason } : {}) }
     }
 
     try
@@ -1706,6 +1706,9 @@ export class Agent
       let stallNudges = 0
       let reprompts = 0
       let actionNudged = false
+      let lengthRetried = false
+      // one round w/o thinking after thinking spent the whole output cap
+      let answerOnlyRound = false
       let verifyReprompts = 0
       const doomLoop = new DoomLoopDetector()
       let attachmentsCommitted = false
@@ -1920,7 +1923,7 @@ export class Agent
               model: this.model,
               messages: requestMessages,
               tools: [...this.toolCatalog.ollamaTools],
-              think: this.thinkMode,
+              think: answerOnlyRound ? false : this.thinkMode,
               num_ctx: this.contextWindowSize || undefined,
               num_predict: requestBudget.responseReserve,
               seed: this.sampling?.seed,
@@ -2012,13 +2015,30 @@ export class Agent
           return finish()
         }
 
+        answerOnlyRound = false
         if (doneReason === 'length')
         {
+          // retry the same request once when thinking left no room to answer
+          if (
+            !lengthRetried &&
+            !this.isHostedModel() &&
+            this.thinkMode !== false &&
+            toolCalls.length === 0 &&
+            !fullContent.trim() &&
+            fullThinking.trim()
+          )
+          {
+            lengthRetried = true
+            answerOnlyRound = true
+            continue
+          }
+
           if (fullContent) this.recordPartialResponse(fullContent, fullThinking)
           return fail(
             new Error(
               'Model response reached its output token limit and was truncated. No tools from this response were executed.'
-            )
+            ),
+            'length_limit'
           )
         }
 

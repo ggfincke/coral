@@ -113,6 +113,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Premature local completion:** retry thinking-only responses within the
   existing stall limit and nudge once when a response ends with a concrete
   promised action followed by a colon, without a tool call.
+- **Cut-off replies:** a local reply that spends its whole output cap on
+  thinking is retried once with thinking off, and ACP reports any other cutoff
+  as `max_tokens` instead of a generic request error.
 
 - **Prompt cache across turns:** the Git snapshot is now stored with its turn
   and resent unchanged, so a new user turn no longer makes Ollama re-read the

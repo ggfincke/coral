@@ -170,7 +170,7 @@ test('restricted toolsets cannot reach tools outside their subset', async () =>
   assert.match(seenResults[0]!, /Unknown tool: todo_write/)
 })
 
-test('output cutoffs fail without repairing, executing tools, or retrying', async (t) =>
+test('output cutoffs fail without repairing or executing tools, retrying only lone thinking', async (t) =>
 {
   for (const [label, content, nativeCall, thinking] of [
     ['empty', '', false, ''],
@@ -187,29 +187,37 @@ test('output cutoffs fail without repairing, executing tools, or retrying', asyn
   {
     await t.test(label, async () =>
     {
-      const { agent, streams } = await makeAgent([
-        [
-          {
-            message: {
-              role: 'assistant',
-              content,
-              thinking,
-              tool_calls: nativeCall
-                ? [
-                    {
-                      function: {
-                        name: 'read_file',
-                        arguments: { path: 'package.json' },
-                      },
+      const thinkModes: unknown[] = []
+      const cutoff: FakeChunk[] = [
+        {
+          message: {
+            role: 'assistant',
+            content,
+            thinking,
+            tool_calls: nativeCall
+              ? [
+                  {
+                    function: {
+                      name: 'read_file',
+                      arguments: { path: 'package.json' },
                     },
-                  ]
-                : undefined,
-            },
-            done: true,
-            done_reason: 'length',
+                  },
+                ]
+              : undefined,
           },
-        ],
-      ])
+          done: true,
+          done_reason: 'length',
+        },
+      ]
+      const { agent } = await makeAgent([], {
+        inferenceClient: {
+          async *chatStream(request)
+          {
+            thinkModes.push(request.think)
+            yield* cutoff
+          },
+        },
+      })
       const calls: string[] = []
       let error: Error | undefined
       let done = false
@@ -241,7 +249,10 @@ test('output cutoffs fail without repairing, executing tools, or retrying', asyn
         assert.match(error!.message, /output token limit/)
         assert.equal(reason, 'length')
         assert.equal(done, false)
-        assert.equal(streams(), 1)
+        assert.deepEqual(
+          thinkModes,
+          label === 'thinking only' ? [true, false] : [true]
+        )
         assert.deepEqual(calls, [])
         assert.equal(agent.getReliabilityStats().stallNudges, 0)
         assert.equal(agent.getReliabilityStats().repairedToolCalls, 0)

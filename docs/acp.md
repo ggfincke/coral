@@ -51,7 +51,9 @@ session binding only and are never written to workspace grants.
 A turn is capped at 100 model rounds and then ends with `max_turn_requests`.
 When the doom-loop guard stops repeated identical calls or errors, Coral sends
 an agent message saying why and also ends with `max_turn_requests`, since ACP
-has no closer stop reason. The post-edit self-check is off in ACP, and file
+has no closer stop reason. A reply that hits its output token limit ends with
+`max_tokens`; a local reply cut off while still thinking is first retried once
+with thinking off. The post-edit self-check is off in ACP, and file
 changes made between turns are reported to the model as in the TUI.
 
 Only the default session mode is supported. Image, audio, and embedded resource
