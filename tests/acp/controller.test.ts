@@ -106,6 +106,10 @@ class FakeAcpAgent
     return false
   }
 
+  // the fake makes no model requests, so there is no effort to apply
+  setEffort(): void
+  {}
+
   async runAcceptedTurn(
     _accepted: AcceptedTurn,
     events: AgentEvents,
