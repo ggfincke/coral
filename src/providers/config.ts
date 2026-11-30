@@ -5,9 +5,8 @@ import { MIN_NUM_CTX } from '../config/context.js'
 import { loadUserConfig } from '../config/project-config.js'
 import { isPlainObject, positiveInteger } from '../utils/guards.js'
 import { execFileCommand } from '../utils/process.js'
+import type { HostedEffort } from '../types/inference.js'
 import type { HostedProvider } from './model-ref.js'
-
-export type HostedEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max'
 
 export interface HostedProviderSettings
 {
@@ -27,7 +26,15 @@ const API_KEY_ENV: Record<HostedProvider, string> = {
 export const DEFAULT_HOSTED_EFFORT: HostedEffort = 'high'
 export const DEFAULT_HOSTED_MAX_CONTEXT_TOKENS = 200_000
 
-const EFFORTS = new Set<string>(['low', 'medium', 'high', 'xhigh', 'max'])
+export const HOSTED_EFFORTS: readonly HostedEffort[] = [
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+]
+
+const EFFORTS = new Set<string>(HOSTED_EFFORTS)
 
 interface ResolvedApiKey
 {
@@ -63,7 +70,24 @@ export async function hasHostedCredentials(
   return (await resolveApiKey(provider)) !== undefined
 }
 
-// read ~/.coral.json providers.<name>; malformed fields fall back to defaults
+// read ~/.coral.json providers.<name>; a malformed section reads as empty
+function providerSection(provider: HostedProvider): Record<string, unknown>
+{
+  const providers = loadUserConfig().providers
+  const raw = isPlainObject(providers) ? providers[provider] : undefined
+  return isPlainObject(raw) ? raw : {}
+}
+
+// the effort a provider uses when a session sets no override
+export function configuredHostedEffort(provider: HostedProvider): HostedEffort
+{
+  const { effort } = providerSection(provider)
+  return typeof effort === 'string' && EFFORTS.has(effort)
+    ? (effort as HostedEffort)
+    : DEFAULT_HOSTED_EFFORT
+}
+
+// malformed provider fields fall back to defaults
 export async function resolveHostedSettings(
   provider: HostedProvider
 ): Promise<HostedProviderSettings>
@@ -76,13 +100,8 @@ export async function resolveHostedSettings(
     )
   }
 
-  const providers = loadUserConfig().providers
-  const raw = isPlainObject(providers) ? providers[provider] : undefined
-  const section = isPlainObject(raw) ? raw : {}
-  const effort =
-    typeof section.effort === 'string' && EFFORTS.has(section.effort)
-      ? (section.effort as HostedEffort)
-      : DEFAULT_HOSTED_EFFORT
+  const section = providerSection(provider)
+  const effort = configuredHostedEffort(provider)
   // a ceiling below the minimum window would leave too little room to work
   const maxContextTokens = Math.max(
     MIN_NUM_CTX,

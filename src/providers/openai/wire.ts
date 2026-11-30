@@ -12,12 +12,12 @@ import type { ReasoningEffort } from 'openai/resources/shared'
 import type {
   ChatRequest,
   ChatResponse,
+  HostedEffort,
   Model,
   ModelRequestMessage,
   OllamaToolCall,
   ProviderState,
 } from '../../types/inference.js'
-import type { HostedEffort } from '../config.js'
 import type { BillingUsage } from '../../types/session-cost.js'
 import { isPlainObject } from '../../utils/guards.js'
 import { tryParseJson } from '../../utils/json.js'
@@ -223,7 +223,12 @@ export function toOpenAIRequest(
     ...(tools.length > 0 ? { tools } : {}),
     max_output_tokens: maxOutputTokens,
     reasoning: {
-      effort: effortFor(request.think, effort, request.model, shortRequest),
+      effort: effortFor(
+        request.think,
+        request.effort ?? effort,
+        request.model,
+        shortRequest
+      ),
       summary: 'auto',
     },
     // stateless: OpenAI keeps nothing, so reasoning returns encrypted for replay

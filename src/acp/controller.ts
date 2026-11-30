@@ -39,10 +39,15 @@ import type {
 } from '../session/types.js'
 import { discoverSkills, loadUserInstructions } from '../skills/discover.js'
 import { recordReliability } from '../telemetry/store.js'
-import type { Model } from '../types/inference.js'
+import type { HostedEffort, Model } from '../types/inference.js'
 import type { UndoTurn } from '../types/undo.js'
 import { agentsHomePath } from '../utils/agents-home.js'
 import { toError } from '../utils/errors.js'
+import {
+  buildEffortConfigOption,
+  isEffortConfigRequest,
+  selectedEffort,
+} from './effort-config.js'
 import { coralAcpError, invalidAcpParams, boundedDiagnostic } from './errors.js'
 import { AcpEventProjection, AcpIdAllocator } from './events.js'
 import {
@@ -87,6 +92,7 @@ interface CoralAcpAgent
     signal?: AbortSignal
   ): Promise<AgentRunOutcome>
   switchModel(model: string, signal?: AbortSignal): Promise<void>
+  setEffort(effort: HostedEffort | undefined): void
   restoreMessages(messages: SessionData['messages']): void
   restoreUndoStack(undo?: UndoTurn[], redo?: UndoTurn[]): void
   getFrozenPrefix(): { contextWindow: number }
@@ -131,6 +137,8 @@ interface BoundSession
   // in-memory permission state; never persisted & reset on every binding
   runtimeMode: CoralRuntimeMode
   sessionToolGrants: Set<string>
+  // in-memory hosted effort override; unset means the provider's config value
+  effort?: HostedEffort
 }
 
 type ControllerPhase =
@@ -438,12 +446,15 @@ export class CoralAcpController
   private configOptions(
     agent: CoralAcpAgent,
     names: readonly string[],
-    runtimeMode: CoralRuntimeMode
+    runtimeMode: CoralRuntimeMode,
+    effort: HostedEffort | undefined
   ): acp.SessionConfigOption[]
   {
+    const effortOption = buildEffortConfigOption(agent.getModel(), effort)
     return [
       buildModelConfigOption(agent.getModel(), names),
       buildRuntimeModeConfigOption(runtimeMode),
+      ...(effortOption ? [effortOption] : []),
     ]
   }
 
@@ -567,7 +578,8 @@ export class CoralAcpController
         configOptions: this.configOptions(
           binding.agent,
           names,
-          binding.runtimeMode
+          binding.runtimeMode,
+          binding.effort
         ),
       }
     }
@@ -656,7 +668,8 @@ export class CoralAcpController
         configOptions: this.configOptions(
           binding.agent,
           names,
-          binding.runtimeMode
+          binding.runtimeMode,
+          binding.effort
         ),
       }
     }
@@ -921,10 +934,12 @@ export class CoralAcpController
     {
       const binding = this.requireBinding(request.sessionId)
       this.recoverPendingWrite(binding)
-      // runtime mode is a binding flag read at approval time, so it may change
-      // mid-turn w/o an operation; everything else stays idle-only
+      // runtime mode & effort are flags read at approval & request time, so
+      // they may change mid-turn w/o an operation; the rest stays idle-only
       if (isRuntimeModeConfigRequest(request))
         return this.setRuntimeMode(binding, request, requestSignal)
+      if (isEffortConfigRequest(request))
+        return this.setEffort(binding, request, requestSignal)
       if (binding.activeTask)
       {
         throw coralAcpError(
@@ -1001,7 +1016,12 @@ export class CoralAcpController
             binding.dirtyError = toError(error)
             throw error
           }
-          return this.configOptions(handle.agent, names, binding.runtimeMode)
+          return this.configOptions(
+            handle.agent,
+            names,
+            binding.runtimeMode,
+            binding.effort
+          )
         }
       )
       return { configOptions }
@@ -1025,7 +1045,29 @@ export class CoralAcpController
       configOptions: this.configOptions(
         binding.agent,
         binding.modelNames,
-        binding.runtimeMode
+        binding.runtimeMode,
+        binding.effort
+      ),
+    }
+  }
+
+  // synchronous for the same reason; the next model request uses the new value
+  private setEffort(
+    binding: BoundSession,
+    request: acp.SetSessionConfigOptionRequest,
+    requestSignal: AbortSignal
+  ): acp.SetSessionConfigOptionResponse
+  {
+    requestSignal.throwIfAborted()
+    const effort = selectedEffort(request, binding.agent.getModel())
+    binding.effort = effort
+    binding.agent.setEffort(effort)
+    return {
+      configOptions: this.configOptions(
+        binding.agent,
+        binding.modelNames,
+        binding.runtimeMode,
+        binding.effort
       ),
     }
   }

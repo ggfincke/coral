@@ -7,6 +7,7 @@ import type { SessionCostSnapshot } from '../types/session-cost.js'
 import type { AgentInferenceClient } from './inference-client.js'
 import {
   makeReliabilityStats,
+  type HostedEffort,
   type Model,
   type ModelRequestMessage,
   type OllamaMessage,
@@ -264,6 +265,8 @@ export class Agent
   private cwd: string
   private permissions: ToolPermissions
   private thinkMode: boolean | 'low' | 'medium' | 'high'
+  // session override for the configured hosted effort; local models ignore it
+  private effort?: HostedEffort
   // keep the instance toolset and Ollama schema separate for restricted subagents
   private readonly baseTools: readonly Tool[]
   private readonly toolsConfig: ToolsConfig
@@ -351,6 +354,7 @@ export class Agent
         ? transport
         : new SessionInferenceClient(transport, this.sessionCosts)
     this.thinkMode = options.think ?? true
+    this.effort = options.effort
     this.sampling = options.sampling
     this.skills = options.skills ?? EMPTY_SKILL_INDEX
     this.userInstructions = options.userInstructions ?? ''
@@ -443,6 +447,7 @@ export class Agent
     return new Agent(this.model, this.baseUrl, this.cwd, {
       inferenceClient: this.client,
       think: this.thinkMode,
+      effort: this.effort,
       // the child inherits the pinned window, so it never probes for itself
       tools: this.embeddingModelMissing
         ? subagentTools.filter((tool) => tool.name !== 'search_code')
@@ -739,6 +744,12 @@ export class Agent
   getModel(): string
   {
     return this.model
+  }
+
+  // takes effect on the next model request; undefined restores the config value
+  setEffort(effort: HostedEffort | undefined): void
+  {
+    this.effort = effort
   }
 
   getCwd(): string
@@ -1924,6 +1935,7 @@ export class Agent
               messages: requestMessages,
               tools: [...this.toolCatalog.ollamaTools],
               think: answerOnlyRound ? false : this.thinkMode,
+              effort: this.effort,
               num_ctx: this.contextWindowSize || undefined,
               num_predict: requestBudget.responseReserve,
               seed: this.sampling?.seed,
