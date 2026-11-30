@@ -852,11 +852,21 @@ export class CoralAcpController
     // ACP requires `cancelled` once the client sent session/cancel, even when
     // the Agent had already settled or failed while stopping
     const cancelled = signal.aborted
-    if (!cancelled && (failure || projection.getAgentError()))
+    // a length cutoff settles as max_tokens rather than as a request error
+    const lengthLimited =
+      !failure &&
+      outcome?.status === 'failed' &&
+      outcome.reason === 'length_limit'
+    if (!cancelled && !lengthLimited && (failure || projection.getAgentError()))
       throw failure ?? projection.getAgentError()
-    if (!cancelled && outcome?.status === 'failed') throw outcome.error
+    if (!cancelled && !lengthLimited && outcome?.status === 'failed')
+      throw outcome.error
     return {
-      stopReason: cancelled ? 'cancelled' : acpStopReason(outcome),
+      stopReason: cancelled
+        ? 'cancelled'
+        : lengthLimited
+          ? 'max_tokens'
+          : acpStopReason(outcome),
       ...(projection.getUsage() ? { usage: projection.getUsage() } : {}),
     }
   }
