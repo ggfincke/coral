@@ -3,7 +3,6 @@
 
 import { strict as assert } from 'node:assert'
 import { utimesSync, writeFileSync } from 'node:fs'
-import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { MIN_NUM_CTX } from '../../src/config/context.js'
@@ -11,17 +10,26 @@ import {
   DEFAULT_HOSTED_MAX_CONTEXT_TOKENS,
   resolveHostedSettings,
 } from '../../src/providers/config.js'
+import { makeTempDirPool } from '../helpers/temp.js'
+
+const pool = makeTempDirPool()
 
 test('fractional and sub-minimum maxContextTokens stay usable', async (t) =>
 {
   const previousKey = process.env.ANTHROPIC_API_KEY
+  const previousHome = process.env.HOME
+  // own the home here so a run w/o the preload cannot touch the real config
+  const home = await pool.tempDir('coral-hosted-config-')
+  process.env.HOME = home
   process.env.ANTHROPIC_API_KEY = 'test-key'
   t.after(() =>
   {
     if (previousKey === undefined) delete process.env.ANTHROPIC_API_KEY
     else process.env.ANTHROPIC_API_KEY = previousKey
+    if (previousHome === undefined) delete process.env.HOME
+    else process.env.HOME = previousHome
   })
-  const path = join(homedir(), '.coral.json')
+  const path = join(home, '.coral.json')
 
   for (const [index, [configured, expected]] of [
     [0.5, DEFAULT_HOSTED_MAX_CONTEXT_TOKENS],
