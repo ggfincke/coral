@@ -4,6 +4,7 @@
 import {
   alignToolRoundStart,
   buildCompactedMessages,
+  buildTurnSummaryMessage,
   clearStaleGitContexts,
   countFrozenPrefix,
   estimateMessageTokens,
@@ -12,7 +13,9 @@ import {
   MAX_FROZEN_SUMMARIES,
   pruneToolResults as buildPrunedMessages,
   pruneToolResultsToTarget as buildPrunedMessagesToTarget,
+  splitActiveTurn,
   splitForCompaction,
+  type ActiveTurnSplitLimits,
   type CompactionConfig,
 } from './compaction.js'
 import {
@@ -62,7 +65,10 @@ export interface ConversationReplayPlan<
   readonly [replayPlanBrand]: Kind
 }
 
-export type ConversationSummaryMode = 'automatic' | 'manual' | 'hard-fit'
+// hard-fit replaces the history before the active turn; in-turn replaces the
+// older rounds of the active turn and leaves everything before it alone
+export type ConversationSummaryMode =
+  'automatic' | 'manual' | 'hard-fit' | 'in-turn'
 export type ConversationReplayKind = 'undo' | 'redo'
 
 export interface ConversationCompactionMetrics
@@ -96,11 +102,17 @@ export type PrepareConversationSummaryOptions =
   | {
       mode: 'hard-fit'
     }
+  | {
+      mode: 'in-turn'
+      limits: ActiveTurnSplitLimits
+    }
 
 export interface PreparedConversationSummary
 {
   plan: ConversationSummaryPlan
   messages: OllamaMessage[]
+  // stored tokens an in-turn plan frees after its replacement allowance
+  savedTokens: number
 }
 
 export interface ConversationFinalizeResult
@@ -173,8 +185,11 @@ interface SummaryPlanRecord
   owner: ConversationState
   revision: number
   mode: ConversationSummaryMode
-  frozenPrefix: OllamaMessage[]
+  // messages kept ahead of the summary; frozen for every mode but in-turn
+  prefix: OllamaMessage[]
   toKeep: OllamaMessage[]
+  // rounds an in-turn summary replaces
+  droppedRounds: OllamaMessage[]
   activeMessage?: OllamaMessage
   beforeStoredTokens: number
   beforeMessages: number
@@ -549,9 +564,10 @@ export class ConversationState
     options: PrepareConversationSummaryOptions
   ): PreparedConversationSummary | null
   {
-    let frozenPrefix: OllamaMessage[]
+    let prefix: OllamaMessage[]
     let toSummarize: OllamaMessage[]
     let toKeep: OllamaMessage[]
+    let savedTokens = 0
 
     if (options.mode === 'hard-fit')
     {
@@ -560,9 +576,22 @@ export class ConversationState
       if (!activeMessage) return null
       const activeIndex = this.messages.indexOf(activeMessage)
       if (activeIndex <= 1) return null
-      frozenPrefix = [this.messages[0]!]
+      prefix = [this.messages[0]!]
       toSummarize = this.messages.slice(1, activeIndex)
       toKeep = this.messages.slice(activeIndex)
+    }
+    else if (options.mode === 'in-turn')
+    {
+      const activeIndex = this.activeAnchor
+        ? this.indexOf(this.activeAnchor)
+        : -1
+      if (activeIndex < 0) return null
+      const split = splitActiveTurn(this.messages, activeIndex, options.limits)
+      if (!split) return null
+      prefix = this.messages.slice(0, activeIndex + 1)
+      toSummarize = this.messages.slice(activeIndex + 1, split.keepFrom)
+      toKeep = this.messages.slice(split.keepFrom)
+      savedTokens = split.savedTokens
     }
     else if (options.mode === 'manual')
     {
@@ -580,7 +609,7 @@ export class ConversationState
         relaxedConfig,
         1
       ))
-      frozenPrefix = [this.messages[0]!]
+      prefix = [this.messages[0]!]
     }
     else
     {
@@ -606,7 +635,7 @@ export class ConversationState
         toSummarize = this.messages.slice(splitFrom, activeIndex)
         toKeep = this.messages.slice(activeIndex)
       }
-      frozenPrefix = this.messages.slice(0, splitFrom)
+      prefix = this.messages.slice(0, splitFrom)
     }
 
     if (toSummarize.length === 0) return null
@@ -616,15 +645,16 @@ export class ConversationState
       owner: this,
       revision: this.revision,
       mode: options.mode,
-      frozenPrefix,
+      prefix,
       toKeep,
+      droppedRounds: options.mode === 'in-turn' ? toSummarize : [],
       activeMessage: this.activeAnchor
         ? this.resolveAnchor(this.activeAnchor)
         : undefined,
       beforeStoredTokens: this.estimatedTokenCount,
       beforeMessages: this.messages.length,
     })
-    return { plan, messages: cloneMessages(toSummarize) }
+    return { plan, messages: cloneMessages(toSummarize), savedTokens }
   }
 
   commitSummary(
@@ -641,17 +671,9 @@ export class ConversationState
     const record = this.consumeCurrentSummaryPlan(plan)
     if (!record) return { status: 'stale' }
 
-    const gitContext = this.newestGitContext()
-    this.messages = buildCompactedMessages(
-      record.frozenPrefix,
-      summary,
-      record.toKeep
-    )
-    this.frozenPrefixLength = record.frozenPrefix.length + 1
-    this.rehomeGitContext(gitContext)
+    this.applySummary(record, summary)
     this.clearUndoRedoStacks()
     if (record.mode !== 'manual') this.compactFailureCount = 0
-    this.rebuildTokenEstimate()
     this.recordSuccessfulCompaction(compactedAt)
     this.touch()
 
@@ -659,6 +681,33 @@ export class ConversationState
       status: 'committed',
       transition: this.makeTransition(
         'summarized',
+        record.beforeStoredTokens,
+        record.beforeMessages
+      ),
+    }
+  }
+
+  // commit a request-fitting plan w/o a model summary. rounds dropped from the
+  // active turn leave earlier turns in place, so their undo records survive
+  commitDrop(
+    plan: ConversationSummaryPlan,
+    note: string
+  ): ConversationSummaryCommit
+  {
+    const record = this.consumeCurrentSummaryPlan(plan)
+    if (!record) return { status: 'stale' }
+    if (record.mode !== 'hard-fit' && record.mode !== 'in-turn')
+    {
+      throw new Error('Only request-fitting plans drop history w/o a summary')
+    }
+
+    this.applySummary(record, note)
+    if (record.mode === 'hard-fit') this.clearUndoRedoStacks()
+    this.touch()
+    return {
+      status: 'committed',
+      transition: this.makeTransition(
+        'trimmed',
         record.beforeStoredTokens,
         record.beforeMessages
       ),
@@ -918,6 +967,32 @@ export class ConversationState
       return undefined
     }
     return record
+  }
+
+  // put one summary between the kept ends of a plan; an in-turn summary sits
+  // after the active request & never joins the frozen prefix
+  private applySummary(record: SummaryPlanRecord, summary: string): void
+  {
+    const gitContext = this.newestGitContext()
+    if (record.mode === 'in-turn')
+    {
+      this.messages = [
+        ...record.prefix,
+        buildTurnSummaryMessage(summary, record.droppedRounds),
+        ...record.toKeep,
+      ]
+    }
+    else
+    {
+      this.messages = buildCompactedMessages(
+        record.prefix,
+        summary,
+        record.toKeep
+      )
+      this.frozenPrefixLength = record.prefix.length + 1
+    }
+    this.rehomeGitContext(gitContext)
+    this.rebuildTokenEstimate()
   }
 
   private trimInternal(maxHistory: number, preserve?: OllamaMessage): void
