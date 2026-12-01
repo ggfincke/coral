@@ -15,6 +15,7 @@ import {
   type ProviderState,
   type ReliabilityStats,
 } from '../types/inference.js'
+import { PromptOverflowError } from '../types/inference.js'
 import { allTools, subagentTools } from '../tools/registry.js'
 import { ToolCatalog } from '../tools/catalog.js'
 import { createSkillTool } from '../tools/skill.js'
@@ -141,6 +142,7 @@ import type { McpMode, McpStatus } from '../mcp/types.js'
 import {
   assertRequestBudget,
   calibratePromptScale,
+  cutByContextWindow,
   observedPromptScale,
   requestBudgetCapacity,
   usefulLocalContextWindow,
@@ -1201,6 +1203,19 @@ export class Agent
     this.setPromptScale(calibratePromptScale(this.promptScale, observed))
   }
 
+  // learn the true size of a refused prompt. false when the estimate already
+  // allowed for it, so a retry would only be refused again
+  private calibrateOverflow(
+    budget: RequestBudgetBreakdown,
+    error: PromptOverflowError
+  ): boolean
+  {
+    const observed = error.promptTokens / Math.max(budget.promptTokens, 1)
+    if (observed <= this.promptScale) return false
+    this.setPromptScale(observed)
+    return true
+  }
+
   // a scale that alone rejects a request gives way to the lowest ratio seen,
   // since no later count could ever bring it down. true when the limit moved
   private relaxPromptScale(): boolean
@@ -1772,6 +1787,8 @@ export class Agent
       let lengthRetried = false
       // one round w/o thinking after thinking spent the whole output cap
       let answerOnlyRound = false
+      // a refused or window-cut request is replanned once before it fails
+      let overflowRetried = false
       let verifyReprompts = 0
       const doomLoop = new DoomLoopDetector()
       let attachmentsCommitted = false
@@ -1798,6 +1815,8 @@ export class Agent
         let doneReason: string | undefined
         let toolCalls: OllamaToolCall[] = []
         let providerState: ProviderState | undefined
+        // the window, not the output cap, ended this reply
+        let windowCut = false
         // retain the first doom-loop trip from this round
         let doomTrip: DoomLoopTrip | null = null
 
@@ -1993,6 +2012,7 @@ export class Agent
               effort: this.effort,
               num_ctx: this.contextWindowSize || undefined,
               num_predict: requestBudget.responseReserve,
+              strictContext: true,
               seed: this.sampling?.seed,
               temperature: this.sampling?.temperature,
             },
@@ -2029,6 +2049,14 @@ export class Agent
               const evalDurationNs = chunk.eval_duration
               const cachedPromptTokens = chunk.cached_prompt_count
               this.calibratePrompt(requestBudget, promptTokens)
+              windowCut =
+                !this.isHostedModel() &&
+                doneReason === 'length' &&
+                cutByContextWindow(
+                  requestBudget,
+                  promptTokens,
+                  completionTokens
+                )
               this.totalPromptTokens += promptTokens
               this.totalCompletionTokens += completionTokens
               this.totalCachedPromptTokens += cachedPromptTokens ?? 0
@@ -2070,6 +2098,17 @@ export class Agent
             return finish()
           }
 
+          if (
+            err instanceof PromptOverflowError &&
+            !overflowRetried &&
+            this.lastRequestBudget &&
+            this.calibrateOverflow(this.lastRequestBudget, err)
+          )
+          {
+            overflowRetried = true
+            continue
+          }
+
           // keep visible text only; reasoning alone never becomes an assistant reply
           if (fullContent) this.recordPartialResponse(fullContent, fullThinking)
           // record undo for prior mutations without signaling clean completion
@@ -2086,6 +2125,13 @@ export class Agent
         answerOnlyRound = false
         if (doneReason === 'length')
         {
+          // the count just calibrated the scale, so a replan leaves room to answer
+          if (windowCut && !overflowRetried && !fullContent.trim())
+          {
+            overflowRetried = true
+            continue
+          }
+
           // retry the same request once when thinking left no room to answer
           if (
             !lengthRetried &&
@@ -2109,6 +2155,8 @@ export class Agent
             'length_limit'
           )
         }
+
+        overflowRetried = false
 
         // recover tool calls emitted as text content; hosted models call
         // tools natively, so JSON in their answers is never executed

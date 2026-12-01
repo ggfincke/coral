@@ -11,6 +11,7 @@ import type {
   OllamaTool,
   OllamaToolCall,
 } from '../types/inference.js'
+import { PromptOverflowError } from '../types/inference.js'
 import { DEFAULT_OLLAMA_HOST, normalizeOllamaHost } from './host.js'
 import { OllamaApiError, OllamaModelIdentityError } from './errors.js'
 import { modelLookupKey } from './model-name.js'
@@ -42,8 +43,19 @@ const MAX_ERROR_BODY_CHARS = 4_096
 // one NDJSON record past this size means the host is not speaking Ollama's stream
 const MAX_STREAM_LINE_CHARS = 16 * 1024 * 1024
 
+// both wordings Ollama's runners use for a prompt larger than the window
+const PROMPT_OVERFLOW =
+  /(?:request|input length) \((\d+) tokens\) exceeds the (?:available context size|context length) \((\d+)/
+
+function throwIfPromptOverflow(message: string): void
+{
+  const match = PROMPT_OVERFLOW.exec(message)
+  if (match) throw new PromptOverflowError(Number(match[1]), Number(match[2]))
+}
+
 function throwApiError(status: number, body: string): never
 {
+  throwIfPromptOverflow(body)
   throw new OllamaApiError(
     status,
     body.length > MAX_ERROR_BODY_CHARS
@@ -187,6 +199,7 @@ function streamResponse(line: string): ChatResponse
     {
       throw new Error('Invalid Ollama chat stream error response')
     }
+    throwIfPromptOverflow(value.error)
     throw new Error(`Ollama stream error: ${value.error || 'unknown error'}`)
   }
   if (typeof value.done !== 'boolean')
@@ -317,6 +330,13 @@ export class OllamaClient
     if (request.tools !== undefined)
     {
       body.tools = request.tools.map(wireTool)
+    }
+    // otherwise Ollama cuts the prompt, or shifts the system prompt & tools out
+    // mid-reply, and reports the shortened prompt as its size
+    if (request.strictContext)
+    {
+      body.truncate = false
+      body.shift = false
     }
     if (includeThink && request.think !== undefined)
     {

@@ -269,6 +269,20 @@ export function observedPromptScale(
   return Math.max(1, observed / breakdown.promptTokens)
 }
 
+// a reply the window cut short rather than the output cap
+export function cutByContextWindow(
+  breakdown: RequestBudgetBreakdown,
+  promptTokens: number,
+  completionTokens: number
+): boolean
+{
+  // the runner stops a token or two before the window is full
+  return (
+    completionTokens < breakdown.responseReserve &&
+    promptTokens + completionTokens >= breakdown.contextWindow - 16
+  )
+}
+
 // tighten at once on a dense prompt, then ease back as later counts allow
 export function calibratePromptScale(scale: number, observed: number): number
 {
