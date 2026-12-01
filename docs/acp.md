@@ -52,7 +52,8 @@ Runtime modes:
 No mode overrides `always_deny`. Always-allow grants live in memory for the
 session binding only and are never written to workspace grants.
 
-A turn is capped at 100 model rounds and then ends with `max_turn_requests`.
+A turn is capped at 100 model rounds. Coral then sends an agent message saying
+so and ends with `max_turn_requests`; another prompt continues the work.
 When the doom-loop guard stops repeated identical calls or errors, Coral sends
 an agent message saying why and also ends with `max_turn_requests`, since ACP
 has no closer stop reason. A reply that hits its output token limit ends with

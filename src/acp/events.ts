@@ -11,7 +11,7 @@ import type {
   Usage,
 } from '@agentclientprotocol/sdk/unstable'
 import { methods } from '@agentclientprotocol/sdk/unstable'
-import type { AgentEvents } from '../agent/contracts.js'
+import { SURFACE_MAX_ITERATIONS, type AgentEvents } from '../agent/contracts.js'
 import { sessionToolGrantFingerprint } from '../runtime/interactive-session.js'
 import { getBuiltInToolRegistration } from '../tools/catalog.js'
 import type { ToolCallPresentation } from '../tools/tool.js'
@@ -459,6 +459,13 @@ export class AcpEventProjection
       },
       onDone: () =>
       {},
+      // max_turn_requests says nothing about the cap or that the turn can go on
+      onIterationLimit: () =>
+      {
+        this.announceStop(
+          `it reached the limit of ${SURFACE_MAX_ITERATIONS} model rounds. Send a message to continue.`
+        )
+      },
       // clients may hide the request error's text, so the transcript says why
       // the turn failed, once. a cancelled turn is not a failure
       onError: (error) =>
