@@ -39,6 +39,16 @@ export const MAX_COMPACT_FAILURES = 2
 // keep this prefix stable so frozen summaries can be recognized on restore
 export const FROZEN_SUMMARY_MARKER = '[Conversation handoff'
 
+// opens the summary that stands in for older rounds of the active turn. it is
+// ordinary history on restore, so it must not match FROZEN_SUMMARY_MARKER
+const TURN_SUMMARY_MARKER = '[Earlier steps of this turn were compacted'
+
+// transcript text for a turn summary; the model-facing handoff stays hidden
+const TURN_SUMMARY_DISPLAY = 'Earlier steps of this turn were compacted'
+
+// keep this many newest rounds of the active turn while the request fits
+const MIN_RECENT_ROUNDS = 2
+
 // consolidate frozen summaries after this count to bound prefix growth
 export const MAX_FROZEN_SUMMARIES = 4
 
@@ -96,6 +106,15 @@ export function estimateMessageTokens(msg: OllamaMessage): number
 export function estimateTotalTokens(messages: OllamaMessage[]): number
 {
   return messages.reduce((sum, msg) => sum + estimateMessageTokens(msg), 0)
+}
+
+// check that a fitted request leaves room before the summarize threshold
+export function hasFitHeadroom(
+  promptTokens: number,
+  promptLimit: number
+): boolean
+{
+  return promptTokens <= promptLimit * SUMMARIZE_THRESHOLD
 }
 
 // check whether pruning should trigger
@@ -372,7 +391,7 @@ function indentContinuation(text: string): string
   return text.replace(/\r\n|[\r\n\u0085\u2028\u2029]/g, '\n  ')
 }
 
-function formatMessagesForSummary(messages: OllamaMessage[]): string
+export function formatMessagesForSummary(messages: OllamaMessage[]): string
 {
   const lines: string[] = []
 
@@ -532,6 +551,78 @@ export function splitForCompaction(
   return {
     toSummarize: live.slice(0, splitIndex),
     toKeep: live.slice(splitIndex),
+  }
+}
+
+export interface ActiveTurnSplitLimits
+{
+  // stored tokens the turn must give up for the request to fit
+  requiredTokens: number
+  // stored tokens to give up so the next compaction waits for real growth
+  targetTokens: number
+  // allowance for the message that replaces the dropped rounds
+  replacementTokens: number
+  // the newest stored round holds results the model has not read yet
+  keepNewestRound: boolean
+}
+
+// pick where the kept rounds of the active turn start. cuts land only on
+// assistant messages, so a call never loses its results; null saves nothing
+export function splitActiveTurn(
+  messages: readonly OllamaMessage[],
+  activeIndex: number,
+  limits: ActiveTurnSplitLimits
+): { keepFrom: number; savedTokens: number } | null
+{
+  const cuts: number[] = []
+  for (let i = activeIndex + 1; i < messages.length; i++)
+  {
+    if (messages[i]!.role === 'assistant') cuts.push(i)
+  }
+  const rounds = cuts.length
+  if (!limits.keepNewestRound) cuts.push(messages.length)
+
+  let best: { keepFrom: number; savedTokens: number } | null = null
+  let savedTokens = -limits.replacementTokens
+  let next = activeIndex + 1
+  for (const [index, keepFrom] of cuts.entries())
+  {
+    for (; next < keepFrom; next++)
+    {
+      savedTokens += estimateMessageTokens(messages[next]!)
+    }
+    if (savedTokens <= 0) continue
+    // past the recent rounds, cut only as deep as the request needs
+    const fits = best !== null && best.savedTokens >= limits.requiredTokens
+    if (fits && rounds - index < MIN_RECENT_ROUNDS) break
+    best = { keepFrom, savedTokens }
+    if (savedTokens >= limits.targetTokens) break
+  }
+  return best
+}
+
+// build the message that stands in for older rounds of the active turn;
+// skill instructions leave w/ their round, so it says which ones to reload
+export function buildTurnSummaryMessage(
+  summary: string,
+  dropped: readonly OllamaMessage[] = []
+): OllamaMessage
+{
+  const skills = new Set(
+    dropped
+      .flatMap((message) => message.tool_calls ?? [])
+      .filter((call) => call.function.name === 'skill')
+      .map((call) => call.function.arguments?.name)
+      .filter((name) => typeof name === 'string')
+  )
+  const reload =
+    skills.size > 0
+      ? `\n\nSkills loaded in those steps: ${[...skills].join(', ')}. Load one again if you still need it.`
+      : ''
+  return {
+    role: 'user',
+    content: `${TURN_SUMMARY_MARKER} to fit the context window. Continue the request above from this record of them.]\n\n${summary}${reload}`,
+    displayContent: TURN_SUMMARY_DISPLAY,
   }
 }
 

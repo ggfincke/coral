@@ -8,7 +8,11 @@ import type {
 } from '../../types/inference.js'
 import {
   buildCompactionPrompt,
+  buildTurnSummaryMessage,
   DEFAULT_COMPACTION_CONFIG,
+  estimateMessageTokens,
+  formatMessagesForSummary,
+  hasFitHeadroom,
   pruneTargetTokens,
   shouldCompactByTotal,
   shouldPrune,
@@ -21,13 +25,32 @@ import {
   HISTORY_TRIM_WATERMARK,
   type ConversationMessageAnchor,
   type ConversationState,
+  type ConversationSummaryCommit,
   type ConversationTransition,
+  type PreparedConversationSummary,
 } from '../state/conversation.js'
-import { requestBudgetCapacity } from '../request/budget.js'
+import {
+  requestBudgetCapacity,
+  type RequestBudgetBreakdown,
+} from '../request/budget.js'
 import {
   estimateModelRequestMessageTokens,
   estimateRequestFramingTokens,
 } from '../request/projection.js'
+import { ellipsize } from '../../utils/ellipsize.js'
+
+// in-turn compaction shrinks the turn to this share of the room that fixed
+// cost leaves, so the mid-history rewrite happens rarely
+const IN_TURN_KEEP_SHARE = 0.5
+
+// share of that room one turn summary may take
+const IN_TURN_SUMMARY_SHARE = 0.25
+
+// cap for the transcript excerpt kept when no summary could be generated
+const DROP_NOTE_MAX_TOKENS = 256
+
+// how much of the active request the turn summarizer reads
+const REQUEST_EXCERPT_CHARS = 1_000
 
 const COMPACTION_SYSTEM_PROMPT =
   'You are a helpful assistant. Produce a concise structured summary of the conversation.'
@@ -52,6 +75,8 @@ export interface CompactionRuntime
   // hosted output cap; undefined keeps the local request profile
   hostedOutputTokens?: number
   maxPromptTokens?: number
+  // observed over estimated prompt tokens on a local model
+  promptScale?: number
   toolDefinitionTokens: number
 }
 
@@ -73,8 +98,20 @@ export interface HardFitCompactionOptions
 {
   runtime: CompactionRuntime
   anchor: ConversationMessageAnchor
+  // the rejected request; stored history must shrink by its overflow
+  budget: RequestBudgetBreakdown
+  // the newest stored round holds results the model has not read yet
+  keepNewestRound: boolean
   signal?: AbortSignal
   callbacks?: CompactionCallbacks
+}
+
+// one attempt to fit a rejected request
+interface HardFitAttempt extends HardFitCompactionOptions
+{
+  startTokens: number
+  // a summarizer that failed once is not asked again in this attempt
+  summaryFailed: boolean
 }
 
 // * Coordinate compaction inference, state plans, and event snapshots
@@ -241,30 +278,234 @@ export class CompactionCoordinator
     return true
   }
 
+  // shrink stored history until a rejected request fits: prune, then history
+  // before the active turn, then the turn's older rounds. true when changed
   async compactHistoryForHardFit(
     options: HardFitCompactionOptions
   ): Promise<boolean>
   {
-    const { runtime, anchor, signal, callbacks } = options
-    signal?.throwIfAborted()
-    if (this.state.indexOf(anchor) <= 1) return false
+    options.signal?.throwIfAborted()
+    const attempt: HardFitAttempt = {
+      ...options,
+      startTokens: this.state.getEstimatedTokens(),
+      summaryFailed: false,
+    }
+    let changed = this.pruneForHardFit(attempt)
+    if (this.fitsWithHeadroom(attempt)) return changed
+
+    // a lone frozen summary is re-summarized only when rounds cannot give way
+    const liveHistory =
+      this.state.indexOf(attempt.anchor) > this.state.getFrozenPrefixLength()
+    if (liveHistory)
+    {
+      changed = (await this.compactHistoryBeforeTurn(attempt)) || changed
+      if (this.fitsWithHeadroom(attempt)) return changed
+    }
+
+    changed = (await this.compactOlderRounds(attempt)) || changed
+    if (!liveHistory && this.hardFitOverflow(attempt) > 0)
+    {
+      changed = (await this.compactHistoryBeforeTurn(attempt)) || changed
+    }
+    return changed
+  }
+
+  // prompt tokens the rejected request would have w/ the history kept so far
+  private hardFitPromptTokens(attempt: HardFitAttempt): number
+  {
+    const freed = attempt.startTokens - this.state.getEstimatedTokens()
+    return attempt.budget.promptTokens - freed
+  }
+
+  private hardFitOverflow(attempt: HardFitAttempt): number
+  {
+    return this.hardFitPromptTokens(attempt) - attempt.budget.promptLimit
+  }
+
+  private fitsWithHeadroom(attempt: HardFitAttempt): boolean
+  {
+    return hasFitHeadroom(
+      this.hardFitPromptTokens(attempt),
+      attempt.budget.promptLimit
+    )
+  }
+
+  // old tool results go first because dropping them costs no model request
+  private pruneForHardFit(attempt: HardFitAttempt): boolean
+  {
+    const { budget } = attempt
+    const overheadTokens = budget.promptTokens - attempt.startTokens
+    const transition = this.state.pruneToolResultsToTarget(
+      new Date().toISOString(),
+      pruneTargetTokens({ ...this.config, contextWindow: budget.promptLimit }) -
+        overheadTokens
+    )
+    if (!transition) return false
+    this.resultForTransition(transition, attempt.runtime, attempt.callbacks)
+    return true
+  }
+
+  private async compactHistoryBeforeTurn(
+    attempt: HardFitAttempt
+  ): Promise<boolean>
+  {
+    if (this.state.indexOf(attempt.anchor) <= 1) return false
     const prepared = this.state.prepareSummary({ mode: 'hard-fit' })
     if (!prepared) return false
+
+    const summary = await this.hardFitSummary(attempt, prepared.messages)
+    if (summary !== null)
+    {
+      const committed = this.state.commitSummary(
+        prepared.plan,
+        summary,
+        new Date().toISOString()
+      )
+      return this.reportHardFit(attempt, committed)
+    }
+
+    if (this.hardFitOverflow(attempt) <= 0) return false
+    return this.reportHardFit(
+      attempt,
+      this.state.commitDrop(
+        prepared.plan,
+        this.dropNote(prepared.messages, this.dropNoteTokens(attempt))
+      )
+    )
+  }
+
+  // summarize the active turn's older rounds, or drop them when no summary
+  // can be generated or fitted
+  private async compactOlderRounds(attempt: HardFitAttempt): Promise<boolean>
+  {
+    const { runtime, budget } = attempt
+    const summaryTokens = Math.min(
+      requestBudgetCapacity(
+        runtime.contextWindow,
+        runtime.hostedOutputTokens,
+        runtime.maxPromptTokens
+      ).summaryResponseReserve,
+      Math.floor(this.historyRoom(budget) * IN_TURN_SUMMARY_SHARE)
+    )
+    let changed = false
+    const prepared = this.prepareRounds(attempt, summaryTokens)
+    if (prepared && prepared.savedTokens >= this.hardFitOverflow(attempt))
+    {
+      const request = this.state.getMessage(attempt.anchor)
+      const summary = await this.hardFitSummary(attempt, [
+        ...(request
+          ? [
+              {
+                role: 'user' as const,
+                content: ellipsize(
+                  request.displayContent ?? request.content,
+                  REQUEST_EXCERPT_CHARS
+                ),
+              },
+            ]
+          : []),
+        ...prepared.messages,
+      ])
+      const fitted =
+        summary === null ? null : this.fitPrompt(summary, summaryTokens)
+      if (fitted !== null)
+      {
+        const committed = this.state.commitSummary(
+          prepared.plan,
+          fitted,
+          new Date().toISOString()
+        )
+        changed = this.reportHardFit(attempt, committed)
+      }
+    }
+
+    if (this.hardFitOverflow(attempt) <= 0) return changed
+    const noteTokens = this.dropNoteTokens(attempt)
+    const dropped = this.prepareRounds(attempt, noteTokens)
+    if (!dropped) return changed
+    const committed = this.state.commitDrop(
+      dropped.plan,
+      this.dropNote(dropped.messages, noteTokens)
+    )
+    return this.reportHardFit(attempt, committed) || changed
+  }
+
+  private prepareRounds(
+    attempt: HardFitAttempt,
+    textTokens: number
+  ): PreparedConversationSummary | null
+  {
+    const { budget } = attempt
+    const keepTokens = Math.floor(
+      budget.promptLimit - this.historyRoom(budget) * (1 - IN_TURN_KEEP_SHARE)
+    )
+    return this.state.prepareSummary({
+      mode: 'in-turn',
+      limits: {
+        requiredTokens: this.hardFitOverflow(attempt),
+        targetTokens: this.hardFitPromptTokens(attempt) - keepTokens,
+        replacementTokens:
+          textTokens + estimateMessageTokens(buildTurnSummaryMessage('')),
+        keepNewestRound: attempt.keepNewestRound,
+      },
+    })
+  }
+
+  // prompt space left for history once everything else in the request is paid
+  private historyRoom(budget: RequestBudgetBreakdown): number
+  {
+    const fixedTokens = budget.promptTokens - budget.categories.storedHistory
+    return Math.max(budget.promptLimit - fixedTokens, 0)
+  }
+
+  private dropNoteTokens(attempt: HardFitAttempt): number
+  {
+    return Math.min(
+      DROP_NOTE_MAX_TOKENS,
+      Math.floor(this.historyRoom(attempt.budget) / 8)
+    )
+  }
+
+  // a dropped stretch leaves the ends of its transcript behind
+  private dropNote(messages: OllamaMessage[], maxTokens: number): string
+  {
+    const transcript = formatMessagesForSummary(
+      stripThinkingForCompaction(messages)
+    )
+    return this.fitPrompt(transcript, maxTokens) ?? ''
+  }
+
+  // null covers a failed or empty summary; an abort propagates instead
+  private async hardFitSummary(
+    attempt: HardFitAttempt,
+    messages: OllamaMessage[]
+  ): Promise<string | null>
+  {
+    if (attempt.summaryFailed) return null
     const outcome = await this.buildSummary(
-      prepared.messages,
-      runtime,
-      callbacks,
-      signal
+      messages,
+      attempt.runtime,
+      attempt.callbacks,
+      attempt.signal
     )
-    signal?.throwIfAborted()
-    if (outcome.status === 'failed') return false
-    const committed = this.state.commitSummary(
-      prepared.plan,
-      outcome.summary,
-      new Date().toISOString()
-    )
+    attempt.signal?.throwIfAborted()
+    if (outcome.status === 'ok') return outcome.summary
+    attempt.summaryFailed = true
+    return null
+  }
+
+  private reportHardFit(
+    attempt: HardFitAttempt,
+    committed: ConversationSummaryCommit
+  ): boolean
+  {
     if (committed.status === 'stale') return false
-    this.resultForTransition(committed.transition, runtime, callbacks)
+    this.resultForTransition(
+      committed.transition,
+      attempt.runtime,
+      attempt.callbacks,
+      committed.transition.type === 'trimmed' ? 'summary_failed' : undefined
+    )
     return true
   }
 
@@ -366,7 +607,9 @@ export class CompactionCoordinator
     const capacity = requestBudgetCapacity(
       runtime.contextWindow,
       runtime.hostedOutputTokens,
-      runtime.maxPromptTokens
+      runtime.maxPromptTokens,
+      true,
+      runtime.promptScale
     )
     const systemMessage: ModelRequestMessage = {
       role: 'system',
