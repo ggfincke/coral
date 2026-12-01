@@ -57,8 +57,10 @@ When the doom-loop guard stops repeated identical calls or errors, Coral sends
 an agent message saying why and also ends with `max_turn_requests`, since ACP
 has no closer stop reason. A reply that hits its output token limit ends with
 `max_tokens`; a local reply cut off while still thinking is first retried once
-with thinking off. The post-edit self-check is off in ACP, and file
-changes made between turns are reported to the model as in the TUI.
+with thinking off. A turn that fails or hits that limit also announces the
+reason in an agent message before the request error or stop reason. The
+post-edit self-check is off in ACP, and file changes made between turns are
+reported to the model as in the TUI.
 
 Only the default session mode is supported. Image, audio, and embedded resource
 blocks, additional directories, and client-supplied MCP servers are rejected. MCP is disabled, including the
