@@ -14,19 +14,20 @@ Constants in `src/config/context.ts`:
 
 - Memory pool (`src/config/memory-budget.ts`, probed once per process): on Linux and Windows, total VRAM summed across GPUs from `nvidia-smi`; otherwise (macOS, no NVIDIA GPU, or the probe fails) `os.totalmem()`. AMD and Intel discrete GPUs fall back to RAM, so set `CORAL_NUM_CTX` there. The probe runs on the Coral machine, so a remote `--host` is sized by local memory
 - Unified memory: **75%** of RAM, minus a **6 GiB** reserve and model weight bytes (from `/api/tags` `size`; missing → 0)
-- Discrete GPU: all of VRAM, minus a **2 GiB** reserve and model weight bytes. Weights larger than VRAM fall to the minimum window
+- Discrete GPU: all of VRAM, minus a **2 GiB** reserve and model weight bytes. Weights larger than VRAM fall to the minimum window unless `ollama.minNumCtx` raises it
 - Minimum window: **8,192** tokens
 - Full-attention KV estimate: f16 (2 bytes/element) × layers × KV heads × (key + value length). User `~/.coral.json` `ollama.kvCacheType` of `q8_0` or `q4_0` shrinks the element to 34/32 or 18/32 of a byte when the Ollama server runs a quantized K/V cache; see [Configuration](configuration.md#user-coraljson)
 - Sliding-window architectures **`gemma` / `gemma2` / `gemma3` / `gemma4`**: treated as KV-light → pin **native** context after the weight check (no 1024 rounding from KV math)
 - Full-attention: `floor(remainingBytes / kvBytesPerToken)`, clamp to native and minimum, round down to **1024**
 - User ceiling: `CORAL_NUM_CTX` if it parses as an integer `> 0`, else project `context.maxNumCtx` (JSON **number** only)
-- Final: `min(native, max(8192, min(memoryCap, ceiling)))`. If native is smaller than 8192, the pin is native.
+- User minimum: `~/.coral.json` `ollama.minNumCtx` (positive integer, user file only) raises the memory cap for local models
+- Final: `min(native, max(8192, min(max(memoryCap, minNumCtx), ceiling)))`. If native is smaller than 8192, the pin is native.
 
 If `showModel` fails or native length is `<= 0`, Coral falls back to **8192**. Compaction uses **32,768** as a conservative window when the live pin is still unknown.
 
-`context.maxNumCtx` / `CORAL_NUM_CTX` are ceilings, not a promise you get that many tokens. A tiny override (for example 512) is still floored at 8192 unless native is smaller.
+`context.maxNumCtx` / `CORAL_NUM_CTX` are ceilings, not a promise you get that many tokens. A tiny override (for example 512) is still floored at 8192 unless native is smaller. To go above the memory estimate, set `ollama.minNumCtx`; a ceiling below it still wins, and a window that does not fit in VRAM makes Ollama offload layers to the CPU. See [Configuration](configuration.md#user-coraljson).
 
-The pin is what Ollama allocates for KV. **Each request is then budgeted more tightly** (`src/agent/request/budget.ts`): response reserve ≈ 1/8 of the window (cap **16,384**, sent as `num_predict`); prompt limit = `window − reserve`, then capped at **32,768**. A large native pin does not mean Coral sends a 32k+ prompt. Attachments may use up to half of the remaining flexible budget, with a **4 MiB** aggregate capture cap.
+The pin is what Ollama allocates for KV. **Each request is then budgeted more tightly** (`src/agent/request/budget.ts`): response reserve ≈ 1/8 of the window (cap **16,384**, sent as `num_predict`); prompt limit = `window − reserve`, then capped at **32,768**. Estimates are about 4 bytes per token, so for local models Coral divides that limit by how far Ollama's `prompt_eval_count` exceeds the estimate. The ratio follows the latest count, rises at once, and eases back down; it resets on `/model`. If that ratio alone makes a request not fit, Coral retries once with the lowest ratio it has seen. A large native pin does not mean Coral sends a 32k+ prompt. Attachments may use up to half of the remaining flexible budget, with a **4 MiB** aggregate capture cap.
 
 Hosted models (`anthropic/<id>`, `openai/<id>`) skip the memory math. Their window is the model's input limit capped by `providers.<name>.maxContextTokens` (default **200,000**) and then by `CORAL_NUM_CTX`; project `context.maxNumCtx` does not apply. The 32,768 prompt cap is lifted, the whole window is prompt budget, and the response reserve (up to **64,000**, within the model's output limit) is sent as `max_tokens` on top of it.
 
@@ -38,7 +39,7 @@ Hosted models (`anthropic/<id>`, `openai/<id>`) skip the memory math. Their wind
 
 Each model request is budgeted (`src/agent/request/budget.ts`): a response reserve (about 1/8 of the window, cap 16,384), then system prompt, tool schemas, history, the turn's Git snapshot, and `@` attachments, with the prompt itself capped at 32,768 tokens.
 
-If it does not fit, `RequestPlanner` degrades in order: compact Git → drop Git → strip project files from the system prompt → compact history if allowed (hard-fit summarize between system and the active turn) → fit attachments. If protected history or fixed cost still overflow, `RequestBudgetError` (`onError`) distinguishes:
+If it does not fit, `RequestPlanner` degrades in order: compact Git → drop Git → strip project files from the system prompt → compact history if allowed (see [Hard-fit compaction](#hard-fit-compaction)) → fit attachments. If protected history or fixed cost still overflow, `RequestBudgetError` (`onError`) distinguishes:
 
 - `fixed_cost_overflow` — shorten the turn, disable optional MCP tools, or raise the context limit
 - `history_overflow` — start a new session, compact earlier, or raise the context limit
@@ -60,9 +61,20 @@ During `runInternal`, before a request:
 3. If summarization fails **2** times, Coral **trims** to the most recent **100** messages (`DEFAULT_MAX_HISTORY`), cutting at a turn start. TUI: `Context trimmed to recent history (summarization unavailable)`.
 4. Before each request, if stored messages exceed 100, Coral trims once to at most **70** (`HISTORY_TRIM_WATERMARK`), cutting at the latest turn start that fits, so long turns can leave fewer, and never into the active turn, so history is rewritten only at that crossing. TUI: `Context trimmed to recent history (message limit reached)`. That guard is independent of whether prune/summarize ran.
 
+### Hard-fit compaction
+
+When a request or tool-result reservation still does not fit, Coral shrinks stored history until it does:
+
+1. Prune old tool results.
+2. Summarize the live history before the active turn.
+3. Summarize the older rounds of the active turn, aiming for about half the room that fixed cost leaves. The request and at least the newest two rounds stay verbatim while the request fits, and a tool call is never split from its results. The summary is a user message right after your request, starts with `[Earlier steps of this turn were compacted`, shows in the transcript as `Earlier steps of this turn were compacted`, lists skills to reload, and is ordinary history after restore.
+4. A lone earlier handoff is redone last, and only if the request still does not fit.
+
+If no summary can be generated, the older stretch is dropped and leaves a transcript excerpt of at most **256** tokens. Every hard-fit summary **clears undo/redo**, and so does dropping history before the active turn; dropping older rounds inside the active turn does not. A request whose fixed cost alone is too large still fails.
+
 Automatic summaries freeze a user message starting with `[Conversation handoff`. At most **4** frozen summaries; extra ones are consolidated. Frozen prefix is Coral bookkeeping — sliding-window/MLX models may still re-prefill the prompt.
 
-Summarize, `/compact`, and `/clear` **clear undo/redo**. Prune does not, and a trim drops undo only for the turns it removes. Run stage during a summarization call: `compacting context`.
+Summarize, `/compact`, and `/clear` **clear undo/redo** (see above for hard-fit). Prune does not, and a trim drops undo only for the turns it removes. Run stage during a summarization call: `compacting context`.
 
 ---
 
