@@ -4,6 +4,8 @@
 import { strict as assert } from 'node:assert'
 import { test } from 'node:test'
 import { DoomLoopDetector } from '../../../src/agent/loop/doom-loop.js'
+import { pruneToolResults } from '../../../src/agent/state/compaction.js'
+import type { OllamaMessage } from '../../../src/types/inference.js'
 
 test('trips on the same call repeated to the threshold', () =>
 {
@@ -55,4 +57,57 @@ test('reset clears the window so a fresh streak is needed', () =>
   assert.equal(d.record('read_file', { path: 'a.ts' }), null)
   assert.equal(d.record('read_file', { path: 'a.ts' }), null)
   assert.ok(d.record('read_file', { path: 'a.ts' }))
+})
+
+// history holding one answered read_file round per call
+function readRounds(count: number): OllamaMessage[]
+{
+  return Array.from({ length: count }, (): OllamaMessage[] => [
+    {
+      role: 'assistant',
+      content: '',
+      tool_calls: [
+        { function: { name: 'read_file', arguments: { path: 'a.ts' } } },
+      ],
+    },
+    { role: 'tool', content: 'body', tool_name: 'read_file' },
+  ]).flat()
+}
+
+test('rereading a pruned result is not a loop until it doubles the threshold', () =>
+{
+  const d = new DoomLoopDetector()
+  const read = () => d.record('read_file', { path: 'a.ts' })
+  for (let call = 1; call <= 5; call++)
+  {
+    assert.equal(read(), null, `call ${call}`)
+    d.noteCompaction(pruneToolResults(readRounds(call), 0).prunedMessages)
+  }
+  assert.equal(read()?.count, 6)
+})
+
+test('a result that survives compaction still counts as seen', () =>
+{
+  const d = new DoomLoopDetector()
+  const read = () => d.record('read_file', { path: 'a.ts' })
+  read()
+  read()
+  // the older of two results is pruned, so only the newer one counts
+  d.noteCompaction(pruneToolResults(readRounds(2), 1).prunedMessages)
+  assert.equal(read(), null)
+  assert.ok(read())
+})
+
+test('a spaced-out loop over pruned results still ends', () =>
+{
+  const d = new DoomLoopDetector()
+  let trippedAt = 0
+  for (let call = 1; call <= 100 && trippedAt === 0; call++)
+  {
+    // reread one file every fourth call, pruning its result each time
+    const path = call % 4 === 1 ? 'a.ts' : `other-${call}.ts`
+    if (d.record('read_file', { path })) trippedAt = call
+    d.noteCompaction([])
+  }
+  assert.equal(trippedAt, 21)
 })
