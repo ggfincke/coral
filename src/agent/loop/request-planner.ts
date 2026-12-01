@@ -169,6 +169,8 @@ export class RequestPlanner
 {
   // hosted output cap from model metadata; undefined keeps the local profile
   private hostedOutputTokens?: number
+  // observed over estimated prompt tokens; 1 trusts the estimate
+  private promptScale = 1
 
   constructor(
     private readonly maxPromptTokens?: number,
@@ -181,13 +183,19 @@ export class RequestPlanner
     this.hostedOutputTokens = tokens
   }
 
+  setPromptScale(scale: number): void
+  {
+    this.promptScale = scale
+  }
+
   fitSystemPrompt(input: SystemPromptFitInput): SystemPromptPlan
   {
     const capacity = requestBudgetCapacity(
       input.contextWindow,
       this.hostedOutputTokens,
       this.maxPromptTokens,
-      this.thinking
+      this.thinking,
+      this.promptScale
     )
     const baseContent = input.systemContentAt(0)
     const baseMessage: ModelRequestMessage = {
@@ -209,7 +217,8 @@ export class RequestPlanner
       fixedCategories,
       this.hostedOutputTokens,
       this.maxPromptTokens,
-      this.thinking
+      this.thinking,
+      this.promptScale
     )
     if (!baseBudget.fits)
     {
@@ -290,7 +299,8 @@ export class RequestPlanner
       input.contextWindow,
       this.hostedOutputTokens,
       this.maxPromptTokens,
-      this.thinking
+      this.thinking,
+      this.promptScale
     )
     return (
       attachmentAllowanceForFixedCost(capacity.promptLimit, fixedPromptTokens) *
@@ -472,7 +482,8 @@ export class RequestPlanner
       input.contextWindow,
       this.hostedOutputTokens,
       this.maxPromptTokens,
-      this.thinking
+      this.thinking,
+      this.promptScale
     )
     const basePromptTokens =
       estimateModelRequestMessagesTokens(baseMessages) +
@@ -576,7 +587,8 @@ export class RequestPlanner
       },
       this.hostedOutputTokens,
       this.maxPromptTokens,
-      this.thinking
+      this.thinking,
+      this.promptScale
     )
   }
 
@@ -603,7 +615,8 @@ export class RequestPlanner
       },
       this.hostedOutputTokens,
       this.maxPromptTokens,
-      this.thinking
+      this.thinking,
+      this.promptScale
     )
   }
 
