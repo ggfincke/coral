@@ -118,11 +118,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   turn. If no summary can be generated, the older rounds are dropped. Local
   prompt budgets also follow the prompt tokens Ollama counts when they exceed
   Coral's estimate.
+- **ACP command display:** expose shell commands directly in tool-call and
+  approval inputs so 456code shows the actual command instead of "Ran command".
 - **Repeat guard:** rereading something whose earlier result was pruned or
   compacted no longer counts toward the three identical calls that stop a
   turn. Six identical calls still stop it.
-- **ACP command display:** expose shell commands directly in tool-call and
-  approval inputs so 456code shows the actual command instead of "Ran command".
 - **Premature local completion:** retry thinking-only responses within the
   existing stall limit and nudge once when a response ends with a concrete
   promised action followed by a colon, without a tool call.
