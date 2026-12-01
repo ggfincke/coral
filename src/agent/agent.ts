@@ -1748,9 +1748,14 @@ export class Agent
         return fail(toError(err))
       }
 
+      const doomLoop = new DoomLoopDetector()
       const compactionCallbacks: CompactionCallbacks = {
         onStart: events.onCompactionStart,
-        onResult: events.onCompaction,
+        onResult: (result) =>
+        {
+          doomLoop.noteCompaction(this.state.getMessages())
+          events.onCompaction?.(result)
+        },
       }
 
       const turnGitContext = await this.turnContext.gatherGit(signal)
@@ -1773,7 +1778,6 @@ export class Agent
       // one round w/o thinking after thinking spent the whole output cap
       let answerOnlyRound = false
       let verifyReprompts = 0
-      const doomLoop = new DoomLoopDetector()
       let attachmentsCommitted = false
       while (true)
       {
