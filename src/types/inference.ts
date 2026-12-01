@@ -126,9 +126,27 @@ export interface ChatRequest
   num_ctx?: number
   // cap generated tokens, including thinking, through options.num_predict
   num_predict?: number
+  // reject a prompt or reply that outgrows the window instead of letting Ollama
+  // drop earlier context; local-only, hosted transports ignore it
+  strictContext?: boolean
   // pin sampling for repeatable runs; local-only, hosted transports ignore both
   seed?: number
   temperature?: number
+}
+
+// a prompt the server refused, w/ the counts it measured
+export class PromptOverflowError extends Error
+{
+  constructor(
+    readonly promptTokens: number,
+    readonly contextTokens: number
+  )
+  {
+    super(
+      `The prompt needs ${promptTokens} tokens but the model's context window is ${contextTokens}; start a new session, compact, or raise the context limit`
+    )
+    this.name = 'PromptOverflowError'
+  }
 }
 
 export interface ChatResponse

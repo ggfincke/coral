@@ -118,6 +118,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   turn. If no summary can be generated, the older rounds are dropped. Local
   prompt budgets also follow the prompt tokens Ollama counts when they exceed
   Coral's estimate.
+- **Silent prompt truncation:** local agent requests ask Ollama to refuse a
+  prompt larger than the window instead of cutting it. Coral then compacts to
+  the size Ollama measured and retries once.
 - **ACP command display:** expose shell commands directly in tool-call and
   approval inputs so 456code shows the actual command instead of "Ran command".
 - **Repeat guard:** rereading something whose earlier result was pruned or
