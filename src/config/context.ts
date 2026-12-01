@@ -108,6 +108,15 @@ export function resolveKvElementBytes(): number
   return KV_ELEMENT_BYTES.get(type) ?? F16_KV_ELEMENT_BYTES
 }
 
+// read the local window the user wants even when the memory estimate is lower,
+// from ~/.coral.json only so a cloned repo cannot exhaust GPU memory
+function userMinNumCtx(): number | undefined
+{
+  const raw = loadUserConfig().ollama
+  const value = isPlainObject(raw) ? raw.minNumCtx : undefined
+  return Number.isInteger(value) ? positiveInteger(value) : undefined
+}
+
 // estimate full-attention KV-cache bytes per token, or return undefined when
 // the model metadata cannot describe a meaningful KV bound
 export function estimateKvBytesPerToken(
@@ -222,8 +231,10 @@ export async function resolvePinnedContextWindow(
     kvBytesPerToken: estimateKvBytesPerToken(info, resolveKvElementBytes()),
   })
 
-  // enforce the minimum and native bounds after applying the user ceiling
-  const budget = Math.min(memoryCap, maxNumCtx ?? Number.POSITIVE_INFINITY)
+  // raise the memory cap before the user ceiling so an explicit ceiling wins,
+  // then enforce the minimum and native bounds
+  const raised = Math.max(memoryCap, userMinNumCtx() ?? 0)
+  const budget = Math.min(raised, maxNumCtx ?? Number.POSITIVE_INFINITY)
   const contextWindow = Math.min(nativeContext, Math.max(MIN_NUM_CTX, budget))
 
   return {
