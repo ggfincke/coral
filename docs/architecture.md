@@ -274,7 +274,7 @@ In order:
 
 - The **Git context** was gathered once before the first iteration and stored with the user message when it differs from the newest stored snapshot; every iteration resends it unchanged. If the cwd is not a git work tree, it is omitted.
 - **Compact if needed** (prune old tool results, then summarize; fail-twice trim; plus a 100-message guard). See [Context](context.md).
-- `RequestPlanner.planModelRequest` builds the exact messages/tools payload. If it does not fit: compact git → drop git → strip project context → hard-fit history compaction → fit attachments. Overflow of protected history or fixed cost becomes a `RequestBudgetError` (`fixed_cost_overflow` or `history_overflow`) surfaced as `onError`.
+- `RequestPlanner.planModelRequest` builds the exact messages/tools payload. If it does not fit: compact git → drop git → strip project context → hard-fit compaction (earlier history, then older rounds of the active turn) → fit attachments. Overflow of protected history or fixed cost becomes a `RequestBudgetError` (`fixed_cost_overflow` or `history_overflow`) surfaced as `onError`.
 - `chatStream` to Ollama. `thinking` chunks → `onThinking`. `content` → `onToken`. `tool_calls` are merged by function index.
 
 ### 5. Tool settlement
@@ -294,7 +294,7 @@ The loop continues.
 - Interrupt (`Ctrl+C` / `Esc` during a run) aborts. Streamed assistant text is kept. If only reasoning streamed, Coral stores an assistant message with content `(interrupted)` and that thinking. If **neither** content nor thinking arrived, history is unchanged. The TUI still appends `Generation interrupted`.
 - Empty model turn (no content **and** no thinking): up to **2** stall nudges — _Your last turn was empty. Call a tool to make progress, or give your final answer as plain text._
 - Tool-shaped invalid text: **1** reprompt — _That looked like a tool call, but it wasn't valid…_
-- If `RequestPlanner` still cannot fit after degrading Git and project context, it returns `needs_history_compaction`. The Agent then runs **hard-fit** summarization of everything between the system message and the active user turn, then retries the plan. Protected history that still overflows becomes `RequestBudgetError`.
+- If `RequestPlanner` still cannot fit after degrading Git and project context, it returns `needs_history_compaction`. The Agent then runs **hard-fit** compaction, which prunes tool results, summarizes history before the active turn, then older rounds of the active turn (or drops them when no summary can be generated), and retries the plan. A budget that still does not fit is retried once with the lowest prompt scale seen, then becomes `RequestBudgetError`.
 - `finalizeActiveTurn` records an undo turn (messages, file changes, todo change), caps at 10, and **clears redo**.
 - `InteractiveSessionRuntime.completeTurn` always attempts an atomic session write for that turn (`persistence`: `saved` / `error` / `not_attempted`). The React adapter's `persistCurrent` (slash commands) skips when there are zero non-system messages **and** no bound session id (`status: 'empty'`). `stale` means the Agent is already closing.
 
@@ -318,7 +318,7 @@ This is the ownership rule that keeps compaction, undo, and MCP from racing.
 | **InteractiveSessionRuntime** | Which Agent is current, session binding, prompts, shutdown                                                                            | Message contents (reads Agent snapshots)                               |
 | **Session store**             | Files under `CORAL_HOME/sessions/`                                                                                                    | Live Agent memory except via load/restore                              |
 
-`ConversationState.touch()` bumps a revision on every mutation. Compaction and undo plans carry that revision; a stale plan returns `{ status: 'stale' }` and does not commit. Summarize, hard-fit, `/compact`, and `/clear` **clear undo/redo**. Tool-result **prune** does not (it rewrites tool bodies in place and leaves stacks aligned), and a trim keeps the records of surviving turns. Undo refuses “after compaction or history changes” and “after concurrent history changes”.
+`ConversationState.touch()` bumps a revision on every mutation. Compaction and undo plans carry that revision; a stale plan returns `{ status: 'stale' }` and does not commit. Summarize, hard-fit, `/compact`, and `/clear` **clear undo/redo**, except a hard-fit drop of rounds inside the active turn. Tool-result **prune** does not (it rewrites tool bodies in place and leaves stacks aligned), and a trim keeps the records of surviving turns. Undo refuses “after compaction or history changes” and “after concurrent history changes”.
 
 ---
 
@@ -499,15 +499,16 @@ Formula (`src/config/context.ts`):
 1. Read native context length from Ollama `showModel`.
 2. Estimate weights from `/api/tags` `size` (missing → 0).
 3. Memory cap: `0.75 × total RAM − weights − 6 GiB` for KV on unified memory, or `total VRAM − weights − 2 GiB` when `nvidia-smi` reports a discrete GPU (`src/config/memory-budget.ts`). Sliding-window architectures (`gemma`, `gemma2`, `gemma3`, `gemma4`) and unknown KV dims are treated as KV-light and pin **native** after the weight check. Full-attention models divide remaining bytes by estimated f16 KV bytes/token and round down to 1024.
-4. Apply user ceiling: `CORAL_NUM_CTX` if it parses as an integer `> 0`, else project `.coral.json` `context.maxNumCtx` (number only; strings ignored).
-5. Clamp: `min(native, max(8192, min(memoryCap, ceiling)))`. If native is **smaller** than 8192, the pin is native. A tiny `CORAL_NUM_CTX` (for example 512) still floors at 8192 unless native is smaller.
+4. Raise the memory cap to `ollama.minNumCtx` from `~/.coral.json` (positive integer, user file only, local models) when it is larger.
+5. Apply user ceiling: `CORAL_NUM_CTX` if it parses as an integer `> 0`, else project `.coral.json` `context.maxNumCtx` (number only; strings ignored).
+6. Clamp: `min(native, max(8192, min(max(memoryCap, minNumCtx), ceiling)))`. If native is **smaller** than 8192, the pin is native. A tiny `CORAL_NUM_CTX` (for example 512) still floors at 8192 unless native is smaller.
 
 `/model` zeros the pin and resolves again. Subagents inherit the parent's `num_ctx`. The pin is not stored in the session file.
 
 The pin is what Ollama allocates for KV. **Request budgeting is a separate, tighter cap** (`src/agent/request/budget.ts`):
 
 - Response reserve: about **1/8** of the window, capped at **16,384** tokens (`num_predict`).
-- Prompt limit: `window − responseReserve`, then capped at **32,768** tokens. A 128k native pin does not mean Coral sends a 128k prompt.
+- Prompt limit: `window − responseReserve`, then capped at **32,768** tokens, then divided by the observed prompt scale for local models. A 128k native pin does not mean Coral sends a 128k prompt.
 - Summary calls use a smaller response reserve (cap **8,192**).
 - Attachments may use up to half of the remaining flexible budget (1 MiB text per file, 64 files, **4 MiB** aggregate capture).
 

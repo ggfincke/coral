@@ -141,6 +141,22 @@ or for hosted models, and the pin is still capped by the local prompt limit
 (about 37,450 tokens at the default `context.maxPromptTokens`). Unknown values
 mean f16.
 
+`ollama.minNumCtx` asks for a larger window than the memory estimate allows, for
+a model whose weights leave no room and that Coral would otherwise give 8,192
+tokens. It must be a positive integer (strings and fractions are ignored),
+applies to every local model, and is capped by the model's native context. An
+explicit `CORAL_NUM_CTX` or `context.maxNumCtx` below it still wins, and values
+above the prompt limit (about 37,450 tokens by default) have no effect unless
+`context.maxPromptTokens` is raised. It is user-only and ignored in project
+config, because a window that does not fit in VRAM makes Ollama offload layers to
+the CPU. Start a new session after changing it.
+
+```json
+{
+  "ollama": { "minNumCtx": 32768 }
+}
+```
+
 ---
 
 ## Project `<workspace>/.coral.json`
@@ -175,7 +191,7 @@ mean f16.
 
 `context.maxPromptTokens` limits local request and compaction prompts to the smaller of this cap and the pinned context window minus the applicable response reserve. It does not change the pinned window or apply to hosted models. Invalid values fall back to `32768`.
 
-`context.maxNumCtx` is a **ceiling**, not a fixed allocation. See [Context](context.md).
+`context.maxNumCtx` is a **ceiling**, not a fixed allocation. To raise the window past the memory estimate, use the user-only `ollama.minNumCtx` above. See [Context](context.md).
 
 `verify.enabled` only affects **new** Agents and only turns the self-check on for Ollama models, so a cloned repo cannot add paid requests on a hosted provider model; use `/verify on` there. `/verify on|off` toggles the live Agent and is not written back to this file. `coral exec` always uses `verifyEdits: false`.
 
@@ -209,15 +225,15 @@ Both user and project files accept:
 
 Coral-owned reads in `src/`:
 
-| Variable                  | Behavior                                                                                                                                                                                                                                   |
-| ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `CORAL_HOME`              | If set and nonempty, `resolve` that path (a relative value resolves against `~`, not the cwd). Else `~/.coral`. Relocates **mutable state only**, not `~/.coral.json`                                                                      |
-| `CORAL_NUM_CTX`           | `parseInt` base 10. Used iff finite and `> 0`. Wins over project `maxNumCtx`. Still floored at **8192** unless native is smaller, and capped by native/memory. Local request prompts default to **32,768** tokens, configurable separately |
-| `CORAL_MAX_PROMPT_TOKENS` | `parseInt` base 10. Used iff finite and `> 0`; otherwise falls back to project `context.maxPromptTokens`, then `32768`. Local models only; bounded by the window minus response reserve                                                    |
-| `CORAL_EMBEDDING_MODEL`   | Trimmed nonempty wins over project embedding model                                                                                                                                                                                         |
-| `ANTHROPIC_API_KEY`       | Enables `anthropic/<id>` models and lists them in the picker. Read when a hosted model is first used                                                                                                                                       |
-| `OPENAI_API_KEY`          | Enables `openai/<id>` models and lists them in the picker. Read when a hosted model is first used                                                                                                                                          |
-| `AGENTS_HOME`             | Shared Agents directory; defaults to `~/.agents`. A relative value resolves against `~`. Personal skills use `skills/`, and standing instructions use `AGENTS.md`                                                                          |
+| Variable                  | Behavior                                                                                                                                                                                                                                                                              |
+| ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `CORAL_HOME`              | If set and nonempty, `resolve` that path (a relative value resolves against `~`, not the cwd). Else `~/.coral`. Relocates **mutable state only**, not `~/.coral.json`                                                                                                                 |
+| `CORAL_NUM_CTX`           | `parseInt` base 10. Used iff finite and `> 0`. Wins over project `maxNumCtx`. Still floored at **8192** unless native is smaller, and capped by native and by memory unless `ollama.minNumCtx` raises it. Local request prompts default to **32,768** tokens, configurable separately |
+| `CORAL_MAX_PROMPT_TOKENS` | `parseInt` base 10. Used iff finite and `> 0`; otherwise falls back to project `context.maxPromptTokens`, then `32768`. Local models only; bounded by the window minus response reserve                                                                                               |
+| `CORAL_EMBEDDING_MODEL`   | Trimmed nonempty wins over project embedding model                                                                                                                                                                                                                                    |
+| `ANTHROPIC_API_KEY`       | Enables `anthropic/<id>` models and lists them in the picker. Read when a hosted model is first used                                                                                                                                                                                  |
+| `OPENAI_API_KEY`          | Enables `openai/<id>` models and lists them in the picker. Read when a hosted model is first used                                                                                                                                                                                     |
+| `AGENTS_HOME`             | Shared Agents directory; defaults to `~/.agents`. A relative value resolves against `~`. Personal skills use `skills/`, and standing instructions use `AGENTS.md`                                                                                                                     |
 
 On Linux, hosted credentials can also be stored in the desktop keyring with
 `secret-tool`, using attributes `application coral` and `provider anthropic` or

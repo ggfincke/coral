@@ -437,7 +437,8 @@ Example project `.coral.json`:
 ```
 
 `context.maxNumCtx` is a ceiling, not a fixed allocation. Coral pins the largest
-window that fits its memory-aware budget and the model's native limit. The
+window that fits its memory-aware budget and the model's native limit. A
+user-only `ollama.minNumCtx` in `~/.coral.json` can raise that budget. The
 resolved window remains stable for the session so Ollama does not reload the
 runner between turns.
 
