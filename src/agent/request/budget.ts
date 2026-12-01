@@ -108,12 +108,14 @@ function normalizedWindow(contextWindow: number): number
 }
 
 // hosted APIs bill per token instead of stalling on local prefill, so their
-// prompt is bounded by the pinned window alone and output by the model cap
+// prompt is bounded by the pinned window alone and output by the model cap.
+// promptScale shrinks local prompt limits into estimated-token units
 export function requestBudgetCapacity(
   contextWindow: number,
   hostedOutputTokens?: number,
   maxPromptTokens = MAX_REQUEST_PROMPT_TOKENS,
-  thinking = true
+  thinking = true,
+  promptScale = 1
 ): RequestBudgetCapacity
 {
   const window = normalizedWindow(contextWindow)
@@ -150,16 +152,16 @@ export function requestBudgetCapacity(
     Number.isFinite(maxPromptTokens) && maxPromptTokens >= 1
       ? Math.floor(maxPromptTokens)
       : MAX_REQUEST_PROMPT_TOKENS
-  const promptLimit = Math.max(
-    0,
+  const estimatedLimit = (tokens: number) =>
+    Math.max(0, Math.floor(tokens / Math.max(promptScale, 1)))
+  const promptLimit = estimatedLimit(
     Math.min(localPromptCap, window - responseReserve)
   )
   const summaryResponseReserve = Math.min(
     MAX_SUMMARY_RESPONSE_RESERVE_TOKENS,
     Math.max(1, fractionalReserve)
   )
-  const summaryPromptLimit = Math.max(
-    0,
+  const summaryPromptLimit = estimatedLimit(
     Math.min(localPromptCap, window - summaryResponseReserve)
   )
 
@@ -203,14 +205,16 @@ export function createRequestBudgetBreakdown(
   input: Partial<RequestBudgetCategories>,
   hostedOutputTokens?: number,
   maxPromptTokens?: number,
-  thinking = true
+  thinking = true,
+  promptScale = 1
 ): RequestBudgetBreakdown
 {
   const capacity = requestBudgetCapacity(
     contextWindow,
     hostedOutputTokens,
     maxPromptTokens,
-    thinking
+    thinking,
+    promptScale
   )
   const categories = {} as RequestBudgetCategories
 
@@ -248,6 +252,21 @@ export function createRequestBudgetBreakdown(
     overflowTokens,
     fits: overflowTokens === 0,
   }
+}
+
+// raise the local token scale to what the server counted; a partly cached
+// prompt reads low, so a smaller ratio never loosens it
+export function calibratePromptScale(
+  scale: number,
+  breakdown: RequestBudgetBreakdown,
+  observedPromptTokens: number
+): number
+{
+  if (breakdown.promptTokens <= 0) return scale
+  if (!Number.isFinite(observedPromptTokens)) return scale
+  // a count above the window is not a prompt the server could have evaluated
+  const observed = Math.min(observedPromptTokens, breakdown.contextWindow)
+  return Math.max(scale, observed / breakdown.promptTokens)
 }
 
 export function requestBudgetOverflowCode(

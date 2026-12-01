@@ -140,6 +140,7 @@ import { AgentTodoState } from './state/todos.js'
 import type { McpMode, McpStatus } from '../mcp/types.js'
 import {
   assertRequestBudget,
+  calibratePromptScale,
   requestBudgetCapacity,
   usefulLocalContextWindow,
   type RequestBudgetBreakdown,
@@ -279,6 +280,8 @@ export class Agent
   private hostedOutputTokens?: number
   // pinned seed/temperature for repeatable local runs; hosted transports ignore it
   private sampling?: SamplingOverrides
+  // observed over estimated prompt tokens on the current local model
+  private promptScale = 1
   // set when a hosted window is narrower than the model allows
   private contextCap?: { native: number; byEnv: boolean }
   // share one in-flight context-window resolution and clear it after settlement
@@ -827,6 +830,7 @@ export class Agent
     this.hostedOutputTokens = undefined
     this.contextCap = undefined
     this.requestPlanner.setHostedOutputTokens(undefined)
+    this.setPromptScale(1)
 
     // rebuild the system prompt with the new model name
     this.replaceSystemPrompt(systemContent)
@@ -1163,8 +1167,19 @@ export class Agent
       window,
       this.hostedOutputTokens,
       this.maxPromptTokens,
-      this.thinkMode !== false
+      this.thinkMode !== false,
+      this.promptScale
     ).promptLimit
+  }
+
+  private setPromptScale(scale: number): void
+  {
+    if (scale === this.promptScale) return
+    this.promptScale = scale
+    this.requestPlanner.setPromptScale(scale)
+    this.compactor.setPromptLimit(
+      this.promptLimitFor(this.effectiveContextWindow)
+    )
   }
 
   // snapshot mutable Agent inputs for one compaction operation
@@ -1176,6 +1191,7 @@ export class Agent
       numCtx: this.contextWindowSize || undefined,
       hostedOutputTokens: this.hostedOutputTokens,
       maxPromptTokens: this.maxPromptTokens,
+      promptScale: this.promptScale,
       toolDefinitionTokens: this.toolCatalog.definitionTokens,
     }
   }
@@ -1465,6 +1481,9 @@ export class Agent
       await this.compactor.compactHistoryForHardFit({
         runtime: this.compactionRuntime(),
         anchor,
+        budget: plan.budget,
+        // the pending reply already read every stored result
+        keepNewestRound: false,
         signal,
         callbacks,
       })
@@ -1856,6 +1875,8 @@ export class Agent
             await this.compactor.compactHistoryForHardFit({
               runtime: this.compactionRuntime(),
               anchor: runAnchor,
+              budget: plan.budget,
+              keepNewestRound: true,
               signal,
               callbacks: compactionCallbacks,
             })
@@ -1973,6 +1994,16 @@ export class Agent
               const promptEvalDurationNs = chunk.prompt_eval_duration
               const evalDurationNs = chunk.eval_duration
               const cachedPromptTokens = chunk.cached_prompt_count
+              if (!this.isHostedModel())
+              {
+                this.setPromptScale(
+                  calibratePromptScale(
+                    this.promptScale,
+                    requestBudget,
+                    promptTokens
+                  )
+                )
+              }
               this.totalPromptTokens += promptTokens
               this.totalCompletionTokens += completionTokens
               this.totalCachedPromptTokens += cachedPromptTokens ?? 0

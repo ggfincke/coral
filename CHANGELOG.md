@@ -112,6 +112,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Long turns on small windows:** when pruning and summarizing earlier
+  history cannot make a request fit, Coral summarizes the older rounds of the
+  active turn and keeps its request and newest rounds, instead of failing the
+  turn. If no summary can be generated, the older rounds are dropped. Local
+  prompt budgets also tighten when Ollama counts more prompt tokens than Coral
+  estimated.
 - **ACP command display:** expose shell commands directly in tool-call and
   approval inputs so 456code shows the actual command instead of "Ran command".
 - **Premature local completion:** retry thinking-only responses within the
