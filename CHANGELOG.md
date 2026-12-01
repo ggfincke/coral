@@ -123,6 +123,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the size Ollama measured and retries once.
 - **ACP command display:** expose shell commands directly in tool-call and
   approval inputs so 456code shows the actual command instead of "Ran command".
+- **Repeat guard:** rereading something whose earlier result was pruned or
+  compacted no longer counts toward the three identical calls that stop a
+  turn. Six identical calls still stop it.
 - **Premature local completion:** retry thinking-only responses within the
   existing stall limit and nudge once when a response ends with a concrete
   promised action followed by a colon, without a tool call.

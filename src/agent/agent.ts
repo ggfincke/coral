@@ -1763,9 +1763,14 @@ export class Agent
         return fail(toError(err))
       }
 
+      const doomLoop = new DoomLoopDetector()
       const compactionCallbacks: CompactionCallbacks = {
         onStart: events.onCompactionStart,
-        onResult: events.onCompaction,
+        onResult: (result) =>
+        {
+          doomLoop.noteCompaction(this.state.getMessages())
+          events.onCompaction?.(result)
+        },
       }
 
       const turnGitContext = await this.turnContext.gatherGit(signal)
@@ -1790,7 +1795,6 @@ export class Agent
       // a refused or window-cut request is replanned once before it fails
       let overflowRetried = false
       let verifyReprompts = 0
-      const doomLoop = new DoomLoopDetector()
       let attachmentsCommitted = false
       while (true)
       {
