@@ -157,7 +157,7 @@ test('a failing or empty summary drops older rounds and the turn proceeds', asyn
   }
 })
 
-test('a high prompt count tightens later budgets and a low one never loosens them', async () =>
+test('a high prompt count tightens later budgets and lower ones ease them back', async () =>
 {
   const dir = await tempDir('coral-prompt-scale-')
   let ratio = 1
@@ -185,7 +185,41 @@ test('a high prompt count tightens later budgets and a low one never loosens the
   const estimated = await promptLimitAfter(1)
   const tightened = await promptLimitAfter(1.25)
   assert.ok(Math.abs(tightened - estimated / 1.25) <= 5)
-  assert.equal(await promptLimitAfter(0.2), tightened)
+  // a missing count says nothing, so the limit holds
+  assert.equal(await promptLimitAfter(0), tightened)
+  const eased = await promptLimitAfter(1)
+  assert.ok(eased > tightened && eased <= estimated)
+
+  await agent.dispose()
+})
+
+test('one dense prompt does not lock out requests that fit before it', async () =>
+{
+  const dir = await tempDir('coral-prompt-spike-')
+  // long enough that a spiked scale leaves no room for its fixed cost
+  const longRequest = 'Follow the handout closely. '.repeat(250)
+  let request = 0
+  const { agent } = makeFakeAgent(
+    dir,
+    async function* ({ tools })
+    {
+      request++
+      const { promptTokens } = agent.getLastRequestBudget()!
+      const ratio = request === 5 ? 2.5 : 1.2
+      const round = !tools || request > 12 ? reply('done') : toolRound(request)
+      yield { ...round, prompt_eval_count: Math.ceil(promptTokens * ratio) }
+    },
+    { numCtx: CONTEXT_WINDOW }
+  )
+  for (let turn = 0; turn < 2; turn++)
+  {
+    const outcome = await agent.run(
+      longRequest,
+      makeAgentEvents({ onError()
+      {} })
+    )
+    assert.equal(outcome.status, 'completed')
+  }
 
   await agent.dispose()
 })

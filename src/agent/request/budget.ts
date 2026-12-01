@@ -254,19 +254,25 @@ export function createRequestBudgetBreakdown(
   }
 }
 
-// raise the local token scale to what the server counted; a partly cached
-// prompt reads low, so a smaller ratio never loosens it
-export function calibratePromptScale(
-  scale: number,
+// the share of estimated tokens the server counted; undefined w/o a count.
+// Ollama counts the whole prompt even when part of it was cached
+export function observedPromptScale(
   breakdown: RequestBudgetBreakdown,
   observedPromptTokens: number
-): number
+): number | undefined
 {
-  if (breakdown.promptTokens <= 0) return scale
-  if (!Number.isFinite(observedPromptTokens)) return scale
+  if (breakdown.promptTokens <= 0) return undefined
+  if (!Number.isFinite(observedPromptTokens)) return undefined
+  if (observedPromptTokens <= 0) return undefined
   // a count above the window is not a prompt the server could have evaluated
   const observed = Math.min(observedPromptTokens, breakdown.contextWindow)
-  return Math.max(scale, observed / breakdown.promptTokens)
+  return Math.max(1, observed / breakdown.promptTokens)
+}
+
+// tighten at once on a dense prompt, then ease back as later counts allow
+export function calibratePromptScale(scale: number, observed: number): number
+{
+  return observed >= scale ? observed : (scale + observed) / 2
 }
 
 export function requestBudgetOverflowCode(

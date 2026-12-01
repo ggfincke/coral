@@ -141,6 +141,7 @@ import type { McpMode, McpStatus } from '../mcp/types.js'
 import {
   assertRequestBudget,
   calibratePromptScale,
+  observedPromptScale,
   requestBudgetCapacity,
   usefulLocalContextWindow,
   type RequestBudgetBreakdown,
@@ -282,6 +283,8 @@ export class Agent
   private sampling?: SamplingOverrides
   // observed over estimated prompt tokens on the current local model
   private promptScale = 1
+  // lowest ratio seen on it, the fallback when one dense prompt locks a turn out
+  private lowestPromptScale?: number
   // set when a hosted window is narrower than the model allows
   private contextCap?: { native: number; byEnv: boolean }
   // share one in-flight context-window resolution and clear it after settlement
@@ -831,6 +834,7 @@ export class Agent
     this.contextCap = undefined
     this.requestPlanner.setHostedOutputTokens(undefined)
     this.setPromptScale(1)
+    this.lowestPromptScale = undefined
 
     // rebuild the system prompt with the new model name
     this.replaceSystemPrompt(systemContent)
@@ -1182,6 +1186,31 @@ export class Agent
     )
   }
 
+  private calibratePrompt(
+    budget: RequestBudgetBreakdown,
+    promptTokens: number
+  ): void
+  {
+    if (this.isHostedModel()) return
+    const observed = observedPromptScale(budget, promptTokens)
+    if (observed === undefined) return
+    this.lowestPromptScale = Math.min(
+      this.lowestPromptScale ?? observed,
+      observed
+    )
+    this.setPromptScale(calibratePromptScale(this.promptScale, observed))
+  }
+
+  // a scale that alone rejects a request gives way to the lowest ratio seen,
+  // since no later count could ever bring it down. true when the limit moved
+  private relaxPromptScale(): boolean
+  {
+    const lowest = this.lowestPromptScale
+    if (lowest === undefined || lowest >= this.promptScale) return false
+    this.setPromptScale(lowest)
+    return true
+  }
+
   // snapshot mutable Agent inputs for one compaction operation
   private compactionRuntime(): CompactionRuntime
   {
@@ -1353,19 +1382,22 @@ export class Agent
     }
     const contextWindow = this.effectiveContextWindow
     const projectContextSnapshot = this.captureProjectContext()
-    return this.requestPlanner.fitSystemPrompt({
-      contextWindow,
-      activeContent: activeMessage.content,
-      tools: catalog.ollamaTools,
-      desiredProjectContextBudget: this.projectContextBudget(contextWindow),
-      systemContentAt: (projectContextBudget) =>
-        this.buildSystemContent(
-          this.model,
-          projectContextBudget,
-          catalog,
-          projectContextSnapshot
-        ),
-    })
+    const fit = () =>
+      this.requestPlanner.fitSystemPrompt({
+        contextWindow,
+        activeContent: activeMessage.content,
+        tools: catalog.ollamaTools,
+        desiredProjectContextBudget: this.projectContextBudget(contextWindow),
+        systemContentAt: (projectContextBudget) =>
+          this.buildSystemContent(
+            this.model,
+            projectContextBudget,
+            catalog,
+            projectContextSnapshot
+          ),
+      })
+    const plan = fit()
+    return plan.budget.fits || !this.relaxPromptScale() ? plan : fit()
   }
 
   // shrink only auto-loaded project context until fixed request sources fit
@@ -1473,6 +1505,7 @@ export class Agent
 
       if (plan.kind === 'overflow')
       {
+        if (this.relaxPromptScale()) continue
         this.lastRequestBudget = plan.budget
         assertRequestBudget(plan.budget)
         throw new Error('Unreachable request-budget overflow')
@@ -1864,6 +1897,7 @@ export class Agent
 
             if (plan.kind === 'prepared')
             {
+              if (!plan.request.budget.fits && this.relaxPromptScale()) continue
               preparedRequest = plan.request
               break
             }
@@ -1994,16 +2028,7 @@ export class Agent
               const promptEvalDurationNs = chunk.prompt_eval_duration
               const evalDurationNs = chunk.eval_duration
               const cachedPromptTokens = chunk.cached_prompt_count
-              if (!this.isHostedModel())
-              {
-                this.setPromptScale(
-                  calibratePromptScale(
-                    this.promptScale,
-                    requestBudget,
-                    promptTokens
-                  )
-                )
-              }
+              this.calibratePrompt(requestBudget, promptTokens)
               this.totalPromptTokens += promptTokens
               this.totalCompletionTokens += completionTokens
               this.totalCachedPromptTokens += cachedPromptTokens ?? 0
