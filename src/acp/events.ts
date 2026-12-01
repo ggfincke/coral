@@ -23,6 +23,7 @@ import {
   sanitizeUntrustedText,
   stringifyForDisplay,
 } from '../utils/untrusted-text.js'
+import { boundedDiagnostic } from './errors.js'
 import {
   runtimeModeAutoApproves,
   type CoralRuntimeMode,
@@ -204,6 +205,17 @@ export class AcpEventProjection
   {
     this.assistantMessageId = undefined
     this.thoughtMessageId = undefined
+  }
+
+  // a stop reason gets its own message, apart from any streamed reply
+  private announceStop(reason: string): void
+  {
+    this.resetMessageSegments()
+    this.enqueue({
+      sessionUpdate: 'agent_message_chunk',
+      messageId: this.ids.next('message'),
+      content: { type: 'text', text: `Coral stopped this turn: ${reason}` },
+    })
   }
 
   private async requestToolApproval(
@@ -392,15 +404,7 @@ export class AcpEventProjection
       // ACP has no continue prompt, so the turn says why it stops
       onDoomLoop: async (message) =>
       {
-        this.resetMessageSegments()
-        this.enqueue({
-          sessionUpdate: 'agent_message_chunk',
-          messageId: this.ids.next('message'),
-          content: {
-            type: 'text',
-            text: `Coral stopped this turn: ${sanitizeUntrustedText(message)}`,
-          },
-        })
+        this.announceStop(sanitizeUntrustedText(message))
         return false
       },
       onUsage: (usage) =>
@@ -455,9 +459,14 @@ export class AcpEventProjection
       },
       onDone: () =>
       {},
+      // clients may hide the request error's text, so the transcript says why
+      // the turn failed, once. a cancelled turn is not a failure
       onError: (error) =>
       {
+        const announced = this.agentError !== undefined
         this.agentError = error
+        if (announced || this.options.signal.aborted) return
+        this.announceStop(boundedDiagnostic(error))
       },
     }
   }
