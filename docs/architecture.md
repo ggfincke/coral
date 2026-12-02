@@ -294,7 +294,7 @@ The loop continues.
 - Interrupt (`Ctrl+C` / `Esc` during a run) aborts. Streamed assistant text is kept. If only reasoning streamed, Coral stores an assistant message with content `(interrupted)` and that thinking. If **neither** content nor thinking arrived, history is unchanged. The TUI still appends `Generation interrupted`.
 - Empty model turn (no content **and** no thinking): up to **2** stall nudges — _Your last turn was empty. Call a tool to make progress, or give your final answer as plain text._
 - Tool-shaped invalid text: **1** reprompt — _That looked like a tool call, but it wasn't valid…_
-- If `RequestPlanner` still cannot fit after degrading Git and project context, it returns `needs_history_compaction`. The Agent then runs **hard-fit** compaction, which prunes tool results, summarizes history before the active turn, then older rounds of the active turn (or drops them when no summary can be generated), and retries the plan. A budget that still does not fit is retried once with the lowest prompt scale seen, then becomes `RequestBudgetError`.
+- If `RequestPlanner` still cannot fit after compacting and dropping Git context, it returns `needs_history_compaction` before touching project context. The Agent then runs **hard-fit** compaction, which prunes tool results, summarizes history before the active turn, then older rounds of the active turn (or drops them when no summary can be generated), and retries the plan. A budget that still does not fit is retried once with the lowest prompt scale seen, then becomes `RequestBudgetError`.
 - `finalizeActiveTurn` records an undo turn (messages, file changes, todo change), caps at 10, and **clears redo**.
 - `InteractiveSessionRuntime.completeTurn` always attempts an atomic session write for that turn (`persistence`: `saved` / `error` / `not_attempted`). The React adapter's `persistCurrent` (slash commands) skips when there are zero non-system messages **and** no bound session id (`status: 'empty'`). `stale` means the Agent is already closing.
 
@@ -329,7 +329,7 @@ Extending Coral means extending this loop: more tools, better selection, richer 
 One round:
 
 1. Model streams text and/or `tool_calls`.
-2. Coral validates names and JSON arguments. Name repair is lowercase + strip separators, not fuzzy matching. A hosted call whose arguments are not a JSON object is answered with a per-call tool error and is never approved or run.
+2. Coral validates names and JSON arguments. Name repair is lowercase + strip separators, not fuzzy matching. A call whose arguments are not a JSON object (hosted or Ollama) is answered with a per-call tool error and is never approved or run.
 3. Policy: `always_deny` → error to the model; `require_approval` → TUI prompt (or auto-true in yolo); `always_allow` → run, unless a workspace path escapes and is promoted, or a file write hits a protected path.
 4. Execute. Capture diffs for the TUI (not sent back to the model). Capture `change` / `todoChange` for undo.
 5. Bound the result (~100,000 characters) and, if needed, omit it to fit the next request.
@@ -498,11 +498,11 @@ Formula (`src/config/context.ts`):
 
 1. Read native context length from Ollama `showModel`.
 2. Estimate weights from `/api/tags` `size` (missing → 0).
-3. Memory cap: `0.75 × total RAM − weights − 6 GiB` for KV on unified memory, or `total VRAM − weights − 2 GiB` when `nvidia-smi` reports a discrete GPU (`src/config/memory-budget.ts`). On a discrete GPU with no room left, weights at most 1.1× VRAM and a known KV estimate get a fixed 512 MiB KV budget instead of the minimum. Sliding-window architectures (`gemma`, `gemma2`, `gemma3`, `gemma4`) and unknown KV dims are treated as KV-light and pin **native** after the weight check. Full-attention models divide remaining bytes by estimated f16 KV bytes/token (attention layers × KV heads × (key + value length), counting only every Nth layer when `<arch>.full_attention_interval` is set and summing a per-layer `head_count_kv` array) and round down to 1024.
+3. Memory cap: `0.75 × total RAM − weights − 6 GiB` for KV on unified memory, or `total VRAM − weights − 4 GiB` when `nvidia-smi` reports a discrete GPU (`src/config/memory-budget.ts`). On a discrete GPU, weights at most 1.1× VRAM and a known KV estimate never get less than a 512 MiB KV budget, so a model that barely fits is never sized below one that overflows. Sliding-window architectures (`gemma`, `gemma2`, `gemma3`, `gemma4`) and unknown KV dims are treated as KV-light and pin **native** after the weight check. Full-attention models divide remaining bytes by estimated f16 KV bytes/token (attention layers × KV heads × (key + value length), counting only every Nth layer when `<arch>.full_attention_interval` is set and summing a per-layer `head_count_kv` array) and round down to 1024.
 4. Raise the memory cap to `ollama.minNumCtx` from `~/.coral.json` (positive integer, user file only, local models) when it is larger.
 5. Apply user ceiling: `CORAL_NUM_CTX` if it parses as an integer `> 0`, else `context.maxNumCtx` (number only; strings ignored) from `~/.coral.json` or project `.coral.json`, the smaller when both set it.
 6. Clamp: `min(native, max(8192, min(max(memoryCap, minNumCtx), ceiling)))`. If native is **smaller** than 8192, the pin is native. A tiny `CORAL_NUM_CTX` (for example 512) still floors at 8192 unless native is smaller.
-7. Trim to the smallest 1,024-aligned window whose prompt limit reaches the local prompt cap (65,536 at the default 57,344), never below 8,192.
+7. Trim to the smallest 1,024-aligned window whose prompt limit reaches the local prompt cap (65,536 at the default 57,344), never below 8,192 or above the step 6 window. The cap is `CORAL_MAX_PROMPT_TOKENS`, else user `context.maxPromptTokens`, else 57,344; a project value can only lower it.
 
 `/model` zeros the pin and resolves again. Subagents inherit the parent's `num_ctx`. The pin is not stored in the session file.
 

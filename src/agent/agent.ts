@@ -51,6 +51,7 @@ import {
   type ConversationMessageAnchor,
 } from './state/conversation.js'
 import {
+  envMaxPromptTokens,
   MIN_NUM_CTX,
   resolveContextConfig,
   resolvePinnedContextWindow,
@@ -1112,16 +1113,17 @@ export class Agent
     }
 
     // use the request-budget fallback when model metadata is unavailable;
-    // a local pin above what the prompt cap can fill only wastes KV memory
+    // a local pin above what the prompt cap can fill only wastes KV memory,
+    // and the resolved window stays the hard cap for models native below 8K
     const contextWindow =
       resolved === undefined
         ? MIN_NUM_CTX
         : resolved.hostedOutputTokens !== undefined
           ? resolved.contextWindow
-          : Math.max(
-              MIN_NUM_CTX,
-              Math.min(
-                resolved.contextWindow,
+          : Math.min(
+              resolved.contextWindow,
+              Math.max(
+                MIN_NUM_CTX,
                 usefulLocalContextWindow(
                   this.maxPromptTokens,
                   this.thinkMode !== false
@@ -1165,7 +1167,9 @@ export class Agent
       native: resolved.nativeContext,
       source:
         contextWindow < resolved.contextWindow
-          ? 'context.maxPromptTokens'
+          ? envMaxPromptTokens() !== undefined
+            ? 'CORAL_MAX_PROMPT_TOKENS'
+            : 'context.maxPromptTokens'
           : (resolved.capSource ?? 'memory estimate'),
     }
   }

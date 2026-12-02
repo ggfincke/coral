@@ -14,10 +14,11 @@ import { resolveMemoryBudget } from '../config/memory-budget.js'
 import { parseModelRef } from '../providers/model-ref.js'
 import { createInferenceClient } from '../providers/router.js'
 import { normalizeOllamaHost } from '../ollama/host.js'
-import type {
-  ModelRequestMessage,
-  OllamaTool,
-  OllamaToolCall,
+import {
+  MALFORMED_TOOL_ARGUMENTS_KEY,
+  type ModelRequestMessage,
+  type OllamaTool,
+  type OllamaToolCall,
 } from '../types/inference.js'
 import { toErrorMessage } from '../utils/errors.js'
 import { isPlainObject } from '../utils/guards.js'
@@ -122,6 +123,9 @@ async function readTool(
 ): Promise<string>
 {
   const args = call.function.arguments
+  // answer unparseable arguments w/ their error instead of a default listing
+  const malformed = args[MALFORMED_TOOL_ARGUMENTS_KEY]
+  if (typeof malformed === 'string') return malformed
   if (call.function.name === 'list_files')
   {
     const prefix =
@@ -141,8 +145,8 @@ async function readTool(
   return 'Only read_file and list_files are available during planning; commands and file changes are not permitted.'
 }
 
-// match Agent's local context pin so planning avoids Ollama's small default
-// window and does not reload the active runner
+// match Agent's local context pin, including its thinking-on default, so
+// planning avoids Ollama's small default window and does not reload the runner
 async function resolveLocalNumCtx(
   client: AgentInferenceClient,
   model: string,
@@ -166,12 +170,9 @@ async function resolveLocalNumCtx(
   if (resolved === undefined) return MIN_NUM_CTX
   if (resolved.hostedOutputTokens !== undefined) return undefined
   const maxPromptTokens = resolveContextConfig(cwd).maxPromptTokens
-  return Math.max(
-    MIN_NUM_CTX,
-    Math.min(
-      resolved.contextWindow,
-      usefulLocalContextWindow(maxPromptTokens, false)
-    )
+  return Math.min(
+    resolved.contextWindow,
+    Math.max(MIN_NUM_CTX, usefulLocalContextWindow(maxPromptTokens, true))
   )
 }
 

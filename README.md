@@ -400,7 +400,8 @@ that directory with the same care as the workspace.
 
 Coral reads JSON configuration from two places:
 
-- `~/.coral.json`: user-level permission defaults and MCP server definitions
+- `~/.coral.json`: user-level permission defaults, MCP server definitions, and
+  context limits
 - `<workspace>/.coral.json`: project permissions plus retrieval, context, and
   verification settings
 

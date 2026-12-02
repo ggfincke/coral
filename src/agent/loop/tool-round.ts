@@ -185,7 +185,7 @@ function didMutateWorkspace(toolName: string, result: ToolResult): boolean
   )
 }
 
-// the error a hosted adapter left in place of unparseable arguments
+// the error an inference client left in place of unparseable arguments
 function malformedArgumentsError(
   args: Record<string, unknown>
 ): string | undefined

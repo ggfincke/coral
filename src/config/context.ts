@@ -13,9 +13,10 @@ const USABLE_MEMORY_FRACTION = 0.75
 // reserve memory for weights, KV cache, compute buffers, Ollama, and the OS
 const MEMORY_RESERVE_BYTES = 6 * 1024 ** 3
 
-// dedicated VRAM only needs room for the CUDA context, compute graph, and any
-// display server sharing the GPU
-const DISCRETE_RESERVE_BYTES = 2 * 1024 ** 3
+// dedicated VRAM needs room for the CUDA context, a compute graph that grows w/
+// the window, hybrid recurrent state, and a desktop sharing the GPU; 2 GiB let a
+// 27B hybrid spill to the CPU at 128K on a 24 GiB card
+const DISCRETE_RESERVE_BYTES = 4 * 1024 ** 3
 
 // estimate KV elements at f16 width unless the user says the server runs a
 // quantized cache, so the memory bound stays conservative by default
@@ -34,6 +35,10 @@ export const MIN_NUM_CTX = 8_192
 
 // round the pinned window down for predictable KV allocation
 export const NUM_CTX_GRANULARITY = 1_024
+
+// default local prompt cap; pins a 65,536 window, which fits a 27B hybrid
+// fully on a 24 GiB GPU
+export const MAX_REQUEST_PROMPT_TOKENS = 57_344
 
 // a discrete card whose weights overflow it by at most this ratio still runs
 // mostly on the GPU, so a known KV cost gets a bounded budget, not the minimum
@@ -91,9 +96,15 @@ function envNumCtx(): number | undefined
   return envInteger('CORAL_NUM_CTX')
 }
 
-// resolve context and local prompt ceilings: the environment wins, a project
-// can only tighten the user's window ceiling, and a project prompt cap
-// replaces the user's
+// local prompt cap from the environment, which wins over every config file
+export function envMaxPromptTokens(): number | undefined
+{
+  return envInteger('CORAL_MAX_PROMPT_TOKENS')
+}
+
+// resolve context and local prompt ceilings: the environment wins, and a
+// project can only tighten the user's ceilings (or the default prompt cap) so
+// a cloned repo cannot grow the pinned window
 export function resolveContextConfig(cwd: string): ContextConfig
 {
   const user = contextSection(loadUserConfig().context)
@@ -107,10 +118,13 @@ export function resolveContextConfig(cwd: string): ContextConfig
       ? Math.min(userMax, projectMax)
       : (userMax ?? projectMax))
   if (maxNumCtx !== undefined) config.maxNumCtx = maxNumCtx
+  const userPrompt = positiveInteger(user.maxPromptTokens)
+  const projectPrompt = positiveInteger(project.maxPromptTokens)
   const maxPromptTokens =
-    envInteger('CORAL_MAX_PROMPT_TOKENS') ??
-    positiveInteger(project.maxPromptTokens) ??
-    positiveInteger(user.maxPromptTokens)
+    envMaxPromptTokens() ??
+    (projectPrompt !== undefined
+      ? Math.min(projectPrompt, userPrompt ?? MAX_REQUEST_PROMPT_TOKENS)
+      : userPrompt)
   if (maxPromptTokens !== undefined) config.maxPromptTokens = maxPromptTokens
   return config
 }
@@ -197,24 +211,20 @@ export function computeMemoryCappedContext(inputs: BudgetInputs): number
       MEMORY_RESERVE_BYTES
   const kvKnown = kvBytesPerToken !== undefined && kvBytesPerToken > 0
 
-  // weights and reserve already exhaust memory; only a near-fit discrete card
-  // w/ a known KV cost keeps more than the minimum
-  if (forKv <= 0)
-  {
-    const nearFit =
-      discrete && weightBytes <= totalMemBytes * PARTIAL_OFFLOAD_WEIGHT_RATIO
-    return nearFit && kvKnown
-      ? kvCappedContext(
-          PARTIAL_OFFLOAD_KV_BYTES,
-          kvBytesPerToken,
-          nativeContext
-        )
-      : MIN_NUM_CTX
-  }
+  // a near-fit discrete card w/ a known KV cost never budgets less than the
+  // partial-offload floor, so a model that barely fits never gets a smaller
+  // window than one that overflows the card
+  const nearFit =
+    discrete && weightBytes <= totalMemBytes * PARTIAL_OFFLOAD_WEIGHT_RATIO
+  const kvBytes =
+    nearFit && kvKnown ? Math.max(forKv, PARTIAL_OFFLOAD_KV_BYTES) : forKv
+
+  // weights and reserve already exhaust memory
+  if (kvBytes <= 0) return MIN_NUM_CTX
 
   // sliding-window or unknown-KV models use the native window after the weight check
   if (!kvKnown) return nativeContext
-  return kvCappedContext(forKv, kvBytesPerToken, nativeContext)
+  return kvCappedContext(kvBytes, kvBytesPerToken, nativeContext)
 }
 
 // fit as many tokens as the KV byte budget holds, within native and minimum
@@ -250,7 +260,7 @@ export async function resolvePinnedContextWindow(
 
   const nativeContext = info.contextLength
   // hosted windows arrive already capped by the provider's cost ceiling, so
-  // only the explicit environment override narrows them further; project
+  // only the explicit environment override narrows them further; config-file
   // ceilings exist for local memory and do not apply
   if (info.hosted)
   {

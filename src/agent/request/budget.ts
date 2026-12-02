@@ -1,13 +1,14 @@
 // src/agent/request/budget.ts
 // model-request capacity, allocation, and overflow policy
 
-import { NUM_CTX_GRANULARITY } from '../../config/context.js'
+import {
+  MAX_REQUEST_PROMPT_TOKENS,
+  NUM_CTX_GRANULARITY,
+} from '../../config/context.js'
 import { CHARS_PER_TOKEN, MAX_TOOL_OUTPUT_CHARS } from '../../utils/limits.js'
 
 export const MAX_RESPONSE_RESERVE_TOKENS = 16_384
 export const MAX_SUMMARY_RESPONSE_RESERVE_TOKENS = 8_192
-// pins a 65,536 local window, which fits a 27B hybrid fully on a 24 GiB GPU
-export const MAX_REQUEST_PROMPT_TOKENS = 57_344
 export const RESPONSE_RESERVE_FRACTION = 0.125
 export const MAX_HOSTED_RESPONSE_RESERVE_TOKENS = 64_000
 export const ATTACHMENT_FLEXIBLE_SHARE = 0.5

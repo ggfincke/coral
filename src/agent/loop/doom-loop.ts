@@ -134,7 +134,9 @@ export class DoomLoopDetector
 
     if (errorText)
     {
-      const sameError = recent.filter((r) => r.error === errorKey).length
+      const sameError = recent.filter(
+        (r) => r.error === errorKey && !r.stale
+      ).length
       if (sameError >= this.threshold)
       {
         return {

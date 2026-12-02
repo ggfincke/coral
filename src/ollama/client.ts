@@ -647,11 +647,13 @@ export class OllamaClient
         ? Math.floor(embeddingLength / headCount)
         : undefined
     const keyLength =
-      (arch ? numAt(info, `${arch}.attention.key_length`) : undefined) ??
-      fallbackHeadDim
+      (arch
+        ? firstPositiveAt(info, `${arch}.attention.key_length`)
+        : undefined) ?? fallbackHeadDim
     const valueLength =
-      (arch ? numAt(info, `${arch}.attention.value_length`) : undefined) ??
-      fallbackHeadDim
+      (arch
+        ? firstPositiveAt(info, `${arch}.attention.value_length`)
+        : undefined) ?? fallbackHeadDim
 
     return {
       contextLength,

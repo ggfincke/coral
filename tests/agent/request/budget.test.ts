@@ -4,10 +4,10 @@
 import { strict as assert } from 'node:assert'
 import { test } from 'node:test'
 import {
-  MAX_REQUEST_PROMPT_TOKENS,
   requestBudgetCapacity,
   usefulLocalContextWindow,
 } from '../../../src/agent/request/budget.js'
+import { MAX_REQUEST_PROMPT_TOKENS } from '../../../src/config/context.js'
 
 test('local thinking reserves keep a quarter of small windows up to 4k', () =>
 {
