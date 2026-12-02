@@ -54,6 +54,7 @@ import {
   MIN_NUM_CTX,
   resolveContextConfig,
   resolvePinnedContextWindow,
+  type ResolvedContextWindow,
 } from '../config/context.js'
 import { resolveMemoryBudget } from '../config/memory-budget.js'
 
@@ -287,8 +288,8 @@ export class Agent
   private promptScale = 1
   // lowest ratio seen on it, the fallback when one dense prompt locks a turn out
   private lowestPromptScale?: number
-  // set when a hosted window is narrower than the model allows
-  private contextCap?: { native: number; byEnv: boolean }
+  // set when the pinned window is narrower than the model allows
+  private contextCap?: { native: number; source: string }
   // share one in-flight context-window resolution and clear it after settlement
   private contextWindowPromise?: Promise<number>
   private contextResolutionAbort?: AbortController
@@ -908,9 +909,10 @@ export class Agent
     return this.client
   }
 
-  // hosted window narrower than the model's own limit, for /status
+  // pinned window narrower than the model's own limit & the setting that set
+  // it, for /status
   getContextCap():
-    { window: number; native: number; byEnv: boolean } | undefined
+    { window: number; native: number; source: string } | undefined
     {
     return this.contextCap
       ? { window: this.contextWindowSize, ...this.contextCap }
@@ -1128,18 +1130,44 @@ export class Agent
             )
     this.contextWindowSize = contextWindow
     this.hostedOutputTokens = resolved?.hostedOutputTokens
-    // resolved.nativeContext is already the provider-capped window, so a
-    // smaller pinned window means CORAL_NUM_CTX narrowed it further
-    const native = resolved?.hostedNativeContext
-    this.contextCap =
-      resolved && native !== undefined && native > contextWindow
-        ? { native, byEnv: contextWindow < resolved.nativeContext }
-        : undefined
+    this.contextCap = resolved
+      ? this.describeContextCap(resolved, contextWindow)
+      : undefined
     this.requestPlanner.setHostedOutputTokens(this.hostedOutputTokens)
     this.compactor.setPromptLimit(this.promptLimitFor(contextWindow))
     this.replaceSystemPrompt(this.buildSystemContent(this.model))
 
     return this.contextWindowSize
+  }
+
+  // name the bound that holds the pinned window below the model's limit
+  private describeContextCap(
+    resolved: ResolvedContextWindow,
+    contextWindow: number
+  ): { native: number; source: string } | undefined
+  {
+    if (resolved.hostedOutputTokens !== undefined)
+    {
+      // resolved.nativeContext is already the provider-capped window, so a
+      // smaller pinned window means CORAL_NUM_CTX narrowed it further
+      const native = resolved.hostedNativeContext
+      if (native === undefined || native <= contextWindow) return undefined
+      return {
+        native,
+        source:
+          contextWindow < resolved.nativeContext
+            ? 'CORAL_NUM_CTX'
+            : `providers.${parseModelRef(this.model).provider}.maxContextTokens`,
+      }
+    }
+    if (contextWindow >= resolved.nativeContext) return undefined
+    return {
+      native: resolved.nativeContext,
+      source:
+        contextWindow < resolved.contextWindow
+          ? 'context.maxPromptTokens'
+          : (resolved.capSource ?? 'memory estimate'),
+    }
   }
 
   // hosted behavior follows the model ref; hostedOutputTokens only sizes the

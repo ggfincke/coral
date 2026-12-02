@@ -192,8 +192,12 @@ export interface ModelInfo
   architecture?: string
   // transformer block count
   blockCount?: number
+  // stride between full-attention layers in hybrid SSM/DeltaNet architectures
+  fullAttentionInterval?: number
   // KV head count (GQA), absent for some architectures in Ollama metadata
   kvHeadCount?: number
+  // sum of positive per-layer KV heads when head_count_kv is an array
+  totalKvHeads?: number
   // per-head key and value dimensions
   keyLength?: number
   valueLength?: number

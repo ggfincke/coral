@@ -11,6 +11,7 @@ interface SharedCoralConfig
 {
   permissions?: unknown
   tools?: unknown
+  context?: unknown
 }
 
 export interface UserCoralConfig extends SharedCoralConfig
@@ -28,7 +29,6 @@ export interface UserCoralConfig extends SharedCoralConfig
 export interface ProjectCoralConfig extends SharedCoralConfig
 {
   retrieval?: unknown
-  context?: unknown
   verify?: unknown
 }
 
@@ -68,6 +68,7 @@ export function loadUserConfig(): UserCoralConfig
   const result: UserCoralConfig = {}
   if (config.permissions !== undefined) result.permissions = config.permissions
   if (config.tools !== undefined) result.tools = config.tools
+  if (config.context !== undefined) result.context = config.context
   if (config.mcp !== undefined) result.mcp = config.mcp
   if (config.providers !== undefined) result.providers = config.providers
   if (config.ollama !== undefined) result.ollama = config.ollama

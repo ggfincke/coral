@@ -39,7 +39,7 @@ test('local thinking reserves keep a quarter of small windows up to 4k', () =>
 // the pinned local num_ctx must let the planner fill the configured prompt cap
 test('the local num_ctx pin reaches the prompt cap w/ and w/o thinking', () =>
 {
-  assert.equal(usefulLocalContextWindow(), 37_450)
+  assert.equal(usefulLocalContextWindow(), 65_536)
   for (const cap of [8_192, 32_768, 65_536, 131_072])
   {
     const window = usefulLocalContextWindow(cap, false)

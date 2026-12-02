@@ -6,13 +6,13 @@ Coral reads JSON from two files, environment variables, and CLI flags. Mutable s
 
 ## Files
 
-| File                      | What is read                                                                                                         |
-| ------------------------- | -------------------------------------------------------------------------------------------------------------------- |
-| `~/.coral.json`           | `permissions`, `tools`, `providers`, `ollama`, `skills`, `mcp` only. Path is always `join(homedir(), '.coral.json')` |
-| `<workspace>/.coral.json` | `permissions`, `tools`, `retrieval`, `context`, `verify` only                                                        |
-| `CORAL_HOME/prefs.json`   | UI prefs; the code writes `theme` and `vim`                                                                          |
+| File                      | What is read                                                                                                                    |
+| ------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| `~/.coral.json`           | `permissions`, `tools`, `context`, `providers`, `ollama`, `skills`, `mcp` only. Path is always `join(homedir(), '.coral.json')` |
+| `<workspace>/.coral.json` | `permissions`, `tools`, `retrieval`, `context`, `verify` only                                                                   |
+| `CORAL_HOME/prefs.json`   | UI prefs; the code writes `theme` and `vim`                                                                                     |
 
-Unknown top-level keys are ignored. User file ignores `retrieval` / `context` / `verify` even if present. Project file ignores `mcp` even if present.
+Unknown top-level keys are ignored. User file ignores `retrieval` / `verify` even if present. Project file ignores `mcp` even if present.
 
 **Invalid JSON** (missing, unreadable, parse error, non-object): treated as `{}`. No diagnostic for a corrupt whole file. Wrong-typed fields in a section are dropped; valid sibling fields still apply. MCP is stricter about **server entries**: bad servers are excluded and `/mcp` lists issues. If `mcp` exists but `mcp.servers` is not an object: `mcp.servers must be an object`. A corrupt entire `~/.coral.json` yields empty MCP with **no** issues.
 
@@ -22,20 +22,20 @@ Numeric `context.maxNumCtx` is still clamped to supported token bounds later. St
 
 ## Precedence
 
-| Concern          | Winner                                                                                                                    |
-| ---------------- | ------------------------------------------------------------------------------------------------------------------------- |
-| Tool policy      | Built-in defaults ← user `permissions` (may loosen defaults) ← project `permissions` (**tighten only**)                   |
-| Local prompt cap | `CORAL_MAX_PROMPT_TOKENS` (integer `> 0`) **replaces** project `context.maxPromptTokens`; default `32768`                 |
-| Context ceiling  | `CORAL_NUM_CTX` (integer `> 0`) **replaces** project `context.maxNumCtx`                                                  |
-| Embedding model  | `CORAL_EMBEDDING_MODEL` (nonempty trimmed) else project `retrieval.embeddingModel` else `nomic-embed-text`                |
-| Tool profile     | User + project `tools.disabled` union; project `tools.localTask` and `tools.localGitWrite` override user; default `false` |
-| Verify           | Project `verify.enabled` boolean (Ollama models only); otherwise `false`                                                  |
-| MCP servers      | User `mcp` only                                                                                                           |
-| Theme            | `--theme` > `prefs.json` > `coral-reef`                                                                                   |
-| Ollama host      | `--host` else `http://localhost:11434` (not `OLLAMA_HOST`)                                                                |
-| Model            | `--model` else picker / resume session model                                                                              |
-| Think requests   | `--no-think` else on                                                                                                      |
-| Permission mode  | `--yolo` else ask                                                                                                         |
+| Concern          | Winner                                                                                                                                                 |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Tool policy      | Built-in defaults ← user `permissions` (may loosen defaults) ← project `permissions` (**tighten only**)                                                |
+| Local prompt cap | `CORAL_MAX_PROMPT_TOKENS` (integer `> 0`) > project `context.maxPromptTokens` > user `context.maxPromptTokens`; default `57344`                        |
+| Context ceiling  | `CORAL_NUM_CTX` (integer `> 0`) **replaces** `context.maxNumCtx`; project `context.maxNumCtx` can tighten user `context.maxNumCtx` but cannot raise it |
+| Embedding model  | `CORAL_EMBEDDING_MODEL` (nonempty trimmed) else project `retrieval.embeddingModel` else `nomic-embed-text`                                             |
+| Tool profile     | User + project `tools.disabled` union; project `tools.localTask` and `tools.localGitWrite` override user; default `false`                              |
+| Verify           | Project `verify.enabled` boolean (Ollama models only); otherwise `false`                                                                               |
+| MCP servers      | User `mcp` only                                                                                                                                        |
+| Theme            | `--theme` > `prefs.json` > `coral-reef`                                                                                                                |
+| Ollama host      | `--host` else `http://localhost:11434` (not `OLLAMA_HOST`)                                                                                             |
+| Model            | `--model` else picker / resume session model                                                                                                           |
+| Think requests   | `--no-think` else on                                                                                                                                   |
+| Permission mode  | `--yolo` else ask                                                                                                                                      |
 
 Project policy rank: `always_allow` < `require_approval` < `always_deny`. A clone can deny `bash`; it cannot silently make a user-gated tool `always_allow`. Unknown tool names (including `mcp__…` you have not set) default to `require_approval`.
 
@@ -121,6 +121,23 @@ does not restrict the `skill` tool, skill listings, or slash commands, and is
 ignored in project config. Catalog descriptions are capped at 80 characters for
 Ollama and 120 for hosted models. See [Skills](skills.md).
 
+`context` (`context.maxPromptTokens` and `context.maxNumCtx`) is supported in
+`~/.coral.json` as well as project `<workspace>/.coral.json`:
+
+```json
+{
+  "context": {
+    "maxNumCtx": 65536,
+    "maxPromptTokens": 57344
+  }
+}
+```
+
+Environment variables (`CORAL_NUM_CTX` and `CORAL_MAX_PROMPT_TOKENS`) win over
+both files. For `context.maxNumCtx`, project `.coral.json` can tighten a user
+ceiling but cannot raise it. For `context.maxPromptTokens`, a valid project
+value overrides the user value.
+
 `ollama.kvCacheType` tells Coral which K/V cache type your Ollama server uses:
 `"f16"` (the default), `"q8_0"`, or `"q4_0"`. Coral cannot read the server's
 environment, so it sizes the pinned window for f16 unless you say otherwise.
@@ -137,19 +154,20 @@ and `ollama ps` still shows the model at `100% GPU`. If the server is on f16
 while Coral assumes a smaller cache, the pinned window can outgrow memory and
 the model spills off the GPU. The setting is user-only and ignored in project
 config. It changes nothing for the Gemma family, which pins its native window,
-or for hosted models, and the pin is still capped by the local prompt limit
-(about 37,450 tokens at the default `context.maxPromptTokens`). Unknown values
-mean f16.
+or for hosted models, and the pin is still trimmed to what the local prompt cap
+can fill (65,536 tokens at the default `context.maxPromptTokens` of 57,344).
+Unknown values mean f16.
 
 `ollama.minNumCtx` asks for a larger window than the memory estimate allows, for
 a model whose weights leave no room and that Coral would otherwise give 8,192
 tokens. It must be a positive integer (strings and fractions are ignored),
 applies to every local model, and is capped by the model's native context. An
-explicit `CORAL_NUM_CTX` or `context.maxNumCtx` below it still wins, and values
-above the prompt limit (about 37,450 tokens by default) have no effect unless
-`context.maxPromptTokens` is raised. It is user-only and ignored in project
-config, because a window that does not fit in VRAM makes Ollama offload layers to
-the CPU. Start a new session after changing it.
+explicit `CORAL_NUM_CTX` or `context.maxNumCtx` below it still wins. The window
+is still trimmed to what the prompt cap can fill, so values above about 65,536
+(the default) have no effect unless `context.maxPromptTokens` is raised, which
+you can set in `~/.coral.json` next to it. It is user-only and ignored in
+project config, because a window that does not fit in VRAM makes Ollama offload
+layers to the CPU. Start a new session after changing it.
 
 ```json
 {
@@ -185,11 +203,11 @@ the CPU. Start a new session after changing it.
 | -------------------------- | ------------------------------ | --------------------------------------------------- |
 | `permissions`              | map of tool name → policy      | built-in + user                                     |
 | `retrieval.embeddingModel` | trimmed string                 | `nomic-embed-text` unless env set                   |
-| `context.maxPromptTokens`  | finite number `>= 1` (floored) | `32768`                                             |
+| `context.maxPromptTokens`  | finite number `>= 1` (floored) | `57344`                                             |
 | `context.maxNumCtx`        | number `> 0` (floored)         | no extra ceiling (memory + native only)             |
 | `verify.enabled`           | boolean                        | `false` (non-booleans, including `"true"`, → false) |
 
-`context.maxPromptTokens` limits local request and compaction prompts to the smaller of this cap and the pinned context window minus the applicable response reserve. It does not change the pinned window or apply to hosted models. Invalid values fall back to `32768`.
+`context.maxPromptTokens` limits local request and compaction prompts to the smaller of this cap and the pinned context window minus the applicable response reserve. It also trims the pinned local `num_ctx` to the smallest 1,024-aligned window whose prompt limit reaches the cap (65,536 at the default 57,344, never below 8,192). It does not apply to hosted models. Invalid values fall back to `57344`.
 
 `context.maxNumCtx` is a **ceiling**, not a fixed allocation. To raise the window past the memory estimate, use the user-only `ollama.minNumCtx` above. See [Context](context.md).
 
@@ -225,15 +243,15 @@ Both user and project files accept:
 
 Coral-owned reads in `src/`:
 
-| Variable                  | Behavior                                                                                                                                                                                                                                                                              |
-| ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `CORAL_HOME`              | If set and nonempty, `resolve` that path (a relative value resolves against `~`, not the cwd). Else `~/.coral`. Relocates **mutable state only**, not `~/.coral.json`                                                                                                                 |
-| `CORAL_NUM_CTX`           | `parseInt` base 10. Used iff finite and `> 0`. Wins over project `maxNumCtx`. Still floored at **8192** unless native is smaller, and capped by native and by memory unless `ollama.minNumCtx` raises it. Local request prompts default to **32,768** tokens, configurable separately |
-| `CORAL_MAX_PROMPT_TOKENS` | `parseInt` base 10. Used iff finite and `> 0`; otherwise falls back to project `context.maxPromptTokens`, then `32768`. Local models only; bounded by the window minus response reserve                                                                                               |
-| `CORAL_EMBEDDING_MODEL`   | Trimmed nonempty wins over project embedding model                                                                                                                                                                                                                                    |
-| `ANTHROPIC_API_KEY`       | Enables `anthropic/<id>` models and lists them in the picker. Read when a hosted model is first used                                                                                                                                                                                  |
-| `OPENAI_API_KEY`          | Enables `openai/<id>` models and lists them in the picker. Read when a hosted model is first used                                                                                                                                                                                     |
-| `AGENTS_HOME`             | Shared Agents directory; defaults to `~/.agents`. A relative value resolves against `~`. Personal skills use `skills/`, and standing instructions use `AGENTS.md`                                                                                                                     |
+| Variable                  | Behavior                                                                                                                                                                                                                                                                                       |
+| ------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `CORAL_HOME`              | If set and nonempty, `resolve` that path (a relative value resolves against `~`, not the cwd). Else `~/.coral`. Relocates **mutable state only**, not `~/.coral.json`                                                                                                                          |
+| `CORAL_NUM_CTX`           | `parseInt` base 10. Used iff finite and `> 0`. Wins over user and project `maxNumCtx`. Still floored at **8192** unless native is smaller, and capped by native and by memory unless `ollama.minNumCtx` raises it. Local request prompts default to **57,344** tokens, configurable separately |
+| `CORAL_MAX_PROMPT_TOKENS` | `parseInt` base 10. Used iff finite and `> 0`; otherwise falls back to project `context.maxPromptTokens`, then user `context.maxPromptTokens`, then `57344`. Local models only; bounded by the window minus response reserve                                                                   |
+| `CORAL_EMBEDDING_MODEL`   | Trimmed nonempty wins over project embedding model                                                                                                                                                                                                                                             |
+| `ANTHROPIC_API_KEY`       | Enables `anthropic/<id>` models and lists them in the picker. Read when a hosted model is first used                                                                                                                                                                                           |
+| `OPENAI_API_KEY`          | Enables `openai/<id>` models and lists them in the picker. Read when a hosted model is first used                                                                                                                                                                                              |
+| `AGENTS_HOME`             | Shared Agents directory; defaults to `~/.agents`. A relative value resolves against `~`. Personal skills use `skills/`, and standing instructions use `AGENTS.md`                                                                                                                              |
 
 On Linux, hosted credentials can also be stored in the desktop keyring with
 `secret-tool`, using attributes `application coral` and `provider anthropic` or

@@ -104,7 +104,7 @@ When a model's weights leave no room in the memory budget, Coral picks an 8,192-
 { "ollama": { "minNumCtx": 32768 } }
 ```
 
-`ollama.minNumCtx` is a positive integer that raises the memory-derived window for every local model, up to the model's native context. Other values are ignored, and so is the key in a project `.coral.json`. It does not affect hosted models. A lower `CORAL_NUM_CTX` or project `context.maxNumCtx` still caps the window. Coral also trims local windows to what the prompt limit can use, so values above roughly 37K have no effect unless you raise `context.maxPromptTokens`. Start a new session after changing it.
+`ollama.minNumCtx` is a positive integer that raises the memory-derived window for every local model, up to the model's native context. Other values are ignored, and so is the key in a project `.coral.json`. It does not affect hosted models. A lower `CORAL_NUM_CTX` or `context.maxNumCtx` (user or project) still caps the window. Coral also trims local windows to what the prompt limit can use, so values above roughly 65K have no effect unless you raise `context.maxPromptTokens`, which you can also set in `~/.coral.json`. Start a new session after changing it.
 
 A window that does not fit in VRAM makes Ollama offload layers to the CPU, which slows generation. Check the split with `ollama ps` and lower the value if it is too slow. See [Context](context.md) for how the window is sized.
 
