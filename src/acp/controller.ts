@@ -11,6 +11,7 @@ import {
   type AgentEvents,
   type AgentRunOutcome,
 } from '../agent/contracts.js'
+import type { ListModelsOptions } from '../agent/inference-client.js'
 import { AgentTodoState } from '../agent/state/todos.js'
 import { parseModelRef } from '../providers/model-ref.js'
 import { createInferenceClient } from '../providers/router.js'
@@ -54,6 +55,7 @@ import {
   availableModelNames,
   buildModelConfigOption,
   DEFAULT_ACP_MODEL,
+  isEmbeddingOnlyModel,
   selectedModelFromRequest,
 } from './model-config.js'
 import {
@@ -79,6 +81,7 @@ export interface CoralAcpControllerOptions
 {
   host: string
   model?: string
+  think?: boolean
 }
 
 interface CoralAcpAgent
@@ -105,7 +108,10 @@ interface CoralAcpControllerDependencies
     cwd: string,
     restored: SessionData | undefined
   ) => CoralAcpAgent
-  listModels: (signal?: AbortSignal) => Promise<Model[]>
+  listModels: (
+    signal?: AbortSignal,
+    options?: ListModelsOptions
+  ) => Promise<Model[]>
   createRuntimeIdentity: () => ProcessSessionRuntimeIdentity
   acquireLease: typeof acquireSessionLease
   createSession: typeof createProviderSession
@@ -233,7 +239,7 @@ function defaultCreateAgent(
   // ACP projects no self-check, caps rounds like exec, and, as an interactive
   // surface whose client edits files between turns, tracks file changes
   const agent = new Agent(model, options.host, cwd, {
-    think: true,
+    think: options.think ?? true,
     maxIterations: SURFACE_MAX_ITERATIONS,
     verifyEdits: false,
     trackFileChanges: true,
@@ -287,7 +293,8 @@ export class CoralAcpController
     this.dependencies = {
       createAgent: (model, cwd, restored) =>
         defaultCreateAgent(options, model, cwd, restored),
-      listModels: (signal) => client.listModels(signal),
+      listModels: (signal, listOptions) =>
+        client.listModels(signal, listOptions),
       createRuntimeIdentity: createSessionRuntimeIdentity,
       acquireLease: acquireSessionLease,
       createSession: createProviderSession,
@@ -423,24 +430,51 @@ export class CoralAcpController
     {
       throw coralAcpError(
         'invalid_session',
-        'No Ollama models are installed and no hosted API key is set'
+        'No Ollama chat models are installed and no hosted API key is set'
       )
     }
     return names
   }
 
-  private selectedNewModel(names: readonly string[]): string
+  private async selectedNewModel(
+    names: readonly string[],
+    signal: AbortSignal
+  ): Promise<string>
   {
     const configured = this.options.model
     if (configured)
     {
-      if (!names.includes(configured))
+      if (names.includes(configured)) return configured
+      if (parseModelRef(configured).provider === 'ollama')
       {
-        throw invalidAcpParams(`Unknown model: ${configured}`)
+        // surface an Ollama outage instead of reporting a local model as unknown
+        await this.dependencies.listModels(signal, { localOnly: true })
+        signal.throwIfAborted()
       }
-      return configured
+      if (isEmbeddingOnlyModel(configured))
+      {
+        throw invalidAcpParams(
+          `Model ${configured} is an embedding model and cannot be used for chat`
+        )
+      }
+      throw invalidAcpParams(`Unknown model: ${configured}`)
     }
-    return names.includes(DEFAULT_ACP_MODEL) ? DEFAULT_ACP_MODEL : names[0]!
+    const localNames = names.filter(
+      (name) => parseModelRef(name).provider === 'ollama'
+    )
+    if (localNames.length === 0)
+    {
+      // surface an Ollama outage instead of silently picking a paid hosted model
+      await this.dependencies.listModels(signal, { localOnly: true })
+      signal.throwIfAborted()
+      throw coralAcpError(
+        'invalid_session',
+        'No Ollama chat models are installed; pull a local model or pass --model for a hosted model'
+      )
+    }
+    return localNames.includes(DEFAULT_ACP_MODEL)
+      ? DEFAULT_ACP_MODEL
+      : localNames[0]!
   }
 
   private configOptions(
@@ -537,7 +571,7 @@ export class CoralAcpController
       const cwd = canonicalDirectory(request.cwd)
       const names = await this.modelNames(signal)
       signal.throwIfAborted()
-      const model = this.selectedNewModel(names)
+      const model = await this.selectedNewModel(names, signal)
       // build the Agent first so a construction failure leaves no session file
       const agent = this.dependencies.createAgent(model, cwd, undefined)
       const runtimeIdentity = this.dependencies.createRuntimeIdentity()

@@ -274,7 +274,7 @@ In order:
 
 - The **Git context** was gathered once before the first iteration and stored with the user message when it differs from the newest stored snapshot; every iteration resends it unchanged. If the cwd is not a git work tree, it is omitted.
 - **Compact if needed** (prune old tool results, then summarize; fail-twice trim; plus a 100-message guard). See [Context](context.md).
-- `RequestPlanner.planModelRequest` builds the exact messages/tools payload. If it does not fit: compact git → drop git → strip project context → hard-fit compaction (earlier history, then older rounds of the active turn) → fit attachments. Overflow of protected history or fixed cost becomes a `RequestBudgetError` (`fixed_cost_overflow` or `history_overflow`) surfaced as `onError`.
+- `RequestPlanner.planModelRequest` builds the exact messages/tools payload. If it does not fit: compact git → drop git → hard-fit compaction (earlier history, then older rounds of the active turn) → strip project context → fit attachments. Overflow of protected history or fixed cost becomes a `RequestBudgetError` (`fixed_cost_overflow` or `history_overflow`) surfaced as `onError`.
 - `chatStream` to Ollama. `thinking` chunks → `onThinking`. `content` → `onToken`. `tool_calls` are merged by function index.
 
 ### 5. Tool settlement
@@ -507,12 +507,12 @@ Formula (`src/config/context.ts`):
 
 The pin is what Ollama allocates for KV. **Request budgeting is a separate, tighter cap** (`src/agent/request/budget.ts`):
 
-- Response reserve: about **1/8** of the window, capped at **16,384** tokens (`num_predict`).
+- Response reserve: about **1/8** of the window, capped at **16,384** tokens (`num_predict`); with thinking on, at least `min(4,096, 25% of the window)`.
 - Prompt limit: `window − responseReserve`, then capped at **32,768** tokens, then divided by the observed prompt scale for local models. A 128k native pin does not mean Coral sends a 128k prompt.
 - Summary calls use a smaller response reserve (cap **8,192**).
 - Attachments may use up to half of the remaining flexible budget (1 MiB text per file, 64 files, **4 MiB** aggregate capture).
 
-Degrade order when the request does not fit: compact Git → drop Git → strip project files from the system prompt → hard-fit history compaction if allowed → fit attachments. Overflow of protected history or fixed cost becomes `RequestBudgetError`:
+Degrade order when the request does not fit: compact Git → drop Git → hard-fit history compaction if allowed → strip project files from the system prompt → fit attachments. Overflow of protected history or fixed cost becomes `RequestBudgetError`:
 
 | `code`                | Advice in the message                                                    |
 | --------------------- | ------------------------------------------------------------------------ |

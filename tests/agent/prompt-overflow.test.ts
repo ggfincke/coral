@@ -101,7 +101,7 @@ test('a reply cut by the window is replanned instead of failing the turn', async
         return
       }
       // the first nearly full prompt leaves the reply no room
-      if (cuts === 0 && promptTokens > 6_800)
+      if (cuts === 0 && promptTokens > 5_800)
       {
         cuts++
         yield {

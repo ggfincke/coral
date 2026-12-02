@@ -117,7 +117,10 @@ export function parseCliArgs(argv: string[]): ParsedCli
     .command('acp')
     .description('Serve Coral through the Agent Client Protocol')
     .version(version)
-    .addHelpText('after', '\nShared options: -m/--model, --host, -V/--version.')
+    .addHelpText(
+      'after',
+      '\nShared options: -m/--model, --host, --no-think, -V/--version.'
+    )
     .action((_opts, command: Command) =>
     {
       parsed = { kind: 'acp', options: command.optsWithGlobals<CliOptions>() }

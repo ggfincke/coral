@@ -112,6 +112,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Local runner reloads:** compaction summaries, session titles, and job
+  planning send the same `num_ctx` and strict-context flags as agent turns, so
+  Ollama keeps the loaded runner instead of reloading it. A summary cut off by
+  its output limit is rejected instead of saved as the handoff.
+- **Small local windows:** with thinking on, a local window reserves at least
+  a quarter of itself (up to 4,096 tokens) for the reply, so an 8,192 window
+  gets 2,048 output tokens instead of 1,024, and the prompt limit no longer
+  drops when the window reaches 16,384. A turn can recover from a cut-off reply
+  or a stall more than once.
+- **Edit-test-fix loops:** a successful file change resets the repeat guard
+  for other calls, a call that succeeds after failing clears its failures, and
+  errors only repeat when their output matches, so rerunning tests between
+  fixes no longer stops the turn.
+- **Repository instructions under pressure:** when a request does not fit,
+  Coral compacts history before it drops `AGENTS.md` or `.coral.md` from the
+  system prompt.
+- **Malformed local tool arguments:** an Ollama tool call whose arguments are
+  not an object goes back to the model as a tool error instead of failing the
+  turn.
+- **Local startup:** model listing for a local session stays on Ollama and no
+  longer reads hosted keys or calls hosted model lists.
+- **ACP local sessions:** `coral acp --no-think` turns thinking off, a new
+  session without `-m` picks an installed local chat model (never an embedding
+  model or a hosted one), and an Ollama outage is reported as such instead of
+  `Unknown model`.
 - **Long turns on small windows:** when pruning and summarizing earlier
   history cannot make a request fit, Coral summarizes the older rounds of the
   active turn and keeps its request and newest rounds, instead of failing the

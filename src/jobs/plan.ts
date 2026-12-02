@@ -4,6 +4,14 @@
 import { randomBytes } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import type { AgentInferenceClient } from '../agent/inference-client.js'
+import { usefulLocalContextWindow } from '../agent/request/budget.js'
+import {
+  MIN_NUM_CTX,
+  resolveContextConfig,
+  resolvePinnedContextWindow,
+} from '../config/context.js'
+import { resolveMemoryBudget } from '../config/memory-budget.js'
+import { parseModelRef } from '../providers/model-ref.js'
 import { createInferenceClient } from '../providers/router.js'
 import { normalizeOllamaHost } from '../ollama/host.js'
 import type {
@@ -133,6 +141,40 @@ async function readTool(
   return 'Only read_file and list_files are available during planning; commands and file changes are not permitted.'
 }
 
+// match Agent's local context pin so planning avoids Ollama's small default
+// window and does not reload the active runner
+async function resolveLocalNumCtx(
+  client: AgentInferenceClient,
+  model: string,
+  cwd: string,
+  signal: AbortSignal
+): Promise<number | undefined>
+{
+  if (parseModelRef(model).provider !== 'ollama') return undefined
+  const resolved = await resolvePinnedContextWindow(
+    {
+      model,
+      cwd,
+      memory: resolveMemoryBudget(),
+      showModel: (targetModel, requestSignal) =>
+        client.showModel(targetModel, requestSignal),
+      listModels: (requestSignal) =>
+        client.listModels(requestSignal, { localOnly: true }),
+    },
+    signal
+  )
+  if (resolved === undefined) return MIN_NUM_CTX
+  if (resolved.hostedOutputTokens !== undefined) return undefined
+  const maxPromptTokens = resolveContextConfig(cwd).maxPromptTokens
+  return Math.max(
+    MIN_NUM_CTX,
+    Math.min(
+      resolved.contextWindow,
+      usefulLocalContextWindow(maxPromptTokens, false)
+    )
+  )
+}
+
 export async function createJobPlan(
   options: JobPlanOptions,
   dependencies: JobPlanDependencies = {},
@@ -198,6 +240,12 @@ export async function createJobPlan(
     },
   ]
   const client = dependencies.client ?? createInferenceClient(host)
+  const numCtx = await resolveLocalNumCtx(
+    client,
+    options.model,
+    repository.source,
+    planningSignal
+  )
   let proposal: Proposal | undefined
   for (let round = 0; round < MAX_PLANNING_ROUNDS; round++)
   {
@@ -211,7 +259,9 @@ export async function createJobPlan(
         messages,
         tools: READ_TOOLS,
         think: false,
+        num_ctx: numCtx,
         num_predict: 8192,
+        strictContext: true,
       },
       planningSignal
     ))

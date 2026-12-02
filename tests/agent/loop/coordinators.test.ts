@@ -222,8 +222,17 @@ describe('RequestPlanner', () =>
     assert.equal(omitted.gitContext, null)
     assert.equal(omitted.messages[1]!.content, CLEAN_TURN)
 
+    // project text survives until history compaction can no longer help
+    const projectSystem = `${BASE_SYSTEM}\n${'p'.repeat(40_000)}`
+    const keptSystem = plan({ systemContent: projectSystem })
+    assert.equal(keptSystem.kind, 'needs_history_compaction')
+    if (keptSystem.kind === 'needs_history_compaction')
+    {
+      assert.equal(keptSystem.systemContent, projectSystem)
+    }
+
     const reducedSystem = prepared(
-      plan({ systemContent: `${BASE_SYSTEM}\n${'p'.repeat(40_000)}` })
+      plan({ systemContent: projectSystem, historyCompactionAvailable: false })
     )
     assert.equal(reducedSystem.systemContent, BASE_SYSTEM)
     assert.equal(reducedSystem.messages[0]!.content, BASE_SYSTEM)

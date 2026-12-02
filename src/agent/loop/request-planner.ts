@@ -371,13 +371,6 @@ export class RequestPlanner
       candidate = measure()
     }
 
-    // remove optional project text before protected history or turn bytes
-    if (!candidate.budget.fits && systemContent !== input.baseSystemContent)
-    {
-      systemContent = input.baseSystemContent
-      candidate = measure()
-    }
-
     if (!candidate.budget.fits && input.historyCompactionAvailable)
     {
       return {
@@ -386,6 +379,13 @@ export class RequestPlanner
         systemContent,
         fileChanges,
       }
+    }
+
+    // remove optional project text only after history compaction cannot fit
+    if (!candidate.budget.fits && systemContent !== input.baseSystemContent)
+    {
+      systemContent = input.baseSystemContent
+      candidate = measure()
     }
 
     if (input.pendingAttachments)
@@ -447,6 +447,16 @@ export class RequestPlanner
       gitContext,
     })
 
+    if (!budget.fits && input.historyCompactionAvailable)
+    {
+      return {
+        kind: 'needs_history_compaction',
+        budget,
+        systemContent,
+      }
+    }
+
+    // remove optional project text only after history compaction cannot fit
     if (!budget.fits && systemContent !== input.baseSystemContent)
     {
       systemContent = input.baseSystemContent
@@ -464,17 +474,11 @@ export class RequestPlanner
 
     if (!budget.fits)
     {
-      return input.historyCompactionAvailable
-        ? {
-            kind: 'needs_history_compaction',
-            budget,
-            systemContent,
-          }
-        : {
-            kind: 'overflow',
-            budget,
-            systemContent,
-          }
+      return {
+        kind: 'overflow',
+        budget,
+        systemContent,
+      }
     }
 
     const baseMessages = this.toolResultMessages(input, systemContent, false)

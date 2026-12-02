@@ -11,7 +11,10 @@ import type {
   OllamaTool,
   OllamaToolCall,
 } from '../types/inference.js'
-import { PromptOverflowError } from '../types/inference.js'
+import {
+  MALFORMED_TOOL_ARGUMENTS_KEY,
+  PromptOverflowError,
+} from '../types/inference.js'
 import { DEFAULT_OLLAMA_HOST, normalizeOllamaHost } from './host.js'
 import { OllamaApiError, OllamaModelIdentityError } from './errors.js'
 import { modelLookupKey } from './model-name.js'
@@ -146,7 +149,8 @@ function wireTool(tool: OllamaTool): OllamaTool
   }
 }
 
-// validate the wire container without replacing tool argument validation
+// validate the wire container; malformed arguments become a tool error instead
+// of aborting the turn
 function streamToolCall(value: unknown): OllamaToolCall
 {
   if (
@@ -154,8 +158,6 @@ function streamToolCall(value: unknown): OllamaToolCall
     (value.type !== undefined && value.type !== 'function') ||
     !isPlainObject(value.function) ||
     typeof value.function.name !== 'string' ||
-    (value.function.arguments != null &&
-      !isPlainObject(value.function.arguments)) ||
     (value.function.index !== undefined &&
       (typeof value.function.index !== 'number' ||
         !Number.isInteger(value.function.index) ||
@@ -165,11 +167,21 @@ function streamToolCall(value: unknown): OllamaToolCall
     throw new Error('Invalid Ollama chat stream tool call')
   }
 
+  const rawArgs = value.function.arguments
+  const args: Record<string, unknown> =
+    rawArgs == null
+      ? {}
+      : isPlainObject(rawArgs)
+        ? rawArgs
+        : {
+            [MALFORMED_TOOL_ARGUMENTS_KEY]: `Ollama sent malformed arguments for ${value.function.name}; the call was not run`,
+          }
+
   return {
     type: 'function',
     function: {
       name: value.function.name,
-      arguments: value.function.arguments ?? {},
+      arguments: args,
       ...(value.function.index !== undefined
         ? { index: value.function.index }
         : {}),

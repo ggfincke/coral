@@ -627,6 +627,7 @@ export class CompactionCoordinator
       )
     }
     let summary = ''
+    let doneReason: string | undefined
 
     callbacks?.onStart?.()
 
@@ -641,6 +642,7 @@ export class CompactionCoordinator
           ],
           num_ctx: runtime.numCtx,
           num_predict: capacity.summaryResponseReserve,
+          strictContext: true,
           // summaries need little reasoning, and hosted effort is billed
           think: capacity.hosted ? 'low' : false,
         },
@@ -649,6 +651,7 @@ export class CompactionCoordinator
       {
         signal?.throwIfAborted()
         if (chunk.message.content) summary += chunk.message.content
+        if (chunk.done_reason !== undefined) doneReason = chunk.done_reason
       }
     }
     catch (error)
@@ -656,6 +659,14 @@ export class CompactionCoordinator
       return summaryFailure(error)
     }
 
+    if (doneReason === 'length')
+    {
+      return summaryFailure(
+        new Error(
+          'The summary response reached its output token limit and was truncated'
+        )
+      )
+    }
     if (!summary.trim())
     {
       return summaryFailure(new Error('The model returned an empty summary'))
