@@ -285,6 +285,51 @@ function numAt(info: Record<string, unknown>, key: string): number | undefined
   return typeof val === 'number' ? val : undefined
 }
 
+// sum non-negative per-layer counts when a GGUF array has at least one active layer
+function sumPositiveArray(
+  info: Record<string, unknown>,
+  key: string
+): number | undefined
+{
+  const val = info[key]
+  if (!Array.isArray(val) || val.length === 0) return undefined
+
+  let sum = 0
+  for (const entry of val)
+  {
+    if (typeof entry !== 'number' || !Number.isFinite(entry) || entry < 0)
+    {
+      return undefined
+    }
+    sum += entry
+  }
+  return Number.isFinite(sum) && sum > 0 ? sum : undefined
+}
+
+// read a positive scalar or the first positive entry of a per-layer GGUF array
+function firstPositiveAt(
+  info: Record<string, unknown>,
+  key: string
+): number | undefined
+{
+  const scalar = numAt(info, key)
+  if (scalar !== undefined)
+  {
+    return Number.isFinite(scalar) && scalar > 0 ? scalar : undefined
+  }
+
+  const val = info[key]
+  if (!Array.isArray(val)) return undefined
+  for (const entry of val)
+  {
+    if (typeof entry === 'number' && Number.isFinite(entry) && entry > 0)
+    {
+      return entry
+    }
+  }
+  return undefined
+}
+
 // fall back to a context_length key while skipping training-time caps
 function scanContextLength(info: Record<string, unknown>): number
 {
@@ -569,17 +614,54 @@ export class OllamaClient
       }
     }
 
+    const kvHeadCount = arch
+      ? numAt(info, `${arch}.attention.head_count_kv`)
+      : undefined
+    const totalKvHeads =
+      arch && kvHeadCount === undefined
+        ? sumPositiveArray(info, `${arch}.attention.head_count_kv`)
+        : undefined
+    const rawInterval = arch
+      ? numAt(info, `${arch}.full_attention_interval`)
+      : undefined
+    const fullAttentionInterval =
+      rawInterval !== undefined &&
+      Number.isInteger(rawInterval) &&
+      rawInterval > 1
+        ? rawInterval
+        : undefined
+
+    // derive head dimension from embedding_length / head_count when key/value
+    // lengths are omitted in GGUF metadata
+    const embeddingLength = arch
+      ? numAt(info, `${arch}.embedding_length`)
+      : undefined
+    const headCount = arch
+      ? firstPositiveAt(info, `${arch}.attention.head_count`)
+      : undefined
+    const fallbackHeadDim =
+      embeddingLength !== undefined &&
+      Number.isFinite(embeddingLength) &&
+      headCount !== undefined &&
+      embeddingLength >= headCount
+        ? Math.floor(embeddingLength / headCount)
+        : undefined
+    const keyLength =
+      (arch ? numAt(info, `${arch}.attention.key_length`) : undefined) ??
+      fallbackHeadDim
+    const valueLength =
+      (arch ? numAt(info, `${arch}.attention.value_length`) : undefined) ??
+      fallbackHeadDim
+
     return {
       contextLength,
       architecture: arch,
       blockCount: arch ? numAt(info, `${arch}.block_count`) : undefined,
-      kvHeadCount: arch
-        ? numAt(info, `${arch}.attention.head_count_kv`)
-        : undefined,
-      keyLength: arch ? numAt(info, `${arch}.attention.key_length`) : undefined,
-      valueLength: arch
-        ? numAt(info, `${arch}.attention.value_length`)
-        : undefined,
+      fullAttentionInterval,
+      kvHeadCount,
+      totalKvHeads,
+      keyLength,
+      valueLength,
     }
   }
 

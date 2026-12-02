@@ -38,6 +38,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Local context sizing:** the KV estimate counts only layers that keep a KV
+  cache (`<arch>.full_attention_interval`, per-layer `head_count_kv`) and
+  falls back to `embedding_length / head_count`, so hybrid models such as
+  qwen3.8 and Nemotron-H get windows that match their real memory use. A
+  discrete GPU whose weights barely overflow VRAM keeps a 512 MiB KV budget
+  instead of dropping to 8,192. The default local prompt cap rises from 32,768
+  to 57,344 tokens (a 65,536 pin, still bounded by memory), pinned windows are
+  1,024-aligned, `context` can be set in `~/.coral.json` (a project can only
+  lower the user's `maxNumCtx`), and `/status` shows why a local window sits
+  below the model's native context.
 - **Local prompt budget:** pin the local context window no larger than the
   prompt cap can fill, cut an over-budget AGENTS_HOME section at a paragraph
   boundary, and offer `code_intel` only inside TypeScript/JavaScript

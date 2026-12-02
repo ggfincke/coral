@@ -33,7 +33,12 @@ const KV_ELEMENT_BYTES: ReadonlyMap<string, number> = new Map([
 export const MIN_NUM_CTX = 8_192
 
 // round the pinned window down for predictable KV allocation
-const NUM_CTX_GRANULARITY = 1_024
+export const NUM_CTX_GRANULARITY = 1_024
+
+// a discrete card whose weights overflow it by at most this ratio still runs
+// mostly on the GPU, so a known KV cost gets a bounded budget, not the minimum
+const PARTIAL_OFFLOAD_WEIGHT_RATIO = 1.1
+const PARTIAL_OFFLOAD_KV_BYTES = 512 * 1024 ** 2
 
 // pin sliding-window architectures to their native window because their GGUF
 // metadata overstates long-context KV use when treated as full attention
@@ -43,9 +48,13 @@ export interface ContextConfig
 {
   // explicit ceiling from the environment or .coral.json
   maxNumCtx?: number
-  // local prompt ceiling, independent of the pinned context window
+  // local prompt ceiling; also trims the pinned local window to what it can fill
   maxPromptTokens?: number
 }
+
+// setting that held a local window below the model's native context
+export type LocalContextCapSource =
+  'CORAL_NUM_CTX' | 'context.maxNumCtx' | 'ollama.minNumCtx' | 'memory estimate'
 
 export interface ContextWindowResolverDependencies
 {
@@ -68,6 +77,8 @@ export interface ResolvedContextWindow
   hostedOutputTokens?: number
   // uncapped hosted model limit, for explaining a capped window
   hostedNativeContext?: number
+  // set when a local window sits below the native context, for /status
+  capSource?: LocalContextCapSource
 }
 
 function envInteger(name: string): number | undefined
@@ -80,19 +91,33 @@ function envNumCtx(): number | undefined
   return envInteger('CORAL_NUM_CTX')
 }
 
-// resolve independent context and local prompt ceilings, preferring the environment
+// resolve context and local prompt ceilings: the environment wins, a project
+// can only tighten the user's window ceiling, and a project prompt cap
+// replaces the user's
 export function resolveContextConfig(cwd: string): ContextConfig
 {
-  const raw = loadProjectConfig(cwd).context
-  const section = isPlainObject(raw) ? raw : {}
+  const user = contextSection(loadUserConfig().context)
+  const project = contextSection(loadProjectConfig(cwd).context)
   const config: ContextConfig = {}
-  const maxNumCtx = envNumCtx() ?? positiveInteger(section.maxNumCtx)
+  const userMax = positiveInteger(user.maxNumCtx)
+  const projectMax = positiveInteger(project.maxNumCtx)
+  const maxNumCtx =
+    envNumCtx() ??
+    (userMax !== undefined && projectMax !== undefined
+      ? Math.min(userMax, projectMax)
+      : (userMax ?? projectMax))
   if (maxNumCtx !== undefined) config.maxNumCtx = maxNumCtx
   const maxPromptTokens =
     envInteger('CORAL_MAX_PROMPT_TOKENS') ??
-    positiveInteger(section.maxPromptTokens)
+    positiveInteger(project.maxPromptTokens) ??
+    positiveInteger(user.maxPromptTokens)
   if (maxPromptTokens !== undefined) config.maxPromptTokens = maxPromptTokens
   return config
+}
+
+function contextSection(raw: unknown): Record<string, unknown>
+{
+  return isPlainObject(raw) ? raw : {}
 }
 
 // read the KV cache type the user declares for their Ollama server in
@@ -130,14 +155,23 @@ export function estimateKvBytesPerToken(
     return undefined
   }
 
-  const { blockCount, kvHeadCount, keyLength, valueLength } = info
-  if (!blockCount || !kvHeadCount || !keyLength || !valueLength)
-  {
-    return undefined
-  }
+  const { keyLength, valueLength } = info
+  const kvHeads = info.totalKvHeads ?? uniformKvHeads(info)
+  if (!kvHeads || !keyLength || !valueLength) return undefined
+  return kvHeads * (keyLength + valueLength) * elementBytes
+}
 
-  const perLayer = kvHeadCount * (keyLength + valueLength) * elementBytes
-  return blockCount * perLayer
+// KV heads across all layers when every attention layer has the same count;
+// hybrid SSM/DeltaNet models keep a KV cache only on every Nth layer
+function uniformKvHeads(info: ModelInfo): number | undefined
+{
+  const { blockCount, kvHeadCount, fullAttentionInterval } = info
+  if (!blockCount || !kvHeadCount) return undefined
+  const attentionLayers =
+    fullAttentionInterval && fullAttentionInterval > 1
+      ? Math.floor(blockCount / fullAttentionInterval)
+      : blockCount
+  return attentionLayers * kvHeadCount
 }
 
 export interface BudgetInputs
@@ -155,23 +189,42 @@ export interface BudgetInputs
 export function computeMemoryCappedContext(inputs: BudgetInputs): number
 {
   const { totalMemBytes, weightBytes, nativeContext, kvBytesPerToken } = inputs
-  const forKv =
-    inputs.memoryKind === 'discrete'
-      ? totalMemBytes - weightBytes - DISCRETE_RESERVE_BYTES
-      : totalMemBytes * USABLE_MEMORY_FRACTION -
-        weightBytes -
-        MEMORY_RESERVE_BYTES
+  const discrete = inputs.memoryKind === 'discrete'
+  const forKv = discrete
+    ? totalMemBytes - weightBytes - DISCRETE_RESERVE_BYTES
+    : totalMemBytes * USABLE_MEMORY_FRACTION -
+      weightBytes -
+      MEMORY_RESERVE_BYTES
+  const kvKnown = kvBytesPerToken !== undefined && kvBytesPerToken > 0
 
-  // fall back to the minimum when weights and reserve already exhaust memory
-  if (forKv <= 0) return MIN_NUM_CTX
-
-  // sliding-window or unknown-KV models use the native window after the weight check
-  if (kvBytesPerToken === undefined || kvBytesPerToken <= 0)
+  // weights and reserve already exhaust memory; only a near-fit discrete card
+  // w/ a known KV cost keeps more than the minimum
+  if (forKv <= 0)
   {
-    return nativeContext
+    const nearFit =
+      discrete && weightBytes <= totalMemBytes * PARTIAL_OFFLOAD_WEIGHT_RATIO
+    return nearFit && kvKnown
+      ? kvCappedContext(
+          PARTIAL_OFFLOAD_KV_BYTES,
+          kvBytesPerToken,
+          nativeContext
+        )
+      : MIN_NUM_CTX
   }
 
-  const byMemory = Math.floor(forKv / kvBytesPerToken)
+  // sliding-window or unknown-KV models use the native window after the weight check
+  if (!kvKnown) return nativeContext
+  return kvCappedContext(forKv, kvBytesPerToken, nativeContext)
+}
+
+// fit as many tokens as the KV byte budget holds, within native and minimum
+function kvCappedContext(
+  kvBytes: number,
+  kvBytesPerToken: number,
+  nativeContext: number
+): number
+{
+  const byMemory = Math.floor(kvBytes / kvBytesPerToken)
   const capped = Math.max(MIN_NUM_CTX, Math.min(nativeContext, byMemory))
   return roundDownToGranularity(capped)
 }
@@ -233,17 +286,30 @@ export async function resolvePinnedContextWindow(
 
   // raise the memory cap before the user ceiling so an explicit ceiling wins,
   // then enforce the minimum and native bounds
-  const raised = Math.max(memoryCap, userMinNumCtx() ?? 0)
+  const minNumCtx = userMinNumCtx()
+  const raised = Math.max(memoryCap, minNumCtx ?? 0)
   const budget = Math.min(raised, maxNumCtx ?? Number.POSITIVE_INFINITY)
   const contextWindow = Math.min(nativeContext, Math.max(MIN_NUM_CTX, budget))
 
-  return {
+  const resolved: ResolvedContextWindow = {
     contextWindow,
     nativeContext,
     memoryCap,
     weightBytes,
     maxNumCtx,
   }
+  if (contextWindow < nativeContext)
+  {
+    resolved.capSource =
+      maxNumCtx !== undefined && maxNumCtx < raised
+        ? envNumCtx() !== undefined
+          ? 'CORAL_NUM_CTX'
+          : 'context.maxNumCtx'
+        : minNumCtx !== undefined && minNumCtx > memoryCap
+          ? 'ollama.minNumCtx'
+          : 'memory estimate'
+  }
+  return resolved
 }
 
 // round down to the context granularity without rounding small values to zero

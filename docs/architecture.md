@@ -498,17 +498,18 @@ Formula (`src/config/context.ts`):
 
 1. Read native context length from Ollama `showModel`.
 2. Estimate weights from `/api/tags` `size` (missing → 0).
-3. Memory cap: `0.75 × total RAM − weights − 6 GiB` for KV on unified memory, or `total VRAM − weights − 2 GiB` when `nvidia-smi` reports a discrete GPU (`src/config/memory-budget.ts`). Sliding-window architectures (`gemma`, `gemma2`, `gemma3`, `gemma4`) and unknown KV dims are treated as KV-light and pin **native** after the weight check. Full-attention models divide remaining bytes by estimated f16 KV bytes/token and round down to 1024.
+3. Memory cap: `0.75 × total RAM − weights − 6 GiB` for KV on unified memory, or `total VRAM − weights − 2 GiB` when `nvidia-smi` reports a discrete GPU (`src/config/memory-budget.ts`). On a discrete GPU with no room left, weights at most 1.1× VRAM and a known KV estimate get a fixed 512 MiB KV budget instead of the minimum. Sliding-window architectures (`gemma`, `gemma2`, `gemma3`, `gemma4`) and unknown KV dims are treated as KV-light and pin **native** after the weight check. Full-attention models divide remaining bytes by estimated f16 KV bytes/token (attention layers × KV heads × (key + value length), counting only every Nth layer when `<arch>.full_attention_interval` is set and summing a per-layer `head_count_kv` array) and round down to 1024.
 4. Raise the memory cap to `ollama.minNumCtx` from `~/.coral.json` (positive integer, user file only, local models) when it is larger.
-5. Apply user ceiling: `CORAL_NUM_CTX` if it parses as an integer `> 0`, else project `.coral.json` `context.maxNumCtx` (number only; strings ignored).
+5. Apply user ceiling: `CORAL_NUM_CTX` if it parses as an integer `> 0`, else `context.maxNumCtx` (number only; strings ignored) from `~/.coral.json` or project `.coral.json`, the smaller when both set it.
 6. Clamp: `min(native, max(8192, min(max(memoryCap, minNumCtx), ceiling)))`. If native is **smaller** than 8192, the pin is native. A tiny `CORAL_NUM_CTX` (for example 512) still floors at 8192 unless native is smaller.
+7. Trim to the smallest 1,024-aligned window whose prompt limit reaches the local prompt cap (65,536 at the default 57,344), never below 8,192.
 
 `/model` zeros the pin and resolves again. Subagents inherit the parent's `num_ctx`. The pin is not stored in the session file.
 
 The pin is what Ollama allocates for KV. **Request budgeting is a separate, tighter cap** (`src/agent/request/budget.ts`):
 
 - Response reserve: about **1/8** of the window, capped at **16,384** tokens (`num_predict`); with thinking on, at least `min(4,096, 25% of the window)`.
-- Prompt limit: `window − responseReserve`, then capped at **32,768** tokens, then divided by the observed prompt scale for local models. A 128k native pin does not mean Coral sends a 128k prompt.
+- Prompt limit: `window − responseReserve`, then capped at the local prompt cap (`context.maxPromptTokens`, default **57,344**), then divided by the observed prompt scale for local models. A 128k native pin does not mean Coral sends a 128k prompt.
 - Summary calls use a smaller response reserve (cap **8,192**).
 - Attachments may use up to half of the remaining flexible budget (1 MiB text per file, 64 files, **4 MiB** aggregate capture).
 

@@ -1,11 +1,13 @@
 // src/agent/request/budget.ts
 // model-request capacity, allocation, and overflow policy
 
+import { NUM_CTX_GRANULARITY } from '../../config/context.js'
 import { CHARS_PER_TOKEN, MAX_TOOL_OUTPUT_CHARS } from '../../utils/limits.js'
 
 export const MAX_RESPONSE_RESERVE_TOKENS = 16_384
 export const MAX_SUMMARY_RESPONSE_RESERVE_TOKENS = 8_192
-export const MAX_REQUEST_PROMPT_TOKENS = 32_768
+// pins a 65,536 local window, which fits a 27B hybrid fully on a 24 GiB GPU
+export const MAX_REQUEST_PROMPT_TOKENS = 57_344
 export const RESPONSE_RESERVE_FRACTION = 0.125
 export const MAX_HOSTED_RESPONSE_RESERVE_TOKENS = 64_000
 export const ATTACHMENT_FLEXIBLE_SHARE = 0.5
@@ -179,8 +181,8 @@ export function requestBudgetCapacity(
   }
 }
 
-// smallest local window whose prompt limit still reaches the prompt cap; any
-// larger pinned num_ctx only allocates KV cache the planner never fills
+// smallest 1,024-aligned local window whose prompt limit still reaches the
+// prompt cap; any larger pinned num_ctx only allocates KV the planner never fills
 export function usefulLocalContextWindow(
   maxPromptTokens = MAX_REQUEST_PROMPT_TOKENS,
   thinking = true
@@ -194,13 +196,14 @@ export function usefulLocalContextWindow(
     Math.ceil(cap / (1 - RESPONSE_RESERVE_FRACTION)),
     cap + MAX_RESPONSE_RESERVE_TOKENS
   )
-  if (!thinking) return baseWindow
-
-  const thinkingWindow = Math.min(
-    Math.ceil(cap / (1 - THINKING_RESERVE_FRACTION)),
-    cap + THINKING_RESERVE_FLOOR_TOKENS
-  )
-  return Math.max(baseWindow, thinkingWindow)
+  const thinkingWindow = thinking
+    ? Math.min(
+        Math.ceil(cap / (1 - THINKING_RESERVE_FRACTION)),
+        cap + THINKING_RESERVE_FLOOR_TOKENS
+      )
+    : 0
+  const window = Math.max(baseWindow, thinkingWindow)
+  return Math.ceil(window / NUM_CTX_GRANULARITY) * NUM_CTX_GRANULARITY
 }
 
 export function createRequestBudgetBreakdown(
