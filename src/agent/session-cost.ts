@@ -1,7 +1,10 @@
 // src/agent/session-cost.ts
 // accumulate session spending once at the inference boundary
 
-import type { AgentInferenceClient } from './inference-client.js'
+import type {
+  AgentInferenceClient,
+  ListModelsOptions,
+} from './inference-client.js'
 import type { ChatRequest, ChatResponse } from '../types/inference.js'
 import type {
   BillingTokens,
@@ -141,9 +144,9 @@ export class SessionInferenceClient implements AgentInferenceClient
     return this.client.showModel(model, signal)
   }
 
-  listModels(signal?: AbortSignal)
+  listModels(signal?: AbortSignal, options?: ListModelsOptions)
   {
-    return this.client.listModels(signal)
+    return this.client.listModels(signal, options)
   }
 
   async *chatStream(

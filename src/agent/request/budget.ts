@@ -10,8 +10,8 @@ export const RESPONSE_RESERVE_FRACTION = 0.125
 export const MAX_HOSTED_RESPONSE_RESERVE_TOKENS = 64_000
 export const ATTACHMENT_FLEXIBLE_SHARE = 0.5
 export const MAX_ATTACHMENT_TOKENS = MAX_TOOL_OUTPUT_CHARS / CHARS_PER_TOKEN
-// local thinking windows from this size keep at least the floor for replies
-const THINKING_RESERVE_MIN_WINDOW = 16_384
+// local thinking windows reserve up to 25%, capping the floor at 4,096
+const THINKING_RESERVE_FRACTION = 0.25
 const THINKING_RESERVE_FLOOR_TOKENS = 4_096
 
 export interface RequestBudgetCapacity
@@ -139,13 +139,17 @@ export function requestBudgetCapacity(
   }
 
   const fractionalReserve = Math.floor(window * RESPONSE_RESERVE_FRACTION)
+  const thinkingReserve = thinking
+    ? Math.min(
+        THINKING_RESERVE_FLOOR_TOKENS,
+        Math.floor(window * THINKING_RESERVE_FRACTION)
+      )
+    : 0
   const responseReserve = Math.max(
     1,
     Math.min(
       MAX_RESPONSE_RESERVE_TOKENS,
-      thinking && window >= THINKING_RESERVE_MIN_WINDOW
-        ? Math.max(THINKING_RESERVE_FLOOR_TOKENS, fractionalReserve)
-        : fractionalReserve
+      Math.max(fractionalReserve, thinkingReserve)
     )
   )
   const localPromptCap =
@@ -176,8 +180,7 @@ export function requestBudgetCapacity(
 }
 
 // smallest local window whose prompt limit still reaches the prompt cap; any
-// larger pinned num_ctx only allocates KV cache the planner never fills.
-// thinking windows that land on the reserve floor need the floor on top
+// larger pinned num_ctx only allocates KV cache the planner never fills
 export function usefulLocalContextWindow(
   maxPromptTokens = MAX_REQUEST_PROMPT_TOKENS,
   thinking = true
@@ -187,17 +190,17 @@ export function usefulLocalContextWindow(
     Number.isFinite(maxPromptTokens) && maxPromptTokens >= 1
       ? Math.floor(maxPromptTokens)
       : MAX_REQUEST_PROMPT_TOKENS
-  const fractional = Math.ceil(cap / (1 - RESPONSE_RESERVE_FRACTION))
-  const window =
-    fractional * RESPONSE_RESERVE_FRACTION <= MAX_RESPONSE_RESERVE_TOKENS
-      ? fractional
-      : cap + MAX_RESPONSE_RESERVE_TOKENS
-  const floorBound =
-    thinking &&
-    window >= THINKING_RESERVE_MIN_WINDOW &&
-    Math.floor(window * RESPONSE_RESERVE_FRACTION) <
-      THINKING_RESERVE_FLOOR_TOKENS
-  return floorBound ? cap + THINKING_RESERVE_FLOOR_TOKENS : window
+  const baseWindow = Math.min(
+    Math.ceil(cap / (1 - RESPONSE_RESERVE_FRACTION)),
+    cap + MAX_RESPONSE_RESERVE_TOKENS
+  )
+  if (!thinking) return baseWindow
+
+  const thinkingWindow = Math.min(
+    Math.ceil(cap / (1 - THINKING_RESERVE_FRACTION)),
+    cap + THINKING_RESERVE_FLOOR_TOKENS
+  )
+  return Math.max(baseWindow, thinkingWindow)
 }
 
 export function createRequestBudgetBreakdown(

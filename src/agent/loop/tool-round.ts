@@ -48,6 +48,17 @@ const TOOL_RESULT_OMITTED = '[tool result omitted to fit request budget]'
 const TOOL_RESULT_REDACTED_OMITTED =
   '[tool result omitted to fit request budget; redacted content was present]'
 
+// built-ins whose successful calls change workspace or git state without always
+// emitting a ToolResult diff or undo change
+const WORKSPACE_MUTATING_TOOLS = new Set([
+  'edit_file',
+  'write_file',
+  'git_add',
+  'git_commit',
+  'git_switch',
+  'git_push',
+])
+
 declare const preparedToolRoundBrand: unique symbol
 
 export interface ToolRoundExecutorOptions
@@ -162,6 +173,16 @@ const preparedToolRounds = new WeakMap<
 function toolError(error: string): ToolResult
 {
   return { output: '', error }
+}
+
+function didMutateWorkspace(toolName: string, result: ToolResult): boolean
+{
+  if (result.error?.trim()) return false
+  return (
+    result.change !== undefined ||
+    Boolean(result.diff) ||
+    WORKSPACE_MUTATING_TOOLS.has(toolName)
+  )
 }
 
 // the error a hosted adapter left in place of unparseable arguments
@@ -1009,7 +1030,11 @@ export class ToolRoundExecutor
         : input.doomLoop.record(
             input.invocation.name,
             input.invocation.args,
-            input.result.error
+            input.result.error,
+            {
+              mutated: didMutateWorkspace(input.invocation.name, input.result),
+              output: input.result.output,
+            }
           )
     if (trip && !input.outcome.doomTrip) input.outcome.doomTrip = trip
   }

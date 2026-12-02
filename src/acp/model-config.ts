@@ -11,6 +11,15 @@ import { invalidAcpParams } from './errors.js'
 export const CORAL_MODEL_CONFIG_ID = 'model'
 export const DEFAULT_ACP_MODEL = 'gemma4:31b-mlx'
 
+// hide embedding-only models from ACP chat model choices and default selection
+const EMBEDDING_ONLY_MODEL =
+  /embed|(?:^|[/:])(?:bge-|all-minilm(?:$|[:._-])|paraphrase-multilingual(?:$|[:._-]))/i
+
+export function isEmbeddingOnlyModel(name: string): boolean
+{
+  return EMBEDDING_ONLY_MODEL.test(name.trim())
+}
+
 function modifiedAt(model: Model): number
 {
   const timestamp = Date.parse(model.modified_at ?? '')
@@ -23,7 +32,8 @@ export function availableModelNames(models: readonly Model[]): string[]
   for (const model of models)
   {
     const name = model.name.trim()
-    if (name && !byName.has(name)) byName.set(name, model)
+    if (!name || isEmbeddingOnlyModel(name) || byName.has(name)) continue
+    byName.set(name, model)
   }
 
   return [...byName.values()]

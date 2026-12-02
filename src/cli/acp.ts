@@ -11,6 +11,7 @@ export interface CoralAcpCliOptions
 {
   host: string
   model?: string
+  think?: boolean
 }
 
 interface CoralAcpCliDependencies
@@ -79,6 +80,7 @@ export async function runAcpCli(
       {
         host: normalizeOllamaHost(parsed.host),
         ...(model ? { model } : {}),
+        ...(parsed.think === false ? { think: false } : {}),
       },
       () =>
       {

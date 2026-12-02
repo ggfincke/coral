@@ -1,6 +1,7 @@
 // src/agent/loop/doom-loop.ts
 // repeated tool-call and error detection
 
+import { createHash } from 'node:crypto'
 import type { OllamaMessage } from '../../types/inference.js'
 import { excerpt } from '../../utils/ellipsize.js'
 
@@ -36,12 +37,23 @@ export interface DoomLoopTrip
   count: number
 }
 
+// extra outcome context that separates progress from a stuck loop
+export interface DoomLoopRecordOptions
+{
+  // true when the call changed workspace or git state
+  mutated?: boolean
+  // tool stdout/body; disambiguates generic errors like '[exit code 1]'
+  output?: string
+}
+
 interface CallRecord
 {
   signature: string
   error: string
   // compaction removed this call's result, so repeating it is not a loop
   hidden: boolean
+  // invalidated by a later workspace mutation or an error -> success recovery
+  stale: boolean
 }
 
 // * Track recent tool calls and flag a stuck loop
@@ -61,21 +73,51 @@ export class DoomLoopDetector
   record(
     toolName: string,
     args: Record<string, unknown>,
-    error?: string
+    error?: string,
+    options?: DoomLoopRecordOptions
   ): DoomLoopTrip | null
   {
     const signature = callSignature(toolName, args)
     const errorText = error?.trim() ?? ''
-    this.records.push({ signature, error: errorText, hidden: false })
+    const errorKey = errorIdentity(errorText, options?.output?.trim() ?? '')
+    const mutated = options?.mutated === true && !errorText
+
+    if (mutated)
+    {
+      // workspace mutations supersede prior calls w/ other signatures, while
+      // repeating the exact same mutating call still counts
+      for (const record of this.records)
+      {
+        if (record.signature !== signature) record.stale = true
+      }
+    }
+
+    if (!errorText)
+    {
+      // succeeding after earlier failures of the same call is progress
+      for (const record of this.records)
+      {
+        if (record.signature === signature && record.error) record.stale = true
+      }
+    }
+
+    this.records.push({
+      signature,
+      error: errorKey,
+      hidden: false,
+      stale: false,
+    })
     if (this.records.length > this.window * HIDDEN_REPEAT_FACTOR)
     {
       this.records.shift()
     }
     const recent = this.records.slice(-this.window)
 
-    const sameCalls = this.records.filter((r) => r.signature === signature)
+    const sameCalls = this.records.filter(
+      (r) => r.signature === signature && !r.stale
+    )
     const seen = recent.filter(
-      (r) => r.signature === signature && !r.hidden
+      (r) => r.signature === signature && !r.hidden && !r.stale
     ).length
     if (
       seen >= this.threshold ||
@@ -85,14 +127,14 @@ export class DoomLoopDetector
       // report the streak that tripped, not older calls outside its window
       const count =
         seen >= this.threshold
-          ? recent.filter((r) => r.signature === signature).length
+          ? recent.filter((r) => r.signature === signature && !r.stale).length
           : sameCalls.length
       return { kind: 'repeat-call', detail: toolName, count }
     }
 
     if (errorText)
     {
-      const sameError = recent.filter((r) => r.error === errorText).length
+      const sameError = recent.filter((r) => r.error === errorKey).length
       if (sameError >= this.threshold)
       {
         return {
@@ -129,6 +171,16 @@ export class DoomLoopDetector
 function callSignature(name: string, args: Record<string, unknown>): string
 {
   return `${name}:${stableStringify(args)}`
+}
+
+// hash non-empty tool output into error keys so distinct stdout failures
+// sharing a generic exit-code error do not collapse into one streak
+function errorIdentity(errorText: string, outputText: string): string
+{
+  if (!errorText) return ''
+  if (!outputText) return errorText
+  const digest = createHash('sha256').update(outputText).digest('hex')
+  return `${errorText}\0${digest}`
 }
 
 // count each call in history whose result is still there in full

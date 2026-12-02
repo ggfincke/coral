@@ -320,8 +320,9 @@ export async function requestSessionTitle(
         num_predict: 32,
         // local thinking would spend that whole budget before any visible title
         think: false,
-        // reuse the session pin so this request does not reload the runner
+        // reuse the session pin & shift mode so this request does not reload the runner
         num_ctx: numCtx,
+        strictContext: true,
       },
       signal
     ))

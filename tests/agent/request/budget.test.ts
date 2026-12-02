@@ -4,14 +4,15 @@
 import { strict as assert } from 'node:assert'
 import { test } from 'node:test'
 import {
+  MAX_REQUEST_PROMPT_TOKENS,
   requestBudgetCapacity,
   usefulLocalContextWindow,
 } from '../../../src/agent/request/budget.js'
 
-test('thinking reserves grow only for local windows at least 16k', () =>
+test('local thinking reserves keep a quarter of small windows up to 4k', () =>
 {
   for (const [window, thinkingReserve, plainReserve] of [
-    [8192, 1024, 1024],
+    [8192, 2048, 1024],
     [16384, 4096, 2048],
     [21504, 4096, 2688],
     [65536, 8192, 8192],
@@ -24,7 +25,7 @@ test('thinking reserves grow only for local windows at least 16k', () =>
     assert.equal(plain.responseReserve, plainReserve)
     assert.equal(
       thinking.promptLimit,
-      Math.min(32768, window - thinkingReserve)
+      Math.min(MAX_REQUEST_PROMPT_TOKENS, window - thinkingReserve)
     )
     assert.equal(thinking.summaryResponseReserve, plain.summaryResponseReserve)
     assert.equal(thinking.summaryPromptLimit, plain.summaryPromptLimit)

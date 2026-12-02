@@ -885,7 +885,7 @@ describe('turn-context', () =>
       actualPromptTokens + budget.responseReserve,
       budget.totalTokens
     )
-    assert.equal(budget.responseReserve, 1_024)
+    assert.equal(budget.responseReserve, 2_048)
     assert.equal(request.num_ctx, 8_192)
     assert.equal(request.num_predict, budget.responseReserve)
     assert.equal(budget.fits, true)

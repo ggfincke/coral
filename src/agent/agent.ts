@@ -1504,6 +1504,18 @@ export class Agent
         historyCompactionAvailable,
       })
 
+      if (plan.kind === 'overflow')
+      {
+        if (this.relaxPromptScale()) continue
+        if (this.state.getSystemContent() !== plan.systemContent)
+        {
+          this.replaceSystemPrompt(plan.systemContent)
+        }
+        this.lastRequestBudget = plan.budget
+        assertRequestBudget(plan.budget)
+        throw new Error('Unreachable request-budget overflow')
+      }
+
       const systemContent =
         plan.kind === 'prepared'
           ? plan.reservation.systemContent
@@ -1516,14 +1528,6 @@ export class Agent
       if (plan.kind === 'prepared')
       {
         return plan.reservation.allowance
-      }
-
-      if (plan.kind === 'overflow')
-      {
-        if (this.relaxPromptScale()) continue
-        this.lastRequestBudget = plan.budget
-        assertRequestBudget(plan.budget)
-        throw new Error('Unreachable request-budget overflow')
       }
 
       await this.compactor.compactHistoryForHardFit({
@@ -2161,6 +2165,7 @@ export class Agent
         }
 
         overflowRetried = false
+        lengthRetried = false
 
         // recover tool calls emitted as text content; hosted models call
         // tools natively, so JSON in their answers is never executed
@@ -2388,6 +2393,10 @@ export class Agent
           return fail(new Error('Tool result exceeded its request budget'))
         }
         this.pushMessages([assistantMessage, ...toolResults])
+        // tool progress ends any prior stall/reprompt episode
+        stallNudges = 0
+        reprompts = 0
+        actionNudged = false
 
         if (outcome.aborted)
         {
