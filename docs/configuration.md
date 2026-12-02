@@ -25,7 +25,7 @@ Numeric `context.maxNumCtx` is still clamped to supported token bounds later. St
 | Concern          | Winner                                                                                                                                                 |
 | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | Tool policy      | Built-in defaults ← user `permissions` (may loosen defaults) ← project `permissions` (**tighten only**)                                                |
-| Local prompt cap | `CORAL_MAX_PROMPT_TOKENS` (integer `> 0`) > project `context.maxPromptTokens` > user `context.maxPromptTokens`; default `57344`                        |
+| Local prompt cap | `CORAL_MAX_PROMPT_TOKENS` (integer `> 0`) **replaces** `context.maxPromptTokens`; project can lower the user value (or default `57344`), not raise it  |
 | Context ceiling  | `CORAL_NUM_CTX` (integer `> 0`) **replaces** `context.maxNumCtx`; project `context.maxNumCtx` can tighten user `context.maxNumCtx` but cannot raise it |
 | Embedding model  | `CORAL_EMBEDDING_MODEL` (nonempty trimmed) else project `retrieval.embeddingModel` else `nomic-embed-text`                                             |
 | Tool profile     | User + project `tools.disabled` union; project `tools.localTask` and `tools.localGitWrite` override user; default `false`                              |
@@ -134,9 +134,10 @@ Ollama and 120 for hosted models. See [Skills](skills.md).
 ```
 
 Environment variables (`CORAL_NUM_CTX` and `CORAL_MAX_PROMPT_TOKENS`) win over
-both files. For `context.maxNumCtx`, project `.coral.json` can tighten a user
-ceiling but cannot raise it. For `context.maxPromptTokens`, a valid project
-value overrides the user value.
+both files. Project `.coral.json` can tighten either setting but cannot raise
+it: `context.maxNumCtx` below the user ceiling, and `context.maxPromptTokens`
+below the user cap (or the 57,344 default when the user sets none). A cloned
+repo therefore cannot grow the pinned window.
 
 `ollama.kvCacheType` tells Coral which K/V cache type your Ollama server uses:
 `"f16"` (the default), `"q8_0"`, or `"q4_0"`. Coral cannot read the server's
@@ -203,11 +204,11 @@ layers to the CPU. Start a new session after changing it.
 | -------------------------- | ------------------------------ | --------------------------------------------------- |
 | `permissions`              | map of tool name → policy      | built-in + user                                     |
 | `retrieval.embeddingModel` | trimmed string                 | `nomic-embed-text` unless env set                   |
-| `context.maxPromptTokens`  | finite number `>= 1` (floored) | `57344`                                             |
-| `context.maxNumCtx`        | number `> 0` (floored)         | no extra ceiling (memory + native only)             |
+| `context.maxPromptTokens`  | finite number `>= 1` (floored) | user value, else `57344`                            |
+| `context.maxNumCtx`        | finite number `>= 1` (floored) | user ceiling, else memory + native only             |
 | `verify.enabled`           | boolean                        | `false` (non-booleans, including `"true"`, → false) |
 
-`context.maxPromptTokens` limits local request and compaction prompts to the smaller of this cap and the pinned context window minus the applicable response reserve. It also trims the pinned local `num_ctx` to the smallest 1,024-aligned window whose prompt limit reaches the cap (65,536 at the default 57,344, never below 8,192). It does not apply to hosted models. Invalid values fall back to `57344`.
+`context.maxPromptTokens` limits local request and compaction prompts to the smaller of this cap and the pinned context window minus the applicable response reserve. It also trims the pinned local `num_ctx` to the smallest 1,024-aligned window whose prompt limit reaches the cap (65,536 at the default 57,344, never below 8,192). It does not apply to hosted models. A project value only takes effect when it is lower than the user value (or `57344`); invalid values are ignored.
 
 `context.maxNumCtx` is a **ceiling**, not a fixed allocation. To raise the window past the memory estimate, use the user-only `ollama.minNumCtx` above. See [Context](context.md).
 
@@ -247,7 +248,7 @@ Coral-owned reads in `src/`:
 | ------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `CORAL_HOME`              | If set and nonempty, `resolve` that path (a relative value resolves against `~`, not the cwd). Else `~/.coral`. Relocates **mutable state only**, not `~/.coral.json`                                                                                                                          |
 | `CORAL_NUM_CTX`           | `parseInt` base 10. Used iff finite and `> 0`. Wins over user and project `maxNumCtx`. Still floored at **8192** unless native is smaller, and capped by native and by memory unless `ollama.minNumCtx` raises it. Local request prompts default to **57,344** tokens, configurable separately |
-| `CORAL_MAX_PROMPT_TOKENS` | `parseInt` base 10. Used iff finite and `> 0`; otherwise falls back to project `context.maxPromptTokens`, then user `context.maxPromptTokens`, then `57344`. Local models only; bounded by the window minus response reserve                                                                   |
+| `CORAL_MAX_PROMPT_TOKENS` | `parseInt` base 10. Used iff finite and `> 0`; otherwise falls back to user `context.maxPromptTokens` (or `57344`), lowered by a smaller project value. Local models only; bounded by the window minus response reserve                                                                        |
 | `CORAL_EMBEDDING_MODEL`   | Trimmed nonempty wins over project embedding model                                                                                                                                                                                                                                             |
 | `ANTHROPIC_API_KEY`       | Enables `anthropic/<id>` models and lists them in the picker. Read when a hosted model is first used                                                                                                                                                                                           |
 | `OPENAI_API_KEY`          | Enables `openai/<id>` models and lists them in the picker. Read when a hosted model is first used                                                                                                                                                                                              |

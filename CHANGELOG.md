@@ -42,12 +42,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   cache (`<arch>.full_attention_interval`, per-layer `head_count_kv`) and
   falls back to `embedding_length / head_count`, so hybrid models such as
   qwen3.8 and Nemotron-H get windows that match their real memory use. A
-  discrete GPU whose weights barely overflow VRAM keeps a 512 MiB KV budget
-  instead of dropping to 8,192. The default local prompt cap rises from 32,768
-  to 57,344 tokens (a 65,536 pin, still bounded by memory), pinned windows are
-  1,024-aligned, `context` can be set in `~/.coral.json` (a project can only
-  lower the user's `maxNumCtx`), and `/status` shows why a local window sits
-  below the model's native context.
+  discrete GPU keeps 4 GiB of VRAM for the runtime and desktop instead of
+  2 GiB, so qwen3.8:27b on a 24 GiB card is sized to about 106K instead of a
+  window that spills to the CPU, and a model whose weights barely fit or
+  overflow VRAM keeps at least a 512 MiB KV budget instead of dropping to
+  8,192. The default local prompt cap rises from 32,768 to 57,344 tokens (a
+  65,536 pin, still bounded by memory), the prompt-cap trim is 1,024-aligned,
+  `context` can be set in `~/.coral.json` (a project can only lower the user's
+  `maxNumCtx` and `maxPromptTokens`), and `/status` shows why a local window
+  sits below the model's native context.
 - **Local prompt budget:** pin the local context window no larger than the
   prompt cap can fill, cut an over-budget AGENTS_HOME section at a paragraph
   boundary, and offer `code_intel` only inside TypeScript/JavaScript
@@ -140,7 +143,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   system prompt.
 - **Malformed local tool arguments:** an Ollama tool call whose arguments are
   not an object goes back to the model as a tool error instead of failing the
-  turn.
+  turn, in task planning too.
+- **Small native windows:** a local model whose native context is under 8,192
+  tokens is pinned at its native window instead of 8,192.
 - **Local startup:** model listing for a local session stays on Ollama and no
   longer reads hosted keys or calls hosted model lists.
 - **ACP local sessions:** `coral acp --no-think` turns thinking off, a new

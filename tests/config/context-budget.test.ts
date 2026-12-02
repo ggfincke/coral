@@ -139,8 +139,8 @@ test('ollama.kvCacheType scales the KV estimate and ignores unknown values', asy
     })
   await withNumCtx(undefined, async () =>
   {
-    assert.equal(await pinned('f16'), 16_384)
-    assert.equal(await pinned('q8_0'), 30_720)
+    assert.equal(await pinned('f16'), 10_240)
+    assert.equal(await pinned('q8_0'), 19_456)
   })
 })
 
