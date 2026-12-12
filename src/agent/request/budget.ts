@@ -56,7 +56,16 @@ export interface RequestBudgetBreakdown extends RequestBudgetCapacity
 }
 
 export type RequestBudgetOverflowCode =
-  'fixed_cost_overflow' | 'history_overflow'
+  'fixed_cost_overflow' | 'history_overflow' | 'tool_round_overflow'
+
+const OVERFLOW_ACTIONS: Record<RequestBudgetOverflowCode, string> = {
+  fixed_cost_overflow:
+    'the system prompt, active tools, and current turn cannot fit; shorten the turn, disable optional MCP tools, or raise the context limit',
+  history_overflow:
+    'protected conversation history cannot fit; start a new session, compact earlier, or raise the context limit',
+  tool_round_overflow:
+    'the pending tool calls and minimum results cannot fit. No tools ran in this round. Shorten the request or raise the context limit.',
+}
 
 // retain failed accounting so callers can report the exact rejected snapshot
 export class RequestBudgetError extends Error
@@ -72,10 +81,7 @@ export class RequestBudgetError extends Error
   )
   {
     const detail = `${breakdown.promptTokens}/${breakdown.promptLimit} prompt tokens`
-    action ??=
-      code === 'fixed_cost_overflow'
-        ? 'the system prompt, active tools, and current turn cannot fit; shorten the turn, disable optional MCP tools, or raise the context limit'
-        : 'protected conversation history cannot fit; start a new session, compact earlier, or raise the context limit'
+    action ??= OVERFLOW_ACTIONS[code]
     super(`Model request budget exceeded (${detail}): ${action}`)
     this.name = 'RequestBudgetError'
     this.code = code

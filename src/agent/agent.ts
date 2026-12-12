@@ -147,6 +147,7 @@ import {
   cutByContextWindow,
   observedPromptScale,
   requestBudgetCapacity,
+  RequestBudgetError,
   usefulLocalContextWindow,
   type RequestBudgetBreakdown,
 } from './request/budget.js'
@@ -1543,9 +1544,20 @@ export class Agent
         {
           this.replaceSystemPrompt(plan.systemContent)
         }
+
+        // the pending message is still private to this round. drop only local
+        // reasoning so reservation, projection & commit use the same reply
+        if (
+          assistantMessage.thinking &&
+          !assistantMessage.providerState &&
+          !this.isHostedModel()
+        )
+        {
+          delete assistantMessage.thinking
+          continue
+        }
         this.lastRequestBudget = plan.budget
-        assertRequestBudget(plan.budget)
-        throw new Error('Unreachable request-budget overflow')
+        throw new RequestBudgetError('tool_round_overflow', plan.budget)
       }
 
       const systemContent =

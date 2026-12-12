@@ -978,6 +978,106 @@ describe('turn-context', () =>
     assert.ok(overflowBudget.fixedPromptTokens > overflowBudget.promptLimit)
   })
 
+  // a dense first prompt leaves room for a small call, but not its reasoning
+  async function runTightToolRound(pattern: string)
+  {
+    const cwd = await tempDir('coral-tight-tool-round-')
+    const requests: ChatRequest[] = []
+    const executions: unknown[] = []
+    const tool: Tool = {
+      name: 'grep',
+      description: 'search the workspace',
+      parameters: {
+        type: 'object',
+        properties: { pattern: { type: 'string' } },
+      },
+      async execute(args)
+      {
+        executions.push(args.pattern)
+        return { output: 'found' }
+      },
+    }
+    const call = {
+      id: 'call-1',
+      function: { name: tool.name, arguments: { pattern } },
+    }
+    const thinking = 'reasoning '.repeat(400)
+    const reply: OllamaMessage = {
+      role: 'assistant',
+      content: 'Searching.',
+      tool_calls: [call],
+    }
+    const { agent } = makeFakeAgent(
+      cwd,
+      async function* (request)
+      {
+        requests.push(structuredClone(request))
+        if (requests.length === 1)
+        {
+          yield {
+            message: { ...reply, thinking },
+            prompt_eval_count: 5_902,
+            done: true,
+          }
+          return
+        }
+        yield doneChunk
+      },
+      { numCtx: 8_192, tools: [tool], think: true }
+    )
+    let streamed = ''
+    const outcome = await agent.run(
+      'context '.repeat(2_400),
+      makeAgentEvents({
+        onThinking(chunk)
+        {
+          streamed += chunk
+        },
+        onError()
+        {},
+      })
+    )
+    assert.equal(streamed, thinking)
+    return { agent, outcome, requests, executions, reply }
+  }
+
+  test('a tight local round drops only pending reasoning and executes once', async () =>
+  {
+    const { agent, outcome, requests, executions, reply } =
+      await runTightToolRound('needle')
+    assert.equal(outcome.status, 'completed')
+    assert.deepEqual(executions, ['needle'])
+    assert.equal(requests.length, 2)
+    const continuation = requests[1]!
+    assert.deepEqual(continuation.messages.at(-2), reply)
+    assert.equal(continuation.messages.at(-1)?.content, 'found')
+    assert.deepEqual(agent.getMessages().at(-3), reply)
+    const budget = agent.getLastRequestBudget()!
+    const actual =
+      estimateModelRequestMessagesTokens(continuation.messages) +
+      estimateModelRequestToolTokens(continuation.tools ?? []) +
+      estimateRequestFramingTokens(continuation.messages.length)
+    assert.equal(actual, budget.promptTokens)
+    assert.ok(actual <= budget.promptLimit)
+  })
+
+  test('a tool round that still overflows stops before execution', async () =>
+  {
+    const { agent, outcome, requests, executions } = await runTightToolRound(
+      'x'.repeat(2_000)
+    )
+    assert.equal(outcome.status, 'failed')
+    assert.ok(outcome.error instanceof RequestBudgetError)
+    assert.equal(outcome.error.code, 'tool_round_overflow')
+    const { promptTokens, promptLimit } = outcome.error.breakdown
+    assert.ok(promptTokens > promptLimit)
+    assert.ok(outcome.error.message.includes(`${promptTokens}/${promptLimit}`))
+    assert.match(outcome.error.message, /No tools ran in this round/)
+    assert.deepEqual(executions, [])
+    assert.equal(requests.length, 1)
+    assert.equal(agent.getMessages().at(-1)?.role, 'user')
+  })
+
   test('parallel ASCII and emoji tool results share one exact continuation budget', async () =>
   {
     const cwd = await tempDir('coral-turn-tool-result-budget-')
