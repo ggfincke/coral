@@ -21,7 +21,7 @@ Facts that follow from that:
 - **MCP is an extra data boundary you opt into.** Local stdio subprocesses you define in `~/.coral.json` may reach files, the host, or remote APIs according to _their_ behavior. Coral does not sandbox them.
 - **Coding agent, not chatbot wrapper.** The model sees a structured tool catalog, a system prompt that scopes the model to those tools, a Git snapshot per turn when the repository changed, optional `@` file attachments, and conversation history that Coral compact/prune/trims when the window fills.
 
-Coral currently targets **large local models** (the startup picker prefers `gemma4:31b-mlx` when that tag is installed). Small models can run; prompts and tools are not dumbed down for them.
+Coral currently targets **large local models** (the startup picker prefers `orcarouter/Qwen4-35B-A3B-abliterated:latest` when that tag is installed). Small models can run; prompts and tools are not dumbed down for them.
 
 Package version at the time of this writing is `0.15.0`. Node.js `>=24` is required. The supported install surface is the `coral` executable (from a source checkout: `npm run dev` or `npm start` after `npm run build`). There is no supported JavaScript API.
 
@@ -585,7 +585,7 @@ Useful granularity for navigating behavior, not every file.
 | `src/tui/commands/`             | Slash commands (conversation, runtime, workspace, sessions)                                                                                                        |
 | `src/tui/run/`                  | Turn projection, approval box, status line                                                                                                                         |
 | `src/tui/prompt/`               | Input, `@`/`/` completion, Emacs-style edit, history JSONL                                                                                                         |
-| `src/tui/model/`                | Picker; preferred default `gemma4:31b-mlx`                                                                                                                         |
+| `src/tui/model/`                | Picker; preferred default `orcarouter/Qwen4-35B-A3B-abliterated:latest`                                                                                            |
 | `src/tui/input/`                | Keybindings, keypress                                                                                                                                              |
 | `src/tui/shell/`                | Shutdown coordinator, copy, welcome, metrics                                                                                                                       |
 | `src/tui/transcript/`           | Transcript, todo panel, markdown, sanitize                                                                                                                         |

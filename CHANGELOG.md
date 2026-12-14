@@ -38,6 +38,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Default model:** the startup picker and new ACP sessions prefer
+  `orcarouter/Qwen4-35B-A3B-abliterated:latest` instead of
+  `gemma4:31b-mlx` when it is installed. Otherwise they still pick the newest
+  installed model.
 - **Local context sizing:** the KV estimate counts only layers that keep a KV
   cache (`<arch>.full_attention_interval`, per-layer `head_count_kv`) and
   falls back to `embedding_length / head_count`, so hybrid models such as

@@ -10,7 +10,7 @@ import { sanitizeUntrustedLine } from '../../utils/untrusted-text.js'
 import { padEnd, truncateLine, visibleWidth } from '../wrap.js'
 
 // preferred default model, pinned to the top and selected at startup
-const DEFAULT_MODEL = 'gemma4:31b-mlx'
+const DEFAULT_MODEL = 'orcarouter/Qwen4-35B-A3B-abliterated:latest'
 
 function parseModifiedAt(value: string | undefined): number
 {

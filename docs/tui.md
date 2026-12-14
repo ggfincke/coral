@@ -138,7 +138,7 @@ The model picker shows selection keys and whether Esc/Ctrl+C quits startup or re
 - After an error: `r` / `R` retry.
 - Empty: `No Ollama models found` / `Pull a model or pass --model explicitly.`
 
-Preferred pin: `gemma4:31b-mlx`.
+Preferred pin: `orcarouter/Qwen4-35B-A3B-abliterated:latest`.
 
 ---
 

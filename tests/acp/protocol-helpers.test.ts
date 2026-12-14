@@ -61,16 +61,25 @@ test('model configuration uses exact installed identities', () =>
       modified_at: '2026-01-02T00:00:00.000Z',
     },
     {
-      name: 'gemma4:31b-mlx',
+      name: 'orcarouter/Qwen4-35B-A3B-abliterated:latest',
       size: 1,
       modified_at: '2025-01-01T00:00:00.000Z',
     },
   ])
-  const option = buildModelConfigOption('gemma4:31b-mlx', names)
+  const option = buildModelConfigOption(
+    'orcarouter/Qwen4-35B-A3B-abliterated:latest',
+    names
+  )
 
-  assert.deepEqual(names, ['gemma4:31b-mlx', 'newer'])
+  assert.deepEqual(names, [
+    'orcarouter/Qwen4-35B-A3B-abliterated:latest',
+    'newer',
+  ])
   assert.equal(option.type, 'select')
-  assert.equal(option.currentValue, 'gemma4:31b-mlx')
+  assert.equal(
+    option.currentValue,
+    'orcarouter/Qwen4-35B-A3B-abliterated:latest'
+  )
   assert.equal(
     selectedModelFromRequest(
       {
