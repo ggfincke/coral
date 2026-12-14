@@ -63,8 +63,8 @@
     "arrowParens": "always"
   },
   "dependencies": {
-    "@agentclientprotocol/sdk": "2.12.0",
-    "@anthropic-ai/sdk": "1.14.0",
+    "@agentclientprotocol/sdk": "2.12.1",
+    "@anthropic-ai/sdk": "1.18.0",
     "@modelcontextprotocol/sdk": "1.32.2",
     "ajv": "8.20.0",
     "ajv-formats": "3.0.1",
@@ -75,7 +75,7 @@
     "diff": "^9.0.0",
     "ink": "^8.0.0",
     "marked": "^18.4.0",
-    "openai": "7.65.0",
+    "openai": "7.71.0",
     "react": "^19.3.1",
     "string-width": "^8.3.0",
     "strip-ansi": "^7.2.0",
@@ -92,12 +92,12 @@
     "eslint": "^10.16.0",
     "eslint-config-prettier": "^10.1.9",
     "eslint-plugin-react-hooks": "^7.1.1",
-    "globals": "^17.14.0",
-    "prettier": "^3.10.1",
+    "globals": "^17.15.0",
+    "prettier": "^3.10.2",
     "prettier-plugin-brace-style": "^0.10.3",
     "tsx": "^4.23.15",
     "typescript-7": "npm:typescript@^7.0.2",
-    "typescript-eslint": "^8.74.0",
+    "typescript-eslint": "^8.75.0",
     "zod": "^4.6.7"
   },
   "allowScripts": {
