@@ -9,7 +9,7 @@ import type { Model } from '../types/inference.js'
 import { invalidAcpParams } from './errors.js'
 
 export const CORAL_MODEL_CONFIG_ID = 'model'
-export const DEFAULT_ACP_MODEL = 'gemma4:31b-mlx'
+export const DEFAULT_ACP_MODEL = 'orcarouter/Qwen4-35B-A3B-abliterated:latest'
 
 // hide embedding-only models from ACP chat model choices and default selection
 const EMBEDDING_ONLY_MODEL =
