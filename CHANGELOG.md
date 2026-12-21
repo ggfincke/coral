@@ -132,6 +132,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Long local prompts:** Ollama chat requests no longer fail after five
   minutes without a byte. A large uncached prompt can take longer than that
   to read, so chat now waits until it is cancelled or the connection drops.
+- **Cancelled compaction:** cancelling while a hosted model writes a summary
+  no longer replaces the conversation with the unfinished text.
+- **ACP compaction:** a client that advertises `session.compaction` now sees
+  when Coral starts compacting history and whether it completed, failed, or was
+  cancelled, so it knows when to resend its instructions.
+- **ACP error code:** Coral's own request errors use `-31000` instead of
+  `-32000`, which ACP reserves for sign-in and clients showed that way.
 - **Local runner reloads:** compaction summaries, session titles, and job
   planning send the same `num_ctx` and strict-context flags as agent turns, so
   Ollama keeps the loaded runner instead of reloading it. A summary cut off by
