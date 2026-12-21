@@ -129,6 +129,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Cut-off replies:** when a local reply hits its output limit after visible
+  text, Coral asks the model to carry on, up to twice per turn, and saves the
+  result as one message. `coral exec` returns the whole answer. A cut tool
+  call still never runs.
 - **Local reply length:** a local reply can use up to 8,192 tokens when its
   prompt leaves room, instead of stopping at the reserve (2,048 in an 8,192
   window with thinking). A reply that fills the window is replanned only when

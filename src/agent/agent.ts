@@ -83,6 +83,7 @@ import {
   looksLikeUnfinishedAction,
   ACTION_NUDGE_MESSAGE,
 } from './loop/response-repair.js'
+import { CutReply, type ReplyText } from './loop/cut-reply.js'
 import {
   DoomLoopDetector,
   describeDoomLoop,
@@ -155,6 +156,7 @@ import {
 } from './request/budget.js'
 import {
   estimateModelRequestMessageDeltaTokens,
+  estimateModelRequestMessagesTokens,
   toModelRequestMessage,
 } from './request/projection.js'
 import {
@@ -560,31 +562,34 @@ export class Agent
 
   // a failed round still commits when every call has a result, so history
   // records the file changes its completed calls made; a commit that cannot
-  // be measured or fit is skipped so the executor's own error surfaces
+  // be measured or fit is skipped so the executor's own error surfaces.
+  // true when the round was stored
   private commitFailedToolRound(
     assistantMessage: OllamaMessage,
     toolResults: OllamaMessage[],
     projectRound: () => RequestBudgetBreakdown
-  ): void
+  ): boolean
   {
     if (
       toolResults.length === 0 ||
       toolResults.length !== assistantMessage.tool_calls?.length
     )
     {
-      return
+      return false
     }
     try
     {
       if (projectRound().fits)
       {
         this.pushMessages([assistantMessage, ...toolResults])
+        return true
       }
     }
     catch
     {
       // keep the failure the executor reported
     }
+    return false
   }
 
   // abort active work and close Agent-local resources without evicting host models
@@ -1590,6 +1595,19 @@ export class Agent
     }
   }
 
+  // prompt space a held reply could use if all stored history were compacted;
+  // past it, compaction would cost history & the request would still not fit
+  private heldReplyRoom(): number
+  {
+    const budget = this.lastRequestBudget
+    if (!budget) return 0
+    const { storedHistory, heldReply } = budget.categories
+    return (
+      this.promptLimitFor(this.effectiveContextWindow) -
+      (budget.promptTokens - storedHistory - heldReply)
+    )
+  }
+
   // signal completion on a clean run exit
   private finishRun(events: AgentEvents): void
   {
@@ -1597,17 +1615,14 @@ export class Agent
   }
 
   // retain streamed text without committing an unfinished tool invocation
-  private recordPartialResponse(
-    fullContent: string,
-    fullThinking: string
-  ): void
+  private recordPartialResponse({ content, thinking }: ReplyText): void
   {
-    if (!fullContent && !fullThinking) return
+    if (!content && !thinking) return
     const partial: OllamaMessage = {
       role: 'assistant',
-      content: fullContent || INTERRUPTED_REPLY_PLACEHOLDER,
+      content: content || INTERRUPTED_REPLY_PLACEHOLDER,
     }
-    if (fullThinking) partial.thinking = fullThinking
+    if (thinking) partial.thinking = thinking
     this.pushMessage(partial)
     this.producedModels.add(this.model)
   }
@@ -1727,6 +1742,10 @@ export class Agent
     const editDiffs: string[] = []
     const fileChanges: UndoFileChange[] = []
     const todoChange: TodoChangeTracker = { before: null, after: null }
+    const cutReply = new CutReply()
+    // store what the user has seen as one message, held pieces included
+    const savePartial = (piece: ReplyText) =>
+      this.recordPartialResponse(cutReply.take(piece))
     let undoRecorded = false
     let terminalCallbackStarted = false
     const finalize = () =>
@@ -1737,6 +1756,8 @@ export class Agent
         {
           // mark first so an undo-write failure cannot be retried into duplicate state
           undoRecorded = true
+          // every exit saves a reply that was still being continued
+          savePartial({ content: '', thinking: '' })
           this.state.finalizeActiveTurn(
             runAnchor,
             fileChanges,
@@ -1905,10 +1926,12 @@ export class Agent
                 ...activeMessage,
                 content: pendingContent,
               })
+          const heldReply = cutReply.requestMessages()
           // the Git snapshot is stored w/ the turn, so only these stay volatile
           const volatileTokens =
             (fileChangeContext ? estimateMessageTokens(fileChangeContext) : 0) +
-            pendingAttachmentTokens
+            pendingAttachmentTokens +
+            estimateModelRequestMessagesTokens(heldReply)
 
           let refreshFileChanges = await this.compactor.compactIfNeeded({
             runtime: this.compactionRuntime(),
@@ -1959,6 +1982,7 @@ export class Agent
               tools: this.toolCatalog.ollamaTools,
               fileChanges: fileChangeContext,
               fileChangesAt,
+              heldReply,
               ...(attachmentsCommitted
                 ? {}
                 : {
@@ -2154,7 +2178,7 @@ export class Agent
           if (signal?.aborted)
           {
             // preserve streamed content as a partial message
-            this.recordPartialResponse(fullContent, fullThinking)
+            savePartial({ content: fullContent, thinking: fullThinking })
             return finish()
           }
 
@@ -2169,18 +2193,41 @@ export class Agent
             continue
           }
 
+          // compaction could not make room to continue, so the cut stands
+          if (
+            cutReply.pending &&
+            (err instanceof RequestBudgetError ||
+              err instanceof PromptOverflowError)
+          )
+          {
+            return fail(cutReply.error(), 'length_limit')
+          }
+
           // keep visible text only; reasoning alone never becomes an assistant reply
-          if (fullContent) this.recordPartialResponse(fullContent, fullThinking)
+          if (fullContent)
+            savePartial({ content: fullContent, thinking: fullThinking })
           // record undo for prior mutations without signaling clean completion
           return fail(toError(err))
         }
 
+        const piece: ReplyText = {
+          content: fullContent,
+          thinking: fullThinking,
+        }
         // save partial content and stop after a mid-stream abort
         if (signal?.aborted)
         {
-          this.recordPartialResponse(fullContent, fullThinking)
+          savePartial(piece)
           return finish()
         }
+
+        // recover tool calls emitted as text content; hosted models call
+        // tools natively, so JSON in their answers is never executed. only the
+        // newest piece is read, so a call is never joined from two replies
+        const textCalls =
+          toolCalls.length === 0 && !this.isHostedModel() && fullContent.trim()
+            ? parseToolCallsFromContent(fullContent, this.toolCatalog.names)
+            : null
 
         answerOnlyRound = false
         if (doneReason === 'length')
@@ -2189,12 +2236,14 @@ export class Agent
           if (replanCut && !overflowRetried && !fullContent.trim())
           {
             overflowRetried = true
+            answerOnlyRound = cutReply.pending
             continue
           }
 
           // retry the same request once when thinking left no room to answer
           if (
             !lengthRetried &&
+            !cutReply.pending &&
             !this.isHostedModel() &&
             this.thinkMode !== false &&
             toolCalls.length === 0 &&
@@ -2207,38 +2256,37 @@ export class Agent
             continue
           }
 
-          if (fullContent) this.recordPartialResponse(fullContent, fullThinking)
-          return fail(
-            new Error(
-              windowCut
-                ? 'The context window filled up before the model finished its response. No tools from this response were executed. Compact the conversation or raise the context window.'
-                : 'Model response reached its output token limit and was truncated. No tools from this response were executed.'
-            ),
-            'length_limit'
+          // ask for the rest of a cut answer; a cut tool call still ends the turn
+          if (
+            !this.isHostedModel() &&
+            toolCalls.length === 0 &&
+            !textCalls &&
+            cutReply.extend(piece, windowCut, this.heldReplyRoom())
           )
+          {
+            answerOnlyRound = true
+            // the continuation is a new request, so it gets its own replan
+            overflowRetried = false
+            continue
+          }
+
+          if (fullContent) savePartial(piece)
+          return fail(cutReply.error(windowCut), 'length_limit')
+        }
+
+        // the model had nothing to add, so the reply stays cut
+        if (cutReply.pending && toolCalls.length === 0 && !fullContent.trim())
+        {
+          return fail(cutReply.error(), 'length_limit')
         }
 
         overflowRetried = false
         lengthRetried = false
 
-        // recover tool calls emitted as text content; hosted models call
-        // tools natively, so JSON in their answers is never executed
-        if (
-          toolCalls.length === 0 &&
-          !this.isHostedModel() &&
-          fullContent.trim()
-        )
+        if (textCalls)
         {
-          const repaired = parseToolCallsFromContent(
-            fullContent,
-            this.toolCatalog.names
-          )
-
-          if (repaired)
-          {
-            toolCalls = repaired
-            this.reliabilityStats.repairedToolCalls += repaired.length
-          }
+          toolCalls = textCalls
+          this.reliabilityStats.repairedToolCalls += textCalls.length
         }
 
         const preparedToolRound =
@@ -2250,14 +2298,16 @@ export class Agent
           this.reliabilityStats.nameRepairs += preparedToolRound.nameRepairs
         }
 
-        // record the repaired assistant message so history carries tool calls
+        // record the repaired assistant message so history carries tool calls.
+        // a continued reply is stored & judged whole from here on
+        const reply = cutReply.settle(piece)
         const assistantMessage: OllamaMessage = {
           role: 'assistant',
-          content: fullContent,
+          content: reply.content,
         }
-        if (fullThinking)
+        if (reply.thinking)
         {
-          assistantMessage.thinking = fullThinking
+          assistantMessage.thinking = reply.thinking
         }
         if (preparedToolRound)
         {
@@ -2296,10 +2346,11 @@ export class Agent
         if (toolCalls.length === 0)
         {
           this.pushMessage(assistantMessage)
+          cutReply.clear()
           // local thinking without visible content is also a stalled response
           if (
-            !fullContent.trim() &&
-            (!fullThinking.trim() || !this.isHostedModel()) &&
+            !reply.content.trim() &&
+            (!reply.thinking.trim() || !this.isHostedModel()) &&
             stallNudges < MAX_STALL_NUDGES
           )
           {
@@ -2312,7 +2363,7 @@ export class Agent
           if (
             !actionNudged &&
             !this.isHostedModel() &&
-            looksLikeUnfinishedAction(fullContent)
+            looksLikeUnfinishedAction(reply.content)
           )
           {
             actionNudged = true
@@ -2325,8 +2376,8 @@ export class Agent
           if (
             reprompts < MAX_REPROMPTS &&
             !this.isHostedModel() &&
-            fullContent.trim() &&
-            looksLikeAttemptedToolCall(fullContent, this.toolCatalog.names)
+            reply.content.trim() &&
+            looksLikeAttemptedToolCall(reply.content, this.toolCatalog.names)
           )
           {
             reprompts++
@@ -2419,11 +2470,16 @@ export class Agent
 
         if (toolExecution.status === 'failed')
         {
-          this.commitFailedToolRound(
-            assistantMessage,
-            toolResults,
-            projectRound
+          if (
+            this.commitFailedToolRound(
+              assistantMessage,
+              toolResults,
+              projectRound
+            )
           )
+          {
+            cutReply.clear()
+          }
           if (signal.aborted || this.lifecycleAbort.signal.aborted)
           {
             return finish()
@@ -2447,6 +2503,7 @@ export class Agent
           return fail(new Error('Tool result exceeded its request budget'))
         }
         this.pushMessages([assistantMessage, ...toolResults])
+        cutReply.clear()
         // tool progress ends any prior stall/reprompt episode
         stallNudges = 0
         reprompts = 0
