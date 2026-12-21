@@ -129,6 +129,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Long local prompts:** Ollama chat requests no longer fail after five
+  minutes without a byte. A large uncached prompt can take longer than that
+  to read, so chat now waits until it is cancelled or the connection drops.
 - **Local reply length:** a local reply can use up to 8,192 tokens when its
   prompt leaves room, instead of stopping at the reserve (2,048 in an 8,192
   window with thinking). A reply that fills the window is replanned only when
