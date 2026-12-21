@@ -96,6 +96,11 @@ export interface CompactionResult
   trimReason?: 'message_limit' | 'summary_failed'
 }
 
+// how one compaction operation ended; completed always means history was
+// replaced, and an error is fixed wording that never quotes the conversation
+export type CompactionStop =
+  { status: 'completed' | 'cancelled' } | { status: 'failed'; error: string }
+
 // estimate the token count for one message
 export function estimateMessageTokens(msg: OllamaMessage): number
 {

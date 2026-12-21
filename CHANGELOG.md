@@ -129,6 +129,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **ACP compaction:** a client that advertises `session.compaction` now sees
+  when Coral starts compacting history and whether it completed, failed, or was
+  cancelled, so it knows when to resend its instructions.
 - **Local runner reloads:** compaction summaries, session titles, and job
   planning send the same `num_ctx` and strict-context flags as agent turns, so
   Ollama keeps the loaded runner instead of reloading it. A summary cut off by

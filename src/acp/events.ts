@@ -5,6 +5,7 @@ import { randomUUID } from 'node:crypto'
 import { isAbsolute, resolve } from 'node:path'
 import type {
   AgentContext,
+  ContentBlock,
   SessionUpdate,
   ToolCallUpdate,
   ToolKind,
@@ -12,6 +13,10 @@ import type {
 } from '@agentclientprotocol/sdk/unstable'
 import { methods } from '@agentclientprotocol/sdk/unstable'
 import { SURFACE_MAX_ITERATIONS, type AgentEvents } from '../agent/contracts.js'
+import type {
+  CompactionResult,
+  CompactionStop,
+} from '../agent/state/compaction.js'
 import { sessionToolGrantFingerprint } from '../runtime/interactive-session.js'
 import { getBuiltInToolRegistration } from '../tools/catalog.js'
 import type { ToolCallPresentation } from '../tools/tool.js'
@@ -57,6 +62,8 @@ export interface AcpEventProjectionOptions
   // in-memory allow-always grants owned by the session binding, keyed by
   // sessionToolGrantFingerprint so each grant covers only its own scope
   sessionToolGrants: Set<string>
+  // negotiated from initialize clientCapabilities.session.compaction
+  supportsCompaction?: boolean
 }
 
 export class AcpIdAllocator
@@ -67,7 +74,7 @@ export class AcpIdAllocator
   constructor(private readonly sessionId: string)
   {}
 
-  next(kind: 'message' | 'thought' | 'tool'): string
+  next(kind: 'message' | 'thought' | 'tool' | 'compaction'): string
   {
     this.nextValue += 1
     return `${this.sessionId}:${this.instanceId}:${kind}:${this.nextValue}`
@@ -164,6 +171,19 @@ function alwaysAllowName(toolName: string, crossesWorkspace: boolean): string
     : 'Always allow inside the workspace this session'
 }
 
+// say when history was cut rather than summarized; the summary itself stays out
+function trimNotice(
+  replacement: CompactionResult | undefined
+): ContentBlock[] | undefined
+{
+  if (replacement?.type !== 'trimmed') return undefined
+  const text =
+    replacement.trimReason === 'message_limit'
+      ? 'Context trimmed to recent history (message limit reached)'
+      : 'Context trimmed to recent history (summarization unavailable)'
+  return [{ type: 'text', text }]
+}
+
 export class AcpEventProjection
 {
   private readonly tools = new Map<number, ActiveToolCall>()
@@ -176,6 +196,9 @@ export class AcpEventProjection
   private promptCachedReadTokens?: number
   private promptCachedWriteTokens?: number
   private agentError?: Error
+  private openCompactionId?: string
+  // the newest history replacement the current operation reported
+  private replacement?: CompactionResult
   private settled = false
 
   constructor(
@@ -216,6 +239,49 @@ export class AcpEventProjection
       messageId: this.ids.next('message'),
       content: { type: 'text', text: `Coral stopped this turn: ${reason}` },
     })
+  }
+
+  private startCompaction(): void
+  {
+    if (!this.options.supportsCompaction) return
+    this.resetMessageSegments()
+    this.openCompactionId = this.ids.next('compaction')
+    this.enqueue({
+      sessionUpdate: 'compaction_update',
+      compactionId: this.openCompactionId,
+      status: 'in_progress',
+    })
+  }
+
+  // clients resend their instructions on completed, so only a real history
+  // replacement may send it; a trim w/o a summary request has no start to reuse
+  private endCompaction(stop: CompactionStop): void
+  {
+    if (!this.options.supportsCompaction) return
+    this.resetMessageSegments()
+    const summary = trimNotice(this.replacement)
+    this.enqueue({
+      sessionUpdate: 'compaction_update',
+      compactionId: this.openCompactionId ?? this.ids.next('compaction'),
+      status: stop.status,
+      ...(summary ? { summary } : {}),
+      ...(stop.status === 'failed' ? { error: stop.error } : {}),
+    })
+    this.openCompactionId = undefined
+    this.replacement = undefined
+  }
+
+  // end a compaction the turn left open
+  private closeOpenCompaction(): void
+  {
+    if (this.openCompactionId === undefined) return
+    this.endCompaction(
+      this.replacement
+        ? { status: 'completed' }
+        : this.options.signal.aborted
+          ? { status: 'cancelled' }
+          : { status: 'failed', error: 'Context compaction did not finish' }
+    )
   }
 
   private async requestToolApproval(
@@ -457,6 +523,13 @@ export class AcpEventProjection
             : {}),
         })
       },
+      onCompactionStart: () => this.startCompaction(),
+      // pruning keeps the client's instructions, so it is not reported
+      onCompaction: (result) =>
+      {
+        if (result.type !== 'pruned') this.replacement = result
+      },
+      onCompactionStop: (stop) => this.endCompaction(stop),
       onDone: () =>
       {},
       // max_turn_requests says nothing about the cap or that the turn can go on
@@ -493,7 +566,8 @@ export class AcpEventProjection
     await this.notificationTail
   }
 
-  // fail tool calls the turn left open, flush, then ignore late callbacks
+  // end tool calls and a compaction the turn left open, flush, then ignore
+  // late callbacks
   async settle(): Promise<void>
   {
     for (const call of this.tools.values())
@@ -508,6 +582,7 @@ export class AcpEventProjection
       })
     }
     this.tools.clear()
+    this.closeOpenCompaction()
     this.settled = true
     await this.drain()
   }
