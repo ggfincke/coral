@@ -132,6 +132,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Qwen4 on discrete GPUs:** sizing no longer counts the per-layer lookup
   table that Ollama keeps in system RAM, so a 33 GB Qwen4 build on a 24 GiB
   card gets a 24,576-token window instead of the 8,192 minimum.
+- **Local reply length:** a local reply can use up to 8,192 tokens when its
+  prompt leaves room, instead of stopping at the reserve (2,048 in an 8,192
+  window with thinking). A reply that fills the window is replanned only when
+  the prompt was larger than planned, and the error now says the context
+  window filled up rather than blaming the output limit.
 - **Local runner reloads:** compaction summaries, session titles, and job
   planning send the same `num_ctx` and strict-context flags as agent turns, so
   Ollama keeps the loaded runner instead of reloading it. A summary cut off by
