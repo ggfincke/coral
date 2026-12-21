@@ -17,7 +17,7 @@ import {
 } from '../types/inference.js'
 import { DEFAULT_OLLAMA_HOST, normalizeOllamaHost } from './host.js'
 import { OllamaApiError, OllamaModelIdentityError } from './errors.js'
-import { modelLookupKey } from './model-name.js'
+import { modelLookupKey, normalizedArtifactDigest } from './model-name.js'
 import { toErrorMessage } from '../utils/errors.js'
 import { isPlainObject } from '../utils/guards.js'
 
@@ -288,13 +288,6 @@ function streamResponse(line: string): ChatResponse
     response[field] = metric
   }
   return response
-}
-
-function normalizedArtifactDigest(digest: unknown): string | null
-{
-  if (typeof digest !== 'string') return null
-  const match = digest.trim().match(/^(?:sha256:)?([a-f\d]{64})$/i)
-  return match?.[1]?.toLowerCase() ?? null
 }
 
 // read an exact numeric key from an Ollama model_info map

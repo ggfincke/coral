@@ -15,7 +15,10 @@ import {
 } from './memory-budget.js'
 import { loadProjectConfig, loadUserConfig } from './project-config.js'
 import { DEFAULT_OLLAMA_HOST, isLoopbackOllamaHost } from '../ollama/host.js'
-import { modelLookupKey } from '../ollama/model-name.js'
+import {
+  modelLookupKey,
+  normalizedArtifactDigest,
+} from '../ollama/model-name.js'
 import { readOllamaVersion } from '../ollama/server-version.js'
 import type { Model, ModelInfo } from '../types/inference.js'
 import { isPlainObject, positiveInteger } from '../utils/guards.js'
@@ -363,7 +366,7 @@ export async function resolvePinnedContextWindow(
 // what a calibration record for this model says: a window, or why not to use it
 type ContextMeasurement =
   | { window: number; profile: ContextProfile; stale?: string }
-  | { window?: undefined; ignored: string }
+  | { window?: undefined; stale?: undefined; ignored: string }
 
 // look up a measurement for these exact weights on this machine. the version &
 // chip probes run only once a record exists, so nobody else waits for them
@@ -428,21 +431,25 @@ async function resolveLocalWindow(
     manifest.bytes,
     info.cpuWeightBytes
   )
-  const memoryCap =
-    measured?.window ??
-    computeMemoryCappedContext({
-      totalMemBytes: memory.totalBytes,
-      memoryKind: memory.kind,
-      weightBytes,
-      nativeContext,
-      kvBytesPerToken: estimateKvBytesPerToken(info, resolveKvElementBytes()),
-    })
+  const estimate = computeMemoryCappedContext({
+    totalMemBytes: memory.totalBytes,
+    memoryKind: memory.kind,
+    weightBytes,
+    nativeContext,
+    kvBytesPerToken: estimateKvBytesPerToken(info, resolveKvElementBytes()),
+  })
+  const memoryCap = measured?.window ?? estimate
 
   // raise the memory cap before the user ceiling so an explicit ceiling wins,
   // then enforce the minimum and native bounds
-  const raised = Math.max(memoryCap, userMinNumCtx() ?? 0)
-  const budget = Math.min(raised, config.maxNumCtx ?? Number.POSITIVE_INFINITY)
-  const contextWindow = Math.min(nativeContext, Math.max(MIN_NUM_CTX, budget))
+  const raise = (cap: number) => Math.max(cap, userMinNumCtx() ?? 0)
+  const clamp = (cap: number) =>
+    Math.min(cap, config.maxNumCtx ?? Number.POSITIVE_INFINITY)
+  const pin = (cap: number) =>
+    Math.min(nativeContext, Math.max(MIN_NUM_CTX, cap))
+  const raised = raise(memoryCap)
+  const budget = clamp(raised)
+  const contextWindow = pin(budget)
   // a measurement that something else overrode has nothing to explain
   const used = measured?.window === budget ? measured : undefined
 
@@ -457,7 +464,12 @@ async function resolveLocalWindow(
       : contextWindow < nativeContext
         ? localCapSource(budget, raised, memoryCap, host)
         : undefined,
-    staleMeasurement: used?.stale,
+    // a ceiling can sit between the estimate & the measurement, so the pin
+    // still rests on the measurement when the estimate alone would differ
+    staleMeasurement:
+      used || contextWindow !== pin(clamp(raise(estimate)))
+        ? measured?.stale
+        : undefined,
     ignoredMeasurement:
       measured?.window === undefined ? measured?.ignored : undefined,
   }
@@ -498,7 +510,13 @@ async function resolveModelManifest(
   {
     const models = await listModels(signal)
     const exact = models.find((candidate) => candidate.name === model)
-    if (exact) return { bytes: exact.size ?? 0, digest: exact.digest }
+    if (exact)
+    {
+      return {
+        bytes: exact.size ?? 0,
+        digest: normalizedArtifactDigest(exact.digest) ?? undefined,
+      }
+    }
 
     const key = modelLookupKey(model)
     const matches = models.filter((candidate) =>
@@ -514,7 +532,10 @@ async function resolveModelManifest(
     }
     return {
       bytes,
-      digest: matches.length === 1 ? matches[0]!.digest : undefined,
+      digest:
+        (matches.length === 1 &&
+          normalizedArtifactDigest(matches[0]!.digest)) ||
+        undefined,
     }
   }
   catch (err)
