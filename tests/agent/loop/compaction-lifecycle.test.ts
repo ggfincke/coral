@@ -48,6 +48,9 @@ const abort: SummaryStep = ({ controller }) =>
   return 'partial'
 }
 
+// hosted clients end the stream w/o an error once cancelled
+const abortAfterText: SummaryStep = () => 'partial'
+
 function setUp(steps: SummaryStep[], config?: CompactionConfig): Run
 {
   const state = new ConversationState('system')
@@ -60,6 +63,7 @@ function setUp(steps: SummaryStep[], config?: CompactionConfig): Run
       requests++
       const content = step(run)
       yield { message: { role: 'assistant', content }, done: true }
+      if (step === abortAfterText) run.controller.abort()
     },
   } as unknown as AgentInferenceClient
   const run: Run = {
@@ -135,6 +139,7 @@ describe('compaction lifecycle', () =>
     ['success', summarize, ['start', 'summarized', 'completed']],
     ['failure', fail, ['start', 'failed: The summary request failed']],
     ['abort', abort, ['start', 'cancelled']],
+    ['abort after partial text', abortAfterText, ['start', 'cancelled']],
     [
       'history changed meanwhile',
       ({ state }) =>
