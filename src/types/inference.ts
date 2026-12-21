@@ -203,6 +203,9 @@ export interface ModelInfo
   // per-head key and value dimensions
   keyLength?: number
   valueLength?: number
+  // weights the llama.cpp runner keeps in system RAM beside a discrete GPU;
+  // set only for architectures whose placement was confirmed
+  cpuWeightBytes?: number
   // present for hosted APIs, which skip local memory sizing; contextLength there
   // is already capped, so nativeContextTokens keeps the model's own limit
   hosted?: { maxOutputTokens: number; nativeContextTokens?: number }

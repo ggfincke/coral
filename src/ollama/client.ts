@@ -1,6 +1,7 @@
 // src/ollama/client.ts
 // streaming chat client for the Ollama REST API
 
+import type { Dispatcher } from 'undici'
 import type {
   ChatRequest,
   ChatResponse,
@@ -24,6 +25,25 @@ import { isPlainObject } from '../utils/guards.js'
 const DEFAULT_KEEP_ALIVE = '10m'
 const JSON_HEADERS = { 'Content-Type': 'application/json' } as const
 const THINK_FALLBACK_STATUS = new Set([400, 404, 422])
+
+// the per-layer lookup table loads into system RAM on these architectures.
+// add one only after Ollama's load log shows it outside the GPU buffer
+const CPU_TABLE_ARCHS = new Set(['qwen4exp'])
+const CPU_TABLE_TENSOR = 'per_layer_token_embd.weight'
+
+// bytes per element of the GGUF tensor types that table ships in, counting
+// each block's scale bytes
+const TENSOR_ELEMENT_BYTES: ReadonlyMap<string, number> = new Map([
+  ['F16', 2],
+  ['BF16', 2],
+  ['Q8_0', 34 / 32],
+  ['Q6_K', 210 / 256],
+  ['Q5_0', 22 / 32],
+  ['Q5_K', 176 / 256],
+  ['Q4_0', 18 / 32],
+  ['Q4_K', 144 / 256],
+  ['IQ4_NL', 18 / 32],
+])
 type ThinkSupport = 'unknown' | 'supported' | 'unsupported'
 
 export interface OllamaModelArtifact
@@ -77,6 +97,19 @@ function throwLineTooLong(): never
 function formatConnectionError(baseUrl: string, detail: string): string
 {
   return `Cannot reach Ollama at ${baseUrl}: ${detail}`
+}
+
+// a full local prompt can take over 15 minutes before the first byte, so chat
+// drops fetch's five-minute idle limits. aborts & TCP keepalive still end it.
+// undici is pinned because fetch hands this dispatcher to Node's own copy
+async function untimedDispatcher(): Promise<Dispatcher>
+{
+  const { getGlobalDispatcher } = await import('undici')
+  // compose on the global one to keep its connection pool & proxy settings
+  return getGlobalDispatcher().compose(
+    (dispatch) => (options, handler) =>
+      dispatch({ ...options, headersTimeout: 0, bodyTimeout: 0 }, handler)
+  )
 }
 
 function wireToolCall(call: OllamaToolCall): OllamaToolCall
@@ -440,14 +473,17 @@ export class OllamaClient
     signal?: AbortSignal
   ): Promise<Response>
   {
+    const dispatcher = await untimedDispatcher()
     try
     {
-      return await fetch(`${this.baseUrl}/api/chat`, {
+      const init = {
         method: 'POST',
         headers: JSON_HEADERS,
         body: JSON.stringify(body),
         signal,
-      })
+        dispatcher,
+      }
+      return await fetch(`${this.baseUrl}/api/chat`, init)
     }
     catch (err)
     {
@@ -666,6 +702,39 @@ export class OllamaClient
       totalKvHeads,
       keyLength,
       valueLength,
+      cpuWeightBytes: await this.cpuTableBytes(model, arch, info, signal),
+    }
+  }
+
+  // size the lookup table llama.cpp leaves in system RAM. tensor sizes need the
+  // verbose listing (about 8 MB), so ask only for a model known to have one
+  private async cpuTableBytes(
+    model: string,
+    arch: string | undefined,
+    info: Record<string, unknown>,
+    signal?: AbortSignal
+  ): Promise<number | undefined>
+  {
+    if (!arch || !CPU_TABLE_ARCHS.has(arch)) return undefined
+    if (!numAt(info, `${arch}.embedding_length_per_layer_input`))
+      return undefined
+    try
+    {
+      const { tensors } = await this.jsonRequest<{
+        tensors?: { name?: string; type?: string; shape?: number[] }[]
+      }>('/api/show', { body: { model, verbose: true }, signal })
+      const table = tensors?.find((tensor) => tensor.name === CPU_TABLE_TENSOR)
+      const elementBytes = TENSOR_ELEMENT_BYTES.get(table?.type ?? '')
+      if (!table?.shape?.length || elementBytes === undefined) return undefined
+      const bytes =
+        table.shape.reduce((total, size) => total * size, 1) * elementBytes
+      return Number.isFinite(bytes) && bytes > 0 ? bytes : undefined
+    }
+    catch (err)
+    {
+      if (signal?.aborted) throw err
+      // the plain download size is a safe estimate without this detail
+      return undefined
     }
   }
 
