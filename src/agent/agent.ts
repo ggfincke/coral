@@ -146,6 +146,8 @@ import {
   calibratePromptScale,
   cutByContextWindow,
   observedPromptScale,
+  promptAteReserve,
+  replyTokenLimit,
   requestBudgetCapacity,
   RequestBudgetError,
   usefulLocalContextWindow,
@@ -1870,6 +1872,8 @@ export class Agent
         let providerState: ProviderState | undefined
         // the window, not the output cap, ended this reply
         let windowCut = false
+        // a window cut that replanning w/ the measured prompt size can fix
+        let replanCut = false
         // retain the first doom-loop trip from this round
         let doomTrip: DoomLoopTrip | null = null
 
@@ -2056,6 +2060,7 @@ export class Agent
             }
           }
 
+          const replyLimit = replyTokenLimit(requestBudget, this.promptScale)
           for await (const chunk of this.client.chatStream(
             {
               model: this.model,
@@ -2064,7 +2069,7 @@ export class Agent
               think: answerOnlyRound ? false : this.thinkMode,
               effort: this.effort,
               num_ctx: this.contextWindowSize || undefined,
-              num_predict: requestBudget.responseReserve,
+              num_predict: replyLimit,
               strictContext: true,
               seed: this.sampling?.seed,
               temperature: this.sampling?.temperature,
@@ -2108,8 +2113,11 @@ export class Agent
                 cutByContextWindow(
                   requestBudget,
                   promptTokens,
-                  completionTokens
+                  completionTokens,
+                  replyLimit
                 )
+              replanCut =
+                windowCut && promptAteReserve(requestBudget, promptTokens)
               this.totalPromptTokens += promptTokens
               this.totalCompletionTokens += completionTokens
               this.totalCachedPromptTokens += cachedPromptTokens ?? 0
@@ -2179,7 +2187,7 @@ export class Agent
         if (doneReason === 'length')
         {
           // the count just calibrated the scale, so a replan leaves room to answer
-          if (windowCut && !overflowRetried && !fullContent.trim())
+          if (replanCut && !overflowRetried && !fullContent.trim())
           {
             overflowRetried = true
             continue
@@ -2203,7 +2211,9 @@ export class Agent
           if (fullContent) this.recordPartialResponse(fullContent, fullThinking)
           return fail(
             new Error(
-              'Model response reached its output token limit and was truncated. No tools from this response were executed.'
+              windowCut
+                ? 'The context window filled up before the model finished its response. No tools from this response were executed. Compact the conversation or raise the context window.'
+                : 'Model response reached its output token limit and was truncated. No tools from this response were executed.'
             ),
             'length_limit'
           )
