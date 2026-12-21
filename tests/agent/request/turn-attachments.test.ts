@@ -19,6 +19,7 @@ import {
   type AttachmentReader,
 } from '../../../src/agent/request/attachments.js'
 import {
+  replyTokenLimit,
   requestBudgetCapacity,
   RequestBudgetError,
 } from '../../../src/agent/request/budget.js'
@@ -887,7 +888,7 @@ describe('turn-context', () =>
     )
     assert.equal(budget.responseReserve, 2_048)
     assert.equal(request.num_ctx, 8_192)
-    assert.equal(request.num_predict, budget.responseReserve)
+    assert.equal(request.num_predict, replyTokenLimit(budget, 1))
     assert.equal(budget.fits, true)
     assert.ok(budget.totalTokens <= 8_192)
     assert.equal(
@@ -1234,7 +1235,10 @@ describe('turn-context', () =>
     assert.equal(summaryRequest!.num_ctx, MIN_NUM_CTX)
     assert.equal(normalRequest!.num_ctx, MIN_NUM_CTX)
     assert.equal(summaryRequest!.num_predict, capacity.summaryResponseReserve)
-    assert.equal(normalRequest!.num_predict, capacity.responseReserve)
+    assert.equal(
+      normalRequest!.num_predict,
+      replyTokenLimit(agent.getLastRequestBudget()!, 1)
+    )
     assert.equal(agent.getFrozenPrefix().contextWindow, MIN_NUM_CTX)
     assert.equal(agent.getLastRequestBudget()?.contextWindow, MIN_NUM_CTX)
   })
