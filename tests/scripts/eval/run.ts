@@ -319,6 +319,11 @@ async function main(): Promise<void>
   {
     printUsageAndExit()
   }
+  const repeated = models.find((model, i) => models.indexOf(model) !== i)
+  if (repeated !== undefined)
+  {
+    fail(`${repeated} is listed twice`)
+  }
 
   const tasks = resolveTasks(taskFilter)
   // stderr keeps --json stdout machine-parseable

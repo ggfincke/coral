@@ -4,7 +4,7 @@
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
-import { cpus, homedir, hostname, tmpdir, totalmem } from 'node:os'
+import { cpus, homedir, hostname, tmpdir, totalmem, userInfo } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { resolveContextConfig } from '../../../src/config/context.js'
@@ -13,12 +13,18 @@ import { OllamaClient } from '../../../src/ollama/client.js'
 import { modelLookupKey } from '../../../src/ollama/model-name.js'
 import { parseModelRef } from '../../../src/providers/model-ref.js'
 import { execFileCommand } from '../../../src/utils/process.js'
+import { escapeRegExp } from './grade.js'
 import type { EvalSettings, EvalTask, Hardware, RunMetadata } from './types.js'
 
 const REPO_ROOT = fileURLToPath(new URL('../../../', import.meta.url))
 
 // a change to any of these can change a verdict
-const TASK_SET_SOURCES = ['tasks.ts', 'long-context-fixture.ts', 'grade.ts']
+const TASK_SET_SOURCES = [
+  'tasks.ts',
+  'long-context-fixture.ts',
+  'grade.ts',
+  'check-runner.ts',
+]
 
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]'])
 
@@ -27,15 +33,28 @@ function isLocalServer(host: string): boolean
   return LOOPBACK_HOSTS.has(new URL(host).hostname)
 }
 
-// error text can quote a home path or the server URL
+// replace a whole name in any letter case, but not inside a longer word
+function redactName(text: string, name: string, label: string): string
+{
+  const pattern = `(?<![a-z0-9])${escapeRegExp(name)}(?![a-z0-9])`
+  return text.replace(new RegExp(pattern, 'gi'), label)
+}
+
+// error text can quote a home path, the account, the machine, or the server.
+// a machine also goes by the first part of its hostname
 export function redact(text: string, host: string): string
 {
-  const safe = text
-    .replaceAll(homedir(), '~')
-    .replaceAll(hostname(), '<hostname>')
-  return isLocalServer(host)
-    ? safe
-    : safe.replaceAll(new URL(host).hostname, '<server>')
+  const machine = hostname()
+  const names = [
+    [machine, '<hostname>'],
+    [machine.split('.')[0]!, '<hostname>'],
+    [userInfo().username, '<user>'],
+    ...(isLocalServer(host) ? [] : [[new URL(host).hostname, '<server>']]),
+  ]
+  return names.reduce(
+    (safe, [name, label]) => redactName(safe, name!, label!),
+    text.replaceAll(homedir(), '~')
+  )
 }
 
 function git(...args: string[]): Buffer

@@ -24,6 +24,22 @@ export interface CompareOptions
   acrossModels: boolean
 }
 
+// typed as a full record, so a new metadata field has to be listed here
+const METADATA_FIELDS: Record<keyof RunMetadata, true> = {
+  coral: true,
+  ollamaVersion: true,
+  server: true,
+  hardware: true,
+  taskSet: true,
+  tasks: true,
+  reps: true,
+  think: true,
+  sampling: true,
+  maxIterations: true,
+  timeoutMs: true,
+  userConfig: true,
+}
+
 type ModelPair = readonly [before: ModelReport, after: ModelReport]
 
 function difference(label: string, before: unknown, after: unknown): string[]
@@ -33,6 +49,28 @@ function difference(label: string, before: unknown, after: unknown): string[]
     : [
         `${label} differs: ${JSON.stringify(before)} vs ${JSON.stringify(after)}`,
       ]
+}
+
+// what makes one report unusable on its own. a saved file can lack a field that
+// the type promises, & two entries for one model leave no single result
+function reportProblems(
+  label: string,
+  { metadata, models }: EvalReport
+): string[]
+{
+  const names = models.map(({ model }) => model)
+  const repeated = new Set(names.filter((name, i) => names.indexOf(name) !== i))
+  return [
+    ...(Object.keys(METADATA_FIELDS) as (keyof RunMetadata)[])
+      .filter((field) => metadata[field] === undefined)
+      .map((field) => `the ${label} report does not record ${field}`),
+    ...models
+      .filter(({ digest }) => typeof digest !== 'string')
+      .map(({ model }) => `the ${label} report has no digest for ${model}`),
+    ...[...repeated].map(
+      (model) => `the ${label} report lists ${model} more than once`
+    ),
+  ]
 }
 
 // match models by name, or the single model in each report across models
@@ -59,7 +97,7 @@ function modelProblems(
     ? []
     : difference(`${before.model} digest`, before.digest, after.digest)
   const windows = [before.contextWindow, after.contextWindow]
-  if (windows.includes(null))
+  if (windows.some((window) => typeof window !== 'number'))
   {
     problems.push(
       'context window is unknown: a run sent no request or its reps used different windows'
@@ -82,7 +120,14 @@ export function comparisonProblems(
   options: CompareOptions
 ): string[]
 {
-  const problems = (Object.keys(before.metadata) as (keyof RunMetadata)[])
+  const unusable = [
+    ...reportProblems('first', before),
+    ...reportProblems('second', after),
+  ]
+  if (unusable.length > 0) return unusable
+
+  const recorded = { ...before.metadata, ...after.metadata }
+  const problems = (Object.keys(recorded) as (keyof RunMetadata)[])
     .filter((key) => key !== 'coral' || options.acrossModels)
     .flatMap((key) =>
       difference(key, before.metadata[key], after.metadata[key])

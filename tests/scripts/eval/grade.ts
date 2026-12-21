@@ -12,7 +12,8 @@ const DEFAULT_TEXT_EXTS = ['.js', '.mjs', '.ts', '.json', '.txt']
 // dirs never descended into during a tree walk
 const SKIP_DIRS = new Set(['node_modules', '.git'])
 
-// read a file under dir; null when missing
+// read a file under dir; null when missing. any other error says nothing about
+// the agent's work, so it throws & leaves the run ungraded
 export async function readFileSafe(
   dir: string,
   rel: string
@@ -22,9 +23,12 @@ export async function readFileSafe(
   {
     return await readFile(join(dir, rel), 'utf-8')
   }
-  catch
+  catch (err)
   {
-    return null
+    // ENOTDIR means a parent folder is gone, replaced by a file
+    const { code } = err as NodeJS.ErrnoException
+    if (code === 'ENOENT' || code === 'ENOTDIR') return null
+    throw err
   }
 }
 
@@ -52,11 +56,15 @@ export function answerContains(finalText: string, needle: string): boolean
   return finalText.toLowerCase().includes(needle.toLowerCase())
 }
 
+export function escapeRegExp(text: string): string
+{
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
 // escape a test name the way the TAP reporter does, then for a RegExp
 function tapNamePattern(name: string): string
 {
-  const tap = name.replace(/\\/g, '\\\\').replace(/#/g, '\\#')
-  return tap.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  return escapeRegExp(name.replace(/\\/g, '\\\\').replace(/#/g, '\\#'))
 }
 
 // run node --test w/ the TAP reporter & require each named test to report ok;

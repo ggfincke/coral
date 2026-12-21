@@ -199,11 +199,12 @@ context window per model, so two models often get different ones. Set
 
 Each `--json` report records what it depended on under `metadata`: the Coral
 revision, a hash of uncommitted changes, the Ollama version, hardware (CPU or
-chip, NVIDIA GPUs, memory), a hash of the task sources, the tasks and reps,
-thinking, sampling, the iteration and time limits, and the user settings that
-reach every eval agent (`context.maxPromptTokens` and `tools`). Each model
-adds its digest and context window. Reports hold no user name, hostname, or
-home path. Reports saved before metadata existed cannot be compared.
+chip, NVIDIA GPUs, memory), a hash of the task and grading sources, the tasks
+and reps, thinking, sampling, the iteration and time limits, and the user
+settings that reach every eval agent (`context.maxPromptTokens` and `tools`).
+Each model adds its digest and context window. Reports hold no user name,
+hostname, or home path. Reports saved before metadata existed cannot be
+compared.
 
 Two limits. Coral cannot see the server's own settings, such as its KV cache
 type. It also cannot see the hardware behind a remote `--host`, so those

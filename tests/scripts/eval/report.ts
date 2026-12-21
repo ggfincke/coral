@@ -71,17 +71,17 @@ function followUpFirstRounds(run: RunOutcome): RoundSample[]
   )
 }
 
-// median of one per-rep figure, skipping reps that could not report it
+// median of one per-rep figure, skipping ungraded reps, which every figure
+// leaves out, & reps that could not report it
 function medianAcrossReps(
   task: TaskResult,
   figure: (run: RunOutcome) => number | null
 ): number | null
 {
-  const values = task.runs.flatMap((run) =>
-  {
-    const value = figure(run)
-    return value === null ? [] : [value]
-  })
+  const values = task.runs
+    .filter((run) => run.outcome !== 'ungraded')
+    .map(figure)
+    .filter((value) => value !== null)
   return values.length === 0 ? null : median(values)
 }
 
