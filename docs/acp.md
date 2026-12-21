@@ -66,6 +66,20 @@ reason in an agent message before the request error or stop reason. The
 post-edit self-check is off in ACP, and file changes made between turns are
 reported to the model as in the TUI.
 
+A client that advertises `session.compaction` receives `compaction_update`
+notifications. When Coral starts summarizing history it sends `in_progress`,
+then exactly one ending with the same ID:
+
+- `completed`: history was replaced by a summary or trimmed. Resend any
+  instructions the agent must keep. A trim that needed no summary sends only
+  this one.
+- `failed`: nothing was replaced; `error` gives a short reason.
+- `cancelled`: the turn was cancelled first. It arrives before the prompt
+  response.
+
+These updates never include conversation text. Pruning old tool results or
+reasoning leaves the client's instructions in place and is not reported.
+
 Only the default session mode is supported. Image, audio, and embedded resource
 blocks, additional directories, and client-supplied MCP servers are rejected. MCP is disabled, including the
 user's configured servers. App MCP, session import/replacement, and speculative
@@ -105,6 +119,10 @@ writes follow the same retry rule.
 
 ## Recovery
 
+Coral's own request errors use JSON-RPC code `-31000` and name the cause in
+`data.code`, such as `session_busy` or `session_in_use`. ACP's sign-in code
+`-32000` is not used.
+
 - **Session in use:** close the owning app/session and retry. Do not delete lease
   storage while an owner may still be alive. Same-host leases are automatically
   recovered only when their process is conclusively gone: the PID is absent, or
@@ -129,6 +147,6 @@ writes follow the same retry rule.
 `src/cli/acp.ts` owns stdio. `src/runtime/interactive-session.ts` is the current
 shared operation lifecycle, re-exported from the existing TUI module.
 `src/session/lease.ts` and the native store own snapshots and write exclusion.
-The Agent adds only tool-call identity and iteration-limit callbacks needed by
-these clients. Current dependencies and TUI behavior are retained, with the
-ACP SDK added as a direct dependency.
+The Agent adds only the tool-call identity, iteration-limit, and
+compaction-ending callbacks these clients need. Current dependencies and TUI
+behavior are retained, with the ACP SDK added as a direct dependency.

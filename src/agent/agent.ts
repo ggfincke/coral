@@ -1819,6 +1819,7 @@ export class Agent
           doomLoop.noteCompaction(this.state.getMessages())
           events.onCompaction?.(result)
         },
+        onStop: events.onCompactionStop,
       }
 
       const turnGitContext = await this.turnContext.gatherGit(signal)
