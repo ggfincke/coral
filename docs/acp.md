@@ -119,6 +119,10 @@ writes follow the same retry rule.
 
 ## Recovery
 
+Coral's own request errors use JSON-RPC code `-31000` and name the cause in
+`data.code`, such as `session_busy` or `session_in_use`. ACP's sign-in code
+`-32000` is not used.
+
 - **Session in use:** close the owning app/session and retry. Do not delete lease
   storage while an owner may still be alive. Same-host leases are automatically
   recovered only when their process is conclusively gone: the PID is absent, or
