@@ -16,6 +16,8 @@ export const MAX_ATTACHMENT_TOKENS = MAX_TOOL_OUTPUT_CHARS / CHARS_PER_TOKEN
 // local thinking windows reserve up to 25%, capping the floor at 4,096
 const THINKING_RESERVE_FRACTION = 0.25
 const THINKING_RESERVE_FLOOR_TOKENS = 4_096
+// long code answers passed 4k tokens on Qwen4 w/ an almost empty prompt
+const LOCAL_REPLY_TARGET = 8_192
 
 export interface RequestBudgetCapacity
 {
@@ -282,18 +284,44 @@ export function observedPromptScale(
   return Math.max(1, observed / breakdown.promptTokens)
 }
 
+// lend a local reply the window space its prompt leaves unused. admission &
+// compaction still plan around the guaranteed reserve
+export function replyTokenLimit(
+  budget: RequestBudgetBreakdown,
+  promptScale: number
+): number
+{
+  if (budget.hosted) return budget.responseReserve
+  const prompt = Math.ceil(budget.promptTokens * Math.max(1, promptScale))
+  return Math.max(
+    budget.responseReserve,
+    Math.min(LOCAL_REPLY_TARGET, budget.contextWindow - prompt)
+  )
+}
+
 // a reply the window cut short rather than the output cap
 export function cutByContextWindow(
   breakdown: RequestBudgetBreakdown,
   promptTokens: number,
-  completionTokens: number
+  completionTokens: number,
+  replyLimit: number
 ): boolean
 {
   // the runner stops a token or two before the window is full
   return (
-    completionTokens < breakdown.responseReserve &&
+    completionTokens < replyLimit &&
     promptTokens + completionTokens >= breakdown.contextWindow - 16
   )
+}
+
+// the prompt outgrew its estimate & took space reserved for the reply, so a
+// replan has something to fix
+export function promptAteReserve(
+  breakdown: RequestBudgetBreakdown,
+  promptTokens: number
+): boolean
+{
+  return promptTokens > breakdown.contextWindow - breakdown.responseReserve
 }
 
 // tighten at once on a dense prompt, then ease back as later counts allow

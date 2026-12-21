@@ -129,6 +129,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Local reply length:** a local reply can use up to 8,192 tokens when its
+  prompt leaves room, instead of stopping at the reserve (2,048 in an 8,192
+  window with thinking). A reply that fills the window is replanned only when
+  the prompt was larger than planned, and the error now says the context
+  window filled up rather than blaming the output limit.
 - **Local runner reloads:** compaction summaries, session titles, and job
   planning send the same `num_ctx` and strict-context flags as agent turns, so
   Ollama keeps the loaded runner instead of reloading it. A summary cut off by
