@@ -30,7 +30,11 @@ import {
   MAX_ATTACHMENT_OMITTED_OVER_BUDGET,
   MAX_ATTACHMENT_REPORT_PATH_CHARS,
 } from '../../src/types/attachments.js'
-import { makeFakeAgent } from '../helpers/agent-harness.js'
+import {
+  buildPrimaryAgent,
+  persistAgentSession,
+} from '../../src/tui/session/agent-session.js'
+import { makeAgentEvents, makeFakeAgent } from '../helpers/agent-harness.js'
 import { makeTempDirPool } from '../helpers/temp.js'
 import { captureCoralHome } from '../helpers/coral-home.js'
 import { makeSessionData, makeSessionMeta } from '../helpers/session.js'
@@ -189,6 +193,53 @@ test('attachment reports survive session resume and redo but stay off the wire',
     'utf-8'
   )
   assert.equal(loadSession(malformedId), undefined)
+})
+
+test('a compacted session still sends its summary after save and resume', async () =>
+{
+  const cwd = await tempDir('coral-session-compacted-')
+  const summary = 'Summary: the parser rewrite is half done'
+  const original = makeFakeAgent(cwd, [
+    [{ message: { role: 'assistant', content: summary }, done: true }],
+  ]).agent
+  original.restoreMessages(
+    Array.from({ length: 12 }, (_unused, index) => ({
+      role: index % 2 === 0 ? ('user' as const) : ('assistant' as const),
+      content: `message ${index}`,
+    }))
+  )
+  assert.ok(await original.forceCompact())
+  const meta = persistAgentSession(original, null)
+  assert.ok(meta)
+
+  const requests: string[] = []
+  const resumed = buildPrimaryAgent({
+    model: 'fake-model',
+    host: 'http://ollama.test',
+    cwd,
+    think: false,
+    mcpMode: 'off',
+    mcpConfig: { servers: [], issues: [] },
+    restored: loadSession(meta.id)!,
+    inferenceClient: {
+      startKeepAlive()
+      {},
+      showModel: async () => ({ contextLength: 32_768 }),
+      listModels: async () => [],
+      async *chatStream(request)
+      {
+        requests.push(JSON.stringify(request.messages))
+        yield { message: { role: 'assistant', content: 'ok' }, done: true }
+      },
+    },
+  })
+  await resumed.run('carry on', makeAgentEvents())
+
+  assert.equal(requests.length, 1)
+  assert.ok(requests[0]!.includes(summary))
+  // the summarized turn itself is gone, so only the summary can carry it
+  assert.ok(!requests[0]!.includes('message 0'))
+  await Promise.all([original.dispose(), resumed.dispose()])
 })
 
 test('saveSession preserves identity and updates stored messages', () =>

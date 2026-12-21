@@ -15,6 +15,8 @@ Errors below are from live source paths. If your build differs, trust the runnin
 3. Host URL rules: `http` or `https` only; no username/password; no query or fragment. Errors: `Invalid Ollama host URL`, `Invalid Ollama host protocol …; use http or https`, `Ollama host URLs cannot include credentials…`, `…cannot include a query string or fragment`. Startup wraps these as `Cannot start Coral: …`.
 4. API failures: `Ollama API error: {status} {body}`. Empty stream body: `No response body`. `/api/tags` without a models array: `Ollama /api/tags response did not include a models array`.
 
+**Long silence before the first token:** Ollama is reading the prompt. A large prompt that is not cached can take minutes, and Coral waits without a time limit. Ollama unloads an idle model after 10 minutes, so returning to a long session pays that cost again. Press Esc to cancel. If `ollama ps` stays empty, the model never loaded, so cancel and check the Ollama server log.
+
 **No models:** `No Ollama models found` / `Pull a model or pass --model explicitly.`
 
 **`--model` tag missing:** Agent still starts; the first chat then fails against Ollama. Prefer pulling the tag or using the picker.

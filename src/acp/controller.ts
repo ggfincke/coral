@@ -44,6 +44,7 @@ import type { HostedEffort, Model } from '../types/inference.js'
 import type { UndoTurn } from '../types/undo.js'
 import { agentsHomePath } from '../utils/agents-home.js'
 import { toError } from '../utils/errors.js'
+import { isPlainObject } from '../utils/guards.js'
 import {
   buildEffortConfigOption,
   isEffortConfigRequest,
@@ -276,6 +277,7 @@ function defaultCreateAgent(
 export class CoralAcpController
 {
   private phase: ControllerPhase = 'uninitialized'
+  private clientSupportsCompaction = false
   private binding?: BoundSession
   private shutdownPromise?: Promise<void>
   // a release that already detached its binding; shutdown joins it
@@ -311,7 +313,9 @@ export class CoralAcpController
   {
     return acp
       .agent({ name: 'coral' })
-      .onRequest(acp.methods.agent.initialize, () => this.initialize())
+      .onRequest(acp.methods.agent.initialize, (context) =>
+        this.initialize(context.params)
+      )
       .onRequest(acp.methods.agent.session.new, (context) =>
         this.runSetup(() =>
           this.newSession(
@@ -361,12 +365,15 @@ export class CoralAcpController
     }
   }
 
-  private initialize(): acp.InitializeResponse
+  private initialize(request: acp.InitializeRequest): acp.InitializeResponse
   {
     if (this.phase !== 'uninitialized')
     {
       throw coralAcpError('invalid_session', 'ACP is already initialized')
     }
+    this.clientSupportsCompaction = isPlainObject(
+      request.clientCapabilities?.session?.compaction
+    )
     this.phase = 'ready_unbound'
     return {
       protocolVersion: acp.PROTOCOL_VERSION,
@@ -804,6 +811,7 @@ export class CoralAcpController
             : handle.agent.getSessionCost?.(),
         getRuntimeMode: () => binding.runtimeMode,
         sessionToolGrants: binding.sessionToolGrants,
+        supportsCompaction: this.clientSupportsCompaction,
       },
       binding.ids
     )

@@ -13,7 +13,9 @@ export type CoralAcpErrorCode =
   | 'session_persistence_failed'
   | 'unsupported_capability'
 
-const CORAL_ACP_ERROR_CODE = -32000
+// JSON-RPC and ACP reserve -32768 to -32000, where -32000 asks the user to
+// sign in, so Coral's own errors sit outside it; data.code tells them apart
+const CORAL_ACP_ERROR_CODE = -31000
 const MAX_DIAGNOSTIC_CHARS = 2_000
 
 export function coralAcpError(
