@@ -7,7 +7,11 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { runCoralExec } from '../../src/cli/exec.js'
 import { createSession, loadSession } from '../../src/session/store.js'
-import type { ChatRequest } from '../../src/types/inference.js'
+import { readTool } from '../../src/tools/read.js'
+import {
+  PromptOverflowError,
+  type ChatRequest,
+} from '../../src/types/inference.js'
 import {
   makeAgentEvents,
   makeFakeAgent,
@@ -198,4 +202,91 @@ test('a tool call is never built from two pieces', async () =>
   assert.equal(agent.getReliabilityStats().repairedToolCalls, 0)
   assert.equal(assistantTexts(agent.getMessages())[0], call)
   await agent.dispose()
+})
+
+// compaction keeps the newest tool round, so history it could give up is not
+// enough to make room for this reply
+test('a continuation that cannot fit leaves earlier turns & their undo alone', async () =>
+{
+  const dir = await tempDir('coral-cut-room-')
+  await writeFile(join(dir, 'a.txt'), 'data line\n'.repeat(440))
+  const script = [
+    ...Array.from({ length: 4 }, () => reply('y'.repeat(900), false)),
+    READ_CALL,
+    reply('z'.repeat(20_000), true),
+  ]
+  const { agent, streams } = makeFakeAgent(
+    dir,
+    script.map((chunk) => [chunk]),
+    { numCtx: 8_192, renderer: 'qwen4', tools: [readTool] }
+  )
+  for (let turn = 0; turn < 4; turn++)
+  {
+    await agent.run('x'.repeat(700), makeAgentEvents())
+  }
+  const outcome = await agent.run('read it', makeAgentEvents({ onError()
+  {} }))
+
+  assert.equal(
+    outcome.status === 'failed' ? outcome.reason : undefined,
+    'length_limit'
+  )
+  assert.equal(streams(), script.length)
+  assert.equal(agent.getUndoStack().length, 5)
+  await agent.dispose()
+})
+
+test('a continuation that goes wrong stores exactly what was streamed', async (t) =>
+{
+  const windowCut = {
+    ...reply(' ', true),
+    prompt_eval_count: 8_000,
+    eval_count: 190,
+  }
+  const cases: Record<string, () => AsyncGenerator<FakeChunk>> = {
+    'blank stop': async function* ()
+    {
+      yield reply(' ', false)
+    },
+    'blank window cut': async function* ()
+    {
+      yield windowCut
+    },
+    'overflow after text': async function* ()
+    {
+      yield { ...reply('B', false), done: false }
+      throw new PromptOverflowError(9_000, 8_192)
+    },
+  }
+  for (const [name, second] of Object.entries(cases))
+  {
+    await t.test(name, async () =>
+    {
+      const dir = await tempDir('coral-cut-wrong-')
+      let requests = 0
+      const { agent } = makeFakeAgent(dir, async function* ()
+      {
+        requests++
+        if (requests === 1) yield reply('A', true)
+        else yield* second()
+      })
+      let streamed = ''
+      const outcome = await agent.run(
+        'count',
+        makeAgentEvents({
+          onToken: (token) =>
+          {
+            streamed += token
+          },
+          onError()
+          {},
+        })
+      )
+
+      assert.equal(outcome.status, 'failed')
+      assert.equal(requests, 2)
+      assert.deepEqual(assistantTexts(agent.getMessages()), [streamed])
+      await agent.dispose()
+    })
+  }
 })
