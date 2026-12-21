@@ -128,6 +128,38 @@ test('a reply cut by the window is replanned instead of failing the turn', async
   await agent.dispose()
 })
 
+// replanning rebuilds the same request when the prompt was the size expected
+test('a reply that fills the window after a small prompt is not replanned', async () =>
+{
+  const dir = await tempDir('coral-window-full-')
+  let requests = 0
+  const { agent } = makeFakeAgent(
+    dir,
+    async function* ()
+    {
+      requests++
+      yield {
+        message: { role: 'assistant', content: '' },
+        done: true,
+        done_reason: 'length',
+        prompt_eval_count: 3_000,
+        eval_count: CONTEXT_WINDOW - 3_001,
+      }
+    },
+    { numCtx: CONTEXT_WINDOW }
+  )
+  const outcome = await agent.run('hi', makeAgentEvents({ onError()
+  {} }))
+
+  assert.equal(requests, 1)
+  assert.equal(outcome.status, 'failed')
+  assert.match(
+    outcome.status === 'failed' ? outcome.error.message : '',
+    /context window filled up/
+  )
+  await agent.dispose()
+})
+
 test('the Ollama client asks for a refusal and reports the counts it carries', async () =>
 {
   let body: Record<string, unknown> = {}
