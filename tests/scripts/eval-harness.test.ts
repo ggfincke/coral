@@ -14,6 +14,7 @@ import {
   taskPromptEvalMs,
 } from './eval/report.js'
 import { proveSandbox } from './eval/check-runner.js'
+import { comparisonProblems } from './eval/compare.js'
 import { treeContains, treeFreeOf } from './eval/grade.js'
 import {
   aggregateModel,
@@ -288,7 +289,15 @@ describe('runRep follow-up turns', () =>
       run.rounds.map((round) => round.turn),
       [1, 1, 2, 3, 3]
     )
-    const result = aggregateTask('followups', [run])
+    // an ungraded rep must leave the timing medians alone
+    const slow = run.rounds.map((round) => ({
+      ...round,
+      promptEvalDurationNs: 9e12,
+    }))
+    const result = aggregateTask('followups', [
+      run,
+      { ...run, outcome: 'ungraded', rounds: slow },
+    ])
     assert.equal(taskPromptEvalMs(result), 2100)
     // only the first round of turns 2 and 3 counts
     assert.equal(taskFollowUpPrefillMs(result), 800)
@@ -536,6 +545,125 @@ describe('aggregateModel', () =>
     assert.equal(empty.score, null)
     assert.equal(empty.meanCleanliness, 0)
     assert.equal(empty.meanTokensPerSecond, 0)
+  })
+})
+
+describe('ungraded runs', () =>
+{
+  it('a grader that breaks leaves the score instead of counting as a miss', async () =>
+  {
+    const task: EvalTask = {
+      id: 'broken-grader',
+      description: 'grader crash',
+      prompt: 'finish',
+      async setup()
+      {},
+      async grade()
+      {
+        throw new Error('no sandbox')
+      },
+    }
+    const ungraded = await runRep(
+      'fake-model',
+      task,
+      {},
+      {
+        createAgent: () => ({
+          run: async () => ({ status: 'completed' }),
+          getMessages: () => [],
+          getReliabilityStats: () => makeReliabilityStats(),
+          getLastRequestBudget: () => undefined,
+          async dispose()
+          {},
+        }),
+      }
+    )
+    assert.equal(ungraded.outcome, 'ungraded')
+    assert.match(ungraded.detail, /no sandbox/)
+
+    const mixed = aggregateTask('mixed', [
+      outcome(),
+      outcome({ outcome: 'stopped' }),
+      ungraded,
+    ])
+    assert.equal(mixed.score?.passes, 1)
+    assert.equal(mixed.score?.scored, 2)
+    assert.equal(mixed.ungraded, 1)
+
+    const none = aggregateTask('none', [ungraded])
+    assert.equal(none.score, null)
+    assert.equal(none.passed, false)
+
+    const model = aggregateModel('fake-model', 'digest', [mixed, none])
+    assert.equal(model.score?.scored, 2)
+    assert.equal(model.ungraded, 2)
+    const text = formatReport({ ...evalReport([model]), complete: false })
+    assert.match(text, /INCOMPLETE: 2 of 4 runs/)
+  })
+})
+
+describe('compare', () =>
+{
+  const report = (
+    model: string,
+    overrides: Partial<RunMetadata> = {},
+    digest = 'digest',
+    contextWindow: number | null = 65536
+  ) =>
+    evalReport(
+      [{ ...aggregateModel(model, digest, []), contextWindow }],
+      overrides
+    )
+  const base = report('a')
+  const newer = { coral: { revision: 'b'.repeat(40), diff: 'c'.repeat(64) } }
+
+  it('accepts only a different Coral build by default', () =>
+  {
+    const builds = { acrossModels: false }
+    assert.deepEqual(comparisonProblems(base, report('a', newer), builds), [])
+
+    const mismatches: [EvalReport, RegExp][] = [
+      [report('b'), /model list/],
+      [report('a', {}, 'other'), /digest/],
+      [report('a', {}, 'digest', 8192), /context window differs/],
+      [report('a', {}, 'digest', null), /context window is unknown/],
+      [report('a', { ollamaVersion: '0.41.0' }), /ollamaVersion/],
+      [report('a', { think: false }), /think/],
+      [report('a', { sampling: 'model' }), /sampling/],
+      [report('a', { taskSet: 'edited' }), /taskSet/],
+      [report('a', { hardware: null }), /hardware/],
+      [report('a', { think: undefined }), /does not record think/],
+      [evalReport([...base.models, ...base.models]), /lists a more than once/],
+    ]
+    for (const [other, expected] of mismatches)
+    {
+      assert.match(comparisonProblems(base, other, builds).join(), expected)
+      assert.match(comparisonProblems(other, base, builds).join(), expected)
+    }
+  })
+
+  it('--models accepts another model but not another build or window', () =>
+  {
+    const models = { acrossModels: true }
+    const other = report('b', {}, 'other')
+    assert.deepEqual(comparisonProblems(base, other, models), [])
+    assert.match(
+      comparisonProblems(base, report('b', newer), models).join(),
+      /coral/
+    )
+    assert.match(
+      comparisonProblems(base, report('b', {}, 'x', 8192), models).join(),
+      /CORAL_NUM_CTX=8192/
+    )
+  })
+
+  it('refuses a report saved before run metadata existed', async () =>
+  {
+    const path = join(await tempDir(), 'old.json')
+    await writeFile(path, '{"models":[],"host":"fake","reps":1}')
+    const result = runEvalCli(['compare', path, path])
+    assert.equal(result.code, 1)
+    assert.match(result.stderr, /has no run metadata/)
   })
 })
 
