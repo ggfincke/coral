@@ -604,6 +604,7 @@ function poolCase(
   const trace = script.flatMap((step): PoolTrace[] =>
   {
     if (step[0] === 'waiting') return ['waiting']
+    if (step[0] === 'return') return ['done']
     return step[0] === 'result' || step[0] === 'take' ? [step[1]] : []
   })
   return {
@@ -687,7 +688,7 @@ function poolOrderCases(): CheckCase<PoolInput>[]
       },
       [
         ['take', value('a', 0)],
-        ['take', { value: null }],
+        ['take', 'undefined'],
         ['take', value('c', 2)],
         ['take', 'done'],
       ]
@@ -765,6 +766,14 @@ function poolAbortCases(): CheckCase<PoolInput>[]
       ['resolve', 1],
       ['take', 'done'],
     ]),
+    poolCase(
+      'a worker that aborts the signal stops the call that started it',
+      { signal: true, workers: { 0: 'aborts' } },
+      [
+        ['take', REASON],
+        ['take', 'done'],
+      ]
+    ),
     poolCase('an abort beats a result not returned yet', { signal: true }, [
       ['next'],
       ['started', 2],

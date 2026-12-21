@@ -255,16 +255,16 @@ Keep the class and method names and edit only sse-decoder.mjs.`,
 const orderedPool = hardTask({
   id: 'ordered-pool',
   description: 'run async work with bounded concurrency and ordered results',
-  prompt: `Create ordered-pool.mjs, which exports orderedPool(items, worker, { concurrency, signal }). It runs a worker over items with limited concurrency and returns an async iterator of the results. The returned object has next() and return() and also works in for await.
+  prompt: `Create ordered-pool.mjs with a named export, orderedPool(items, worker, { concurrency, signal }). It runs a worker over items with limited concurrency and returns an async iterator of the results. The returned object has next() and return() and also works in for await.
 
-- items is any iterable and can be endless. worker(item, index) returns a promise or a plain value, or throws. A result can be undefined. signal is an optional AbortSignal.
+- items is any iterable and can be endless. worker(item, index) gets the zero-based input index, and returns a promise or a plain value, or throws. A result can be undefined. signal is an optional AbortSignal.
 - Results come out in input order. Each one is available as soon as it and every earlier one are done.
 - An item is in flight from when it is read from items until next() has returned its result. There are never more than concurrency items in flight. So a finished result that waits for an earlier one still holds its slot, and a new item cannot be read until after a result has been returned.
 - items is read only while a next() call is waiting. While one is waiting, every free slot is filled as long as items are left.
 - The caller never calls next() or return() while an earlier call is still waiting.
 - When a worker fails, no more items are read from then on. The results before the failed item still come out in order, then next() rejects with the worker's error.
-- When signal aborts, no more items are read and no more results come out. A waiting next() rejects with signal.reason right away, or else the following next() does. The abort wins even when the result, or the end of items, was already known.
-- The iterator is finished once next() has returned { done: true } or rejected, or return() has been called. After that, next() returns { done: true }, nothing more is read, an abort has no effect, and no abort listener is left on signal.
+- When signal aborts, even from inside a worker call, no more items are read and no more results come out. A waiting next() rejects with signal.reason right away, or else the following next() does. The abort wins even when the result, or the end of items, was already known.
+- The iterator is finished once next() has returned { done: true } or rejected, or return() has been called, which fulfills with { done: true }. Once it is finished, next() returns { done: true }, nothing more is read, an abort has no effect, and no abort listener is left on signal.
 - Rejecting and return() do not wait for workers that are still running, and a worker that fails later must not cause an unhandled rejection.
 
 Put everything in ordered-pool.mjs and use only what Node.js provides.`,
@@ -294,8 +294,8 @@ Put everything in ordered-pool.mjs and use only what Node.js provides.`,
   }
 
   function fill() {
-    source ??= items[Symbol.iterator]()
-    while (reading && running.length < concurrency) {
+    while (reading && !signal?.aborted && running.length < concurrency) {
+      source ??= items[Symbol.iterator]()
       const { done, value } = source.next()
       if (done) {
         reading = false
@@ -320,8 +320,9 @@ Put everything in ordered-pool.mjs and use only what Node.js provides.`,
     async next() {
       if (finished) return { done: true, value: undefined }
       try {
-        signal?.throwIfAborted()
         fill()
+        // the signal may have aborted before this call, or in a worker
+        signal?.throwIfAborted()
         if (running.length === 0) {
           finish()
           return { done: true, value: undefined }

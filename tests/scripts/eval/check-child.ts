@@ -33,6 +33,7 @@ export interface SessionInput
 
 export type PoolStep =
   | ['next']
+  // wait for return() to settle & record it
   | ['return']
   | ['abort']
   | ['resolve', index: number]
@@ -54,14 +55,15 @@ export interface PoolInput
   signal: boolean
   // call the iterator for await would use instead of the returned object
   forAwait: boolean
-  // workers by index that do not return a promise a step settles
-  workers: Record<number, 'throws' | 'plain' | 'undefined'>
+  // workers by index that do more than return a promise a step settles
+  workers: Record<number, 'throws' | 'plain' | 'undefined' | 'aborts'>
   steps: PoolStep[]
 }
 
-// what the open next() call has done; an undefined value is reported as null
+// what a next() or return() call has done. json has no undefined, so an
+// undefined value has its own name
 export type PoolTrace =
-  { value: unknown } | { error: string } | 'done' | 'waiting'
+  { value: unknown } | { error: string } | 'undefined' | 'done' | 'waiting'
 
 export interface CheckInput
 {
@@ -200,6 +202,12 @@ type OrderedPool = (
   options: { concurrency: number; signal?: AbortSignal }
 ) => AsyncIterableIterator<unknown>
 
+function describeResult({ done, value }: IteratorResult<unknown>): PoolTrace
+{
+  if (done) return 'done'
+  return value === undefined ? 'undefined' : { value }
+}
+
 // hand-cranked source & worker for one pool. a step settles workers or waits
 // for the pool to do something, so no check depends on a clock
 class PoolRig
@@ -320,7 +328,9 @@ class PoolRig
     this.wake()
     const kind = this.input.workers[index]
     if (kind === 'throws') throw this.failure(index)
-    if (kind) return kind === 'plain' ? [item, index] : undefined
+    if (kind === 'plain') return [item, index]
+    if (kind === 'undefined') return undefined
+    if (kind === 'aborts') this.abort()
     const settled = Promise.withResolvers<unknown>()
     this.workers.set(index, { item, settled })
     return settled.promise
@@ -348,16 +358,16 @@ class PoolRig
       this.wake()
     }
     this.results.next().then(
-      ({ done, value }) =>
+      (result) =>
       {
-        if (done) this.stopped = true
+        if (result.done) this.stopped = true
         else this.returned++
-        settle(done ? 'done' : { value: value ?? null })
+        settle(describeResult(result))
       },
       (error: unknown) =>
       {
         this.stopped = true
-        settle({ error: this.errors.get(error) ?? `other: ${String(error)}` })
+        settle(this.describeError(error))
       }
     )
   }
@@ -365,14 +375,17 @@ class PoolRig
   private async return(): Promise<void>
   {
     this.stopped = true
-    let settled = false
-    const settle = () =>
+    let settled: PoolTrace | null = null
+    const settle = (trace: PoolTrace) =>
     {
-      settled = true
+      settled = trace
       this.wake()
     }
-    this.results.return!().then(settle, settle)
-    await this.until('return() to settle', () => settled)
+    this.results.return!()
+      .then(describeResult)
+      .then(settle, (error: unknown) => settle(this.describeError(error)))
+    await this.until('return() to settle', () => settled !== null)
+    this.trace.push(settled!)
   }
 
   private abort(): void
@@ -385,6 +398,11 @@ class PoolRig
   {
     this.failed = true
     return this.namedError(`worker ${index}`)
+  }
+
+  private describeError(error: unknown): PoolTrace
+  {
+    return { error: this.errors.get(error) ?? `other: ${String(error)}` }
   }
 
   // the check compares names, since an error object cannot leave the sandbox
