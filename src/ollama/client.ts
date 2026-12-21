@@ -52,6 +52,19 @@ export interface OllamaModelArtifact
   digest: string
 }
 
+// one model the server has loaded, from /api/ps
+export interface RunningModel
+{
+  name: string
+  // null when the server sent no usable digest
+  digest: string | null
+  // window the runner was loaded with
+  contextLength: number
+  // memory the runner holds, & how much of it is on the GPU
+  sizeBytes: number
+  gpuBytes: number
+}
+
 type ChatMessage = ChatRequest['messages'][number]
 
 interface JsonRequestOptions
@@ -291,6 +304,8 @@ function streamResponse(line: string): ChatResponse
     'prompt_eval_duration',
     'eval_count',
     'eval_duration',
+    'load_duration',
+    'prompt_eval_cached_count',
   ] as const)
   {
     const metric = value[field]
@@ -299,7 +314,10 @@ function streamResponse(line: string): ChatResponse
     {
       throw new Error(`Invalid Ollama chat stream ${field}`)
     }
-    response[field] = metric
+    // hosted clients already report cache hits under this name
+    response[
+      field === 'prompt_eval_cached_count' ? 'cached_prompt_count' : field
+    ] = metric
   }
   return response
 }
@@ -748,6 +766,29 @@ export class OllamaClient
       )
     }
     return data.models
+  }
+
+  // list what the server has loaded right now
+  async listRunning(signal?: AbortSignal): Promise<RunningModel[]>
+  {
+    const data = await this.jsonRequest<{
+      models?: {
+        name?: string
+        digest?: string
+        context_length?: number
+        size?: number
+        size_vram?: number
+      }[]
+    }>('/api/ps', { signal })
+    if (!Array.isArray(data?.models))
+      throw new Error('Ollama /api/ps response did not include a models array')
+    return data.models.map((model) => ({
+      name: model.name ?? '',
+      digest: normalizedArtifactDigest(model.digest),
+      contextLength: model.context_length ?? 0,
+      sizeBytes: model.size ?? 0,
+      gpuBytes: model.size_vram ?? 0,
+    }))
   }
 
   // resolve a display label to Ollama's immutable local manifest digest

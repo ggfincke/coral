@@ -161,7 +161,9 @@ export interface ChatResponse
   prompt_eval_duration?: number
   eval_count?: number
   eval_duration?: number
-  // hosted prompt tokens served from the provider's prompt cache
+  // time Ollama spent loading the model, 0 or close to it when already loaded
+  load_duration?: number
+  // prompt tokens served from the server's or provider's prompt cache
   cached_prompt_count?: number
   // hosted prompt tokens written to the provider's prompt cache
   cache_write_count?: number
@@ -182,6 +184,8 @@ export interface Model
   size?: number
   modified_at?: string
   digest?: string
+  // set on Ollama cloud models, which run on someone else's hardware
+  remote_host?: string
 }
 
 export interface ModelInfo

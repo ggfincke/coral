@@ -1,0 +1,333 @@
+// src/cli/calibrate.ts
+// measure how large a context window this machine can run for one model
+
+import { availableModelNames } from '../acp/model-config.js'
+import { CalibrationStop, systemMemoryMeter } from '../calibration/machine.js'
+import {
+  CalibrationRun,
+  prepareCalibration,
+  type CalibrationProgress,
+  type CalibrationResult,
+  type CalibrationSetup,
+} from '../calibration/run.js'
+import {
+  CONTEXT_PROFILES,
+  readCalibrationRecord,
+  trialMeetsProfile,
+  writeCalibrationRecord,
+  type CalibrationTrial,
+} from '../config/calibration.js'
+import {
+  resolveMemoryBudget,
+  type MemoryKind,
+} from '../config/memory-budget.js'
+import { OllamaClient } from '../ollama/client.js'
+import { parseModelRef } from '../providers/model-ref.js'
+import { formatElapsed } from '../tui/shell/metrics.js'
+import { formatBytes } from '../utils/bytes.js'
+import { toErrorMessage } from '../utils/errors.js'
+import { sanitizeUntrustedText } from '../utils/untrusted-text.js'
+import type { CliOptions } from './args.js'
+
+const MiB = 1024 ** 2
+const CANCELLED_EXIT_CODE = 130
+
+type Measured = Extract<CalibrationResult, { status: 'measured' }>
+
+export async function runCalibrateCli(options: CliOptions): Promise<number>
+{
+  const cancel = new AbortController()
+  // a second Ctrl+C finds no handler & ends the process at once
+  const onSignal = () =>
+  {
+    report('Stopping. Nothing will be saved.')
+    cancel.abort(new CalibrationStop('Calibration cancelled'))
+  }
+  process.once('SIGINT', onSignal)
+  process.once('SIGTERM', onSignal)
+  try
+  {
+    return await calibrate(options, cancel.signal)
+  }
+  catch (error)
+  {
+    if (cancel.signal.aborted) return CANCELLED_EXIT_CODE
+    report(`Cannot calibrate: ${toErrorMessage(error)}`)
+    return 1
+  }
+  finally
+  {
+    process.off('SIGINT', onSignal)
+    process.off('SIGTERM', onSignal)
+  }
+}
+
+async function calibrate(
+  options: CliOptions,
+  signal: AbortSignal
+): Promise<number>
+{
+  const client = new OllamaClient(options.host)
+  const model = options.model ?? (await startupModel(client, signal))
+  if (parseModelRef(model).provider !== 'ollama')
+    throw new Error(`${model} is hosted, so it uses no local memory.`)
+  const deps = { client, meter: systemMemoryMeter(), signal }
+  const setup = await prepareCalibration(
+    deps,
+    options.host,
+    model,
+    await resolveMemoryBudget()
+  )
+  if (options.dryRun)
+  {
+    if (options.json) printJson({ status: 'planned', ...setup })
+    else print(describePlan(setup))
+    return 0
+  }
+
+  report(
+    `Measuring ${setup.model} on ${setup.machine.gpu || 'this machine'}. Leave Ollama alone until this finishes.`
+  )
+  const started = performance.now()
+  const run = new CalibrationRun(setup, deps, (event) =>
+    report(describeProgress(event, setup.plan.memoryKind))
+  )
+  let result: CalibrationResult
+  try
+  {
+    result = await run.run()
+  }
+  finally
+  {
+    await run.release().catch((error: unknown) => report(toErrorMessage(error)))
+  }
+  signal.throwIfAborted()
+  report(`Finished in ${formatElapsed(performance.now() - started)}.`)
+  return finish(setup, result, options.json === true)
+}
+
+// save & print what was measured, or say why nothing was
+function finish(
+  setup: CalibrationSetup,
+  result: CalibrationResult,
+  json: boolean
+): number
+{
+  if (result.status === 'no fit')
+  {
+    if (json) printJson(result)
+    report(describeNoFit(setup, result.trials))
+    return 1
+  }
+  // show the numbers even when the disk refuses them, since they took a while
+  if (json) printJson(result)
+  else print(describeResult(result))
+  writeCalibrationRecord(result.record)
+  report('Saved. New Coral sessions for this model use it.')
+  return 0
+}
+
+// the model a plain coral launch would offer first
+async function startupModel(
+  client: OllamaClient,
+  signal: AbortSignal
+): Promise<string>
+{
+  const [model] = availableModelNames(await client.listModels(signal))
+  if (!model) throw new Error('No installed model found. Run: ollama pull')
+  return model
+}
+
+// === Output ===
+
+// progress & problems go to stderr, so stdout holds only the result. model
+// names come from the host, so a terminal gets them w/o control sequences
+function report(text: string | undefined): void
+{
+  if (text === undefined) return
+  console.error(process.stderr.isTTY ? sanitizeUntrustedText(text) : text)
+}
+
+function print(text: string): void
+{
+  console.log(process.stdout.isTTY ? sanitizeUntrustedText(text) : text)
+}
+
+function printJson(value: unknown): void
+{
+  console.log(JSON.stringify(value, null, 2))
+}
+
+function count(value: number): string
+{
+  return value.toLocaleString('en-US')
+}
+
+function windowName(window: number): string
+{
+  return window % 1_024 === 0 ? `${window / 1_024}K` : count(window)
+}
+
+function describeMemory(trial: CalibrationTrial, kind: MemoryKind): string
+{
+  if (kind === 'unified') return `${Math.round(trial.modelShare * 100)}% of RAM`
+  return trial.fullyOnGpu
+    ? `${count(Math.floor(trial.lowestFreeBytes / MiB))} MiB free`
+    : 'partly on the CPU'
+}
+
+function describeProgress(
+  event: CalibrationProgress,
+  kind: MemoryKind
+): string | undefined
+{
+  switch (event.type)
+  {
+    case 'trial started':
+      // a short request is over before anyone reads about it
+      return event.promptTokens === undefined
+        ? undefined
+        : `full prompt at ${windowName(event.window)}: ${count(event.promptTokens)} tokens${describeWait(event.promptTokens, event.basis)}`
+    case 'trial finished':
+    {
+      const { trial } = event
+      const name = trial.kind === 'search' ? 'short request' : 'full prompt'
+      const outcome = trial.ok ? describeMemory(trial, kind) : trial.failure
+      return `${name} at ${windowName(trial.window)}: ${outcome}, ${formatElapsed(trial.seconds * 1_000)}`
+    }
+    case 'questions answered':
+    {
+      const { kind: asked, window, correct, total } = event.score
+      return `${correct} of ${total} questions right ${asked === 'control' ? 'with a short prompt' : `with the ${windowName(window)} window full`}`
+    }
+    case 'accuracy skipped':
+      return `accuracy skipped: ${event.reason}`
+  }
+}
+
+// scale the closest measured prompt. long prompts slow down as they grow, so a
+// larger one takes at least that long
+function describeWait(tokens: number, basis?: CalibrationTrial): string
+{
+  if (!basis) return ''
+  const scaled = formatElapsed(
+    (basis.seconds * tokens * 1_000) / basis.promptTokens
+  )
+  return tokens > basis.promptTokens
+    ? `, at least ${scaled}`
+    : `, about ${scaled}`
+}
+
+function describePlan(setup: CalibrationSetup): string
+{
+  const { plan, machine } = setup
+  const windows = `${windowName(plan.windows[0]!)} to ${windowName(plan.windows.at(-1)!)}`
+  const earlier = readCalibrationRecord(setup.digest, setup.server)
+  return [
+    `Model: ${setup.model}`,
+    `Machine: ${machine.gpu || 'unknown'}, ${formatBytes(machine.memoryBytes)} ${plan.memoryKind === 'discrete' ? 'VRAM' : 'RAM'}`,
+    `Window now: ${count(setup.currentWindow)}, model limit ${count(setup.nativeContext)}`,
+    plan.allocatesAtLoad
+      ? `1. Try ${windows} with short requests to find where memory runs out.`
+      : `1. Start at ${windowName(plan.firstConfirm)}. Memory grows with the prompt on this runner, so short requests cannot search.`,
+    `2. Fill the window of each profile (${CONTEXT_PROFILES.join(', ')}) and step down when one misses its limit.`,
+    '3. Ask 12 questions with the largest window full and 12 with a short prompt, or 24 of each if they differ.',
+    '4. Save one record.',
+    earlier
+      ? `The trials took ${formatElapsed(earlier.trials.reduce((sum, trial) => sum + trial.seconds, 0) * 1_000)} last time.`
+      : 'No earlier run to base a duration on.',
+  ].join('\n')
+}
+
+function describeResult({ record, windows }: Measured): string
+{
+  const kind = record.machine.memoryKind
+  const outside: string[] = []
+  const rows = CONTEXT_PROFILES.map((profile) =>
+  {
+    const window = windows[profile]
+    const trial = record.trials.findLast(
+      (each) => each.kind === 'confirm' && each.window === window
+    )!
+    if (!trialMeetsProfile(trial, kind, profile)) outside.push(profile)
+    return [
+      profile,
+      count(window),
+      count(trial.promptTokens),
+      describeMemory(trial, kind),
+      formatElapsed(trial.seconds * 1_000),
+    ]
+  })
+  const header = [
+    'Profile',
+    'Window',
+    'Prompt',
+    kind === 'discrete' ? 'Lowest VRAM' : 'Model used',
+    'Time',
+  ]
+  const lines = [`${record.model} on ${record.machine.gpu}`, '']
+  lines.push(...alignRows([header, ...rows]))
+  if (outside.length > 0)
+  {
+    lines.push(
+      '',
+      `No measured window meets the ${outside.join(' or ')} limit, so the smallest one is used.`
+    )
+  }
+  const scores = record.accuracy?.scores ?? []
+  if (scores.length > 0) lines.push('')
+  for (const { kind: asked, window, correct, total } of scores)
+  {
+    const prompt =
+      asked === 'control' ? 'short prompt' : `${windowName(window)} window full`
+    lines.push(`Questions, ${prompt}: ${correct} of ${total} right`)
+  }
+  if (record.accuracy?.capWindow)
+  {
+    lines.push(
+      `Answers got worse above ${windowName(record.accuracy.capWindow)}, so no profile goes higher.`
+    )
+  }
+  return lines.join('\n')
+}
+
+// first column left, the rest right
+function alignRows(rows: readonly (readonly string[])[]): string[]
+{
+  const widths = rows[0]!.map((_, column) =>
+    Math.max(...rows.map((row) => row[column]!.length))
+  )
+  return rows.map((row) =>
+    row
+      .map((cell, column) =>
+        column === 0
+          ? cell.padEnd(widths[column]!)
+          : cell.padStart(widths[column]!)
+      )
+      .join('  ')
+  )
+}
+
+function describeNoFit(
+  setup: CalibrationSetup,
+  trials: readonly CalibrationTrial[]
+): string
+{
+  const kind = setup.plan.memoryKind
+  const smallest = trials.reduce((least, trial) =>
+    trial.window <= least.window ? trial : least
+  )
+  const reading = smallest.ok
+    ? describeMemory(smallest, kind)
+    : smallest.failure
+  const kept = readCalibrationRecord(setup.digest, setup.server)
+    ? 'the earlier measurement'
+    : 'its memory estimate'
+  return [
+    kind === 'discrete'
+      ? `${setup.model} does not fit fully on this GPU.`
+      : `${setup.model} does not fit in this Mac's share for models.`,
+    `At ${windowName(smallest.window)}: ${reading}.`,
+    `Nothing was saved, so Coral keeps ${kept}.`,
+  ].join(' ')
+}

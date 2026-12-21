@@ -30,6 +30,11 @@ else
     const { runModelsCli } = await import('./models.js')
     process.exitCode = await runModelsCli(parsed.options)
   }
+  else if (parsed.kind === 'calibrate')
+  {
+    const { runCalibrateCli } = await import('./calibrate.js')
+    process.exitCode = await runCalibrateCli(parsed.options)
+  }
   else if (parsed.kind === 'exec')
   {
     const { runExecCli } = await import('./exec.js')

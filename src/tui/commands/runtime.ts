@@ -77,7 +77,7 @@ const statusCommand: Command = {
         `  Decode toks:  ${chalk.dim(`${formatTokenCount(usage.completionTokens)} (agent turns)`)}`
       )
     }
-    // hosted prompt caching is what keeps resent history affordable
+    // prompt caching is what keeps resent history cheap
     if (usage.cachedPromptTokens > 0)
     {
       lines.push(

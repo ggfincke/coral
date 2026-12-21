@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`coral calibrate`:** measures the largest context windows a local model
+  fits on this machine, with full prompts and an accuracy check, and saves them
+  for the `safe`, `default`, and `aggressive` profiles. `--dry-run` prints the
+  plan and `--json` the result.
 - **Measured context windows:** Coral reads calibration records from
   `CORAL_HOME/calibration.d/` and uses the measured window instead of the
   memory estimate when the model, server, and hardware match. User-only
@@ -44,6 +48,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Local cache counts:** `/status` and ACP usage include the prompt tokens
+  Ollama served from its cache, as they already did for hosted models.
 - **Default model:** the startup picker and new ACP sessions prefer
   `orcarouter/Qwen4-35B-A3B-abliterated:latest` instead of
   `gemma4:31b-mlx` when it is installed. Otherwise they still pick the newest
