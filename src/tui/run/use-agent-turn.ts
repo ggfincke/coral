@@ -650,6 +650,15 @@ export function useAgentTurn(
                 ...previous,
                 { type: 'system', content: formatAutoCompactionResult(result) },
               ])
+              // another summary may follow a replacement, so its stage lasts
+              // until the operation stops
+              if (result.type !== 'pruned') return
+              setRunStage('waiting')
+              beginWait()
+            },
+            onCompactionStop()
+            {
+              if (!acceptsEvent(operation)) return
               setRunStage('waiting')
               beginWait()
             },
