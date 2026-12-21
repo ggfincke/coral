@@ -129,6 +129,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Long local prompts:** Ollama chat requests no longer fail after five
+  minutes without a byte. A large uncached prompt can take longer than that
+  to read, so chat now waits until it is cancelled or the connection drops.
 - **Local runner reloads:** compaction summaries, session titles, and job
   planning send the same `num_ctx` and strict-context flags as agent turns, so
   Ollama keeps the loaded runner instead of reloading it. A summary cut off by
