@@ -43,7 +43,11 @@ export const MAX_REQUEST_PROMPT_TOKENS = 57_344
 // a discrete card whose weights overflow it by at most this ratio still runs
 // mostly on the GPU, so a known KV cost gets a bounded budget, not the minimum
 const PARTIAL_OFFLOAD_WEIGHT_RATIO = 1.1
-const PARTIAL_OFFLOAD_KV_BYTES = 512 * 1024 ** 2
+const PARTIAL_OFFLOAD_KV_BYTES = 256 * 1024 ** 2
+
+// trust the smaller GPU weight figure only when it leaves room for the runner &
+// a desktop; a build that leaves less already spills at the minimum window
+const GPU_WEIGHT_HEADROOM_BYTES = 3 * 1024 ** 3
 
 // pin sliding-window architectures to their native window because their GGUF
 // metadata overstates long-context KV use when treated as full attention
@@ -227,6 +231,21 @@ export function computeMemoryCappedContext(inputs: BudgetInputs): number
   return kvCappedContext(kvBytes, kvBytesPerToken, nativeContext)
 }
 
+// weights the memory pool has to hold. a discrete GPU skips tables the runner
+// keeps in system RAM, while unified memory holds everything either way
+export function pooledWeightBytes(
+  memory: MemoryBudget,
+  weightBytes: number,
+  cpuWeightBytes = 0
+): number
+{
+  if (memory.kind !== 'discrete') return weightBytes
+  const onGpu = weightBytes - cpuWeightBytes
+  return onGpu > 0 && memory.totalBytes - onGpu >= GPU_WEIGHT_HEADROOM_BYTES
+    ? onGpu
+    : weightBytes
+}
+
 // fit as many tokens as the KV byte budget holds, within native and minimum
 function kvCappedContext(
   kvBytes: number,
@@ -280,12 +299,17 @@ export async function resolvePinnedContextWindow(
     }
   }
   const maxNumCtx = resolveContextConfig(deps.cwd).maxNumCtx
-  const weightBytes = await resolveModelWeightBytes(
+  const manifestBytes = await resolveModelWeightBytes(
     deps.model,
     deps.listModels,
     signal
   )
   const memory = await deps.memory
+  const weightBytes = pooledWeightBytes(
+    memory,
+    manifestBytes,
+    info.cpuWeightBytes
+  )
   const memoryCap = computeMemoryCappedContext({
     totalMemBytes: memory.totalBytes,
     memoryKind: memory.kind,

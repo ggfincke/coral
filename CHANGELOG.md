@@ -49,7 +49,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   discrete GPU keeps 4 GiB of VRAM for the runtime and desktop instead of
   2 GiB, so qwen3.8:27b on a 24 GiB card is sized to about 106K instead of a
   window that spills to the CPU, and a model whose weights barely fit or
-  overflow VRAM keeps at least a 512 MiB KV budget instead of dropping to
+  overflow VRAM keeps at least a 256 MiB KV budget instead of dropping to
   8,192. The default local prompt cap rises from 32,768 to 57,344 tokens (a
   65,536 pin, still bounded by memory), the prompt-cap trim is 1,024-aligned,
   `context` can be set in `~/.coral.json` (a project can only lower the user's
@@ -129,6 +129,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Qwen4 on discrete GPUs:** sizing no longer counts the per-layer lookup
+  table that Ollama keeps in system RAM, so a 33 GB Qwen4 build on a 24 GiB
+  card gets a 24,576-token window instead of the 8,192 minimum.
 - **Long local prompts:** Ollama chat requests no longer fail after five
   minutes without a byte. A large uncached prompt can take longer than that
   to read, so chat now waits until it is cancelled or the connection drops.
