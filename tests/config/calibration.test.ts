@@ -218,6 +218,20 @@ test('stale and ignored records say why', async () =>
   assert.equal(stale.contextWindow, MEASURED)
   assert.match(stale.staleMeasurement ?? '', /0\.40\.20 to 0\.40\.25/)
 
+  // the ceiling names the window, but only the measurement allowed it
+  process.env.CORAL_NUM_CTX = '65536'
+  try
+  {
+    const capped = await size()
+    assert.equal(capped.contextWindow, 65_536)
+    assert.equal(capped.capSource, 'CORAL_NUM_CTX')
+    assert.equal(capped.staleMeasurement, stale.staleMeasurement)
+  }
+  finally
+  {
+    delete process.env.CORAL_NUM_CTX
+  }
+
   await save({ kvCacheType: 'q8_0' })
   const ignored = await size()
   assert.equal(ignored.contextWindow, 8_192)
@@ -263,6 +277,16 @@ test('corrupt and unknown-version records read as absent', async () =>
     assert.equal(resolved.ignoredMeasurement, undefined)
     assert.equal(resolved.probes, 0)
   }
+})
+
+test('a confirm trial counts only when its prompt filled the window', async () =>
+{
+  await save({
+    trials: [trial(65_536), { ...trial(MEASURED), promptTokens: 100 }],
+  })
+  assert.equal((await size()).contextWindow, 65_536)
+  await save({ trials: [{ ...trial(MEASURED), promptTokens: 0 }] })
+  assert.equal((await size()).contextWindow, 8_192)
 })
 
 test('a project file cannot raise a measured window', async () =>

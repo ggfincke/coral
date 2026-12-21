@@ -40,6 +40,10 @@ const MAX_MODEL_SHARE: CalibratedWindows = {
   aggressive: 0.65,
 }
 
+// smallest share of its window a confirm prompt must fill. the input limit is
+// 75% of a 16K window & more above that, so this leaves room for a near miss
+const MIN_CONFIRM_FILL = 0.7
+
 export interface CalibrationTrial
 {
   // num_ctx the runner was loaded with
@@ -133,6 +137,16 @@ export function trialMeetsProfile(
     : trial.modelShare <= MAX_MODEL_SHARE[profile]
 }
 
+// a confirm request finished w/ a prompt that really filled its window
+export function isFilledTrial(trial: CalibrationTrial): boolean
+{
+  return (
+    trial.kind === 'confirm' &&
+    trial.ok &&
+    trial.promptTokens >= trial.window * MIN_CONFIRM_FILL
+  )
+}
+
 // pick the largest confirmed window inside each profile's limit, or undefined
 // when none passes aggressive. each limit contains the stricter ones, so
 // starting from the smallest passing window keeps safe <= default <= aggressive
@@ -146,18 +160,20 @@ export function selectCalibratedWindows(
     trials
       .filter(
         (trial) =>
-          trial.kind === 'confirm' &&
+          isFilledTrial(trial) &&
           trial.window <= capWindow &&
           trialMeetsProfile(trial, memoryKind, profile)
       )
       .map((trial) => trial.window)
   const usable = passing('aggressive')
   if (usable.length === 0) return undefined
-  const smallest = Math.min(...usable)
+  const smallest = usable.reduce((low, window) => Math.min(low, window))
+  const largest = (windows: number[]) =>
+    windows.reduce((high, window) => Math.max(high, window), smallest)
   return {
-    safe: Math.max(smallest, ...passing('safe')),
-    default: Math.max(smallest, ...passing('default')),
-    aggressive: Math.max(...usable),
+    safe: largest(passing('safe')),
+    default: largest(passing('default')),
+    aggressive: largest(usable),
   }
 }
 
@@ -298,6 +314,7 @@ function isTrial(value: unknown): value is CalibrationTrial
     isPositiveInteger(value.window) &&
     (value.kind === 'search' || value.kind === 'confirm') &&
     isAmount(value.promptTokens) &&
+    value.promptTokens <= value.window &&
     isAmount(value.lowestFreeBytes) &&
     isAmount(value.modelShare) &&
     value.modelShare <= 1 &&

@@ -1190,6 +1190,7 @@ export class Agent
           envMaxPromptTokens() !== undefined
             ? 'CORAL_MAX_PROMPT_TOKENS'
             : 'context.maxPromptTokens',
+        stale: staleMeasurement,
         ignored: ignoredMeasurement,
       }
     }
