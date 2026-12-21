@@ -46,18 +46,19 @@ export class CutReply
 
   // hold a cut piece & ask for the rest. false when it adds no text, the turn
   // used its continuations, or the held text cannot fit in the room given
-  extend(piece: ReplyText, windowCut: boolean, roomTokens: number): boolean
+  extend(
+    piece: ReplyText,
+    windowCut: boolean,
+    roomTokens: number,
+    renderer?: string
+  ): boolean
   {
     if (!piece.content.trim()) return false
     if (this.continuations >= MAX_CONTINUATIONS) return false
     const reply = this.joined(piece)
-    if (
-      estimateModelRequestMessagesTokens(tailMessages(reply.content)) >
-      roomTokens
-    )
-    {
-      return false
-    }
+    const tail = tailMessages(reply.content, renderer)
+    // framing the added messages takes up to one token more
+    if (estimateModelRequestMessagesTokens(tail) >= roomTokens) return false
     this.held = reply
     this.windowCut = windowCut
     this.continuations++
@@ -90,10 +91,10 @@ export class CutReply
   requestMessages(renderer?: string): OllamaMessage[]
   {
     const { content } = this.held
-    const openEnded = OPEN_ENDED_RENDERERS.has(renderer ?? '')
-    this.repeatable = openEnded ? content.slice(content.trimEnd().length) : ''
-    if (!this.pending) return []
-    return openEnded ? [{ role: 'assistant', content }] : tailMessages(content)
+    this.repeatable = isOpenEnded(renderer)
+      ? content.slice(content.trimEnd().length)
+      : ''
+    return this.pending ? tailMessages(content, renderer) : []
   }
 
   // an open-ended renderer trims the held text, so the model writes its
@@ -125,10 +126,15 @@ export class CutReply
   }
 }
 
-function tailMessages(content: string): OllamaMessage[]
+function isOpenEnded(renderer?: string): boolean
 {
-  return [
-    { role: 'assistant', content },
-    { role: 'user', content: CONTINUE_MESSAGE },
-  ]
+  return renderer !== undefined && OPEN_ENDED_RENDERERS.has(renderer)
+}
+
+function tailMessages(content: string, renderer?: string): OllamaMessage[]
+{
+  const held: OllamaMessage = { role: 'assistant', content }
+  return isOpenEnded(renderer)
+    ? [held]
+    : [held, { role: 'user', content: CONTINUE_MESSAGE }]
 }

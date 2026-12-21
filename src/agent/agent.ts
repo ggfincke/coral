@@ -1602,17 +1602,17 @@ export class Agent
     }
   }
 
-  // prompt space a held reply could use if all stored history were compacted;
-  // past it, compaction would cost history & the request would still not fit
+  // prompt space a held reply could use once compaction gave up all it can;
+  // past it, history would be lost & the request would still not fit
   private heldReplyRoom(): number
   {
     const budget = this.lastRequestBudget
     if (!budget) return 0
-    const { storedHistory, heldReply } = budget.categories
-    return (
-      this.promptLimitFor(this.effectiveContextWindow) -
-      (budget.promptTokens - storedHistory - heldReply)
-    )
+    const keptTokens =
+      budget.promptTokens -
+      budget.categories.heldReply -
+      this.compactor.freeableTokens(budget)
+    return this.promptLimitFor(this.effectiveContextWindow) - keptTokens
   }
 
   // signal completion on a clean run exit
@@ -2190,8 +2190,11 @@ export class Agent
             return finish()
           }
 
+          // text already streamed cannot be taken back, so only a request that
+          // emitted none is sent again
           if (
             err instanceof PromptOverflowError &&
+            !fullContent &&
             !overflowRetried &&
             this.lastRequestBudget &&
             this.calibrateOverflow(this.lastRequestBudget, err)
@@ -2201,19 +2204,19 @@ export class Agent
             continue
           }
 
+          const continuing = cutReply.pending
+          // keep visible text only; reasoning alone never becomes an assistant reply
+          if (fullContent)
+            savePartial({ content: fullContent, thinking: fullThinking })
           // compaction could not make room to continue, so the cut stands
           if (
-            cutReply.pending &&
+            continuing &&
             (err instanceof RequestBudgetError ||
               err instanceof PromptOverflowError)
           )
           {
             return fail(cutReply.error(), 'length_limit')
           }
-
-          // keep visible text only; reasoning alone never becomes an assistant reply
-          if (fullContent)
-            savePartial({ content: fullContent, thinking: fullThinking })
           // record undo for prior mutations without signaling clean completion
           return fail(toError(err))
         }
@@ -2229,19 +2232,16 @@ export class Agent
           return finish()
         }
 
-        // recover tool calls emitted as text content; hosted models call
-        // tools natively, so JSON in their answers is never executed. only the
-        // newest piece is read, so a call is never joined from two replies
-        const textCalls =
-          toolCalls.length === 0 && !this.isHostedModel() && fullContent.trim()
-            ? parseToolCallsFromContent(fullContent, this.toolCatalog.names)
-            : null
-
         answerOnlyRound = false
         if (doneReason === 'length')
         {
-          // the count just calibrated the scale, so a replan leaves room to answer
-          if (replanCut && !overflowRetried && !fullContent.trim())
+          // the count just calibrated the scale, so a replan leaves room to
+          // answer. a continuation is replanned only if nothing was streamed
+          if (
+            replanCut &&
+            !overflowRetried &&
+            !(cutReply.pending ? fullContent : fullContent.trim())
+          )
           {
             overflowRetried = true
             answerOnlyRound = cutReply.pending
@@ -2264,12 +2264,20 @@ export class Agent
             continue
           }
 
-          // ask for the rest of a cut answer; a cut tool call still ends the turn
-          if (
+          // ask for the rest of a cut answer; a cut tool call still ends the
+          // turn. the piece is held before it is parsed, so it is never lost
+          const held =
             !this.isHostedModel() &&
             toolCalls.length === 0 &&
-            !textCalls &&
-            cutReply.extend(piece, windowCut, this.heldReplyRoom())
+            cutReply.extend(
+              piece,
+              windowCut,
+              this.heldReplyRoom(),
+              this.renderer
+            )
+          if (
+            held &&
+            !parseToolCallsFromContent(fullContent, this.toolCatalog.names)
           )
           {
             answerOnlyRound = true
@@ -2278,12 +2286,17 @@ export class Agent
             continue
           }
 
-          if (fullContent) savePartial(piece)
+          if (!held && fullContent) savePartial(piece)
           return fail(cutReply.error(windowCut), 'length_limit')
         }
 
+        // earlier pieces of a continued reply rejoin here, so it is stored &
+        // judged whole; only the newest piece is searched for tool calls
+        const continuing = cutReply.pending
+        const reply = cutReply.settle(piece)
+
         // the model had nothing to add, so the reply stays cut
-        if (cutReply.pending && toolCalls.length === 0 && !fullContent.trim())
+        if (continuing && toolCalls.length === 0 && !fullContent.trim())
         {
           return fail(cutReply.error(), 'length_limit')
         }
@@ -2291,10 +2304,24 @@ export class Agent
         overflowRetried = false
         lengthRetried = false
 
-        if (textCalls)
+        // recover tool calls emitted as text content; hosted models call
+        // tools natively, so JSON in their answers is never executed
+        if (
+          toolCalls.length === 0 &&
+          !this.isHostedModel() &&
+          fullContent.trim()
+        )
         {
-          toolCalls = textCalls
-          this.reliabilityStats.repairedToolCalls += textCalls.length
+          const repaired = parseToolCallsFromContent(
+            fullContent,
+            this.toolCatalog.names
+          )
+
+          if (repaired)
+          {
+            toolCalls = repaired
+            this.reliabilityStats.repairedToolCalls += repaired.length
+          }
         }
 
         const preparedToolRound =
@@ -2306,9 +2333,7 @@ export class Agent
           this.reliabilityStats.nameRepairs += preparedToolRound.nameRepairs
         }
 
-        // record the repaired assistant message so history carries tool calls.
-        // a continued reply is stored & judged whole from here on
-        const reply = cutReply.settle(piece)
+        // record the repaired assistant message so history carries tool calls
         const assistantMessage: OllamaMessage = {
           role: 'assistant',
           content: reply.content,
