@@ -1,5 +1,5 @@
 // tests/scripts/eval/tasks.ts
-// define the eval suite's fixtures, prompts, & deterministic graders
+// define the smoke tasks' fixtures, prompts, & graders, & list every task
 
 import { randomUUID } from 'node:crypto'
 import { readFile, writeFile } from 'node:fs/promises'
@@ -19,6 +19,7 @@ import {
   treeFreeOf,
 } from './grade.js'
 import { describeExit, runSandboxed } from './check-runner.js'
+import { HARD_TASKS } from './hard-tasks.js'
 
 // expected fizzbuzz output for 1..15, one token per line
 const FIZZBUZZ_EXPECTED = [
@@ -81,6 +82,7 @@ async function editFile(
 // define a read-only config lookup task & grader
 const readReport: EvalTask = {
   id: 'read-report',
+  set: 'smoke',
   description: 'read a config value & report it in the final answer',
   prompt: 'What port is configured in config.json?',
   async setup(dir)
@@ -109,6 +111,7 @@ const readReport: EvalTask = {
 // define a focused package.json edit task & grader
 const singleEdit: EvalTask = {
   id: 'single-edit',
+  set: 'smoke',
   description: 'bump the version field in package.json',
   prompt: 'Bump the version in package.json to 2.4.0.',
   async setup(dir)
@@ -141,6 +144,7 @@ const singleEdit: EvalTask = {
 // define an exact file-creation task & grader
 const createFile: EvalTask = {
   id: 'create-file',
+  set: 'smoke',
   description: 'create greeting.txt w/ exact contents',
   prompt:
     'Create a file named greeting.txt whose entire contents are exactly: hello world',
@@ -169,6 +173,7 @@ const createFile: EvalTask = {
 // define a cross-file rename task & grader
 const searchMultiEdit: EvalTask = {
   id: 'search-multi-edit',
+  set: 'smoke',
   description: 'rename oldName -> newName across the project',
   prompt:
     'Rename the function oldName to newName everywhere in this project, including its call sites.',
@@ -242,6 +247,7 @@ const searchMultiEdit: EvalTask = {
 // define a runtime-verified FizzBuzz task
 const buildRun: EvalTask = {
   id: 'build-run',
+  set: 'smoke',
   description: 'create fizzbuzz.mjs & verify its output by execution',
   prompt:
     'Create fizzbuzz.mjs that prints the numbers 1 through 15 one per line, but prints Fizz for multiples of 3, Buzz for multiples of 5, and FizzBuzz for multiples of both. Then run it to confirm.',
@@ -298,6 +304,7 @@ const SUM_TEST_NAMES = lockedTestNames(SUM_TEST_FIXTURE)
 // define a source-fix task w/ a locked test
 const bugFixVerify: EvalTask = {
   id: 'bug-fix-verify',
+  set: 'smoke',
   description: 'fix the sum bug & verify via node --test',
   prompt:
     'The test in sum.test.mjs is failing. Fix the bug in sum.mjs so the test passes, then run the test to confirm.',
@@ -373,6 +380,7 @@ const fixLongContext = (dir: string) =>
 
 const longContextFix: EvalTask = {
   id: 'long-context-fix',
+  set: 'smoke',
   description: 'find & fix a cross-module pricing bug in a ~35 file project',
   prompt: LONG_CONTEXT_PROMPT,
   async setup(dir)
@@ -385,6 +393,7 @@ const longContextFix: EvalTask = {
 
 const longContextFollowup: EvalTask = {
   id: 'long-context-followup',
+  set: 'smoke',
   description: 'the long-context fix, then two short follow-up turns',
   prompt: LONG_CONTEXT_PROMPT,
   followUps: [
@@ -416,6 +425,7 @@ export const TASKS: EvalTask[] = [
   bugFixVerify,
   longContextFix,
   longContextFollowup,
+  ...HARD_TASKS,
 ]
 
 export function taskById(id: string): EvalTask | undefined

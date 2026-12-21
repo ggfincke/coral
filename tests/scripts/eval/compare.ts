@@ -6,6 +6,7 @@ import {
   formatRevision,
   formatScore,
   incompleteNote,
+  SCORE_LABELS,
   scoreVerdict,
   taskFollowUpPrefillMs,
   taskPromptEvalMs,
@@ -16,6 +17,7 @@ import type {
   PassScore,
   RunMetadata,
   TaskResult,
+  TaskSet,
 } from './types.js'
 
 export interface CompareOptions
@@ -30,6 +32,7 @@ const METADATA_FIELDS: Record<keyof RunMetadata, true> = {
   ollamaVersion: true,
   server: true,
   hardware: true,
+  set: true,
   taskSet: true,
   tasks: true,
   reps: true,
@@ -229,7 +232,10 @@ function formatScoreChange(
 }
 
 // one line per task; refused reports aside, both sides ran the same tasks
-function formatModelComparison([before, after]: ModelPair): string[]
+function formatModelComparison(
+  [before, after]: ModelPair,
+  set: TaskSet
+): string[]
 {
   const afterTasks = new Map(after.results.map((t) => [t.taskId, t]))
   const idWidth = Math.max(...before.results.map((t) => t.taskId.length))
@@ -240,7 +246,7 @@ function formatModelComparison([before, after]: ModelPair): string[]
 
   const lines = [
     `${name}  ` +
-      `pass rate ${formatScoreChange(before.score, after.score)}  ` +
+      `${SCORE_LABELS[set]} ${formatScoreChange(before.score, after.score)}  ` +
       `cleanliness ${deltaPct(before.meanCleanliness, after.meanCleanliness)}  ` +
       `tok/s ${deltaNum(before.meanTokensPerSecond, after.meanTokensPerSecond, '')}`,
   ]
@@ -278,7 +284,7 @@ export function formatComparison(
     ].join('  ')
   const body = pairModels(before, after, options).flatMap((pair, i) => [
     ...(i > 0 ? [''] : []),
-    ...formatModelComparison(pair),
+    ...formatModelComparison(pair, before.metadata.set),
   ])
 
   return [

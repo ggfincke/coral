@@ -53,6 +53,7 @@ test('eval runs that stop early are never graded & count as misses', async (t) =
   let disposed = 0
   const task: EvalTask = {
     id: 'stopped-eval',
+    set: 'smoke',
     description: 'mocked stopped outcome',
     prompt: 'finish',
     async setup(dir)

@@ -9,8 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **Eval preflight and metadata:** `npm run eval -- --preflight` checks every
-  grader and the sandbox without a model, and also runs before each eval.
+- **Hard eval tasks:** `npm run eval` now ranks models on five streaming
+  coding tasks with hidden checks, ten reps each. The earlier tasks moved to
+  `--set smoke`.
+- **Eval preflight and metadata:** `npm run eval -- --preflight` checks a
+  set's graders and the sandbox without a model, and also runs before each eval.
   Saved reports record the Coral build, model digest, Ollama version, context
   window, settings, and hardware. `eval compare --models` compares two models
   on the same build and settings.

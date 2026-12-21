@@ -1,7 +1,7 @@
 # Coral eval harness
 
 A small live-model benchmark for the local-model agent. It drives a real,
-loaded Ollama model through a fixed set of coding tasks and measures, per model:
+loaded Ollama model through a set of coding tasks and measures, per model:
 
 - **task completion** — did the agent actually produce the right result, graded
   deterministically (file contents, JSON fields, re-running the produced code)
@@ -17,8 +17,32 @@ reliability counters.
 
 ## The tasks
 
-The suite (`tasks.ts`) seeds a throwaway scratch dir, runs the agent against a
-prompt, then grades the result deterministically:
+Each task seeds a throwaway scratch dir, runs the agent against a prompt, then
+grades the result deterministically. A run covers one of two sets.
+
+### Hard set (default)
+
+The hard set (`hard-tasks.ts`) ranks models. Each task asks for one small
+JavaScript module whose behavior the prompt states in full:
+
+1. **stream-lines**: fix a line splitter for CR, LF, and CRLF, with chunks
+   that break anywhere.
+2. **stream-merge**: fix a lazy merge of ordered event feeds that must not
+   read further than the caller asked.
+3. **sse-decoder**: fix a server-sent events decoder that takes raw bytes.
+4. **ordered-pool**: write an async worker pool with a concurrency limit,
+   ordered results, errors, and abort.
+5. **sessionizer**: fix a sessionizer for late and out-of-order events.
+
+The agent gets file tools only and cannot leave the workspace. Its module is
+checked after the agent is gone, against cases in `hard-checks.ts`. The sandbox
+sees only the module and the inputs (`check-child.ts`). The eval process keeps
+the expected outputs and does the comparing.
+
+### Smoke set (`--set smoke`)
+
+The smoke set (`tasks.ts`) shows that the agent works at all. It is too easy to
+rank models, so its score is labelled `smoke passes` and gets no ranking:
 
 1. **read-report** — read the `port` out of a seeded `config.json` (w/ a
    distractor number in `notes.txt`) and report it in the final answer.
@@ -84,7 +108,8 @@ the graders and the sandbox without a model or Ollama:
 
 ```bash
 npm run eval -- --preflight
-npm run eval -- --preflight --task bug-fix-verify
+npm run eval -- --preflight --set smoke
+npm run eval -- --preflight --task sse-decoder
 ```
 
 `read-report` is graded on the answer text, so it has no reference and is
@@ -127,12 +152,11 @@ median total prompt-eval time across reps; multi-turn tasks add `follow-up
 prefill`, the median prompt-eval time spent on the first round of each later
 turn.
 
-Sampling is pinned by default: every request sends `temperature: 0` and
-`seed: <rep index>`, so before/after reports differ mostly by what changed.
-Temperature 0 also makes reps of one task close to copies of each other, so
-their range looks narrower than it is. Pass `--sampling model` to leave the
-model's own sampling in place when the range matters. Hosted providers ignore
-both.
+The hard set keeps the model's own sampling, because its range only means
+something when reps can differ. The smoke set pins sampling: every request sends
+`temperature: 0` and `seed: <rep index>`, so before/after reports differ mostly
+by what changed, but reps of one task come out close to copies of each other.
+`--sampling <pinned|model>` overrides either. Hosted providers ignore pinning.
 
 Reports also retain per-round usage samples under each task's `runs`, in repetition order. Text output prints each rep and round (with its turn for multi-turn tasks) with prompt/decode counts, estimated context occupancy, model durations, and the completion reason. Missing durations and reasons are `null` in JSON and `unavailable` in text. Prompt-eval time is the cache signal: Ollama reports the full prompt in `prompt_eval_count` even when the prefix cache hits, so token counts cannot show a miss, while a round that re-reads earlier history takes visibly longer than one that only reads the new tail.
 
@@ -142,11 +166,14 @@ Requires a running Ollama with each model already pulled, and a Git checkout of
 Coral.
 
 ```bash
-# run every task once against one model
+# hard set, 10 reps per task
 npm run eval -- gemma4:31b-mlx
 
-# compare multiple models
+# rank multiple models
 npm run eval -- mistral qwen3-coder llama3.1
+
+# smoke set, 1 rep per task
+npm run eval -- mistral --set smoke
 
 # 3 reps each, JSON output for downstream tooling
 npm run --silent eval -- mistral --reps 3 --json
@@ -158,19 +185,25 @@ npm run eval -- mistral --task build-run --host http://192.168.1.50:11434
 npm run eval -- mistral qwen3-coder --reps 3 --save-telemetry
 ```
 
-Flags: `--reps <n>`, `--json`, `--task <id>` (repeatable; unknown ids fail
-loudly), `--host <url>`, plus `--max-iterations <n>`, `--timeout <ms>`,
-`--think <low|medium|high|on|off>`, `--sampling <pinned|model>`,
-`--save-telemetry`, and `--preflight`.
+| Default per set        | hard    | smoke    |
+| ---------------------- | ------- | -------- |
+| `--reps`               | 10      | 1        |
+| `--timeout` (ms a rep) | 600000  | 120000   |
+| `--sampling`           | `model` | `pinned` |
+
+Flags: `--set <hard|smoke>`, `--task <id>` (repeatable, instead of `--set`; all
+from one set), `--reps <n>`, `--json`, `--host <url>`, plus
+`--max-iterations <n>`, `--timeout <ms>`, `--think <low|medium|high|on|off>`,
+`--sampling <pinned|model>`, `--save-telemetry`, and `--preflight`.
 
 ## Comparing runs
 
 Save two `--json` reports, then diff them per model and per task:
 
 ```bash
-npm run --silent eval -- qwen3.8:27b --reps 3 --json > before.json
+npm run --silent eval -- qwen3.8:27b --json > before.json
 # change something
-npm run --silent eval -- qwen3.8:27b --reps 3 --json > after.json
+npm run --silent eval -- qwen3.8:27b --json > after.json
 npm run eval -- compare before.json after.json
 ```
 
@@ -199,11 +232,11 @@ context window per model, so two models often get different ones. Set
 
 Each `--json` report records what it depended on under `metadata`: the Coral
 revision, a hash of uncommitted changes, the Ollama version, hardware (CPU or
-chip, NVIDIA GPUs, memory), a hash of the task and grading sources, the tasks
-and reps, thinking, sampling, the iteration and time limits, and the user
-settings that reach every eval agent (`context.maxPromptTokens` and `tools`).
-Each model adds its digest and context window. Reports hold no user name,
-hostname, or home path. Reports saved before metadata existed cannot be
+chip, NVIDIA GPUs, memory), the set and a hash of its task and grading sources,
+the tasks and reps, thinking, sampling, the iteration and time limits, and the
+user settings that reach every eval agent (`context.maxPromptTokens` and
+`tools`). Each model adds its digest and context window. Reports hold no user
+name, hostname, or home path. Reports saved before metadata existed cannot be
 compared.
 
 Two limits. Coral cannot see the server's own settings, such as its KV cache
@@ -228,16 +261,18 @@ printed below the per-run report (suppressed under `--json`).
 ## Caveats
 
 - The harness uses Coral's built-in default tool permissions and **auto-approves
-  every gated tool call** so runs are fully headless. User/project permission
-  overrides are ignored to keep reports comparable. Eval agents do not opt into
-  user-configured MCP servers, so local MCP availability cannot change a
-  benchmark's toolset or results.
+  every gated tool call** so runs are fully headless. The one exception is a
+  hard task's call that leaves the workspace, which is refused. User/project
+  permission overrides are ignored to keep reports comparable. Eval agents do
+  not opt into user-configured MCP servers, so local MCP availability cannot
+  change a benchmark's toolset or results.
 - Each rep executes in a fresh **throwaway temp dir** under the OS temp root
-  (`coral-eval-*`, removed after the rep). It is not a sandbox — the agent can
-  still run `bash`/`node` on the host, so only point it at models you trust.
+  (`coral-eval-*`, removed after the rep). It is not a sandbox. On smoke tasks
+  the agent can still run `bash`/`node` on the host, so only point it at models
+  you trust.
 - Each run is bounded by a **`maxIterations` cap** (default 15 per turn) and a
-  per-rep timeout (default 120s, shared by every turn of the rep). Hitting
-  either one stops the run.
+  per-rep timeout shared by every turn of the rep. Hitting either one stops the
+  run.
 - Tasks run **sequentially**, not in parallel: a single local Ollama runner serves
   every rep, so concurrent reps would contend for the host. Each per-rep Agent is
   disposed before its work is graded, while Ollama's request

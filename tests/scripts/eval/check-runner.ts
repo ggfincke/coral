@@ -8,6 +8,7 @@ import { access, mkdtemp, readdir, realpath, rm, stat } from 'node:fs/promises'
 import { createServer, type AddressInfo } from 'node:net'
 import { tmpdir, userInfo } from 'node:os'
 import { dirname, join } from 'node:path'
+import type { Readable } from 'node:stream'
 
 const TIME_LIMIT_MS = 30_000
 const OUTPUT_LIMIT_BYTES = 1024 * 1024
@@ -25,6 +26,8 @@ export interface ProcessResult
   code: number | null
   stdout: string
   stderr: string
+  // what the process wrote to fd 3, which stray console output cannot reach
+  report: string
   // set when the runner killed the process
   limit?: 'time limit' | 'output limit'
 }
@@ -143,13 +146,12 @@ function killGroup(leader: number | undefined): void
   }
 }
 
-// run one process in its own group & kill the group at either limit.
-// `started` reports whether the process wrote to fd 3
+// run one process in its own group & kill the group at either limit
 function runLimited(
   { command, args }: Command,
   cwd: string,
   scratch: string
-): Promise<ProcessResult & { started: boolean }>
+): Promise<ProcessResult>
 {
   return new Promise((resolve, reject) =>
   {
@@ -167,7 +169,7 @@ function runLimited(
       detached: true,
       stdio: ['ignore', 'pipe', 'pipe', 'pipe'],
     })
-    const result = { stdout: '', stderr: '', started: false }
+    const result = { stdout: '', stderr: '', report: '' }
     let limit: ProcessResult['limit']
     let bytes = 0
     const stop = (reason: ProcessResult['limit']) =>
@@ -176,19 +178,16 @@ function runLimited(
       killGroup(child.pid)
     }
     const timer = setTimeout(() => stop('time limit'), TIME_LIMIT_MS)
-    const collect = (name: 'stdout' | 'stderr') =>
-      child[name]!.setEncoding('utf-8').on('data', (chunk: string) =>
+    const collect = (stream: Readable, name: keyof typeof result) =>
+      stream.setEncoding('utf-8').on('data', (chunk: string) =>
       {
         bytes += Buffer.byteLength(chunk)
         if (bytes > OUTPUT_LIMIT_BYTES) stop('output limit')
         else result[name] += chunk
       })
-    collect('stdout')
-    collect('stderr')
-    child.stdio[3]!.on('data', () =>
-    {
-      result.started = true
-    })
+    collect(child.stdout!, 'stdout')
+    collect(child.stderr!, 'stderr')
+    collect(child.stdio[3] as Readable, 'report')
     child.on('error', (err) =>
     {
       clearTimeout(timer)
@@ -202,8 +201,10 @@ function runLimited(
   })
 }
 
-// run node in the sandbox. the shell reports on fd 3 & closes it before node
-// starts, so a sandbox that failed to launch is told apart from failing code
+const STARTED = 'started\n'
+
+// run node in the sandbox. the shell reports on fd 3 before node starts, so a
+// sandbox that failed to launch is told apart from failing code
 async function launchSandboxed(
   dir: string,
   args: string[]
@@ -215,8 +216,8 @@ async function launchSandboxed(
     const workspace = await realpath(dir)
     const node = await realpath(process.execPath)
     const sandbox = sandboxFor({ node, workspace, scratch })
-    const script = 'echo started >&3; exec 3>&-; exec "$0" "$@"'
-    const { started, ...result } = await runLimited(
+    const script = 'echo started >&3; exec "$0" "$@"'
+    const result = await runLimited(
       {
         command: sandbox.command,
         args: [
@@ -228,13 +229,13 @@ async function launchSandboxed(
       workspace,
       scratch
     )
-    if (!started)
+    if (!result.report.startsWith(STARTED))
     {
       throw new SandboxError(
         `${sandbox.command} did not start: ${result.stderr.trim().slice(0, 300) || `exit ${result.code}`}`
       )
     }
-    return result
+    return { ...result, report: result.report.slice(STARTED.length) }
   }
   finally
   {

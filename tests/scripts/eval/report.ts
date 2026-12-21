@@ -10,6 +10,7 @@ import type {
   RunMetadata,
   RunOutcome,
   TaskResult,
+  TaskSet,
 } from './types.js'
 
 // format a 0..1 rate as a right-padded percent string
@@ -24,6 +25,12 @@ export function formatScore(score: PassScore | null): string
   if (score === null) return 'n/a'
   const range = `${(score.low * 100).toFixed(0)}-${pct(score.high)}`
   return `${pct(score.rate)} (${range})`
+}
+
+// only the hard set's score ranks models; a smoke score says Coral works
+export const SCORE_LABELS: Record<TaskSet, string> = {
+  smoke: 'smoke passes',
+  hard: 'pass rate',
 }
 
 // ranges that overlap cannot tell two scores apart
@@ -151,7 +158,7 @@ function formatTaskLine(task: TaskResult, idWidth: number): string
 }
 
 // per-model block: summary line then one line per task
-function formatModelBlock(model: ModelReport): string
+function formatModelBlock(model: ModelReport, set: TaskSet): string
 {
   const idWidth = model.results.reduce(
     (max, t) => Math.max(max, t.taskId.length),
@@ -160,7 +167,7 @@ function formatModelBlock(model: ModelReport): string
 
   const summary =
     `${model.model}  ` +
-    `pass rate ${formatScore(model.score)}  ` +
+    `${SCORE_LABELS[set]} ${formatScore(model.score)}  ` +
     `cleanliness ${pct(model.meanCleanliness)}  ` +
     `tok/s ${tps(model.meanTokensPerSecond)}  ` +
     `first-round ${model.firstRoundPromptTokens.toFixed(0)} tok  ` +
@@ -222,6 +229,7 @@ function formatMetadata(metadata: RunMetadata): string
 {
   return [
     `Coral eval: ${formatRevision(metadata)}`,
+    `${metadata.set} set`,
     `Ollama ${metadata.ollamaVersion} (${metadata.server})`,
     `reps ${metadata.reps}`,
     `think ${metadata.think}`,
@@ -232,12 +240,13 @@ function formatMetadata(metadata: RunMetadata): string
 // human-readable report: header, a block per model, then their order
 export function formatReport(report: EvalReport): string
 {
+  const { set } = report.metadata
   return [
     formatMetadata(report.metadata),
     ...incompleteNote(report),
     '',
-    ...interleave(report.models.map(formatModelBlock)),
-    ...formatRanking(report.models),
+    ...interleave(report.models.map((model) => formatModelBlock(model, set))),
+    ...(set === 'hard' ? formatRanking(report.models) : []),
   ].join('\n')
 }
 
