@@ -30,6 +30,7 @@ import type {
   OllamaMessage,
   ReliabilityStats,
 } from '../../src/types/inference.js'
+import { makeFakeAgent } from '../helpers/agent-harness.js'
 
 type FakeRunMode =
   | 'cancel_after_done'
@@ -445,11 +446,14 @@ function client(
     })
 }
 
-async function initialize(context: acp.ClientContext): Promise<void>
+async function initialize(
+  context: acp.ClientContext,
+  clientCapabilities: acp.ClientCapabilities = {}
+): Promise<void>
 {
   const response = await context.request(acp.methods.agent.initialize, {
     protocolVersion: acp.PROTOCOL_VERSION,
-    clientCapabilities: {},
+    clientCapabilities,
   })
   assert.deepEqual(response.agentCapabilities, {
     loadSession: false,
@@ -858,6 +862,125 @@ test('cancel also settles blocked tool execution and permission requests', async
       await run.controller.shutdown()
     }
   })
+})
+
+// resume a session big enough that its next prompt compacts first, & return
+// the compaction updates & reply that arrived before the prompt response
+async function compactionUpdates(
+  capabilities: acp.ClientCapabilities,
+  cancelDuringSummary: boolean
+): Promise<{ updates: unknown[]; stopReason: string }>
+{
+  return withCoralHome(async (cwd) =>
+  {
+    const history: OllamaMessage[] = Array.from({ length: 90 }, (_, index) => ({
+      role: index % 2 === 0 ? 'user' : 'assistant',
+      content: `message ${index} ${'x'.repeat(200)}`,
+    }))
+    const meta = createSession('model-a', cwd, history)
+    const summarizing = Promise.withResolvers<void>()
+    const instance = new CoralAcpController(
+      { host: 'http://ollama.test', model: 'model-a' },
+      {
+        listModels: async () => [{ name: 'model-a', size: 1, modified_at: '' }],
+        createAgent: (_model, agentCwd, restored) =>
+        {
+          const { agent } = makeFakeAgent(
+            agentCwd,
+            async function* (request, signal)
+            {
+              if (!request.tools)
+              {
+                summarizing.resolve()
+                if (cancelDuringSummary) await waitForAbort(signal)
+              }
+              const content = request.tools ? 'done' : 'private summary'
+              yield { message: { role: 'assistant', content }, done: true }
+            },
+            { numCtx: 8_192, mcpMode: 'off' }
+          )
+          agent.restoreMessages(restored!.messages)
+          return agent
+        },
+      }
+    )
+    const received: acp.SessionNotification[] = []
+    try
+    {
+      return await client(received).connectWith(
+        instance.createApp(),
+        async (cx) =>
+        {
+          await initialize(cx, capabilities)
+          await cx.request(acp.methods.agent.session.resume, {
+            sessionId: meta.id,
+            cwd,
+            mcpServers: [],
+          })
+          const prompt = cx.request(acp.methods.agent.session.prompt, {
+            sessionId: meta.id,
+            prompt: [{ type: 'text', text: 'continue' }],
+          })
+          await summarizing.promise
+          if (cancelDuringSummary)
+          {
+            await cx.notify(acp.methods.agent.session.cancel, {
+              sessionId: meta.id,
+            })
+          }
+          const { stopReason } = await prompt
+          const updates = received
+            .map(({ update }) =>
+              update.sessionUpdate === 'agent_message_chunk'
+                ? 'reply'
+                : structuredClone(update)
+            )
+            .filter(
+              (update) =>
+                update === 'reply' ||
+                update.sessionUpdate === 'compaction_update'
+            )
+          return { updates, stopReason }
+        }
+      )
+    }
+    finally
+    {
+      await instance.shutdown()
+    }
+  })
+}
+
+test('compaction reports one shared ID, only to clients that support it, and ends before the response', async () =>
+{
+  const supported = { session: { compaction: {} } }
+  const cases = [
+    {
+      cancel: false,
+      stopReason: 'end_turn',
+      ending: 'completed',
+      after: ['reply'],
+    },
+    { cancel: true, stopReason: 'cancelled', ending: 'cancelled', after: [] },
+  ]
+  for (const { cancel, stopReason, ending, after } of cases)
+  {
+    const result = await compactionUpdates(supported, cancel)
+    const { compactionId } = result.updates[0] as { compactionId: string }
+    assert.equal(result.stopReason, stopReason)
+    assert.deepEqual(result.updates, [
+      {
+        sessionUpdate: 'compaction_update',
+        compactionId,
+        status: 'in_progress',
+      },
+      { sessionUpdate: 'compaction_update', compactionId, status: ending },
+      ...after,
+    ])
+  }
+
+  const unsupported = await compactionUpdates({}, false)
+  assert.deepEqual(unsupported, { updates: ['reply'], stopReason: 'end_turn' })
 })
 
 test('a cancel after the Agent settles still answers cancelled, as ACP requires', async () =>

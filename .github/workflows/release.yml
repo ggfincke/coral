@@ -68,7 +68,7 @@ jobs:
           printf '\n**Full Changelog**: https://github.com/ggfincke/coral/commits/v%s\n' "$VERSION" >> release-notes.md
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5
         with:
           name: v${{ steps.version.outputs.VERSION }}
           body_path: release-notes.md

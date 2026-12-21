@@ -1,6 +1,7 @@
 // src/ollama/client.ts
 // streaming chat client for the Ollama REST API
 
+import type { Dispatcher } from 'undici'
 import type {
   ChatRequest,
   ChatResponse,
@@ -96,6 +97,19 @@ function throwLineTooLong(): never
 function formatConnectionError(baseUrl: string, detail: string): string
 {
   return `Cannot reach Ollama at ${baseUrl}: ${detail}`
+}
+
+// a full local prompt can take over 15 minutes before the first byte, so chat
+// drops fetch's five-minute idle limits. aborts & TCP keepalive still end it.
+// undici is pinned because fetch hands this dispatcher to Node's own copy
+async function untimedDispatcher(): Promise<Dispatcher>
+{
+  const { getGlobalDispatcher } = await import('undici')
+  // compose on the global one to keep its connection pool & proxy settings
+  return getGlobalDispatcher().compose(
+    (dispatch) => (options, handler) =>
+      dispatch({ ...options, headersTimeout: 0, bodyTimeout: 0 }, handler)
+  )
 }
 
 function wireToolCall(call: OllamaToolCall): OllamaToolCall
@@ -452,14 +466,17 @@ export class OllamaClient
     signal?: AbortSignal
   ): Promise<Response>
   {
+    const dispatcher = await untimedDispatcher()
     try
     {
-      return await fetch(`${this.baseUrl}/api/chat`, {
+      const init = {
         method: 'POST',
         headers: JSON_HEADERS,
         body: JSON.stringify(body),
         signal,
-      })
+        dispatcher,
+      }
+      return await fetch(`${this.baseUrl}/api/chat`, init)
     }
     catch (err)
     {
