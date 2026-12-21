@@ -288,6 +288,8 @@ export class Agent
   private maxIterations?: number
   // hosted output cap from model metadata; undefined means a local model
   private hostedOutputTokens?: number
+  // decides how a cut reply is continued; undefined asks w/ an instruction
+  private renderer?: string
   // pinned seed/temperature for repeatable local runs; hosted transports ignore it
   private sampling?: SamplingOverrides
   // observed over estimated prompt tokens on the current local model
@@ -424,6 +426,7 @@ export class Agent
     {
       this.contextWindowSize = options.numCtx
       this.hostedOutputTokens = options.hostedOutputTokens
+      this.renderer = options.renderer
       this.requestPlanner.setHostedOutputTokens(this.hostedOutputTokens)
     }
 
@@ -470,6 +473,7 @@ export class Agent
       maxIterations: SUBAGENT_MAX_ITERATIONS,
       numCtx: this.contextWindowSize,
       hostedOutputTokens: this.hostedOutputTokens,
+      renderer: this.renderer,
       verifyEdits: false,
       codeIntel: this.codeIntel,
       mcpMode: 'off',
@@ -843,6 +847,7 @@ export class Agent
     this.toolCatalog = catalog
     this.contextWindowSize = 0
     this.hostedOutputTokens = undefined
+    this.renderer = undefined
     this.contextCap = undefined
     this.requestPlanner.setHostedOutputTokens(undefined)
     this.setPromptScale(1)
@@ -1079,7 +1084,9 @@ export class Agent
         {
           try
           {
-            return await this.client.showModel(model, requestSignal)
+            const info = await this.client.showModel(model, requestSignal)
+            if (this.model === model) this.renderer = info.renderer
+            return info
           }
           catch (err)
           {
@@ -1926,7 +1933,7 @@ export class Agent
                 ...activeMessage,
                 content: pendingContent,
               })
-          const heldReply = cutReply.requestMessages()
+          const heldReply = cutReply.requestMessages(this.renderer)
           // the Git snapshot is stored w/ the turn, so only these stay volatile
           const volatileTokens =
             (fileChangeContext ? estimateMessageTokens(fileChangeContext) : 0) +
@@ -2107,10 +2114,11 @@ export class Agent
               fullThinking += chunk.message.thinking
               events.onThinking?.(chunk.message.thinking)
             }
-            if (chunk.message.content)
+            const text = cutReply.dropRepeatedSpace(chunk.message.content ?? '')
+            if (text)
             {
-              fullContent += chunk.message.content
-              events.onToken(chunk.message.content)
+              fullContent += text
+              events.onToken(text)
             }
             if (chunk.message.tool_calls?.length)
             {

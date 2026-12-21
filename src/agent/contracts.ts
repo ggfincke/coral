@@ -151,6 +151,8 @@ export interface AgentOptions
   numCtx?: number
   // inherit the parent's hosted output cap alongside its pinned window
   hostedOutputTokens?: number
+  // inherit the parent's chat renderer, since a pinned window skips the lookup
+  renderer?: string
   // pin local sampling for repeatable runs (evals); hosted transports ignore it
   sampling?: SamplingOverrides
   // run a read-only self-check after edit-producing turns

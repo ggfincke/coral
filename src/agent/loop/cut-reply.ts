@@ -7,6 +7,10 @@ import { estimateModelRequestMessagesTokens } from '../request/projection.js'
 // per accepted turn; tool rounds do not refill it
 const MAX_CONTINUATIONS = 2
 
+// renderers measured to leave a trailing assistant message open, so the model
+// writes straight on from it. others start the reply over without being asked
+const OPEN_ENDED_RENDERERS = new Set(['qwen3.8', 'qwen4'])
+
 // * never quote the text back: a JSON tail makes models answer in JSON escapes
 const CONTINUE_MESSAGE =
   'Your reply was cut off by the output limit. Continue it from the exact ' +
@@ -24,7 +28,7 @@ export interface ReplyText
 /**
  * Holds a cut reply until it can be stored as one message.
  *
- * The pieces and the continue instruction only ever travel at the tail of a
+ * The pieces and any continue instruction only ever travel at the tail of a
  * request, so history, undo, resume, and exec see a single normal reply.
  */
 export class CutReply
@@ -32,6 +36,8 @@ export class CutReply
   private held: ReplyText = { content: '', thinking: '' }
   private continuations = 0
   private windowCut = false
+  // whitespace the held text ends in that the model may write again
+  private repeatable = ''
 
   get pending(): boolean
   {
@@ -81,9 +87,23 @@ export class CutReply
   }
 
   // request-only messages for the tail, where they leave the cached prefix alone
-  requestMessages(): OllamaMessage[]
+  requestMessages(renderer?: string): OllamaMessage[]
   {
-    return this.pending ? tailMessages(this.held.content) : []
+    const { content } = this.held
+    const openEnded = OPEN_ENDED_RENDERERS.has(renderer ?? '')
+    this.repeatable = openEnded ? content.slice(content.trimEnd().length) : ''
+    if (!this.pending) return []
+    return openEnded ? [{ role: 'assistant', content }] : tailMessages(content)
+  }
+
+  // an open-ended renderer trims the held text, so the model writes its
+  // trailing whitespace again; drop that before it is shown or stored
+  dropRepeatedSpace(chunk: string): string
+  {
+    let at = 0
+    while (at < chunk.length && chunk[at] === this.repeatable[at]) at++
+    this.repeatable = at === chunk.length ? this.repeatable.slice(at) : ''
+    return chunk.slice(at)
   }
 
   // why the reply is still incomplete; the latest cut speaks for a held one
