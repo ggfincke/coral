@@ -615,7 +615,7 @@ describe('compare', () =>
     contextWindow: number | null = 65536
   ) =>
     evalReport(
-      [{ ...aggregateModel(model, digest, []), contextWindow }],
+      [{ ...aggregateModel(model, digest, [taskResult()]), contextWindow }],
       overrides
     )
   const base = report('a')

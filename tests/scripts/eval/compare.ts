@@ -5,7 +5,7 @@ import { isDeepStrictEqual } from 'node:util'
 import {
   formatRevision,
   formatScore,
-  incompleteNote,
+  missingRuns,
   SCORE_LABELS,
   scoreVerdict,
   taskFollowUpPrefillMs,
@@ -68,12 +68,28 @@ function reportProblems(
       .filter((field) => metadata[field] === undefined)
       .map((field) => `the ${label} report does not record ${field}`),
     ...models
-      .filter(({ digest }) => typeof digest !== 'string')
-      .map(({ model }) => `the ${label} report has no digest for ${model}`),
+      .filter(
+        ({ digest, results }) =>
+          typeof digest !== 'string' || !Array.isArray(results)
+      )
+      .map(
+        ({ model }) =>
+          `the ${label} report has no digest or results for ${model}`
+      ),
     ...[...repeated].map(
       (model) => `the ${label} report lists ${model} more than once`
     ),
   ]
+}
+
+function coverageProblems(
+  label: string,
+  { metadata, models }: EvalReport
+): string[]
+{
+  return models
+    .flatMap((model) => missingRuns(model, metadata))
+    .map((missing) => `the ${label} report is incomplete: ${missing}`)
 }
 
 // match models by name, or the single model in each report across models
@@ -130,11 +146,15 @@ export function comparisonProblems(
   if (unusable.length > 0) return unusable
 
   const recorded = { ...before.metadata, ...after.metadata }
-  const problems = (Object.keys(recorded) as (keyof RunMetadata)[])
-    .filter((key) => key !== 'coral' || options.acrossModels)
-    .flatMap((key) =>
-      difference(key, before.metadata[key], after.metadata[key])
-    )
+  const problems = [
+    ...coverageProblems('first', before),
+    ...coverageProblems('second', after),
+    ...(Object.keys(recorded) as (keyof RunMetadata)[])
+      .filter((key) => key !== 'coral' || options.acrossModels)
+      .flatMap((key) =>
+        difference(key, before.metadata[key], after.metadata[key])
+      ),
+  ]
   if (before.metadata.hardware === null || after.metadata.hardware === null)
   {
     problems.push(
@@ -277,11 +297,6 @@ export function formatComparison(
   options: CompareOptions
 ): string
 {
-  const side = (label: string, report: EvalReport) =>
-    [
-      `${label} ${formatRevision(report.metadata)}`,
-      ...incompleteNote(report),
-    ].join('  ')
   const body = pairModels(before, after, options).flatMap((pair, i) => [
     ...(i > 0 ? [''] : []),
     ...formatModelComparison(pair, before.metadata.set),
@@ -289,8 +304,8 @@ export function formatComparison(
 
   return [
     'Coral eval compare (after minus before)',
-    side('before:', before),
-    side('after: ', after),
+    `before: ${formatRevision(before.metadata)}`,
+    `after:  ${formatRevision(after.metadata)}`,
     '',
     ...body,
   ].join('\n')

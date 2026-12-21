@@ -50,8 +50,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   broken grader no longer counts against the model. Graders run model-written
   code only in a sandbox (Bubblewrap on Linux, `sandbox-exec` on macOS). Pass
   rates show a 95% range, and overlapping ranges are called a tie. The
-  `compare` command refuses runs that differ in anything but the Coral build,
-  including reports saved before this change.
+  `compare` command refuses incomplete runs and runs that differ in anything
+  but the Coral build, including reports saved before this change.
 - **Default model:** the startup picker and new ACP sessions prefer
   `orcarouter/Qwen4-35B-A3B-abliterated:latest` instead of
   `gemma4:31b-mlx` when it is installed. Otherwise they still pick the newest

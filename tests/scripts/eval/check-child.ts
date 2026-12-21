@@ -3,7 +3,7 @@
 
 import { getEventListeners } from 'node:events'
 import { readFileSync, writeSync } from 'node:fs'
-import { setImmediate, setTimeout } from 'node:timers/promises'
+import { setImmediate } from 'node:timers/promises'
 
 // this file is copied into the sandbox & run by node itself, so it may only
 // use erasable types and node builtins. it never sees an expected output
@@ -37,6 +37,14 @@ export type PoolStep =
   | ['abort']
   | ['resolve', index: number]
   | ['reject', index: number]
+  // both before the pool can act on either
+  | ['resolve & abort', index: number]
+  // wait until this many workers have been called
+  | ['started', count: number]
+  // wait for the open next() call to settle & record it
+  | ['result']
+  // record that the open call has not settled
+  | ['waiting']
 
 export interface PoolInput
 {
@@ -44,18 +52,16 @@ export interface PoolInput
   items: string[] | null
   concurrency: number
   signal: boolean
-  // indexes whose worker throws before returning a promise
-  throwsAt: number[]
+  // call the iterator for await would use instead of the returned object
+  forAwait: boolean
+  // workers by index that do not return a promise a step settles
+  workers: Record<number, 'throws' | 'plain' | 'undefined'>
   steps: PoolStep[]
 }
 
-// what one next() call has done by the end of a step
+// what the open next() call has done; an undefined value is reported as null
 export type PoolTrace =
-  | { waiting: { started: number } }
-  | { value: unknown }
-  | { error: string }
-  | 'done'
-  | 'idle'
+  { value: unknown } | { error: string } | 'done' | 'waiting'
 
 export interface CheckInput
 {
@@ -69,6 +75,17 @@ export type CheckReport =
   { output: unknown } | { error: string } | { loadError: string }
 
 type Candidate = Record<string, unknown>
+
+// hide a generator's own next(), so a candidate can only rely on what an
+// iterable promises. it reads once: asking again gives the same iterator
+function onlyIterable<T>(source: Iterator<T>): Iterable<T>
+{
+  const iterator: IterableIterator<T> = {
+    next: () => source.next(),
+    [Symbol.iterator]: () => iterator,
+  }
+  return { [Symbol.iterator]: () => iterator }
+}
 
 // far past anything a correct solution reads from an endless source
 const READ_LIMIT = 500
@@ -119,18 +136,20 @@ function driveMerge(
     for (const [index, feed] of feeds.entries())
     {
       opened++
-      yield openFeed(feed, index)
+      yield onlyIterable(openFeed(feed, index))
     }
   }
 
-  const events = mergeEvents(openFeeds(), limit)[Symbol.iterator]()
+  const events = mergeEvents(onlyIterable(openFeeds()), limit)[
+    Symbol.iterator
+  ]()
   const trace: unknown[] = countReads ? [{ opened, pulled: [...pulled] }] : []
   // one call past the limit, which must report the end
   for (let call = 0; call <= Math.max(limit, 0); call++)
   {
     const { done, value } = events.next()
-    const event = done ? null : value
-    trace.push(countReads ? { event, opened, pulled: [...pulled] } : event)
+    const result = done ? { done: true } : { event: value ?? null }
+    trace.push(countReads ? { ...result, opened, pulled: [...pulled] } : result)
   }
   return trace
 }
@@ -166,32 +185,38 @@ function driveSessions(
   return { closed, dropped: sessionizer.dropped, finish: sessionizer.finish() }
 }
 
-// let every promise callback, and a zero timer if the candidate uses one, run
-async function settle(): Promise<void>
-{
-  await setTimeout(2)
-  for (let turn = 0; turn < 3; turn++) await setImmediate()
-}
-
 let unhandledRejections = 0
+
+// give a wrong pool the chance to act too early. a correct one is never judged
+// on what it has not done yet, so no correct verdict depends on this
+async function turns(): Promise<void>
+{
+  for (let turn = 0; turn < 5; turn++) await setImmediate()
+}
 
 type OrderedPool = (
   items: Iterable<string>,
-  worker: (item: string, index: number) => Promise<unknown>,
+  worker: (item: string, index: number) => unknown,
   options: { concurrency: number; signal?: AbortSignal }
-) => AsyncIterable<unknown>
+) => AsyncIterableIterator<unknown>
 
-// hand-cranked source & worker for one pool: each worker call waits until a
-// step settles it, so no check depends on timing
+// hand-cranked source & worker for one pool. a step settles workers or waits
+// for the pool to do something, so no check depends on a clock
 class PoolRig
 {
-  read = 0
-  // items read before the pool finished; null while it still runs
-  readAtFinish: number | null = null
+  readonly trace: PoolTrace[] = []
+  readonly violations = new Set<string>()
   readonly controller = new AbortController()
-  // the open next() call: undefined when there is none, null while it waits
-  private call: PoolTrace | null | undefined
+  // what the last next() call settled to; null while it waits
+  private call: PoolTrace | null = 'done'
+  // nothing may be read once a worker failed, signal aborted, or the pool ended
+  private failed = false
+  private stopped = false
+  private read = 0
   private returned = 0
+  private started = 0
+  private wake = (): void =>
+  {}
   private readonly workers = new Map<
     number,
     { item: string; settled: PromiseWithResolvers<unknown> }
@@ -205,93 +230,161 @@ class PoolRig
     this.input = input
     const { signal } = this.controller
     const { concurrency } = input
-    this.results = orderedPool(
-      this.items(),
+    const results = orderedPool(
+      onlyIterable(this.items()),
       (item, index) => this.work(item, index),
       input.signal ? { concurrency, signal } : { concurrency }
-    )[Symbol.asyncIterator]()
+    )
+    this.results = input.forAwait ? results[Symbol.asyncIterator]() : results
   }
 
-  get inFlight(): number
+  async act(step: PoolStep): Promise<void>
   {
-    return this.read - this.returned
+    await this.perform(step)
+    await turns()
+    // by now a pool has heard of a failure, so it has no excuse to read on
+    this.stopped ||= this.failed
   }
 
-  async act([action, index]: PoolStep): Promise<void>
+  private async perform([action, at]: PoolStep): Promise<void>
   {
-    if (action === 'next') this.next()
-    else if (action === 'abort')
+    switch (action)
     {
-      this.controller.abort(this.namedError('abort reason'))
-    }
-    else if (action === 'return')
-    {
-      await this.results.return?.()
-      this.finish()
-    }
-    else
-    {
-      const started = this.workers.get(index)
-      if (!started) throw new Error(`worker ${index} never started`)
-      const { item, settled } = started
-      if (action === 'resolve') settled.resolve([item, index])
-      else settled.reject(this.namedError(`worker ${index}`))
+      case 'next':
+        return this.next()
+      case 'return':
+        return this.return()
+      case 'abort':
+        return this.abort()
+      case 'resolve':
+        return this.resolve(at)
+      case 'reject':
+        return this.workerAt(at).settled.reject(this.failure(at))
+      case 'resolve & abort':
+        this.resolve(at)
+        return this.abort()
+      case 'started':
+        return this.until(`worker ${at - 1} to start`, () => this.started >= at)
+      case 'waiting':
+        this.trace.push(this.call ?? 'waiting')
+        return
+      case 'result':
+        await this.until('next() to settle', () => this.call !== null)
+        this.trace.push(this.call!)
     }
   }
 
-  // what the open call has done so far; a settled call is reported once
-  trace(): PoolTrace
+  // wait for something only the candidate can bring about. an event loop that
+  // runs dry first means it never will, which takes no clock to notice
+  private async until(what: string, ready: () => boolean): Promise<void>
   {
-    if (this.call === null) return { waiting: { started: this.workers.size } }
-    const settled = this.call ?? 'idle'
-    this.call = undefined
-    return settled
+    while (!ready())
+    {
+      await new Promise<void>((resolve, reject) =>
+      {
+        const stuck = () => reject(new Error(`stuck waiting for ${what}`))
+        process.once('beforeExit', stuck)
+        this.wake = () =>
+        {
+          process.off('beforeExit', stuck)
+          resolve()
+        }
+      })
+    }
   }
 
+  // check every read as it happens, so a brief excess is not missed
   private *items(): Generator<string>
   {
-    const { items } = this.input
+    const { items, concurrency } = this.input
     while (items === null || this.read < items.length)
     {
+      if (this.call !== null)
+      {
+        this.violations.add('items read while no next() call was waiting')
+      }
+      if (this.stopped) this.violations.add('items read after the pool stopped')
       const at = this.read++
+      if (this.read - this.returned > concurrency)
+      {
+        this.violations.add('more items in flight than concurrency allows')
+      }
       if (at > READ_LIMIT) throw new Error('read too far into items')
       yield items === null ? `item ${at}` : items[at]!
     }
   }
 
-  private work(item: string, index: number): Promise<unknown>
+  private work(item: string, index: number): unknown
   {
-    if (this.input.throwsAt.includes(index))
-    {
-      throw this.namedError(`worker ${index}`)
-    }
+    this.started++
+    this.wake()
+    const kind = this.input.workers[index]
+    if (kind === 'throws') throw this.failure(index)
+    if (kind) return kind === 'plain' ? [item, index] : undefined
     const settled = Promise.withResolvers<unknown>()
     this.workers.set(index, { item, settled })
     return settled.promise
   }
 
+  private workerAt(index: number)
+  {
+    const worker = this.workers.get(index)
+    if (!worker) throw new Error(`worker ${index} never started`)
+    return worker
+  }
+
+  private resolve(index: number): void
+  {
+    const { item, settled } = this.workerAt(index)
+    settled.resolve([item, index])
+  }
+
   private next(): void
   {
     this.call = null
+    const settle = (trace: PoolTrace) =>
+    {
+      this.call = trace
+      this.wake()
+    }
     this.results.next().then(
       ({ done, value }) =>
       {
-        this.call = done ? 'done' : { value }
-        if (done) this.finish()
+        if (done) this.stopped = true
         else this.returned++
+        settle(done ? 'done' : { value: value ?? null })
       },
       (error: unknown) =>
       {
-        const name = this.errors.get(error) ?? `other: ${String(error)}`
-        this.call = { error: name }
-        this.finish()
+        this.stopped = true
+        settle({ error: this.errors.get(error) ?? `other: ${String(error)}` })
       }
     )
   }
 
-  private finish(): void
+  private async return(): Promise<void>
   {
-    this.readAtFinish ??= this.read
+    this.stopped = true
+    let settled = false
+    const settle = () =>
+    {
+      settled = true
+      this.wake()
+    }
+    this.results.return!().then(settle, settle)
+    await this.until('return() to settle', () => settled)
+  }
+
+  private abort(): void
+  {
+    this.stopped = true
+    this.controller.abort(this.namedError('abort reason'))
+  }
+
+  private failure(index: number): Error
+  {
+    this.failed = true
+    return this.namedError(`worker ${index}`)
   }
 
   // the check compares names, since an error object cannot leave the sandbox
@@ -310,23 +403,11 @@ async function drivePool(
 {
   const unhandledBefore = unhandledRejections
   const rig = new PoolRig(candidate.orderedPool as OrderedPool, input)
-  await settle()
-  const readEarly = rig.read
-
-  const trace: PoolTrace[] = []
-  let peak = 0
-  for (const step of input.steps)
-  {
-    await rig.act(step)
-    await settle()
-    peak = Math.max(peak, rig.inFlight)
-    trace.push(rig.trace())
-  }
+  await turns()
+  for (const step of input.steps) await rig.act(step)
   return {
-    trace,
-    readEarly,
-    peak,
-    readAfterFinish: rig.read - (rig.readAtFinish ?? rig.read),
+    trace: rig.trace,
+    violations: [...rig.violations],
     unhandledRejections: unhandledRejections - unhandledBefore,
     abortListeners: getEventListeners(rig.controller.signal, 'abort').length,
   }

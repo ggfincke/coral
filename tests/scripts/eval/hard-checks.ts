@@ -14,6 +14,7 @@ import type {
   LinesInput,
   MergeInput,
   PoolInput,
+  PoolStep,
   PoolTrace,
   SessionInput,
   SseInput,
@@ -89,7 +90,9 @@ const LINE_CHUNKS = [
   '\r',
   '\n',
   '\r\n',
-  ' \u00e9\t',
+  ' \t',
+  '\u00e9 ',
+  '\v\f\u0085',
   '\n\r',
   '\r\r',
   '\u{1f600}\u2028',
@@ -98,7 +101,7 @@ const LINE_CHUNKS = [
 
 // every ordering of three chunks, w/ empty chunks between them, twice over on
 // one instance so state left behind by finish() shows up
-export function lineCases(): CheckCase<LinesInput>[]
+function mixedChunkCases(): CheckCase<LinesInput>[]
 {
   return LINE_CHUNKS.map((first) =>
   {
@@ -111,6 +114,47 @@ export function lineCases(): CheckCase<LinesInput>[]
       expected: expectedLines(input),
     }
   })
+}
+
+// every way to cut a text into chunks
+function cuts(text: string): string[][]
+{
+  if (text.length <= 1) return [[text]]
+  return cuts(text.slice(1)).flatMap(([next, ...rest]) => [
+    [text[0]!, next!, ...rest],
+    [text[0]! + next!, ...rest],
+  ])
+}
+
+// every text of a length, cut every way, w/ & w/o empty chunks between. four
+// characters are enough to reach each state a splitter can be in
+function shortTextCase(length: number): CheckCase<LinesInput>
+{
+  let texts = ['']
+  for (let at = 0; at < length; at++)
+  {
+    texts = texts.flatMap((text) =>
+      ['a', '\r', '\n'].map((char) => text + char)
+    )
+  }
+  const input = texts
+    .flatMap(cuts)
+    .flatMap((chunks) => [
+      ...chunks,
+      null,
+      ...chunks.flatMap((chunk) => [chunk, '']),
+      null,
+    ])
+  return {
+    name: `every text of length ${length}`,
+    input,
+    expected: expectedLines(input),
+  }
+}
+
+export function lineCases(): CheckCase<LinesInput>[]
+{
+  return [...[1, 2, 3, 4].map(shortTextCase), ...mixedChunkCases()]
 }
 
 // === Feed merge ===
@@ -154,7 +198,7 @@ function expectedMerge(limit: number, feeds: FeedEvent[][])
       total === limit
         ? pulledAfter(total, placed[total - 1]!.feed)
         : feeds.map((events) => events.length)
-    return { event: null, opened: feeds.length, pulled }
+    return { done: true, opened: feeds.length, pulled }
   })
   return [{ opened: 0, pulled: feeds.map(() => 0) }, ...steps]
 }
@@ -179,7 +223,8 @@ function randomFeeds(seed: number, repeatIds: boolean): FeedEvent[][]
     range(pick(20)).map((at): FeedEvent =>
     {
       const id = repeatIds ? String(pick(8)) : `${feed}-${at}`
-      return [at >> 1, id, `feed ${feed} event ${at}`]
+      // one and two digits, so comparing as text gives another order
+      return [(at >> 1) * 7, id, `feed ${feed} event ${at}`]
     })
   )
 }
@@ -190,7 +235,7 @@ function untouchedCase(limit: number): CheckCase<MergeInput>
   return {
     name: `limit ${limit} reads nothing`,
     input: { feeds: [0], limit, countReads: true },
-    expected: [idle, { event: null, ...idle }],
+    expected: [idle, { done: true, ...idle }],
   }
 }
 
@@ -229,7 +274,9 @@ function repeatedIdCases(): CheckCase<MergeInput>[]
     return {
       name: `random feeds ${seed} with repeated ids`,
       input: { feeds, limit, countReads: false },
-      expected: range(limit + 1).map((call) => events[call] ?? null),
+      expected: range(limit + 1).map((call) =>
+        call < events.length ? { event: events[call] } : { done: true }
+      ),
     }
   })
 }
@@ -303,7 +350,23 @@ const SSE_BLOCKS: [text: string, event: SseEvent | null][] = [
     ':note\ndata: one\n: data: hidden\ndata:\ndata: two\nid: 8\n\n',
     { type: 'message', data: 'one\n\ntwo', id: '8' },
   ],
+  [
+    'event: early\ndata: two types\nevent: late\n\n',
+    { type: 'late', data: 'two types', id: '8' },
+  ],
+  [
+    'event: early\nid: 9\nevent:\ndata: type unset\nid: 8\n\n',
+    { type: 'message', data: 'type unset', id: '8' },
+  ],
+  [
+    'database: a\nidentity: b\ndata: exact names\nevents: c\n\n',
+    { type: 'message', data: 'exact names', id: '8' },
+  ],
   ['event:\ndata: untyped\n\n', { type: 'message', data: 'untyped', id: '8' }],
+  [
+    'event:  padded \nid:  9 \ndata: spaces kept\n\n',
+    { type: ' padded ', data: 'spaces kept', id: ' 9 ' },
+  ],
   ['id\ndata: cleared\n\n', { type: 'message', data: 'cleared', id: '' }],
 ]
 
@@ -459,12 +522,13 @@ function timeline(...times: (number | [key: string, time: number])[])
 function randomSessionCase(seed: number): CheckCase<SessionInput>
 {
   const pick = seededPick(seed)
-  const options = { gap: 1 + pick(8), lateness: pick(15) }
-  let clock = 0
+  const options = { gap: pick(8), lateness: pick(15) }
+  // start below zero, so half the events have negative times
+  let clock = -60
   const events = range(50).map(() =>
   {
     clock += pick(6)
-    return { key: 'abc'[pick(3)]!, time: Math.max(0, clock - pick(20)) }
+    return { key: 'abc'[pick(3)]!, time: clock - pick(20) }
   })
   return sessionCase(`random events ${seed}`, { options, events })
 }
@@ -493,6 +557,14 @@ export function sessionCases(): CheckCase<SessionInput>[]
       options: { gap: 10, lateness: 0 },
       events: timeline(0, ['b', 10], 10, ['b', 20], ['b', 21]),
     }),
+    sessionCase('negative times count like any other', {
+      options,
+      events: timeline(-50, -70, -71, -45, 0),
+    }),
+    sessionCase('a gap of zero joins only equal times', {
+      options: { gap: 0, lateness: 5 },
+      events: timeline(3, 4, 3, 9, 10),
+    }),
     sessionCase('another key closes sessions, ordered by start then key', {
       options,
       events: timeline(['c', 5], ['b', 5], ['a', 7], ['z', 99]),
@@ -503,38 +575,51 @@ export function sessionCases(): CheckCase<SessionInput>[]
 
 // === Ordered pool ===
 
-interface PoolScript
-{
-  input: Partial<PoolInput> & Pick<PoolInput, 'steps'>
-  trace: PoolTrace[]
-  // most items read but not yet returned
-  peak: number
-}
+// a driver step, or one that also says what the open call must settle to.
+// 'take' calls next() first
+type ScriptStep =
+  | Exclude<PoolStep, ['result']>
+  | ['result', expected: PoolTrace]
+  | ['take', expected: PoolTrace]
 
-const waiting = (started: number): PoolTrace => ({ waiting: { started } })
+type PoolOptions = Partial<Omit<PoolInput, 'steps'>>
+
 const value = (item: string, index: number): PoolTrace => ({
   value: [item, index],
 })
+const REASON: PoolTrace = { error: 'abort reason' }
 
+// split the script, so the sandbox sees the steps w/o what they expect
 function poolCase(
   name: string,
-  { input, trace, peak }: PoolScript
+  options: PoolOptions,
+  script: ScriptStep[]
 ): CheckCase<PoolInput>
 {
+  const steps = script.flatMap((step): PoolStep[] =>
+  {
+    if (step[0] === 'take') return [['next'], ['result']]
+    return [step[0] === 'result' ? ['result'] : step]
+  })
+  const trace = script.flatMap((step): PoolTrace[] =>
+  {
+    if (step[0] === 'waiting') return ['waiting']
+    return step[0] === 'result' || step[0] === 'take' ? [step[1]] : []
+  })
   return {
     name,
     input: {
       items: ['a', 'b', 'c', 'd', 'e'],
       concurrency: 2,
       signal: false,
-      throwsAt: [],
-      ...input,
+      forAwait: false,
+      workers: {},
+      ...options,
+      steps,
     },
     expected: {
       trace,
-      readEarly: 0,
-      peak,
-      readAfterFinish: 0,
+      violations: [],
       unhandledRejections: 0,
       abortListeners: 0,
     },
@@ -544,175 +629,223 @@ function poolCase(
 function poolOrderCases(): CheckCase<PoolInput>[]
 {
   return [
-    poolCase('results keep input order & a finished one still holds its slot', {
-      input: {
-        items: ['a', 'b', 'c', 'd'],
-        steps: [
-          ['next'],
-          ['resolve', 1],
-          ['resolve', 0],
-          ['next'],
-          ['next'],
-          ['resolve', 2],
-          ['next'],
-          ['resolve', 3],
-          ['next'],
-          ['next'],
-        ],
+    poolCase('results keep input order', { items: ['a', 'b', 'c', 'd'] }, [
+      ['next'],
+      ['started', 2],
+      ['resolve', 1],
+      ['waiting'],
+      ['resolve', 0],
+      ['result', value('a', 0)],
+      ['take', value('b', 1)],
+      ['next'],
+      ['started', 4],
+      ['waiting'],
+      ['resolve', 2],
+      ['result', value('c', 2)],
+      ['resolve', 3],
+      ['take', value('d', 3)],
+      ['take', 'done'],
+      ['take', 'done'],
+    ]),
+    poolCase(
+      'a finished result holds its slot while an earlier one runs',
+      { items: null, concurrency: 3 },
+      [
+        ['next'],
+        ['started', 3],
+        ['resolve', 2],
+        ['waiting'],
+        ['resolve', 0],
+        ['result', value('item 0', 0)],
+        ['next'],
+        ['started', 4],
+        ['waiting'],
+        ['resolve', 1],
+        ['result', value('item 1', 1)],
+        ['take', value('item 2', 2)],
+        ['next'],
+        ['started', 6],
+        ['waiting'],
+      ]
+    ),
+    poolCase('no items', { items: [] }, [
+      ['take', 'done'],
+      ['take', 'done'],
+    ]),
+    poolCase('more slots than items', { items: ['a'], concurrency: 4 }, [
+      ['next'],
+      ['started', 1],
+      ['resolve', 0],
+      ['result', value('a', 0)],
+      ['take', 'done'],
+    ]),
+    poolCase(
+      'a worker that returns plain values, one undefined',
+      {
+        items: ['a', 'b', 'c'],
+        workers: { 0: 'plain', 1: 'undefined', 2: 'plain' },
       },
-      trace: [
-        waiting(2),
-        waiting(2),
-        value('a', 0),
-        value('b', 1),
-        waiting(4),
-        value('c', 2),
-        waiting(4),
-        value('d', 3),
-        'done',
-        'done',
-      ],
-      peak: 2,
-    }),
-    poolCase('an endless source is read only as slots free up', {
-      input: {
-        items: null,
-        concurrency: 3,
-        steps: [
-          ['next'],
-          ['resolve', 2],
-          ['resolve', 0],
-          ['next'],
-          ['resolve', 1],
-          ['next'],
-          ['next'],
-        ],
-      },
-      trace: [
-        waiting(3),
-        waiting(3),
-        value('item 0', 0),
-        waiting(4),
-        value('item 1', 1),
-        value('item 2', 2),
-        waiting(6),
-      ],
-      peak: 3,
-    }),
-    poolCase('no items', {
-      input: { items: [], steps: [['next'], ['next']] },
-      trace: ['done', 'done'],
-      peak: 0,
-    }),
-    poolCase('more slots than items', {
-      input: {
-        items: ['a'],
-        concurrency: 4,
-        steps: [['next'], ['resolve', 0], ['next']],
-      },
-      trace: [waiting(1), value('a', 0), 'done'],
-      peak: 1,
-    }),
+      [
+        ['take', value('a', 0)],
+        ['take', { value: null }],
+        ['take', value('c', 2)],
+        ['take', 'done'],
+      ]
+    ),
   ]
 }
 
 function poolFailureCases(): CheckCase<PoolInput>[]
 {
   return [
-    poolCase('a failure stops reading while earlier results come out', {
-      input: {
-        concurrency: 3,
-        steps: [
-          ['next'],
-          ['reject', 2],
-          ['resolve', 0],
-          ['next'],
-          ['resolve', 1],
-          ['next'],
-          ['next'],
-        ],
-      },
-      trace: [
-        waiting(3),
-        waiting(3),
-        value('a', 0),
-        waiting(3),
-        value('b', 1),
-        { error: 'worker 2' },
-        'done',
-      ],
-      peak: 3,
-    }),
-    poolCase('a failure does not wait for a worker that then fails too', {
-      input: {
-        steps: [['next'], ['reject', 0], ['next'], ['reject', 1]],
-      },
-      trace: [waiting(2), { error: 'worker 0' }, 'done', 'idle'],
-      peak: 2,
-    }),
-    poolCase('a worker that throws counts as a failure', {
-      input: { throwsAt: [1], steps: [['next'], ['resolve', 0], ['next']] },
-      trace: [waiting(1), value('a', 0), { error: 'worker 1' }],
-      peak: 2,
-    }),
-    poolCase('nothing starts after return()', {
-      input: {
-        signal: true,
-        steps: [['next'], ['resolve', 0], ['return'], ['reject', 1], ['next']],
-      },
-      trace: [waiting(2), value('a', 0), 'idle', 'idle', 'done'],
-      peak: 2,
-    }),
+    poolCase(
+      'a failure stops reading while earlier results come out',
+      { concurrency: 3 },
+      [
+        ['next'],
+        ['started', 3],
+        ['reject', 2],
+        ['waiting'],
+        ['resolve', 0],
+        ['result', value('a', 0)],
+        ['next'],
+        ['waiting'],
+        ['resolve', 1],
+        ['result', value('b', 1)],
+        ['take', { error: 'worker 2' }],
+        ['take', 'done'],
+      ]
+    ),
+    poolCase('a failure does not wait for a worker that then fails too', {}, [
+      ['next'],
+      ['started', 2],
+      ['reject', 0],
+      ['result', { error: 'worker 0' }],
+      ['take', 'done'],
+      ['reject', 1],
+    ]),
+    poolCase(
+      'a worker that throws counts as a failure',
+      { workers: { 1: 'throws' } },
+      [
+        ['next'],
+        ['started', 2],
+        ['waiting'],
+        ['resolve', 0],
+        ['result', value('a', 0)],
+        ['take', { error: 'worker 1' }],
+        ['take', 'done'],
+      ]
+    ),
+    poolCase('nothing happens after return()', { signal: true }, [
+      ['next'],
+      ['started', 2],
+      ['resolve', 0],
+      ['result', value('a', 0)],
+      ['return'],
+      ['reject', 1],
+      ['take', 'done'],
+    ]),
+    poolCase('return() before the first next()', { signal: true }, [
+      ['return'],
+      ['take', 'done'],
+    ]),
   ]
 }
 
 function poolAbortCases(): CheckCase<PoolInput>[]
 {
-  const reason = { error: 'abort reason' }
   return [
-    poolCase('an abort rejects the waiting call at once', {
-      input: {
-        signal: true,
-        steps: [['next'], ['abort'], ['reject', 0], ['resolve', 1], ['next']],
-      },
-      trace: [waiting(2), reason, 'idle', 'idle', 'done'],
-      peak: 2,
-    }),
-    poolCase('an abort between calls rejects the next one', {
-      input: {
-        signal: true,
-        steps: [
-          ['next'],
-          ['resolve', 1],
-          ['resolve', 0],
-          ['abort'],
-          ['next'],
-          ['next'],
-        ],
-      },
-      trace: [waiting(2), waiting(2), value('a', 0), 'idle', reason, 'done'],
-      peak: 2,
-    }),
-    poolCase('an already aborted signal reads nothing', {
-      input: { signal: true, steps: [['abort'], ['next'], ['next']] },
-      trace: ['idle', reason, 'done'],
-      peak: 0,
-    }),
-    poolCase('no abort listener is left once every result is out', {
-      input: {
-        items: ['a'],
-        signal: true,
-        steps: [['next'], ['resolve', 0], ['next']],
-      },
-      trace: [waiting(1), value('a', 0), 'done'],
-      peak: 1,
-    }),
+    poolCase('an abort rejects the waiting call at once', { signal: true }, [
+      ['next'],
+      ['started', 2],
+      ['abort'],
+      ['result', REASON],
+      ['reject', 0],
+      ['resolve', 1],
+      ['take', 'done'],
+    ]),
+    poolCase('an abort beats a result not returned yet', { signal: true }, [
+      ['next'],
+      ['started', 2],
+      ['resolve & abort', 0],
+      ['result', REASON],
+      ['take', 'done'],
+    ]),
+    poolCase('an abort between calls rejects the next one', { signal: true }, [
+      ['next'],
+      ['started', 2],
+      ['resolve', 1],
+      ['resolve', 0],
+      ['result', value('a', 0)],
+      ['abort'],
+      ['take', REASON],
+      ['take', 'done'],
+    ]),
+    poolCase('an already aborted signal reads nothing', { signal: true }, [
+      ['abort'],
+      ['take', REASON],
+      ['take', 'done'],
+    ]),
+    poolCase(
+      'an abort after the last result beats the end of items',
+      { items: ['a'], signal: true },
+      [
+        ['next'],
+        ['started', 1],
+        ['resolve', 0],
+        ['result', value('a', 0)],
+        ['abort'],
+        ['take', REASON],
+        ['take', 'done'],
+      ]
+    ),
+    poolCase(
+      'no abort listener is left at the end',
+      { items: ['a', 'b'], signal: true },
+      [
+        ['next'],
+        ['started', 2],
+        ['resolve', 0],
+        ['result', value('a', 0)],
+        ['next'],
+        ['waiting'],
+        ['resolve', 1],
+        ['result', value('b', 1)],
+        ['take', 'done'],
+      ]
+    ),
+    poolCase(
+      'an abort after the end changes nothing',
+      { items: ['a'], signal: true },
+      [
+        ['next'],
+        ['started', 1],
+        ['resolve', 0],
+        ['result', value('a', 0)],
+        ['take', 'done'],
+        ['abort'],
+        ['take', 'done'],
+      ]
+    ),
   ]
 }
 
+// run each script on the returned object & on the iterator for await gets
 export function poolCases(): CheckCase<PoolInput>[]
 {
-  return [...poolOrderCases(), ...poolFailureCases(), ...poolAbortCases()]
+  return [
+    ...poolOrderCases(),
+    ...poolFailureCases(),
+    ...poolAbortCases(),
+  ].flatMap((each) => [
+    each,
+    {
+      ...each,
+      name: `${each.name}, in for await`,
+      input: { ...each.input, forAwait: true },
+    },
+  ])
 }
 
 // === Grading ===
@@ -757,7 +890,8 @@ function describeMismatch(
   return `${path.join('.') || 'output'} should be ${brief(expected)}, got ${brief(got)}`
 }
 
-// compare case by case & name the first one that is wrong
+// compare case by case & name the first one that is wrong. right outputs still
+// fail when the module breaks the run after them or adds to the report
 function compareReport(
   check: ModuleCheck,
   cases: CheckCase[],
@@ -775,7 +909,10 @@ function compareReport(
   {
     // a kill can cut the last line short, which reads as no result
     const parsed = tryParseJson(lines[index] ?? '')
-    const report = isObject(parsed) ? (parsed as CheckReport) : null
+    const report =
+      isObject(parsed) && Object.keys(parsed).length === 1
+        ? (parsed as CheckReport)
+        : null
     const fail = (why: string) => ({
       passed: false,
       detail: `${check.module}, ${name}: ${why}`,
@@ -794,6 +931,17 @@ function compareReport(
       return fail(describeMismatch(expected, report.output))
     }
   }
+  const broken = (why: string) => ({
+    passed: false,
+    detail: `${check.module} gave every expected output, but ${why}`,
+  })
+  if (result.limit || result.code !== 0)
+  {
+    return broken(`the check ${describeExit(result)}`)
+  }
+  // the last line ends w/ a newline, so splitting leaves one empty string
+  const extra = lines.slice(cases.length).join('\n')
+  if (extra !== '') return broken(`the report goes on: ${brief(extra)}`)
   return { passed: true, detail: `${cases.length} hidden cases passed` }
 }
 

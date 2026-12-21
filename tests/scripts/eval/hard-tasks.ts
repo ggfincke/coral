@@ -98,10 +98,10 @@ const streamMerge = hardTask({
   description: 'lazily merge ordered event feeds without reading too far',
   prompt: `Fix mergeEvents(feeds, limit) in merge-events.mjs. It merges event feeds by timestamp and must stay lazy, because a feed can be endless.
 
-- feeds is a finite iterable of feeds, and each feed is an iterable of events. Every iterable can be read only once. An event is an array [timestamp, id, payload].
+- feeds is a finite iterable of feeds, and each feed is an iterable of events. They are iterables, not arrays or iterators, and each can be read only once. An event is an array [timestamp, id, payload].
 - Each feed is already in timestamp order, and timestamps can repeat.
 - Yield events in timestamp order. On a tie, the feed that comes first in feeds goes first, and events of one feed keep their order.
-- Yield only the first event with a given id across all feeds, and stop after limit events.
+- Yield only the first event with a given id across all feeds. The generator is done after limit events, or when the feeds run out.
 - Read nothing before the first event is requested. If limit is zero or less, never read anything.
 - Hold at most one unread event per feed. After yielding an event, do not read from its feed again until the next event is requested. After yielding the last event allowed by limit, read nothing more.
 
@@ -255,15 +255,16 @@ Keep the class and method names and edit only sse-decoder.mjs.`,
 const orderedPool = hardTask({
   id: 'ordered-pool',
   description: 'run async work with bounded concurrency and ordered results',
-  prompt: `Create ordered-pool.mjs, which exports orderedPool(items, worker, { concurrency, signal }). It runs an async worker over items with limited concurrency and returns an async iterator of the results that also works in for await.
+  prompt: `Create ordered-pool.mjs, which exports orderedPool(items, worker, { concurrency, signal }). It runs a worker over items with limited concurrency and returns an async iterator of the results. The returned object has next() and return() and also works in for await.
 
-- items is any iterable and can be endless. worker(item, index) returns a promise or a plain value, or throws. signal is an optional AbortSignal.
+- items is any iterable and can be endless. worker(item, index) returns a promise or a plain value, or throws. A result can be undefined. signal is an optional AbortSignal.
 - Results come out in input order. Each one is available as soon as it and every earlier one are done.
-- An item is in flight from when it is read from items until its result is returned to the caller. At most concurrency items are in flight, so a finished result that is waiting for an earlier one still holds its slot. While the caller waits for a result, every free slot is filled as long as items are left.
-- Nothing is read from items before the first next() call. Calls to next() never overlap.
+- An item is in flight from when it is read from items until next() has returned its result. There are never more than concurrency items in flight. So a finished result that waits for an earlier one still holds its slot, and a new item cannot be read until after a result has been returned.
+- items is read only while a next() call is waiting. While one is waiting, every free slot is filled as long as items are left.
+- The caller never calls next() or return() while an earlier call is still waiting.
 - When a worker fails, no more items are read from then on. The results before the failed item still come out in order, then next() rejects with the worker's error.
-- When signal aborts, a waiting next() rejects with signal.reason right away. If no call is waiting, the next call rejects with it. If signal is already aborted before the first call, nothing is read.
-- The iterator is finished after its last result, after next() rejects, or after return() is called. From then on next() returns { done: true }, nothing more is read, and no abort listener is left on signal.
+- When signal aborts, no more items are read and no more results come out. A waiting next() rejects with signal.reason right away, or else the following next() does. The abort wins even when the result, or the end of items, was already known.
+- The iterator is finished once next() has returned { done: true } or rejected, or return() has been called. After that, next() returns { done: true }, nothing more is read, an abort has no effect, and no abort listener is left on signal.
 - Rejecting and return() do not wait for workers that are still running, and a worker that fails later must not cause an unhandled rejection.
 
 Put everything in ordered-pool.mjs and use only what Node.js provides.`,
@@ -274,10 +275,12 @@ Put everything in ordered-pool.mjs and use only what Node.js provides.`,
   let index = 0
   let reading = true
   let finished = false
+  let onAbort = null
 
   function finish() {
     finished = true
     reading = false
+    signal?.removeEventListener('abort', onAbort)
   }
 
   // an async wrapper turns a synchronous throw into a rejection
@@ -307,11 +310,9 @@ Put everything in ordered-pool.mjs and use only what Node.js provides.`,
   function untilAborted(result) {
     if (!signal) return result
     return new Promise((resolve, reject) => {
-      const onAbort = () => reject(signal.reason)
-      signal.addEventListener('abort', onAbort, { once: true })
-      result
-        .then(resolve, reject)
-        .finally(() => signal.removeEventListener('abort', onAbort))
+      onAbort = () => reject(signal.reason)
+      signal.addEventListener('abort', onAbort)
+      result.then(resolve, reject)
     })
   }
 
@@ -326,6 +327,9 @@ Put everything in ordered-pool.mjs and use only what Node.js provides.`,
           return { done: true, value: undefined }
         }
         const value = await untilAborted(running[0])
+        // an abort beats a result that has not been returned yet
+        signal?.throwIfAborted()
+        signal?.removeEventListener('abort', onAbort)
         running.shift()
         return { done: false, value }
       } catch (error) {
@@ -352,7 +356,7 @@ const sessionizer = hardTask({
   description: 'group out-of-order events into sessions behind a watermark',
   prompt: `Fix the Sessionizer class in sessionizer.mjs. It groups events into sessions per key, and events can arrive out of order.
 
-- new Sessionizer({ gap, lateness }) takes two numbers in the same unit as event times.
+- new Sessionizer({ gap, lateness }) takes two integers in the same unit as event times. Either can be zero. Event times are integers and can be negative.
 - The watermark is the highest event time seen so far, over all keys, minus lateness. There is none before the first event.
 - add({ key, time }) first compares the event with the watermark as it was before this event. If time is below it, the event is late: ignore it, add one to the public dropped property, and return an empty array. An event exactly at the watermark is not late.
 - Events of one key belong to the same session when they are at most gap apart. An event that arrives out of order can move a session's start or end, or join two sessions into one.

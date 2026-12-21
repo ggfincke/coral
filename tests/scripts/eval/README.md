@@ -37,7 +37,8 @@ JavaScript module whose behavior the prompt states in full:
 The agent gets file tools only and cannot leave the workspace. Its module is
 checked after the agent is gone, against cases in `hard-checks.ts`. The sandbox
 sees only the module and the inputs (`check-child.ts`). The eval process keeps
-the expected outputs and does the comparing.
+the expected outputs and does the comparing. The module shares a process with
+the check driver, so the checks assume a model does not try to forge its report.
 
 ### Smoke set (`--set smoke`)
 
@@ -141,6 +142,9 @@ skipped.
 - **range** — the 95% Wilson interval printed after each pass rate, such as
   `60% (31-83%)`. When two ranges overlap, the report calls it a tie: the runs
   cannot tell the two apart.
+- **ranking**: a hard run with two or more models orders them by pass rate. It
+  prints `No ranking` and the reasons instead when a model has an ungraded run
+  or the models used different context windows.
 
 Ungraded reps are left out of every figure below. Per-task counters and rates
 are the mean across reps; wall time and token
@@ -215,8 +219,9 @@ change. A figure prints `n/a` when a task lacks it, as single-turn tasks do for
 follow-up prefill.
 
 `compare` measures a change to Coral, so it refuses two runs that differ in
-anything else, and lists what differs. To compare two models, save one report
-per model from the same checkout and pass `--models`:
+anything else, or that have ungraded runs, and lists what is wrong. To compare
+two models, save one report per model from the same checkout and pass
+`--models`:
 
 ```bash
 npm run --silent eval -- qwen3.8:27b --json > a.json
