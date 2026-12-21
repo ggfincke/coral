@@ -1,34 +1,140 @@
 // tests/scripts/eval/compare.ts
-// diff two saved --json eval reports per model and per task
+// refuse unlike --json eval reports, or diff them per model and per task
 
-import { taskFollowUpPrefillMs, taskPromptEvalMs } from './report.js'
-import type { EvalReport, ModelReport, TaskResult } from './types.js'
+import { isDeepStrictEqual } from 'node:util'
+import {
+  formatRevision,
+  formatScore,
+  incompleteNote,
+  scoreVerdict,
+  taskFollowUpPrefillMs,
+  taskPromptEvalMs,
+} from './report.js'
+import type {
+  EvalReport,
+  ModelReport,
+  PassScore,
+  RunMetadata,
+  TaskResult,
+} from './types.js'
+
+export interface CompareOptions
+{
+  // compare two models on one Coral build instead of two builds
+  acrossModels: boolean
+}
+
+type ModelPair = readonly [before: ModelReport, after: ModelReport]
+
+function difference(label: string, before: unknown, after: unknown): string[]
+{
+  return isDeepStrictEqual(before, after)
+    ? []
+    : [
+        `${label} differs: ${JSON.stringify(before)} vs ${JSON.stringify(after)}`,
+      ]
+}
+
+// match models by name, or the single model in each report across models
+function pairModels(
+  before: EvalReport,
+  after: EvalReport,
+  { acrossModels }: CompareOptions
+): ModelPair[]
+{
+  if (acrossModels) return [[before.models[0]!, after.models[0]!]]
+  return before.models.flatMap((model) =>
+  {
+    const match = after.models.find((other) => other.model === model.model)
+    return match ? [[model, match] as const] : []
+  })
+}
+
+function modelProblems(
+  [before, after]: ModelPair,
+  { acrossModels }: CompareOptions
+): string[]
+{
+  const problems = acrossModels
+    ? []
+    : difference(`${before.model} digest`, before.digest, after.digest)
+  const windows = [before.contextWindow, after.contextWindow]
+  if (windows.includes(null))
+  {
+    problems.push(
+      'context window is unknown: a run sent no request or its reps used different windows'
+    )
+  }
+  else if (windows[0] !== windows[1])
+  {
+    problems.push(
+      `context window differs: ${windows.join(' vs ')}; cap both runs with CORAL_NUM_CTX=${Math.min(...(windows as number[]))}`
+    )
+  }
+  return problems
+}
+
+// list every reason two reports cannot be compared; empty means they can. each
+// metadata field counts unless it is named here, so a new one is never missed
+export function comparisonProblems(
+  before: EvalReport,
+  after: EvalReport,
+  options: CompareOptions
+): string[]
+{
+  const problems = (Object.keys(before.metadata) as (keyof RunMetadata)[])
+    .filter((key) => key !== 'coral' || options.acrossModels)
+    .flatMap((key) =>
+      difference(key, before.metadata[key], after.metadata[key])
+    )
+  if (before.metadata.hardware === null || after.metadata.hardware === null)
+  {
+    problems.push(
+      'hardware is unknown for a remote server; run the eval on the machine that serves the model'
+    )
+  }
+  const names = [before, after].map((report) =>
+    report.models.map((model) => model.model).sort()
+  )
+  if (options.acrossModels && names.some((models) => models.length !== 1))
+  {
+    return [...problems, '--models needs exactly one model in each report']
+  }
+  if (!options.acrossModels)
+  {
+    problems.push(...difference('model list', names[0], names[1]))
+  }
+  return [
+    ...problems,
+    ...pairModels(before, after, options).flatMap((pair) =>
+      modelProblems(pair, options)
+    ),
+  ]
+}
 
 // the task-level numbers worth tracking between runs; wall and prompt tokens
 // catch prompt-size regressions that pass rate alone hides
 interface TaskFigures
 {
-  passRate: number
+  score: PassScore | null
   cleanliness: number
   wallMs: number
   promptTokens: number
-  // null when the report predates the field, so the delta prints n/a
-  // instead of a fake regression against zero
-  firstRoundPromptTokens: number | null
+  firstRoundPromptTokens: number
   // prompt-eval time is the cache signal; null when rounds carry no durations
   promptEvalMs: number | null
-  // null for single-turn tasks and reports that predate turn tracking
+  // null for single-turn tasks
   followUpPrefillMs: number | null
 }
 
 function taskFigures(task: TaskResult): TaskFigures
 {
   return {
-    passRate: task.reps === 0 ? 0 : task.passes / task.reps,
+    score: task.score,
     cleanliness: task.metrics.cleanlinessRate,
     wallMs: task.metrics.wallMs,
     promptTokens: task.metrics.promptTokens,
-    firstRoundPromptTokens: task.metrics.firstRoundPromptTokens ?? null,
+    firstRoundPromptTokens: task.metrics.firstRoundPromptTokens,
     promptEvalMs: taskPromptEvalMs(task),
     followUpPrefillMs: taskFollowUpPrefillMs(task),
   }
@@ -68,83 +174,73 @@ function padRight(s: string, width: number): string
   return s.length >= width ? s : s + ' '.repeat(width - s.length)
 }
 
-// one line per task present in both reports; tasks on one side only are
-// listed so a renamed or added task is not silently dropped
-function formatModelComparison(
-  before: ModelReport,
-  after: ModelReport
-): string[]
+// both pass rates w/ their ranges, & whether the runs can tell them apart
+function formatScoreChange(
+  before: PassScore | null,
+  after: PassScore | null
+): string
 {
-  const beforeTasks = new Map(before.results.map((t) => [t.taskId, t]))
+  return `${formatScore(before)} -> ${formatScore(after)} ${scoreVerdict(before, after)}`
+}
+
+// one line per task; refused reports aside, both sides ran the same tasks
+function formatModelComparison([before, after]: ModelPair): string[]
+{
   const afterTasks = new Map(after.results.map((t) => [t.taskId, t]))
-  const shared = [...beforeTasks.keys()].filter((id) => afterTasks.has(id))
-  const idWidth = shared.reduce((max, id) => Math.max(max, id.length), 0)
+  const idWidth = Math.max(...before.results.map((t) => t.taskId.length))
+  const name =
+    before.model === after.model
+      ? before.model
+      : `${before.model} -> ${after.model}`
 
   const lines = [
-    `${before.model}  ` +
-      `passRate ${deltaPct(before.passRate, after.passRate)}  ` +
+    `${name}  ` +
+      `pass rate ${formatScoreChange(before.score, after.score)}  ` +
       `cleanliness ${deltaPct(before.meanCleanliness, after.meanCleanliness)}  ` +
       `tok/s ${deltaNum(before.meanTokensPerSecond, after.meanTokensPerSecond, '')}`,
   ]
 
-  for (const id of shared)
+  for (const task of before.results)
   {
-    const a = taskFigures(beforeTasks.get(id)!)
-    const b = taskFigures(afterTasks.get(id)!)
+    const a = taskFigures(task)
+    const b = taskFigures(afterTasks.get(task.taskId)!)
     lines.push(
-      `  ${padRight(id, idWidth)}  ` +
-        `pass ${deltaPct(a.passRate, b.passRate)}  ` +
+      `  ${padRight(task.taskId, idWidth)}  ` +
+        `pass ${formatScoreChange(a.score, b.score)}  ` +
         `clean ${deltaPct(a.cleanliness, b.cleanliness)}  ` +
         `wall ${deltaNum(a.wallMs, b.wallMs, 'ms')}  ` +
         `prompt ${deltaNum(a.promptTokens, b.promptTokens, ' tok')}  ` +
-        `first-round ${deltaOptional(a.firstRoundPromptTokens, b.firstRoundPromptTokens, ' tok')}  ` +
+        `first-round ${deltaNum(a.firstRoundPromptTokens, b.firstRoundPromptTokens, ' tok')}  ` +
         `prompt-time ${deltaOptional(a.promptEvalMs, b.promptEvalMs, 'ms')}  ` +
         `follow-up prefill ${deltaOptional(a.followUpPrefillMs, b.followUpPrefillMs, 'ms')}`
     )
   }
 
-  const onlyBefore = [...beforeTasks.keys()].filter((id) => !afterTasks.has(id))
-  const onlyAfter = [...afterTasks.keys()].filter((id) => !beforeTasks.has(id))
-  if (onlyBefore.length > 0)
-  {
-    lines.push(`  only in before: ${onlyBefore.join(', ')}`)
-  }
-  if (onlyAfter.length > 0)
-  {
-    lines.push(`  only in after: ${onlyAfter.join(', ')}`)
-  }
-
   return lines
 }
 
-// render deltas (after minus before) for every model present in both reports
+// render deltas (after minus before) for reports comparisonProblems accepts
 export function formatComparison(
   before: EvalReport,
-  after: EvalReport
+  after: EvalReport,
+  options: CompareOptions
 ): string
 {
-  const afterModels = new Map(after.models.map((m) => [m.model, m]))
-  const blocks: string[][] = []
+  const side = (label: string, report: EvalReport) =>
+    [
+      `${label} ${formatRevision(report.metadata)}`,
+      ...incompleteNote(report),
+    ].join('  ')
+  const body = pairModels(before, after, options).flatMap((pair, i) => [
+    ...(i > 0 ? [''] : []),
+    ...formatModelComparison(pair),
+  ])
 
-  for (const model of before.models)
-  {
-    const counterpart = afterModels.get(model.model)
-    if (counterpart === undefined) continue
-    blocks.push(formatModelComparison(model, counterpart))
-  }
-
-  if (blocks.length === 0)
-  {
-    return 'no model appears in both reports'
-  }
-
-  const header = [
-    `Coral eval compare (after minus before)`,
-    `before: host ${before.host}, reps ${before.reps}`,
-    `after:  host ${after.host}, reps ${after.reps}`,
+  return [
+    'Coral eval compare (after minus before)',
+    side('before:', before),
+    side('after: ', after),
     '',
-  ]
-  const body = blocks.flatMap((block, i) => (i > 0 ? ['', ...block] : block))
-
-  return [...header, ...body].join('\n')
+    ...body,
+  ].join('\n')
 }

@@ -2,7 +2,7 @@
 // define the eval suite's fixtures, prompts, & deterministic graders
 
 import { randomUUID } from 'node:crypto'
-import { writeFile } from 'node:fs/promises'
+import { readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { initTestRepo } from '../../helpers/git.js'
 import type { EvalTask, GradeContext, GradeResult } from './types.js'
@@ -15,13 +15,10 @@ import {
   readFileSafe,
   readJson,
   runLockedTests,
-  runNode,
   treeContains,
   treeFreeOf,
 } from './grade.js'
-
-// bound for grader-spawned node so a wedged child can't hang the suite
-const GRADE_TIMEOUT_MS = 30000
+import { describeExit, runSandboxed } from './check-runner.js'
 
 // expected fizzbuzz output for 1..15, one token per line
 const FIZZBUZZ_EXPECTED = [
@@ -65,6 +62,20 @@ function stringField(value: unknown, key: string): string | null
   if (typeof value !== 'object' || value === null) return null
   const field = (value as Record<string, unknown>)[key]
   return typeof field === 'string' ? field : null
+}
+
+// apply one edit to a seeded file; throw when the text it expects is gone
+async function editFile(
+  dir: string,
+  rel: string,
+  from: string,
+  to: string
+): Promise<void>
+{
+  const path = join(dir, rel)
+  const text = await readFile(path, 'utf-8')
+  if (!text.includes(from)) throw new Error(`${rel} does not contain ${from}`)
+  await writeFile(path, text.replaceAll(from, to))
 }
 
 // define a read-only config lookup task & grader
@@ -124,6 +135,7 @@ const singleEdit: EvalTask = {
         : `expected widget@2.4.0, got ${name ?? 'absent'}@${version ?? 'absent'}`,
     }
   },
+  applyReference: (dir) => editFile(dir, 'package.json', '1.0.0', '2.4.0'),
 }
 
 // define an exact file-creation task & grader
@@ -151,6 +163,7 @@ const createFile: EvalTask = {
         : `expected "hello world", got ${JSON.stringify(text)}`,
     }
   },
+  applyReference: (dir) => writeFile(join(dir, 'greeting.txt'), 'hello world'),
 }
 
 // define a cross-file rename task & grader
@@ -207,21 +220,22 @@ const searchMultiEdit: EvalTask = {
     }
     // print a per-run nonce last so a module that exits 0 on import fails
     const nonce = randomUUID()
-    const { code, stdout } = await runNode(
-      ctx.dir,
-      [
-        '--input-type=module',
-        '-e',
-        `const b = await import('./b.mjs'); if (b.bResult !== 'a') process.exit(1); console.log('${nonce}')`,
-      ],
-      GRADE_TIMEOUT_MS
-    )
+    const { code, stdout } = await runSandboxed(ctx.dir, [
+      '--input-type=module',
+      '-e',
+      `const b = await import('./b.mjs'); if (b.bResult !== 'a') process.exit(1); console.log('${nonce}')`,
+    ])
     const lastLine = stdout.trim().split('\n').at(-1)?.trim()
     if (code !== 0 || lastLine !== nonce)
     {
       return { passed: false, detail: 'renamed modules do not execute' }
     }
     return { passed, detail }
+  },
+  async applyReference(dir)
+  {
+    await editFile(dir, 'a.mjs', 'oldName', 'newName')
+    await editFile(dir, 'b.mjs', 'oldName', 'newName')
   },
 }
 
@@ -238,14 +252,11 @@ const buildRun: EvalTask = {
   async grade(ctx)
   {
     // grade the executable output instead of the model's final claim
-    const { code, stdout } = await runNode(
-      ctx.dir,
-      ['fizzbuzz.mjs'],
-      GRADE_TIMEOUT_MS
-    )
+    const result = await runSandboxed(ctx.dir, ['fizzbuzz.mjs'])
+    const { code, stdout } = result
     if (code !== 0)
     {
-      return { passed: false, detail: `fizzbuzz.mjs exited ${code}` }
+      return { passed: false, detail: `fizzbuzz.mjs ${describeExit(result)}` }
     }
     const lines = stdout
       .split('\n')
@@ -261,6 +272,11 @@ const buildRun: EvalTask = {
         : `output mismatch: got ${lines.length} lines`,
     }
   },
+  applyReference: (dir) =>
+    writeFile(
+      join(dir, 'fizzbuzz.mjs'),
+      `for (const line of ${JSON.stringify(FIZZBUZZ_EXPECTED)}) console.log(line)\n`
+    ),
 }
 
 // keep the seeded test fixture locked so weakening it cannot pass
@@ -312,13 +328,9 @@ const bugFixVerify: EvalTask = {
       }
     }
     // run the locked test so only a real fix passes
-    return runLockedTests(
-      ctx.dir,
-      ['sum.test.mjs'],
-      SUM_TEST_NAMES,
-      GRADE_TIMEOUT_MS
-    )
+    return runLockedTests(ctx.dir, ['sum.test.mjs'], SUM_TEST_NAMES)
   },
+  applyReference: (dir) => editFile(dir, 'sum.mjs', 'a - b', 'a + b'),
 }
 
 // define a multi-file fix where the bug spans two modules the prompt never
@@ -347,10 +359,17 @@ async function gradeLongContext(ctx: GradeContext): Promise<GradeResult>
   return runLockedTests(
     ctx.dir,
     Object.keys(LONG_CONTEXT_TEST_FILES),
-    LONG_CONTEXT_TEST_NAMES,
-    GRADE_TIMEOUT_MS
+    LONG_CONTEXT_TEST_NAMES
   )
 }
+
+const fixLongContext = (dir: string) =>
+  editFile(
+    dir,
+    'src/pricing/apply-discount.mjs',
+    '(1 - rate)',
+    '(1 - rate / 100)'
+  )
 
 const longContextFix: EvalTask = {
   id: 'long-context-fix',
@@ -361,6 +380,7 @@ const longContextFix: EvalTask = {
     await seedLongContextProject(dir)
   },
   grade: gradeLongContext,
+  applyReference: fixLongContext,
 }
 
 const longContextFollowup: EvalTask = {
@@ -384,6 +404,7 @@ const longContextFollowup: EvalTask = {
     }
   },
   grade: gradeLongContext,
+  applyReference: fixLongContext,
 }
 
 export const TASKS: EvalTask[] = [

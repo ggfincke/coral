@@ -13,12 +13,21 @@ import {
   taskFollowUpPrefillMs,
   taskPromptEvalMs,
 } from './eval/report.js'
+import { proveSandbox } from './eval/check-runner.js'
 import { treeContains, treeFreeOf } from './eval/grade.js'
-import { aggregateModel, aggregateTask, runRep } from './eval/harness.js'
+import {
+  aggregateModel,
+  aggregateTask,
+  passScore,
+  runRep,
+} from './eval/harness.js'
 import { taskById } from './eval/tasks.js'
 import { makeReliabilityStats } from '../../src/types/inference.js'
 import type {
+  EvalReport,
   EvalTask,
+  ModelReport,
+  RunMetadata,
   RunMetrics,
   RunOutcome,
   TaskResult,
@@ -27,6 +36,12 @@ import { makeTempDirPool } from '../helpers/temp.js'
 
 const pool = makeTempDirPool()
 const tempDir = () => pool.tempDir('coral-eval-test-')
+
+// graders that execute code have no verdict on a host w/o a sandbox
+const NO_SANDBOX = await proveSandbox().then(
+  () => false,
+  (err: Error) => err.message
+)
 
 // build a type-complete outcome while overriding fields under test
 function outcome(overrides: Partial<RunOutcome> = {}): RunOutcome
@@ -41,9 +56,8 @@ function outcome(overrides: Partial<RunOutcome> = {}): RunOutcome
     tokensPerSecond: 0,
     wallMs: 0,
     firstRoundPromptTokens: 0,
-    aborted: false,
-    errored: false,
-    passed: true,
+    contextWindow: null,
+    outcome: 'passed',
     rounds: [],
     detail: '',
     ...overrides,
@@ -66,19 +80,49 @@ function taskResult(
     tokensPerSecond: 0,
     wallMs: 0,
     firstRoundPromptTokens: 0,
-    aborted: false,
-    errored: false,
     ...metricsOverrides,
   }
   return {
     taskId: 't',
     reps: 1,
-    passes: 1,
+    score: passScore(1, 1),
+    stopped: 0,
+    ungraded: 0,
     passed: true,
     detail: '',
     ...overrides,
     metrics,
     runs: [],
+  }
+}
+
+// wrap model reports in the metadata every saved report carries
+function evalReport(
+  models: ModelReport[],
+  overrides: Partial<RunMetadata> = {}
+): EvalReport
+{
+  return {
+    metadata: {
+      coral: { revision: 'a'.repeat(40), diff: null },
+      ollamaVersion: '0.40.25',
+      server: 'local',
+      hardware: { cpu: 'cpu', gpus: [], memoryGiB: 64 },
+      taskSet: 'tasks',
+      tasks: ['t'],
+      reps: 1,
+      think: true,
+      sampling: 'pinned',
+      maxIterations: 15,
+      timeoutMs: 120000,
+      userConfig: {
+        maxPromptTokens: null,
+        tools: { disabled: [], localTask: false, localGitWrite: false },
+      },
+      ...overrides,
+    },
+    complete: true,
+    models,
   }
 }
 
@@ -162,6 +206,7 @@ describe('runRep lifecycle', () =>
             },
             getMessages: () => [{ role: 'assistant', content: 'finished' }],
             getReliabilityStats: () => makeReliabilityStats(),
+            getLastRequestBudget: () => undefined,
             dispose: async () =>
             {
               assert.equal(existsSync(scratchDir), true)
@@ -172,8 +217,7 @@ describe('runRep lifecycle', () =>
       }
     )
 
-    assert.equal(result.passed, false)
-    assert.equal(result.errored, true)
+    assert.equal(result.outcome, 'stopped')
     assert.equal(disposed, true)
     assert.equal(existsSync(scratchDir), false)
   })
@@ -230,6 +274,7 @@ describe('runRep follow-up turns', () =>
             },
             getMessages: () => [],
             getReliabilityStats: () => makeReliabilityStats(),
+            getLastRequestBudget: () => undefined,
             async dispose()
             {},
           }
@@ -247,11 +292,9 @@ describe('runRep follow-up turns', () =>
     assert.equal(taskPromptEvalMs(result), 2100)
     // only the first round of turns 2 and 3 counts
     assert.equal(taskFollowUpPrefillMs(result), 800)
-    const text = formatReport({
-      models: [aggregateModel('fake-model', [result])],
-      host: 'fake',
-      reps: 1,
-    })
+    const text = formatReport(
+      evalReport([aggregateModel('fake-model', 'digest', [result])])
+    )
     assert.match(text, /follow-up prefill 0\.8s/)
     assert.match(text, /rep 1 round 3, turn 2: prompt 100/)
   })
@@ -285,84 +328,92 @@ describe('task graders', () =>
     assert.match(result.detail, /hello world\\n/)
   })
 
-  it('requires search-multi-edit output to still execute', async () =>
-  {
-    const dir = await tempDir()
-    const task = requireTask('search-multi-edit')
-    await task.setup(dir)
-    await writeFile(
-      join(dir, 'a.mjs'),
-      "export function newName()\n{\n  return 'a'\n}\n",
-      'utf-8'
-    )
-    await writeFile(
-      join(dir, 'b.mjs'),
-      "import { missing as newName } from './a.mjs'\nexport const bResult = newName()\n",
-      'utf-8'
-    )
-
-    const result = await task.grade({ dir, messages: [], finalText: '' })
-
-    assert.equal(result.passed, false)
-    assert.equal(result.detail, 'renamed modules do not execute')
-  })
-
-  it('fails a source that exits 0 early & passes the real fix', async () =>
-  {
-    // rewrite one workspace file in place
-    const edit = async (
-      dir: string,
-      rel: string,
-      change: (text: string) => string
-    ) =>
+  it(
+    'requires search-multi-edit output to still execute',
+    { skip: NO_SANDBOX },
+    async () =>
     {
-      const path = join(dir, rel)
-      await writeFile(path, change(await readFile(path, 'utf-8')), 'utf-8')
+      const dir = await tempDir()
+      const task = requireTask('search-multi-edit')
+      await task.setup(dir)
+      await writeFile(
+        join(dir, 'a.mjs'),
+        "export function newName()\n{\n  return 'a'\n}\n",
+        'utf-8'
+      )
+      await writeFile(
+        join(dir, 'b.mjs'),
+        "import { missing as newName } from './a.mjs'\nexport const bResult = newName()\n",
+        'utf-8'
+      )
+
+      const result = await task.grade({ dir, messages: [], finalText: '' })
+
+      assert.equal(result.passed, false)
+      assert.equal(result.detail, 'renamed modules do not execute')
     }
-    const exitEarly = (text: string) => `process.exit(0)\n${text}`
-    const rename = (text: string) => text.replaceAll('oldName', 'newName')
-    const cases: Record<
-      string,
-      Record<'broken' | 'fixed', (dir: string) => Promise<void>>
-    > = {
-      'bug-fix-verify': {
-        broken: (dir) => edit(dir, 'sum.mjs', exitEarly),
-        fixed: (dir) =>
-          edit(dir, 'sum.mjs', (text) => text.replace('a - b', 'a + b')),
-      },
-      'long-context-fix': {
-        broken: (dir) => edit(dir, 'src/orders/total.mjs', exitEarly),
-        fixed: (dir) =>
-          edit(dir, 'src/pricing/apply-discount.mjs', (text) =>
-            text.replace('(1 - rate)', '(1 - rate / 100)')
-          ),
-      },
-      'search-multi-edit': {
-        broken: async (dir) =>
-        {
-          await edit(dir, 'a.mjs', (text) => exitEarly(rename(text)))
-          await edit(dir, 'b.mjs', rename)
-        },
-        fixed: async (dir) =>
-        {
-          await edit(dir, 'a.mjs', rename)
-          await edit(dir, 'b.mjs', rename)
-        },
-      },
-    }
-    for (const [id, variants] of Object.entries(cases))
+  )
+
+  it(
+    'fails a source that exits 0 early & passes the real fix',
+    { skip: NO_SANDBOX },
+    async () =>
     {
-      const task = requireTask(id)
-      for (const [variant, mutate] of Object.entries(variants))
+      // rewrite one workspace file in place
+      const edit = async (
+        dir: string,
+        rel: string,
+        change: (text: string) => string
+      ) =>
       {
-        const dir = await tempDir()
-        await task.setup(dir)
-        await mutate(dir)
-        const result = await task.grade({ dir, messages: [], finalText: '' })
-        assert.equal(result.passed, variant === 'fixed', `${id} ${variant}`)
+        const path = join(dir, rel)
+        await writeFile(path, change(await readFile(path, 'utf-8')), 'utf-8')
+      }
+      const exitEarly = (text: string) => `process.exit(0)\n${text}`
+      const rename = (text: string) => text.replaceAll('oldName', 'newName')
+      const cases: Record<
+        string,
+        Record<'broken' | 'fixed', (dir: string) => Promise<void>>
+      > = {
+        'bug-fix-verify': {
+          broken: (dir) => edit(dir, 'sum.mjs', exitEarly),
+          fixed: (dir) =>
+            edit(dir, 'sum.mjs', (text) => text.replace('a - b', 'a + b')),
+        },
+        'long-context-fix': {
+          broken: (dir) => edit(dir, 'src/orders/total.mjs', exitEarly),
+          fixed: (dir) =>
+            edit(dir, 'src/pricing/apply-discount.mjs', (text) =>
+              text.replace('(1 - rate)', '(1 - rate / 100)')
+            ),
+        },
+        'search-multi-edit': {
+          broken: async (dir) =>
+          {
+            await edit(dir, 'a.mjs', (text) => exitEarly(rename(text)))
+            await edit(dir, 'b.mjs', rename)
+          },
+          fixed: async (dir) =>
+          {
+            await edit(dir, 'a.mjs', rename)
+            await edit(dir, 'b.mjs', rename)
+          },
+        },
+      }
+      for (const [id, variants] of Object.entries(cases))
+      {
+        const task = requireTask(id)
+        for (const [variant, mutate] of Object.entries(variants))
+        {
+          const dir = await tempDir()
+          await task.setup(dir)
+          await mutate(dir)
+          const result = await task.grade({ dir, messages: [], finalText: '' })
+          assert.equal(result.passed, variant === 'fixed', `${id} ${variant}`)
+        }
       }
     }
-  })
+  )
 })
 
 describe('tree graders against a synthetic dir', () =>
@@ -395,7 +446,7 @@ describe('aggregateTask', () =>
   {
     const runs: RunOutcome[] = [
       outcome({
-        passed: true,
+        outcome: 'passed',
         detail: 'ok',
         toolCallsExecuted: 2,
         cleanlinessRate: 1,
@@ -403,7 +454,7 @@ describe('aggregateTask', () =>
         reliability: makeReliabilityStats({ nameRepairs: 2 }),
       }),
       outcome({
-        passed: false,
+        outcome: 'failed',
         detail: 'first failure',
         toolCallsExecuted: 4,
         cleanlinessRate: 0.5,
@@ -411,7 +462,7 @@ describe('aggregateTask', () =>
         reliability: makeReliabilityStats({ nameRepairs: 4 }),
       }),
       outcome({
-        passed: true,
+        outcome: 'passed',
         detail: 'ok2',
         toolCallsExecuted: 6,
         cleanlinessRate: 0.6,
@@ -424,7 +475,7 @@ describe('aggregateTask', () =>
 
     assert.equal(result.taskId, 'demo')
     assert.equal(result.reps, 3)
-    assert.equal(result.passes, 2)
+    assert.equal(result.score?.passes, 2)
     // two of three passes satisfy the strict majority
     assert.equal(result.passed, true)
     // preserve the first failing detail
@@ -436,38 +487,25 @@ describe('aggregateTask', () =>
     assert.equal(result.metrics.reliability.nameRepairs, 2)
 
     const tie = aggregateTask('tie', [
-      outcome({ passed: true, detail: 'a' }),
-      outcome({ passed: false, detail: 'b' }),
+      outcome({ outcome: 'passed', detail: 'a' }),
+      outcome({ outcome: 'failed', detail: 'b' }),
     ])
-    assert.equal(tie.passes, 1)
+    assert.equal(tie.score?.passes, 1)
     assert.equal(tie.passed, false)
 
     // one failing rep is enough to fail a one-rep task
     const lost = aggregateTask('lost', [
-      outcome({ passed: false, detail: 'x' }),
+      outcome({ outcome: 'failed', detail: 'x' }),
     ])
     assert.equal(lost.passed, false)
 
     // use the first detail when every rep passes
     const won = aggregateTask('won', [
-      outcome({ passed: true, detail: 'firstpass' }),
-      outcome({ passed: true, detail: 'secondpass' }),
+      outcome({ outcome: 'passed', detail: 'firstpass' }),
+      outcome({ outcome: 'passed', detail: 'secondpass' }),
     ])
     assert.equal(won.passed, true)
     assert.equal(won.detail, 'firstpass')
-  })
-
-  it('does not count aborted or errored runs as passing reps', () =>
-  {
-    const stopped = aggregateTask('stopped', [
-      outcome({ passed: true, aborted: true, detail: 'timeout' }),
-      outcome({ passed: true, errored: true, detail: 'api failed' }),
-      outcome({ passed: true, detail: 'ok' }),
-    ])
-
-    assert.equal(stopped.passes, 1)
-    assert.equal(stopped.passed, false)
-    assert.equal(stopped.detail, 'timeout')
   })
 })
 
@@ -477,25 +515,25 @@ describe('aggregateModel', () =>
   {
     const results: TaskResult[] = [
       taskResult(
-        { taskId: 'a', reps: 3, passes: 3, passed: true },
+        { taskId: 'a', reps: 3, score: passScore(3, 3), passed: true },
         { cleanlinessRate: 1, tokensPerSecond: 120 }
       ),
       taskResult(
-        { taskId: 'b', reps: 1, passes: 0, passed: false },
+        { taskId: 'b', reps: 1, score: passScore(0, 1), passed: false },
         { cleanlinessRate: 0.5, tokensPerSecond: 80 }
       ),
     ]
 
-    const report = aggregateModel('gemma', results)
+    const report = aggregateModel('gemma', 'digest', results)
 
     assert.equal(report.model, 'gemma')
     // weight the pass rate by the number of reps
-    assert.equal(report.passRate, 0.75)
+    assert.equal(report.score?.rate, 0.75)
     assert.equal(report.meanCleanliness, (1 + 0.5) / 2)
     assert.equal(report.meanTokensPerSecond, (120 + 80) / 2)
 
-    const empty = aggregateModel('empty', [])
-    assert.equal(empty.passRate, 0)
+    const empty = aggregateModel('empty', 'digest', [])
+    assert.equal(empty.score, null)
     assert.equal(empty.meanCleanliness, 0)
     assert.equal(empty.meanTokensPerSecond, 0)
   })
@@ -551,6 +589,7 @@ describe('per-round diagnostics', () =>
           },
           getMessages: () => [],
           getReliabilityStats: () => makeReliabilityStats(),
+          getLastRequestBudget: () => undefined,
           async dispose()
           {},
         }),
@@ -564,13 +603,11 @@ describe('per-round diagnostics', () =>
     )
     assert.equal(run.rounds[1]!.promptEvalDurationNs, null)
     assert.equal(run.rounds[1]!.doneReason, null)
-    const report = {
-      models: [
-        aggregateModel('fake-model', [aggregateTask('rounds', [run, run])]),
-      ],
-      host: 'fake',
-      reps: 2,
-    }
+    const report = evalReport([
+      aggregateModel('fake-model', 'digest', [
+        aggregateTask('rounds', [run, run]),
+      ]),
+    ])
     const json = JSON.parse(reportToJson(report))
     assert.deepEqual(json.models[0].results[0].runs[1].rounds, run.rounds)
     const text = formatReport(report)

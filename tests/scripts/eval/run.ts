@@ -5,14 +5,20 @@ import { readFile } from 'node:fs/promises'
 import { runEval } from './harness.js'
 import { TASKS, taskById } from './tasks.js'
 import { formatReport, reportToJson } from './report.js'
-import { formatComparison } from './compare.js'
+import { comparisonProblems, formatComparison } from './compare.js'
+import { proveSandbox } from './check-runner.js'
+import { runPreflight } from './preflight.js'
 import {
   evalTelemetryPath,
   formatTelemetry,
   loadTelemetry,
 } from '../../../src/telemetry/store.js'
+import { toErrorMessage } from '../../../src/utils/errors.js'
 import { isPlainObject } from '../../../src/utils/guards.js'
 import type { EvalOptions, EvalReport, EvalTask } from './types.js'
+
+const COMPARE_USAGE =
+  'tsx tests/scripts/eval/run.ts compare [--models] <before.json> <after.json>'
 
 function fail(message: string): never
 {
@@ -117,7 +123,8 @@ function printUsageAndExit(): never
       '[--host <url>] [--reps <n>] [--task <id>]... ' +
       '[--max-iterations <n>] [--timeout <ms>] [--think <mode>] ' +
       '[--sampling <pinned|model>] [--json] [--save-telemetry]\n' +
-      '       tsx tests/scripts/eval/run.ts compare <before.json> <after.json>'
+      '       tsx tests/scripts/eval/run.ts --preflight [--task <id>]...\n' +
+      `       ${COMPARE_USAGE}`
   )
 }
 
@@ -148,51 +155,92 @@ async function loadReport(path: string): Promise<EvalReport>
   }
   catch (err)
   {
-    fail(
-      `cannot read eval report ${path}: ${err instanceof Error ? err.message : String(err)}`
-    )
+    fail(`cannot read eval report ${path}: ${toErrorMessage(err)}`)
   }
-  if (
-    !isPlainObject(parsed) ||
-    !Array.isArray(parsed.models) ||
-    typeof parsed.host !== 'string' ||
-    typeof parsed.reps !== 'number'
-  )
+  if (!isPlainObject(parsed) || !Array.isArray(parsed.models))
   {
     fail(`${path} is not a Coral eval --json report`)
+  }
+  if (!isPlainObject(parsed.metadata))
+  {
+    fail(
+      `${path} has no run metadata, so there is no telling what it measured; run the eval again to compare it`
+    )
   }
   return parsed as unknown as EvalReport
 }
 
-// `compare <before.json> <after.json>` prints deltas instead of running models
+// `compare` prints deltas instead of running models
 async function compareMain(argv: string[]): Promise<void>
 {
-  const [beforePath, afterPath, ...rest] = argv
+  const acrossModels = argv.includes('--models')
+  const [beforePath, afterPath, ...rest] = argv.filter(
+    (arg) => arg !== '--models'
+  )
   if (beforePath === undefined || afterPath === undefined || rest.length > 0)
   {
-    fail(
-      'usage: tsx tests/scripts/eval/run.ts compare <before.json> <after.json>'
-    )
+    fail(`usage: ${COMPARE_USAGE}`)
   }
   const [before, after] = await Promise.all([
     loadReport(beforePath),
     loadReport(afterPath),
   ])
-  console.log(formatComparison(before, after))
+  const problems = comparisonProblems(before, after, { acrossModels })
+  if (problems.length > 0)
+  {
+    fail(['these runs cannot be compared:', ...problems].join('\n  '))
+  }
+  console.log(formatComparison(before, after, { acrossModels }))
 }
 
-async function main(): Promise<void>
+// stop before any model time when a grader cannot tell broken from fixed
+async function requirePreflight(
+  tasks: EvalTask[],
+  print: (line: string) => void
+): Promise<void>
 {
-  const argv = process.argv.slice(2)
-  if (argv[0] === 'compare')
+  const results = await runPreflight(tasks)
+  for (const { taskId, status, detail } of results)
   {
-    await compareMain(argv.slice(1))
-    return
+    print(`preflight ${taskId}: ${status}, ${detail}`)
   }
+  if (results.some((result) => result.status === 'broken'))
+  {
+    fail('preflight failed, so no model was run')
+  }
+}
+
+// `--preflight` alone also reports the sandbox, even for tasks that skip it
+async function preflightMain(tasks: EvalTask[]): Promise<void>
+{
+  try
+  {
+    await proveSandbox()
+    console.log('sandbox: denies network, outside writes, and home reads')
+  }
+  catch (err)
+  {
+    fail(`sandbox: ${toErrorMessage(err)}`)
+  }
+  await requirePreflight(tasks, console.log)
+}
+
+interface RunArgs
+{
+  models: string[]
+  taskFilter: string[]
+  opts: EvalOptions
+  asJson: boolean
+  preflightOnly: boolean
+}
+
+function parseRunArgs(argv: string[]): RunArgs
+{
   const models: string[] = []
   const taskFilter: string[] = []
   const opts: EvalOptions = {}
   let asJson = false
+  let preflightOnly = false
 
   for (let i = 0; i < argv.length; i++)
   {
@@ -233,6 +281,9 @@ async function main(): Promise<void>
       case '--save-telemetry':
         opts.saveTelemetry = true
         break
+      case '--preflight':
+        preflightOnly = true
+        break
       default:
         if (arg.startsWith('--'))
         {
@@ -243,12 +294,38 @@ async function main(): Promise<void>
     }
   }
 
+  return { models, taskFilter, opts, asJson, preflightOnly }
+}
+
+async function main(): Promise<void>
+{
+  const argv = process.argv.slice(2)
+  if (argv[0] === 'compare')
+  {
+    await compareMain(argv.slice(1))
+    return
+  }
+  const { models, taskFilter, opts, asJson, preflightOnly } = parseRunArgs(argv)
+  if (preflightOnly)
+  {
+    if (models.length > 0)
+    {
+      fail('--preflight runs no model; drop the model name')
+    }
+    await preflightMain(resolveTasks(taskFilter))
+    return
+  }
   if (models.length === 0)
   {
     printUsageAndExit()
   }
 
-  const report = await runEval(models, resolveTasks(taskFilter), opts)
+  const tasks = resolveTasks(taskFilter)
+  // stderr keeps --json stdout machine-parseable
+  await requirePreflight(tasks, console.error)
+  const report = await runEval(models, tasks, opts).catch((err: unknown) =>
+    fail(toErrorMessage(err))
+  )
 
   console.log(asJson ? reportToJson(report) : formatReport(report))
 
