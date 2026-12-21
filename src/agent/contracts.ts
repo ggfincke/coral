@@ -15,7 +15,7 @@ import type { SubagentRunner } from '../tools/subagent.js'
 import type { Tool, ToolCallPresentation } from '../tools/tool.js'
 import type { TodoState } from '../types/todo.js'
 import type { AttachmentMaterialization } from './request/attachments.js'
-import type { CompactionResult } from './state/compaction.js'
+import type { CompactionResult, CompactionStop } from './state/compaction.js'
 import type { AgentInferenceClient } from './inference-client.js'
 import type {
   TurnContextDependencies,
@@ -109,10 +109,13 @@ export interface AgentEvents
   onUsage?: (usage: TokenUsage) => void
   // report one atomic attachment materialization for transcript notices
   onAttachments?: (result: AttachmentMaterialization) => void
-  // report before a summarization model call starts
+  // report once per operation, before its first summary request
   onCompactionStart?: () => void
-  // report after pruning or summarization completes
+  // report every history change; one operation can make several
   onCompaction?: (result: CompactionResult) => void
+  // report the single ending of an operation that started or replaced history;
+  // pruning alone has none
+  onCompactionStop?: (stop: CompactionStop) => void
   onIterationLimit?: () => void
   onDone: () => void
   onError: (error: Error) => void
