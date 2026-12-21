@@ -439,7 +439,9 @@ Example project `.coral.json`:
 
 `context.maxNumCtx` is a ceiling, not a fixed allocation. Coral pins the largest
 window that fits its memory-aware budget and the model's native limit. A
-user-only `ollama.minNumCtx` in `~/.coral.json` can raise that budget. The
+user-only `ollama.minNumCtx` in `~/.coral.json` can raise that budget, and a
+[window measured on this machine](docs/configuration.md#measured-windows)
+replaces it. The
 resolved window remains stable for the session so Ollama does not reload the
 runner between turns.
 
@@ -607,6 +609,7 @@ By default Coral stores:
 | `~/.coral/retrieval/v2/spaces/*.chunks-v2.sqlite` | Semantic indexes isolated by embedding space and chunker version       |
 | `~/.coral/retrieval/index.sqlite`                 | Preserved legacy retrieval cache; current Coral does not open it       |
 | `~/.coral/mcp-trust.d/<alias>.json`               | Atomic per-alias MCP launch approval records                           |
+| `~/.coral/calibration.d/*.json`                   | Context-window measurements, one file per model and server             |
 | `~/.coral/jobs/<id>/`                             | Durable task records, events, checkpoints, command output, worktree    |
 
 Personal skills live under `AGENTS_HOME/skills` (default

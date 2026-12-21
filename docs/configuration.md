@@ -22,20 +22,21 @@ Numeric `context.maxNumCtx` is still clamped to supported token bounds later. St
 
 ## Precedence
 
-| Concern          | Winner                                                                                                                                                 |
-| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Tool policy      | Built-in defaults ← user `permissions` (may loosen defaults) ← project `permissions` (**tighten only**)                                                |
-| Local prompt cap | `CORAL_MAX_PROMPT_TOKENS` (integer `> 0`) **replaces** `context.maxPromptTokens`; project can lower the user value (or default `57344`), not raise it  |
-| Context ceiling  | `CORAL_NUM_CTX` (integer `> 0`) **replaces** `context.maxNumCtx`; project `context.maxNumCtx` can tighten user `context.maxNumCtx` but cannot raise it |
-| Embedding model  | `CORAL_EMBEDDING_MODEL` (nonempty trimmed) else project `retrieval.embeddingModel` else `nomic-embed-text`                                             |
-| Tool profile     | User + project `tools.disabled` union; project `tools.localTask` and `tools.localGitWrite` override user; default `false`                              |
-| Verify           | Project `verify.enabled` boolean (Ollama models only); otherwise `false`                                                                               |
-| MCP servers      | User `mcp` only                                                                                                                                        |
-| Theme            | `--theme` > `prefs.json` > `coral-reef`                                                                                                                |
-| Ollama host      | `--host` else `http://localhost:11434` (not `OLLAMA_HOST`)                                                                                             |
-| Model            | `--model` else picker / resume session model                                                                                                           |
-| Think requests   | `--no-think` else on                                                                                                                                   |
-| Permission mode  | `--yolo` else ask                                                                                                                                      |
+| Concern          | Winner                                                                                                                                                    |
+| ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Tool policy      | Built-in defaults ← user `permissions` (may loosen defaults) ← project `permissions` (**tighten only**)                                                   |
+| Local prompt cap | `CORAL_MAX_PROMPT_TOKENS` (integer `> 0`) **replaces** `context.maxPromptTokens`; project can lower the user value (or the model's default), not raise it |
+| Context ceiling  | `CORAL_NUM_CTX` (integer `> 0`) **replaces** `context.maxNumCtx`; project `context.maxNumCtx` can tighten user `context.maxNumCtx` but cannot raise it    |
+| Context profile  | `CORAL_CONTEXT_PROFILE` (known value) else user `ollama.contextProfile` else `default`; project files are ignored                                         |
+| Embedding model  | `CORAL_EMBEDDING_MODEL` (nonempty trimmed) else project `retrieval.embeddingModel` else `nomic-embed-text`                                                |
+| Tool profile     | User + project `tools.disabled` union; project `tools.localTask` and `tools.localGitWrite` override user; default `false`                                 |
+| Verify           | Project `verify.enabled` boolean (Ollama models only); otherwise `false`                                                                                  |
+| MCP servers      | User `mcp` only                                                                                                                                           |
+| Theme            | `--theme` > `prefs.json` > `coral-reef`                                                                                                                   |
+| Ollama host      | `--host` else `http://localhost:11434` (not `OLLAMA_HOST`)                                                                                                |
+| Model            | `--model` else picker / resume session model                                                                                                              |
+| Think requests   | `--no-think` else on                                                                                                                                      |
+| Permission mode  | `--yolo` else ask                                                                                                                                         |
 
 Project policy rank: `always_allow` < `require_approval` < `always_deny`. A clone can deny `bash`; it cannot silently make a user-gated tool `always_allow`. Unknown tool names (including `mcp__…` you have not set) default to `require_approval`.
 
@@ -49,7 +50,7 @@ Coral does **not** live-reload JSON on an existing Agent:
 | ---------------------------- | -------------------------------------------------------------- |
 | Permissions + tools + verify | Agent construction                                             |
 | MCP config snapshot          | Interactive session hook mount (app start)                     |
-| Local prompt cap             | Agent construction                                             |
+| Local prompt cap             | With the context window                                        |
 | Context window               | First need for this Agent/model; `/model` re-resolves          |
 | Retrieval / embedding        | Whenever an indexer is constructed (`search_code` or `/index`) |
 
@@ -136,7 +137,8 @@ Ollama and 120 for hosted models. See [Skills](skills.md).
 Environment variables (`CORAL_NUM_CTX` and `CORAL_MAX_PROMPT_TOKENS`) win over
 both files. Project `.coral.json` can tighten either setting but cannot raise
 it: `context.maxNumCtx` below the user ceiling, and `context.maxPromptTokens`
-below the user cap (or the 57,344 default when the user sets none). A cloned
+below the user cap (or the model's default when the user sets none, which is
+57,344 unless a [measured window](#measured-windows) lifts it). A cloned
 repo therefore cannot grow the pinned window.
 
 `ollama.kvCacheType` tells Coral which K/V cache type your Ollama server uses:
@@ -176,6 +178,48 @@ layers to the CPU. Start a new session after changing it.
 }
 ```
 
+### Measured windows
+
+Coral can use a window that was measured on this machine instead of its memory
+estimate. `coral calibrate` writes one record per model and server under
+`CORAL_HOME/calibration.d/`. `ollama.contextProfile` picks how much of the
+hardware the window may use:
+
+```json
+{
+  "ollama": { "contextProfile": "safe" }
+}
+```
+
+| Profile      | NVIDIA: VRAM left free | Unified memory: share of RAM the model may use |
+| ------------ | ---------------------- | ---------------------------------------------- |
+| `safe`       | 1,536 MiB              | 35%                                            |
+| `default`    | 1,280 MiB              | 50%                                            |
+| `aggressive` | 1,024 MiB              | 65%                                            |
+
+On NVIDIA every profile also needs the whole model on the GPU. Each profile
+takes the largest window that stayed inside its limit with a full prompt. If
+only `safe` or `default` has none, it takes the smallest window that passed
+`aggressive`. An unknown value in the file means `default`. Run
+`CORAL_CONTEXT_PROFILE=safe coral` to switch for one launch.
+
+A measured window can lift the 57,344 prompt cap for that model only.
+`ollama.minNumCtx` still raises the window, and explicit prompt and context
+ceilings still lower it. The profile is user-only and ignored in project
+config. Without a record it does nothing.
+
+| Changed since measuring                                                                                                  | Result                                                              |
+| ------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------- |
+| Model digest, server address, operating system or CPU type, GPU, VRAM, Mac chip or RAM, `ollama.kvCacheType`, the runner | Coral ignores the record and uses the estimate                      |
+| Ollama version, or the version or runner cannot be read                                                                  | Coral keeps the window, marks it stale, and says so once in the TUI |
+| GPU driver, model tag                                                                                                    | Nothing                                                             |
+
+Records apply only to a server on `localhost`, `127.0.0.1` or `[::1]`, on any
+port. Any other `--host` keeps the estimate, which still comes from this
+machine's memory. An SSH tunnel on a local port looks local, so do not measure
+through one. Coral cannot see a change to the server's own K/V cache type or
+parallel setting, so measure again after changing either.
+
 ---
 
 ## Project `<workspace>/.coral.json`
@@ -204,11 +248,11 @@ layers to the CPU. Start a new session after changing it.
 | -------------------------- | ------------------------------ | --------------------------------------------------- |
 | `permissions`              | map of tool name → policy      | built-in + user                                     |
 | `retrieval.embeddingModel` | trimmed string                 | `nomic-embed-text` unless env set                   |
-| `context.maxPromptTokens`  | finite number `>= 1` (floored) | user value, else `57344`                            |
+| `context.maxPromptTokens`  | finite number `>= 1` (floored) | user value, else the model's default                |
 | `context.maxNumCtx`        | finite number `>= 1` (floored) | user ceiling, else memory + native only             |
 | `verify.enabled`           | boolean                        | `false` (non-booleans, including `"true"`, → false) |
 
-`context.maxPromptTokens` limits local request and compaction prompts to the smaller of this cap and the pinned context window minus the applicable response reserve. It also trims the pinned local `num_ctx` to the smallest 1,024-aligned window whose prompt limit reaches the cap (65,536 at the default 57,344, never below 8,192). It does not apply to hosted models. A project value only takes effect when it is lower than the user value (or `57344`); invalid values are ignored.
+`context.maxPromptTokens` limits local request and compaction prompts to the smaller of this cap and the pinned context window minus the applicable response reserve. It also trims the pinned local `num_ctx` to the smallest 1,024-aligned window whose prompt limit reaches the cap (65,536 at the default 57,344, never below 8,192). It does not apply to hosted models. A project value only takes effect when it is lower than the user value (or the model's default); invalid values are ignored.
 
 `context.maxNumCtx` is a **ceiling**, not a fixed allocation. To raise the window past the memory estimate, use the user-only `ollama.minNumCtx` above. See [Context](context.md).
 
@@ -248,7 +292,8 @@ Coral-owned reads in `src/`:
 | ------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `CORAL_HOME`              | If set and nonempty, `resolve` that path (a relative value resolves against `~`, not the cwd). Else `~/.coral`. Relocates **mutable state only**, not `~/.coral.json`                                                                                                                          |
 | `CORAL_NUM_CTX`           | `parseInt` base 10. Used iff finite and `> 0`. Wins over user and project `maxNumCtx`. Still floored at **8192** unless native is smaller, and capped by native and by memory unless `ollama.minNumCtx` raises it. Local request prompts default to **57,344** tokens, configurable separately |
-| `CORAL_MAX_PROMPT_TOKENS` | `parseInt` base 10. Used iff finite and `> 0`; otherwise falls back to user `context.maxPromptTokens` (or `57344`), lowered by a smaller project value. Local models only; bounded by the window minus response reserve                                                                        |
+| `CORAL_MAX_PROMPT_TOKENS` | `parseInt` base 10. Used iff finite and `> 0`; otherwise falls back to user `context.maxPromptTokens` (or the model's default), lowered by a smaller project value. Local models only; bounded by the window minus response reserve                                                            |
+| `CORAL_CONTEXT_PROFILE`   | `safe`, `default`, or `aggressive`. Overrides user `ollama.contextProfile` for models with a [measured window](#measured-windows). An empty or unknown value is ignored                                                                                                                        |
 | `CORAL_EMBEDDING_MODEL`   | Trimmed nonempty wins over project embedding model                                                                                                                                                                                                                                             |
 | `ANTHROPIC_API_KEY`       | Enables `anthropic/<id>` models and lists them in the picker. Read when a hosted model is first used                                                                                                                                                                                           |
 | `OPENAI_API_KEY`          | Enables `openai/<id>` models and lists them in the picker. Read when a hosted model is first used                                                                                                                                                                                              |
@@ -280,6 +325,7 @@ Default root: `~/.coral`. Directories `0o700`, session/trust/index files typical
 | `eval-telemetry.d/<uuid>.json`                  | Eval harness only (`npm run eval -- --save-telemetry`), not the interactive CLI                                       |
 | `mcp-trust.d/<alias>.json`                      | Atomic per-alias approvals (write path for new trust)                                                                 |
 | `tool-grants.d/<64-hex>.json`                   | Persistent per-workspace tool grants from `(p)`; see [Permissions](permissions.md#session-and-workspace-grants)       |
+| `calibration.d/<64-hex>.json`                   | Context measurements, one file per model and server; see [Measured windows](#measured-windows)                        |
 | `retrieval/v2/spaces/<64-hex>.chunks-v2.sqlite` | Semantic indexes, isolated by embedding space and chunker version                                                     |
 | `retrieval/index.sqlite`                        | Legacy cache; current Coral does **not** open it                                                                      |
 | `jobs/<8hex>/`                                  | Durable task record, events, checkpoints, command output, and worktree; see [Durable tasks](jobs.md#where-data-lives) |

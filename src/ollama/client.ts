@@ -608,6 +608,7 @@ export class OllamaClient
     const data = await this.jsonRequest<{
       model_info?: Record<string, unknown>
       parameters?: string
+      details?: { runner?: unknown }
     }>('/api/show', { body: { model }, signal })
 
     const info = data.model_info ?? {}
@@ -684,6 +685,10 @@ export class OllamaClient
       keyLength,
       valueLength,
       cpuWeightBytes: await this.cpuTableBytes(model, arch, info, signal),
+      runner:
+        typeof data.details?.runner === 'string' && data.details.runner
+          ? data.details.runner
+          : undefined,
     }
   }
 
