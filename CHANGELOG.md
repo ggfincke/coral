@@ -129,6 +129,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Cancelled compaction:** cancelling while a hosted model writes a summary
+  no longer replaces the conversation with the unfinished text.
 - **ACP compaction:** a client that advertises `session.compaction` now sees
   when Coral starts compacting history and whether it completed, failed, or was
   cancelled, so it knows when to resend its instructions.

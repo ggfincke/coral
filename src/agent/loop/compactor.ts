@@ -747,6 +747,8 @@ export class CompactionCoordinator
         if (chunk.message.content) summary += chunk.message.content
         if (chunk.done_reason !== undefined) doneReason = chunk.done_reason
       }
+      // hosted streams end quietly on abort, leaving a partial summary
+      signal?.throwIfAborted()
     }
     catch (error)
     {
