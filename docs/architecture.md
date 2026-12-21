@@ -107,7 +107,7 @@ The Agent does not depend on that whole class. It consumes `AgentInferenceClient
 
 Default host is `http://localhost:11434`. URLs must be `http` or `https`, with no credentials, query string, or fragment. Trailing slashes on the path are stripped.
 
-Chat requests send `keep_alive: '10m'` unless a caller overrides `ChatRequest.keep_alive`. They also send `options.num_ctx` (the pinned window) and `options.num_predict` (the request's response reserve). Streamed reasoning uses Ollama's `think` field when the Agent think flag is on. `--no-think` still sends `think: false`; it does not omit the field.
+Chat requests send `keep_alive: '10m'` unless a caller overrides `ChatRequest.keep_alive`. They also send `options.num_ctx` (the pinned window) and `options.num_predict` (the request's reply limit, at least its response reserve). Streamed reasoning uses Ollama's `think` field when the Agent think flag is on. `--no-think` still sends `think: false`; it does not omit the field.
 
 If `/api/chat` returns HTTP **400, 404, or 422** and the error body mentions `think` or `unknown field`, the client retries **once** without `think` and caches that the model does not support it. Other rejections are not retried.
 
@@ -508,7 +508,7 @@ Formula (`src/config/context.ts`):
 
 The pin is what Ollama allocates for KV. **Request budgeting is a separate, tighter cap** (`src/agent/request/budget.ts`):
 
-- Response reserve: about **1/8** of the window, capped at **16,384** tokens (`num_predict`); with thinking on, at least `min(4,096, 25% of the window)`.
+- Response reserve: about **1/8** of the window, capped at **16,384** tokens; with thinking on, at least `min(4,096, 25% of the window)`. Local replies may borrow unused window up to **8,192** tokens (`num_predict`).
 - Prompt limit: `window − responseReserve`, then capped at the local prompt cap (`context.maxPromptTokens`, default **57,344**), then divided by the observed prompt scale for local models. A 128k native pin does not mean Coral sends a 128k prompt.
 - Summary calls use a smaller response reserve (cap **8,192**).
 - Attachments may use up to half of the remaining flexible budget (1 MiB text per file, 64 files, **4 MiB** aggregate capture).
