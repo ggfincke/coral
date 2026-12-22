@@ -83,6 +83,9 @@ const MAX_REUSED_TIME_SHARE = 0.25
 // hybrid models on llama.cpp only rewind to a checkpoint one batch (up to 2,048
 // tokens) before the end, which is most of a short prompt
 const MAX_REREAD_TOKENS = 4_096
+// MLX saves its place only every several thousand tokens, so a longer document
+// settles what the short one cannot, & still reads in seconds
+const REUSE_PROBE_TOKENS = 20_000
 // outOfMemorySubstrings in Ollama 0.40.25 llm/status.go, in lowercase
 const OUT_OF_MEMORY = [
   'out of memory',
@@ -315,7 +318,10 @@ export class CalibrationRun
     {
       const trial = await this.measure('search', next)
       // the first load that fits already holds the short document
-      if (this.trials.length === 1 && this.fits(trial)) await this.askControl(0)
+      if (this.trials.length === 1 && this.fits(trial))
+      {
+        if (await this.askControl(0)) await this.probeReuse()
+      }
       next = nextSearch(plan, this.trials)
     }
 
@@ -648,6 +654,25 @@ export class CalibrationRun
     this.control[round] = answers
     this.addScore('control', this.loaded!.window, answers)
     return true
+  }
+
+  // ask twice about a longer document when the short one looked reread
+  private async probeReuse(): Promise<void>
+  {
+    if (
+      this.reusesPrompt ||
+      promptLimit(this.loaded!.window) < REUSE_PROBE_TOKENS
+    )
+      return
+    const chars = REUSE_PROBE_TOKENS / this.density!.tokensPerChar
+    const [first, second] = questionsFor(0)
+    const read = await this.read(
+      longDocument(this.documentId(), Math.floor(chars)),
+      first!
+    )
+    if (!read.value) return
+    const { value } = await this.ask(second!)
+    this.reusesPrompt = value !== undefined && isReused(value, read.value)
   }
 
   // one round against the loaded document, or why it ended early: memory ran

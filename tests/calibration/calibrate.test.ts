@@ -89,6 +89,12 @@ function calibration(machine: FakeMachine)
   const server: FakeServer = { chats: 0, evictions: 0 }
   const events: CalibrationProgress[] = []
   const total = machine.kind === 'discrete' ? GPU_BYTES : MAC_BYTES
+  // MLX rewinds to a multiple of 8,192 tokens, & llama.cpp takes a hybrid model
+  // to a checkpoint 2,048 back
+  const keptTokens = (promptTokens: number) =>
+    machine.runner === 'mlx'
+      ? promptTokens - (promptTokens % 8_192)
+      : promptTokens - 2_048
   let used = 0
   let compressed = 0
   // document the runner holds in its prompt cache
@@ -158,8 +164,7 @@ function calibration(machine: FakeMachine)
         },
         done: true,
         prompt_eval_count: promptTokens,
-        // llama.cpp rewinds a hybrid model to a checkpoint 2,048 tokens back
-        cached_prompt_count: repeated ? promptTokens - 2_048 : 0,
+        cached_prompt_count: repeated ? keptTokens(promptTokens) : 0,
       }
     },
   }
@@ -297,6 +302,7 @@ test('recorded readings give each machine its picks', async () =>
       picks,
       `${name}\n${trail(events)}`
     )
+    assert.ok(result.record.accuracy, `${name} skipped its questions`)
   }
 })
 
