@@ -12,6 +12,7 @@ import {
   type CalibrationSetup,
 } from '../../src/calibration/run.js'
 import { questionsFor } from '../../src/calibration/workload.js'
+import { OllamaApiError } from '../../src/ollama/errors.js'
 import { PromptOverflowError } from '../../src/types/inference.js'
 
 const MiB = 1024 ** 2
@@ -33,13 +34,19 @@ interface FakeMachine
   estimate?: number
   // bytes in use for a loaded window & prompt
   used: (window: number, promptTokens: number) => number
-  // runs before each /api/ps answer
+  // full prompts above this many tokens answer wrong
+  forgetsAbove?: number
+  // fails a request before anything loads
+  refuse?: (window: number, promptTokens: number) => Error | undefined
+  // runs before each /api/ps answer & each memory reading
   onList?: (server: FakeServer) => void
+  onRead?: (server: FakeServer) => void
 }
 
 interface FakeServer
 {
   loaded?: { digest: string; window: number; gpuShare: number }
+  chats: number
   evictions: number
 }
 
@@ -70,10 +77,12 @@ function furnace(freeMiB: Readings, native: number): FakeMachine
 
 function calibration(machine: FakeMachine)
 {
-  const server: FakeServer = { evictions: 0 }
+  const server: FakeServer = { chats: 0, evictions: 0 }
   const events: CalibrationProgress[] = []
   const total = machine.kind === 'discrete' ? GPU_BYTES : MAC_BYTES
   let used = 0
+  // document the runner holds in its prompt cache
+  let cached = ''
   const client: CalibrationClient = {
     listModels: async () => [],
     showModel: async () => ({ contextLength: machine.native }),
@@ -81,6 +90,7 @@ function calibration(machine: FakeMachine)
     {
       server.evictions++
       server.loaded = undefined
+      cached = ''
       used = 0
     },
     async listRunning()
@@ -103,6 +113,9 @@ function calibration(machine: FakeMachine)
       const window = request.num_ctx!
       const content = request.messages[0]!.content
       const promptTokens = Math.ceil(content.length / CHARS_PER_TOKEN)
+      server.chats++
+      const refusal = machine.refuse?.(window, promptTokens)
+      if (refusal) throw refusal
       if (promptTokens > window)
         throw new PromptOverflowError(promptTokens, window)
       used = machine.used(window, promptTokens)
@@ -116,19 +129,30 @@ function calibration(machine: FakeMachine)
       const question = [...questionsFor(0), ...questionsFor(1)].find((each) =>
         content.endsWith(each.text)
       )!
+      const document = content.slice(0, -question.text.length)
+      const reused = document === cached
+      cached = document
       yield {
         message: {
           role: 'assistant',
-          content: question.answer,
+          content:
+            promptTokens > (machine.forgetsAbove ?? Infinity)
+              ? 'unknown'
+              : question.answer,
         },
         done: true,
         prompt_eval_count: promptTokens,
+        cached_prompt_count: reused ? promptTokens - 50 : 0,
       }
     },
   }
   const meter: MemoryMeter = {
     intervalMs: 1,
-    readFree: async () => total - used,
+    async readFree()
+    {
+      machine.onRead?.(server)
+      return total - used
+    },
     checkPower: async () =>
     {},
   }
@@ -294,6 +318,60 @@ test('a model that spills at 16K or never passes aggressive saves nothing', asyn
   assert.equal(grown.trials.at(-1)?.window, 16 * K)
 })
 
+test('a request that fails for another reason stops the run', async () =>
+{
+  const failing = (error: Error) =>
+    calibration({
+      ...furnace(QWEN38_FREE, 256 * K),
+      refuse: (window, promptTokens) =>
+        window === 104 * K && promptTokens > 16 * K ? error : undefined,
+    })
+  // a busy server says nothing about the window, so nothing is recorded
+  const busy = failing(new OllamaApiError(503, 'server busy'))
+  await assert.rejects(
+    busy.run.run(),
+    /106496 window failed: .*503 server busy/
+  )
+
+  // running out of memory does, so the next window down is measured
+  const full = await failing(
+    new OllamaApiError(500, 'cudaMalloc failed: out of memory')
+  ).run.run()
+  assert.ok(full.status === 'measured')
+  assert.equal(full.windows.aggressive, 96 * K)
+})
+
+test('answers that get worse at every confirmed window measure a smaller one', async () =>
+{
+  // 104K, 96K & 88K are confirmed for the profiles. 80K is not
+  const { run } = calibration({
+    ...furnace(QWEN38_FREE, 256 * K),
+    forgetsAbove: 75_000,
+  })
+  const result = await run.run()
+  assert.ok(result.status === 'measured')
+  assert.equal(result.record.accuracy?.capWindow, 80 * K)
+  assert.deepEqual(
+    result.record.accuracy?.scores
+      .filter((score) => score.kind === 'window')
+      .map(({ window, correct, total }) => [window / K, correct, total]),
+    [
+      [104, 0, 24],
+      [96, 0, 24],
+      [88, 0, 24],
+      [80, 12, 12],
+    ]
+  )
+  assert.deepEqual(Object.values(result.windows), [80 * K, 80 * K, 80 * K])
+
+  // nothing is called good when even the smallest window forgets
+  const hopeless = calibration({
+    ...furnace(QWEN38_FREE, 24 * K),
+    forgetsAbove: 5_000,
+  })
+  await assert.rejects(hopeless.run.run(), /every window down to 16384/)
+})
+
 test('a runner this run did not load stops it & is never unloaded', async () =>
 {
   const takeovers: FakeServer['loaded'][] = [
@@ -314,6 +392,21 @@ test('a runner this run did not load stops it & is never unloaded', async () =>
     assert.equal(server.evictions, 0)
     assert.equal(server.loaded, takeover)
   }
+
+  // the server is empty when checked & taken while memory settles, even by the
+  // very model & window this run was about to load
+  const settling = calibration({
+    ...furnace(QWEN38_FREE, 256 * K),
+    onRead: (state) =>
+    {
+      state.loaded ??= takeovers[1] && { ...takeovers[1], window: 16 * K }
+    },
+  })
+  await assert.rejects(settling.run.run(), /Something else is using Ollama/)
+  await settling.run.release()
+  assert.equal(settling.server.chats, 0)
+  assert.equal(settling.server.evictions, 0)
+  assert.ok(settling.server.loaded)
 
   const own = calibration(furnace(QWEN38_FREE, 256 * K))
   await own.run.run()
