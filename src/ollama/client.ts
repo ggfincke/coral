@@ -18,13 +18,32 @@ import {
 } from '../types/inference.js'
 import { DEFAULT_OLLAMA_HOST, normalizeOllamaHost } from './host.js'
 import { OllamaApiError, OllamaModelIdentityError } from './errors.js'
-import { modelLookupKey } from './model-name.js'
+import { modelLookupKey, normalizedArtifactDigest } from './model-name.js'
 import { toErrorMessage } from '../utils/errors.js'
 import { isPlainObject } from '../utils/guards.js'
 
 const DEFAULT_KEEP_ALIVE = '10m'
 const JSON_HEADERS = { 'Content-Type': 'application/json' } as const
 const THINK_FALLBACK_STATUS = new Set([400, 404, 422])
+
+// the per-layer lookup table loads into system RAM on these architectures.
+// add one only after Ollama's load log shows it outside the GPU buffer
+const CPU_TABLE_ARCHS = new Set(['qwen4exp'])
+const CPU_TABLE_TENSOR = 'per_layer_token_embd.weight'
+
+// bytes per element of the GGUF tensor types that table ships in, counting
+// each block's scale bytes
+const TENSOR_ELEMENT_BYTES: ReadonlyMap<string, number> = new Map([
+  ['F16', 2],
+  ['BF16', 2],
+  ['Q8_0', 34 / 32],
+  ['Q6_K', 210 / 256],
+  ['Q5_0', 22 / 32],
+  ['Q5_K', 176 / 256],
+  ['Q4_0', 18 / 32],
+  ['Q4_K', 144 / 256],
+  ['IQ4_NL', 18 / 32],
+])
 type ThinkSupport = 'unknown' | 'supported' | 'unsupported'
 
 export interface OllamaModelArtifact
@@ -283,13 +302,6 @@ function streamResponse(line: string): ChatResponse
     response[field] = metric
   }
   return response
-}
-
-function normalizedArtifactDigest(digest: unknown): string | null
-{
-  if (typeof digest !== 'string') return null
-  const match = digest.trim().match(/^(?:sha256:)?([a-f\d]{64})$/i)
-  return match?.[1]?.toLowerCase() ?? null
 }
 
 // read an exact numeric key from an Ollama model_info map
@@ -606,6 +618,8 @@ export class OllamaClient
     const data = await this.jsonRequest<{
       model_info?: Record<string, unknown>
       parameters?: string
+      details?: { runner?: unknown }
+      renderer?: string
     }>('/api/show', { body: { model }, signal })
 
     const info = data.model_info ?? {}
@@ -675,12 +689,50 @@ export class OllamaClient
     return {
       contextLength,
       architecture: arch,
+      renderer: data.renderer,
       blockCount: arch ? numAt(info, `${arch}.block_count`) : undefined,
       fullAttentionInterval,
       kvHeadCount,
       totalKvHeads,
       keyLength,
       valueLength,
+      cpuWeightBytes: await this.cpuTableBytes(model, arch, info, signal),
+      runner:
+        typeof data.details?.runner === 'string' && data.details.runner
+          ? data.details.runner
+          : undefined,
+    }
+  }
+
+  // size the lookup table llama.cpp leaves in system RAM. tensor sizes need the
+  // verbose listing (about 8 MB), so ask only for a model known to have one
+  private async cpuTableBytes(
+    model: string,
+    arch: string | undefined,
+    info: Record<string, unknown>,
+    signal?: AbortSignal
+  ): Promise<number | undefined>
+  {
+    if (!arch || !CPU_TABLE_ARCHS.has(arch)) return undefined
+    if (!numAt(info, `${arch}.embedding_length_per_layer_input`))
+      return undefined
+    try
+    {
+      const { tensors } = await this.jsonRequest<{
+        tensors?: { name?: string; type?: string; shape?: number[] }[]
+      }>('/api/show', { body: { model, verbose: true }, signal })
+      const table = tensors?.find((tensor) => tensor.name === CPU_TABLE_TENSOR)
+      const elementBytes = TENSOR_ELEMENT_BYTES.get(table?.type ?? '')
+      if (!table?.shape?.length || elementBytes === undefined) return undefined
+      const bytes =
+        table.shape.reduce((total, size) => total * size, 1) * elementBytes
+      return Number.isFinite(bytes) && bytes > 0 ? bytes : undefined
+    }
+    catch (err)
+    {
+      if (signal?.aborted) throw err
+      // the plain download size is a safe estimate without this detail
+      return undefined
     }
   }
 

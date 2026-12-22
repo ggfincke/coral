@@ -473,6 +473,20 @@ export default function App({
     setOutput((previous) => [...previous, systemBlock(notices.join('\n'))])
   }, [agent, currentCwd, setOutput, transcriptEpoch])
 
+  // the measurement is read only once the window resolves; one line per launch
+  // is enough, since /status keeps the reason
+  const staleNoticeShown = useRef(false)
+  useEffect(() =>
+  {
+    const stale = contextWindow > 0 ? agent?.getContextCap()?.stale : undefined
+    if (!stale || staleNoticeShown.current) return
+    staleNoticeShown.current = true
+    setOutput((previous) => [
+      ...previous,
+      systemBlock(`The measured context window may be out of date: ${stale}.`),
+    ])
+  }, [agent, contextWindow, setOutput])
+
   const transcriptWidth = Math.max(terminalSize.columns - 2, 1)
   // the whole-session re-wrap follows a settled width so a resize drag costs
   // one layout, not one per event; LineList truncates rows to the live frame

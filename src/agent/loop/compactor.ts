@@ -7,10 +7,12 @@ import type {
   OllamaMessage,
 } from '../../types/inference.js'
 import {
+  buildCompactedMessages,
   buildCompactionPrompt,
   buildTurnSummaryMessage,
   DEFAULT_COMPACTION_CONFIG,
   estimateMessageTokens,
+  estimateTotalTokens,
   formatMessagesForSummary,
   hasFitHeadroom,
   pruneTargetTokens,
@@ -399,6 +401,29 @@ export class CompactionCoordinator
     return changed
   }
 
+  // most stored tokens a hard fit could free while the newest round stays:
+  // all it may replace, less the note a drop leaves in each place
+  freeableTokens(budget: RequestBudgetBreakdown): number
+  {
+    const noteTokens = this.dropNoteTokens(budget)
+    const history = this.state.prepareSummary({ mode: 'hard-fit' })
+    const rounds = this.state.prepareSummary({
+      mode: 'in-turn',
+      limits: {
+        requiredTokens: Infinity,
+        targetTokens: Infinity,
+        replacementTokens: this.roundReplacementTokens(noteTokens),
+        keepNewestRound: true,
+      },
+    })
+    const historyTokens = history
+      ? estimateTotalTokens(history.messages) -
+        estimateTotalTokens(buildCompactedMessages([], '', [])) -
+        noteTokens
+      : 0
+    return Math.max(historyTokens, 0) + (rounds?.savedTokens ?? 0)
+  }
+
   // prompt tokens the rejected request would have w/ the history kept so far
   private hardFitPromptTokens(attempt: HardFitAttempt): number
   {
@@ -458,7 +483,7 @@ export class CompactionCoordinator
       attempt,
       this.state.commitDrop(
         prepared.plan,
-        this.dropNote(prepared.messages, this.dropNoteTokens(attempt))
+        this.dropNote(prepared.messages, this.dropNoteTokens(attempt.budget))
       )
     )
   }
@@ -509,7 +534,7 @@ export class CompactionCoordinator
     }
 
     if (this.hardFitOverflow(attempt) <= 0) return changed
-    const noteTokens = this.dropNoteTokens(attempt)
+    const noteTokens = this.dropNoteTokens(budget)
     const dropped = this.prepareRounds(attempt, noteTokens)
     if (!dropped) return changed
     const committed = this.state.commitDrop(
@@ -533,11 +558,15 @@ export class CompactionCoordinator
       limits: {
         requiredTokens: this.hardFitOverflow(attempt),
         targetTokens: this.hardFitPromptTokens(attempt) - keepTokens,
-        replacementTokens:
-          textTokens + estimateMessageTokens(buildTurnSummaryMessage('')),
+        replacementTokens: this.roundReplacementTokens(textTokens),
         keepNewestRound: attempt.keepNewestRound,
       },
     })
+  }
+
+  private roundReplacementTokens(textTokens: number): number
+  {
+    return textTokens + estimateMessageTokens(buildTurnSummaryMessage(''))
   }
 
   // prompt space left for history once everything else in the request is paid
@@ -547,11 +576,11 @@ export class CompactionCoordinator
     return Math.max(budget.promptLimit - fixedTokens, 0)
   }
 
-  private dropNoteTokens(attempt: HardFitAttempt): number
+  private dropNoteTokens(budget: RequestBudgetBreakdown): number
   {
     return Math.min(
       DROP_NOTE_MAX_TOKENS,
-      Math.floor(this.historyRoom(attempt.budget) / 8)
+      Math.floor(this.historyRoom(budget) / 8)
     )
   }
 

@@ -2,6 +2,7 @@
 // application-runtime and configuration commands
 
 import chalk from 'chalk'
+import type { ContextCap } from '../../agent/contracts.js'
 import { loadPrefs, savePrefs } from '../../config/prefs.js'
 import { createInferenceClient } from '../../providers/router.js'
 import { formatTelemetry, loadTelemetry } from '../../telemetry/store.js'
@@ -62,14 +63,9 @@ const statusCommand: Command = {
       `  Messages:     ${chalk.dim(String(messages))}`,
       `  Tokens (est): ${chalk.dim(`~${formatTokenCount(tokens)}`)}`,
     ]
-    // a pinned window below the model limit names the setting that capped it
+    // a measured or capped window names what set it
     const cap = ctx.agent.getContextCap()
-    if (cap)
-    {
-      lines.push(
-        `  Context:      ${chalk.dim(`${formatTokenCount(cap.window)} cap (model allows ${formatTokenCount(cap.native)}; ${cap.source})`)}`
-      )
-    }
+    if (cap) lines.push(`  Context:      ${chalk.dim(describeCap(cap))}`)
     lines.push(...sessionCostStatusLines(ctx.agent.getSessionCost()))
 
     // tokens the backend reported for main agent turns; titles & other
@@ -204,6 +200,20 @@ const statusCommand: Command = {
 
     ctx.pushOutput(systemBlock(lines.join('\n')))
   },
+}
+
+function describeCap(cap: ContextCap): string
+{
+  const window = formatTokenCount(cap.window)
+  const reasons = [
+    cap.window < cap.native
+      ? `model allows ${formatTokenCount(cap.native)}`
+      : undefined,
+    cap.source,
+    cap.stale && `stale: ${cap.stale}`,
+    cap.ignored && `measurement ignored: ${cap.ignored}`,
+  ].filter(Boolean)
+  return `${window}${cap.window < cap.native ? ' cap' : ''} (${reasons.join('; ')})`
 }
 
 // /mcp command

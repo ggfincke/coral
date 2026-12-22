@@ -354,6 +354,47 @@ test('canonical and tagless model names share memory budgets without collapsing 
   })
 })
 
+// two Qwen4 builds measured on a 24 GiB 3090: one fits fully on the GPU, the
+// other already spills at the minimum window
+test('a table kept in system RAM counts only on unified memory', async () =>
+{
+  const window = async (
+    kind: 'discrete' | 'unified',
+    size: number,
+    cpuWeightBytes?: number
+  ) =>
+    (
+      await resolvePinnedContextWindow({
+        model: 'qwen4',
+        cwd: await tempProject(),
+        memory: { kind, totalBytes: (kind === 'discrete' ? 24 : 64) * GiB },
+        showModel: async () => ({
+          contextLength: 1_048_576,
+          architecture: 'qwen4exp',
+          blockCount: 41,
+          fullAttentionInterval: 4,
+          kvHeadCount: 2,
+          keyLength: 256,
+          valueLength: 256,
+          cpuWeightBytes,
+        }),
+        listModels: async () => [{ name: 'qwen4', size, modified_at: '' }],
+      })
+    )?.contextWindow
+  await withNumCtx(undefined, () =>
+    withUserOllamaConfig({ kvCacheType: 'q8_0' }, async () =>
+    {
+      assert.equal(await window('discrete', 33.1e9, 11.52e9), 24_576)
+      assert.equal(await window('discrete', 33.1e9), 8_192)
+      assert.equal(await window('discrete', 36.98e9, 14.08e9), 8_192)
+      assert.equal(
+        await window('unified', 33.1e9, 11.52e9),
+        await window('unified', 33.1e9)
+      )
+    })
+  )
+})
+
 test('resolvePinnedContextWindow returns undefined without model metadata', async () =>
 {
   const cwd = await tempProject()
