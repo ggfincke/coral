@@ -158,7 +158,8 @@ function calibration(machine: FakeMachine)
         },
         done: true,
         prompt_eval_count: promptTokens,
-        cached_prompt_count: repeated ? promptTokens - 50 : 0,
+        // llama.cpp rewinds a hybrid model to a checkpoint 2,048 tokens back
+        cached_prompt_count: repeated ? promptTokens - 2_048 : 0,
       }
     },
   }
