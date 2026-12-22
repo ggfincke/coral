@@ -24,6 +24,7 @@ import {
 import { OllamaClient } from '../ollama/client.js'
 import { parseModelRef } from '../providers/model-ref.js'
 import { formatElapsed } from '../tui/shell/metrics.js'
+import type { Model } from '../types/inference.js'
 import { formatBytes } from '../utils/bytes.js'
 import { toErrorMessage } from '../utils/errors.js'
 import { sanitizeUntrustedText } from '../utils/untrusted-text.js'
@@ -68,14 +69,13 @@ async function calibrate(
 ): Promise<number>
 {
   const client = new OllamaClient(options.host)
-  const model = options.model ?? (await startupModel(client, signal))
-  if (parseModelRef(model).provider !== 'ollama')
-    throw new Error(`${model} is hosted, so it uses no local memory.`)
+  if (options.model && parseModelRef(options.model).provider !== 'ollama')
+    throw new Error(`${options.model} is hosted, so it uses no local memory.`)
   const deps = { client, meter: systemMemoryMeter(), signal }
   const setup = await prepareCalibration(
     deps,
     options.host,
-    model,
+    (installed) => options.model ?? startupModel(installed),
     await resolveMemoryBudget()
   )
   if (options.dryRun)
@@ -128,12 +128,9 @@ function finish(
 }
 
 // the model a plain coral launch would offer first
-async function startupModel(
-  client: OllamaClient,
-  signal: AbortSignal
-): Promise<string>
+function startupModel(installed: readonly Model[]): string
 {
-  const [model] = availableModelNames(await client.listModels(signal))
+  const [model] = availableModelNames(installed)
   if (!model) throw new Error('No installed model found. Run: ollama pull')
   return model
 }
@@ -195,6 +192,8 @@ function describeProgress(
       const outcome = trial.ok ? describeMemory(trial, kind) : trial.failure
       return `${name} at ${windowName(trial.window)}: ${outcome}, ${formatElapsed(trial.seconds * 1_000)}`
     }
+    case 'refilling':
+      return `full prompt at ${windowName(event.window)}: it missed its size, so it is filled again`
     case 'questions answered':
     {
       const { kind: asked, window, correct, total } = event.score

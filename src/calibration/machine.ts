@@ -3,6 +3,7 @@
 
 import { totalmem } from 'node:os'
 import { setTimeout as wait } from 'node:timers/promises'
+import { formatBytes } from '../utils/bytes.js'
 import { toError } from '../utils/errors.js'
 import { execFileCommand } from '../utils/process.js'
 
@@ -10,11 +11,16 @@ const MiB = 1024 ** 2
 const COMMAND_TIMEOUT_MS = 3_000
 const SAMPLE_INTERVAL_MS = 200
 
-// memory counts as settled after this many readings in a row stay this close
+// memory counts as settled once this many readings in a row stay this close.
+// one step of the whole percents a Mac reports has to pass as steady
 const SETTLED_READINGS = 5
-const SETTLED_BYTES = 32 * MiB
-const RECOVERED_SHARE = 0.97
+const SETTLED_SHARE = 0.015
 const MAX_SETTLE_READINGS = 150
+
+// an unload should bring free memory back to about where the run began. other
+// apps move it, so a steady reading further off is still taken after the wait
+const RECOVERED_SHARE = 0.03
+const MAX_DRIFT_SHARE = 0.1
 
 // one failed reading is a hiccup, a run of them means the numbers are gone
 const MAX_FAILED_READINGS = 5
@@ -34,6 +40,12 @@ export interface MemoryMeter
 export class CalibrationStop extends Error
 {
   override readonly name = 'CalibrationStop'
+}
+
+// a Mac ran too low on memory, which is a measured miss
+export class MemoryFloorError extends Error
+{
+  override readonly name = 'MemoryFloorError'
 }
 
 async function commandOutput(file: string, args: string[]): Promise<string>
@@ -107,28 +119,34 @@ async function readFreeWithRetry(
 }
 
 // free memory once it stops moving. a Mac can report the old value for seconds
-// after an unload, so it also waits to get most of the earlier amount back
+// after an unload, & a baseline read then would hide what the model uses
 export async function settledFree(
   meter: MemoryMeter,
   signal: AbortSignal,
-  earlierFree = 0
+  totalBytes: number,
+  firstFree = 0
 ): Promise<number>
 {
-  let last = await readFreeWithRetry(meter, signal)
-  let steady = 1
-  for (
-    let reading = 1;
-    (steady < SETTLED_READINGS || last < earlierFree * RECOVERED_SHARE) &&
-    reading < MAX_SETTLE_READINGS;
-    reading++
-  )
+  const recent: number[] = []
+  const steady = () =>
+    recent.length === SETTLED_READINGS &&
+    Math.max(...recent) - Math.min(...recent) <= SETTLED_SHARE * totalBytes
+  const missing = () => firstFree - recent.at(-1)!
+  for (let reading = 0; reading < MAX_SETTLE_READINGS; reading++)
   {
-    await wait(meter.intervalMs, undefined, { signal })
-    const next = await readFreeWithRetry(meter, signal)
-    steady = Math.abs(next - last) <= SETTLED_BYTES ? steady + 1 : 1
-    last = next
+    if (reading > 0) await wait(meter.intervalMs, undefined, { signal })
+    recent.push(await readFreeWithRetry(meter, signal))
+    if (recent.length > SETTLED_READINGS) recent.shift()
+    if (steady() && missing() <= RECOVERED_SHARE * totalBytes)
+      return recent.at(-1)!
   }
-  return last
+  if (steady() && missing() <= MAX_DRIFT_SHARE * totalBytes)
+    return recent.at(-1)!
+  throw new CalibrationStop(
+    steady()
+      ? `Free memory is ${formatBytes(missing())} below where this run began. Close what was opened since, check that no other model is loaded, then try again.`
+      : 'Free memory keeps moving. Close apps that are busy, then try again.'
+  )
 }
 
 export interface WatchedRequest<T>
@@ -162,7 +180,9 @@ export async function watchMemory<T>(
       failures = 0
       lowestFree = Math.min(lowestFree, free)
       if (free < floorBytes)
-        guard.abort(new Error('free memory ran too low, so it was stopped'))
+        guard.abort(
+          new MemoryFloorError('free memory ran too low, so it was stopped')
+        )
     }
     catch (error)
     {
@@ -184,11 +204,11 @@ export async function watchMemory<T>(
   {
     for (let reading = 1; ; reading++)
     {
-      // one last reading after the request, when a prompt is at its largest
+      // a full check after the request too, when a prompt is at its largest
       const last = finished
       await sample()
-      if (last) return
-      if (reading % READINGS_PER_POWER_CHECK === 0) await checkPower()
+      if (last || reading % READINGS_PER_POWER_CHECK === 0) await checkPower()
+      if (guard.signal.aborted || (last && failures === 0)) return
       await wait(meter.intervalMs)
     }
   }
@@ -208,6 +228,8 @@ export async function watchMemory<T>(
   finished = true
   await watching
   signal.throwIfAborted()
+  // the last check can still fail a request that already answered
+  if (guard.signal.aborted) outcome = { error: toError(guard.signal.reason) }
   if ('error' in outcome && outcome.error instanceof CalibrationStop)
     throw outcome.error
   if (!Number.isFinite(lowestFree))

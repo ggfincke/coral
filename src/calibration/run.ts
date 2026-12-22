@@ -33,9 +33,11 @@ import {
   normalizedArtifactDigest,
 } from '../ollama/model-name.js'
 import { readOllamaVersion } from '../ollama/server-version.js'
-import { PromptOverflowError } from '../types/inference.js'
+import { PromptOverflowError, type Model } from '../types/inference.js'
+import { toErrorMessage } from '../utils/errors.js'
 import {
   CalibrationStop,
+  MemoryFloorError,
   settledFree,
   watchMemory,
   type MemoryMeter,
@@ -61,6 +63,20 @@ import {
 } from './workload.js'
 
 const MAX_ANSWER_TOKENS = 64
+// long documents came out up to 1.8% denser than the short one they are first
+// sized from, which is enough to pass the edge of a 1M window
+const FIRST_FILL_SHARE = 0.98
+// share of the input limit a confirm has to read fresh, & a floor on the
+// server's token counts that keeps the generated document finite
+const MIN_FILL_SHARE = 0.97
+const MIN_TOKENS_PER_CHAR = 0.05
+// a question reused the document when the server says so, or when it read the
+// prompt in a small part of the time the first read took
+const MIN_CACHED_SHARE = 0.5
+const MAX_REUSED_TIME_SHARE = 0.25
+// phrases Ollama's own IsOutOfMemoryMessage looks for
+const OUT_OF_MEMORY =
+  /out ?of ?memory|insufficient memory|not enough memory|allocation failed|(?:failed|unable) to allocate|(?:cuda|hip)malloc failed/i
 const UNLOAD_POLL_MS = 250
 const UNLOAD_TIMEOUT_MS = 60_000
 
@@ -100,6 +116,8 @@ export type CalibrationProgress =
       basis?: CalibrationTrial
     }
   | { type: 'trial finished'; trial: CalibrationTrial }
+  // the prompt missed its size, so the window is loaded & filled again
+  | { type: 'refilling'; window: number }
   | { type: 'questions answered'; score: CalibrationScore }
   | { type: 'accuracy skipped'; reason: string }
 
@@ -115,14 +133,25 @@ interface Reply
 {
   text: string
   promptTokens: number
-  // unset on servers that do not report it
+  // unset on servers that do not report them
   cachedTokens?: number
+  promptNs?: number
 }
 
-interface Answer extends WatchedRequest<Reply>
+// what this run last asked the server to load
+interface LoadedWindow
 {
-  // our runner as the server reported it afterwards
-  running?: RunningModel
+  window: number
+  // a request of ours went to an empty server, so a matching runner is ours
+  sent: boolean
+  // that runner as the server last reported it
+  runner?: RunningModel
+  document: string
+  // the document was made to fill the window, & a confirm accepted it
+  long: boolean
+  filled: boolean
+  // reply that read the document into the cache, & its question
+  first?: { question: Question; reply: Reply }
 }
 
 // === Checks before loading anything ===
@@ -131,7 +160,7 @@ interface Answer extends WatchedRequest<Reply>
 export async function prepareCalibration(
   deps: CalibrationDeps,
   host: string,
-  model: string,
+  pickModel: (installed: readonly Model[]) => string,
   memory: MemoryBudget
 ): Promise<CalibrationSetup>
 {
@@ -148,6 +177,7 @@ export async function prepareCalibration(
   await meter.readFree()
 
   const models = await client.listModels(signal)
+  const model = pickModel(models)
   const key = modelLookupKey(model)
   const installed = models.find(({ name }) => modelLookupKey(name) === key)
   if (!installed)
@@ -216,8 +246,9 @@ export async function prepareCalibration(
 /**
  * One calibration of one model.
  *
- * Owns the runner it loads: every request checks that the server still holds
- * that model at that window, and only a matching runner is ever unloaded.
+ * Owns only a runner that one of its own requests loaded into an empty server.
+ * The server is checked right before and after every request, and nothing else
+ * is ever unloaded.
  */
 export class CalibrationRun
 {
@@ -226,11 +257,14 @@ export class CalibrationRun
   private readonly scores: CalibrationScore[] = []
   // answers to each round's questions w/ a short prompt
   private readonly control: (boolean[] | undefined)[] = []
-  private loaded?: { window: number; document: string; filled: boolean }
-  // free memory before the last load
-  private baseline = 0
+  // every short question after the first was served from the cache
+  private reusesPrompt = false
+  private loaded?: LoadedWindow
+  // free memory before the first load
+  private firstFree?: number
   private documents = 0
-  private tokensPerChar = 0
+  // from the last full prompt, or the short one until there is one
+  private density?: { tokensPerChar: number; full: boolean }
 
   constructor(
     private readonly setup: CalibrationSetup,
@@ -246,12 +280,8 @@ export class CalibrationRun
     while (next !== undefined)
     {
       const trial = await this.measure('search', next)
-      // the first model load that fits is the cheapest place to ask
-      if (
-        !this.control[0] &&
-        trialMeetsProfile(trial, plan.memoryKind, 'aggressive')
-      )
-        await this.askControl(0)
+      // the first load that fits already holds the short document
+      if (this.trials.length === 1 && this.fits(trial)) await this.askControl(0)
       next = nextSearch(plan, this.trials)
     }
 
@@ -260,27 +290,19 @@ export class CalibrationRun
     if (aggressive === undefined)
       return { status: 'no fit', trials: this.trials }
     // ask now, while the prompt that filled this window is still cached
-    let verdict = await this.judge(aggressive)
+    const verdict = await this.judge(aggressive)
     await this.confirm('default')
     await this.confirm('safe')
-
-    let capWindow: number | undefined
-    const smaller = confirmedWindows(plan, this.trials).filter(
-      (window) => window < aggressive
+    return this.result(
+      verdict === 'lost' ? await this.stepDown(aggressive) : undefined
     )
-    while (verdict === 'lost' && smaller.length > 0)
-    {
-      capWindow = smaller.pop()!
-      verdict = await this.judge(capWindow)
-    }
-    return this.result(capWindow)
   }
 
   // unload what this run loaded, on the way out of a finished or stopped run.
   // anything else the server holds by now belongs to someone else
   async release(): Promise<void>
   {
-    if (!this.loaded) return
+    if (!this.loaded?.sent) return
     const signal = AbortSignal.timeout(UNLOAD_TIMEOUT_MS)
     if (this.owns(await this.deps.client.listRunning(signal)))
       await this.unload(signal)
@@ -334,8 +356,34 @@ export class CalibrationRun
     }
   }
 
-  // one fresh load & one request, w/ memory sampled from before the load
+  private fits(trial: CalibrationTrial): boolean
+  {
+    return trialMeetsProfile(trial, this.setup.plan.memoryKind, 'aggressive')
+  }
+
+  // record one trial. a prompt that missed its size is filled once more first,
+  // since it says nothing about the window
   private async measure(
+    kind: CalibrationTrial['kind'],
+    window: number
+  ): Promise<CalibrationTrial>
+  {
+    let trial = await this.tryWindow(kind, window)
+    if (kind === 'confirm' && trial.ok && this.fillProblem())
+    {
+      this.onProgress({ type: 'refilling', window })
+      trial = await this.tryWindow(kind, window)
+      const problem = trial.ok ? this.fillProblem() : undefined
+      if (problem) throw new CalibrationStop(problem)
+    }
+    this.loaded!.filled = kind === 'confirm' && trial.ok
+    this.trials.push(trial)
+    this.onProgress({ type: 'trial finished', trial })
+    return trial
+  }
+
+  // one fresh load & one request, w/ memory sampled from before the load
+  private async tryWindow(
     kind: CalibrationTrial['kind'],
     window: number
   ): Promise<CalibrationTrial>
@@ -344,8 +392,13 @@ export class CalibrationRun
     const { memoryBytes } = this.setup.plan
     await this.unload(signal)
     await meter.checkPower()
-    const baseline = await settledFree(meter, signal, this.baseline)
-    this.baseline = baseline
+    const baseline = await settledFree(
+      meter,
+      signal,
+      memoryBytes,
+      this.firstFree
+    )
+    this.firstFree ??= baseline
     this.onProgress({
       type: 'trial started',
       kind,
@@ -356,37 +409,45 @@ export class CalibrationRun
       }),
     })
     const started = performance.now()
-    this.loaded = { window, document: '', filled: false }
-    const watched =
-      kind === 'confirm' ? await this.fillWindow() : await this.askShort()
-    const { running } = watched
-    const promptTokens = Math.min(watched.value?.promptTokens ?? 0, window)
+    this.loaded = {
+      window,
+      sent: false,
+      document: '',
+      long: false,
+      filled: false,
+    }
+    const { value, error, lowestFree } =
+      kind === 'confirm' ? await this.fillWindow() : await this.readShort(0)
+    const { runner } = this.loaded
     // rounded, since a Mac reports whole percents & 0.95 - 0.6 is not 0.35
-    const share = (baseline - watched.lowestFree) / memoryBytes
-    const trial: CalibrationTrial = {
+    const share = (baseline - lowestFree) / memoryBytes
+    return {
       window,
       kind,
-      promptTokens,
-      lowestFreeBytes: watched.lowestFree,
+      promptTokens: value?.promptTokens ?? 0,
+      lowestFreeBytes: lowestFree,
       modelShare: Math.min(Math.max(Math.round(share * 1e4) / 1e4, 0), 1),
       fullyOnGpu:
-        running !== undefined &&
-        running.sizeBytes > 0 &&
-        running.gpuBytes >= running.sizeBytes,
-      ok: !watched.error,
-      ...(watched.error && { failure: watched.error.message }),
+        runner !== undefined &&
+        runner.sizeBytes > 0 &&
+        runner.gpuBytes >= runner.sizeBytes,
+      ok: !error,
+      ...(error && { failure: error.message }),
       seconds: Math.round((performance.now() - started) / 100) / 10,
       at: new Date().toISOString(),
     }
-    if (kind === 'confirm' && trial.ok && !isFilledTrial(trial))
-    {
-      trial.ok = false
-      trial.failure = `the prompt filled only ${Math.floor((promptTokens / window) * 100)}% of the window`
-    }
-    this.loaded.filled = kind === 'confirm' && trial.ok
-    this.trials.push(trial)
-    this.onProgress({ type: 'trial finished', trial })
-    return trial
+  }
+
+  // why the prompt that was just read does not count as a full one
+  private fillProblem(): string | undefined
+  {
+    const { window, first } = this.loaded!
+    const { promptTokens, cachedTokens = 0 } = first!.reply
+    const limit = promptLimit(window)
+    if (promptTokens - cachedTokens >= limit * MIN_FILL_SHARE) return undefined
+    return cachedTokens > 0
+      ? `Ollama took ${cachedTokens} of ${promptTokens} prompt tokens from its cache at a ${window} window, so the load was not fresh.`
+      : `The prompt reached only ${promptTokens} of ${limit} tokens at a ${window} window.`
   }
 
   // the finished confirm closest in size, to scale a duration from
@@ -401,27 +462,52 @@ export class CalibrationRun
   }
 
   // a prompt at the Agent's input limit, sized from the server's own counts
-  private async fillWindow(): Promise<Answer>
+  private async fillWindow(): Promise<WatchedRequest<Reply>>
   {
-    const loaded = this.loaded!
-    const limit = promptLimit(loaded.window)
-    const fill = (chars: number) =>
+    const limit = promptLimit(this.loaded!.window)
+    const { tokensPerChar, full } = this.density!
+    const chars = (full ? limit : limit * FIRST_FILL_SHARE) / tokensPerChar
+    this.loaded!.long = true
+    const fill = (size: number) =>
+      this.read(
+        longDocument(this.documentId(), Math.floor(size)),
+        questionsFor(0)[0]!
+      )
+    try
     {
-      loaded.document = longDocument(this.documentId(), Math.floor(chars))
-      return this.ask(questionsFor(0)[0]!)
+      return await fill(chars)
     }
-    const chars = limit / this.tokensPerChar
-    const first = await fill(chars)
-    // a refusal names the real size, so one correction is enough
-    return first.error instanceof PromptOverflowError
-      ? fill((chars * limit) / first.error.promptTokens)
-      : first
+    catch (error)
+    {
+      // a refusal names the real size, so one correction is enough
+      const refusal = error instanceof CalibrationStop ? error.cause : undefined
+      if (!(refusal instanceof PromptOverflowError)) throw error
+      return fill((chars * limit) / refusal.promptTokens)
+    }
   }
 
-  private askShort(): Promise<Answer>
+  private readShort(round: number): Promise<WatchedRequest<Reply>>
   {
-    this.loaded!.document = shortDocument(this.documentId(), 0)
-    return this.ask(questionsFor(0)[0]!)
+    this.loaded!.long = false
+    return this.read(
+      shortDocument(this.documentId(), round),
+      questionsFor(round)[0]!
+    )
+  }
+
+  // read a new document into the cache w/ its first question
+  private async read(
+    document: string,
+    question: Question
+  ): Promise<WatchedRequest<Reply>>
+  {
+    const loaded = this.loaded!
+    loaded.document = document
+    loaded.filled = false
+    loaded.first = undefined
+    const watched = await this.ask(question)
+    if (watched.value) loaded.first = { question, reply: watched.value }
+    return watched
   }
 
   // new first bytes every time, so nothing is served from an older prompt
@@ -435,13 +521,15 @@ export class CalibrationRun
   // ask about modules across the whole prompt, & the same about a short one
   private async judge(window: number): Promise<'kept' | 'lost' | 'unknown'>
   {
+    if (!this.control[0]) return 'unknown'
+    if (!this.reusesPrompt)
+      return this.skipAccuracy(
+        'Ollama reads the whole prompt for each question'
+      )
     if (this.loaded?.window !== window || !this.loaded.filled)
     {
-      await this.unload(this.deps.signal)
-      this.loaded = { window, document: '', filled: false }
-      const { error } = await this.fillWindow()
-      if (error) return this.skipAccuracy(error.message)
-      this.loaded.filled = true
+      const trial = await this.measure('confirm', window)
+      if (!trial.ok) return 'unknown'
     }
     const long: boolean[] = []
     let verdict: ReturnType<typeof judgeAccuracy> = 'ask more'
@@ -449,7 +537,11 @@ export class CalibrationRun
     {
       const answers = await this.askRound(round)
       // the control replaces the cached prompt, so it always goes second
-      if (answers && !this.control[round]) await this.askControl(round)
+      if (answers && !this.control[round])
+      {
+        const { error } = await this.readShort(round)
+        if (!error) await this.askControl(round)
+      }
       if (!answers || !this.control[round]) return 'unknown'
       long.push(...answers)
       verdict = judgeAccuracy(
@@ -461,38 +553,84 @@ export class CalibrationRun
     return verdict
   }
 
-  private async askControl(round: number): Promise<void>
+  // the largest smaller window that keeps its answers. a window is never called
+  // good w/o asking, so the run stops when none can be shown to be
+  private async stepDown(from: number): Promise<number>
   {
-    const loaded = this.loaded!
-    loaded.document = shortDocument(this.documentId(), round)
-    loaded.filled = false
-    const answers = await this.askRound(round)
-    this.control[round] = answers
-    if (answers) this.addScore('control', loaded.window, answers)
+    let window = await this.confirmedBelow(from)
+    while (window !== undefined)
+    {
+      const verdict = await this.judge(window)
+      if (verdict === 'kept') return window
+      if (verdict === 'unknown')
+        throw new CalibrationStop(
+          `Answers got worse at ${from} tokens and could not be checked at ${window}.`
+        )
+      window = await this.confirmedBelow(window)
+    }
+    throw new CalibrationStop(
+      `Answers got worse with a full prompt at every window down to ${this.setup.plan.windows[0]} tokens.`
+    )
   }
 
-  // one round against the prompt that is loaded, or undefined when the rest of
-  // the questions would not say anything
+  // next smaller window that fits, measured now when none is confirmed yet
+  private async confirmedBelow(limit: number): Promise<number | undefined>
+  {
+    const { plan } = this.setup
+    const confirmed = confirmedWindows(plan, this.trials).findLast(
+      (window) => window < limit
+    )
+    if (confirmed !== undefined) return confirmed
+    const tried = new Set(
+      this.trials
+        .filter((trial) => trial.kind === 'confirm')
+        .map((trial) => trial.window)
+    )
+    for (const window of plan.windows.toReversed())
+    {
+      if (window >= limit || tried.has(window)) continue
+      if (this.fits(await this.measure('confirm', window))) return window
+    }
+    return undefined
+  }
+
+  // the short document of this round is loaded & its first question answered
+  private async askControl(round: number): Promise<void>
+  {
+    const answers = await this.askRound(round)
+    this.control[round] = answers
+    if (answers) this.addScore('control', this.loaded!.window, answers)
+  }
+
+  // one round against the loaded document, or undefined when memory ran out or
+  // every question would read a full window again
   private async askRound(round: number): Promise<boolean[] | undefined>
   {
+    const { filled, first } = this.loaded!
     const answers: boolean[] = []
+    let reused = true
     for (const question of questionsFor(round))
     {
-      const { value, error } = await this.ask(question)
-      if (!value)
+      let reply = first!.question === question ? first!.reply : undefined
+      if (!reply)
       {
-        this.skipAccuracy(error?.message ?? 'no reply')
+        const { value, error } = await this.ask(question)
+        if (!value)
+        {
+          this.skipAccuracy(toErrorMessage(error))
+          return undefined
+        }
+        reply = value
+        reused &&= isReused(value, first!.reply)
+      }
+      if (filled && !reused)
+      {
+        this.skipAccuracy('Ollama read the whole prompt again')
         return undefined
       }
-      // rereading a full window for every question could take hours
-      const cached = value.cachedTokens ?? value.promptTokens
-      if (this.loaded?.filled && cached < value.promptTokens / 2)
-      {
-        this.skipAccuracy('Ollama reads the whole prompt again each time')
-        return undefined
-      }
-      answers.push(isCorrect(question, value.text))
+      answers.push(isCorrect(question, reply.text))
     }
+    if (!filled) this.reusesPrompt = reused
     return answers
   }
 
@@ -520,52 +658,90 @@ export class CalibrationRun
 
   // === Server ===
 
-  // ask one question after the loaded document & keep watching memory
-  private async ask(question: Question): Promise<Answer>
+  // ask one question after the loaded document & keep watching memory. only
+  // running out of memory comes back as an error, anything else ends the run
+  private async ask(question: Question): Promise<WatchedRequest<Reply>>
   {
-    const { client, meter, signal } = this.deps
-    const { model, plan } = this.setup
-    const { document, window } = this.loaded!
-    const content = `${document}Question: ${question.text}`
+    const { meter, signal } = this.deps
+    const { memoryKind, memoryBytes } = this.setup.plan
+    const loaded = this.loaded!
+    const content = `${loaded.document}Question: ${question.text}`
     const floor =
-      plan.memoryKind === 'unified' ? MIN_FREE_RAM_SHARE * plan.memoryBytes : 0
-    const watched = await watchMemory(meter, floor, signal, async (guarded) =>
+      memoryKind === 'unified' ? MIN_FREE_RAM_SHARE * memoryBytes : 0
+    const watched = await watchMemory(meter, floor, signal, (guarded) =>
+      this.send(content, guarded)
+    )
+    loaded.runner = await this.checkServer(!watched.error)
+    if (watched.error && !isMemoryMiss(watched.error))
     {
-      const reply: Reply = { text: '', promptTokens: 0 }
-      for await (const chunk of client.chatStream(
-        {
-          model,
-          messages: [{ role: 'user', content }],
-          think: false,
-          num_ctx: window,
-          num_predict: MAX_ANSWER_TOKENS,
-          strictContext: true,
-          temperature: 0,
-        },
-        guarded
-      ))
-      {
-        reply.text += chunk.message.content
-        reply.promptTokens = chunk.prompt_eval_count ?? reply.promptTokens
-        reply.cachedTokens = chunk.cached_prompt_count ?? reply.cachedTokens
-      }
-      return reply
-    })
-    if (watched.value?.promptTokens)
-      this.tokensPerChar = watched.value.promptTokens / content.length
-    const running = await this.checkServer(!watched.error)
-    return { ...watched, running }
+      throw new CalibrationStop(
+        `The request at a ${loaded.window} window failed: ${watched.error.message}`,
+        { cause: watched.error }
+      )
+    }
+    if (watched.value) this.sizeFrom(watched.value, content.length)
+    return watched
   }
 
-  // the server must hold our model at our window & nothing else. after a failed
-  // request it may also be empty
+  // the last look at the server happens here, since settling can take long
+  // enough for another client to load something
+  private async send(content: string, signal: AbortSignal): Promise<Reply>
+  {
+    const { client } = this.deps
+    const loaded = this.loaded!
+    const running = await client.listRunning(signal)
+    if (running.length > 0 || loaded.runner) this.requireOurs(running)
+    signal.throwIfAborted()
+    loaded.sent = true
+    const reply: Reply = { text: '', promptTokens: 0 }
+    for await (const chunk of client.chatStream(
+      {
+        model: this.setup.model,
+        messages: [{ role: 'user', content }],
+        think: false,
+        num_ctx: loaded.window,
+        num_predict: MAX_ANSWER_TOKENS,
+        strictContext: true,
+        temperature: 0,
+      },
+      signal
+    ))
+    {
+      reply.text += chunk.message.content
+      reply.promptTokens = chunk.prompt_eval_count ?? reply.promptTokens
+      reply.cachedTokens = chunk.cached_prompt_count ?? reply.cachedTokens
+      reply.promptNs = chunk.prompt_eval_duration ?? reply.promptNs
+    }
+    return reply
+  }
+
+  // full prompts are sized from this ratio, so a missing count must not pass
+  private sizeFrom(reply: Reply, chars: number): void
+  {
+    const tokensPerChar = reply.promptTokens / chars
+    if (!(tokensPerChar >= MIN_TOKENS_PER_CHAR && tokensPerChar < Infinity))
+      throw new CalibrationStop(
+        `Ollama reported ${reply.promptTokens} prompt tokens for ${chars} characters, so no prompt can be sized.`
+      )
+    const full = this.loaded!.long
+    if (full || !this.density?.full) this.density = { tokensPerChar, full }
+  }
+
+  // the server must hold our runner & nothing else. after a failed request it
+  // may also be empty
   private async checkServer(
     expectLoaded: boolean
   ): Promise<RunningModel | undefined>
   {
     const running = await this.deps.client.listRunning(this.deps.signal)
     if (running.length === 0 && !expectLoaded) return undefined
-    if (this.owns(running)) return running[0]
+    this.requireOurs(running)
+    return running[0]
+  }
+
+  private requireOurs(running: readonly RunningModel[]): void
+  {
+    if (this.owns(running)) return
     throw new CalibrationStop(
       running.length === 0
         ? 'Ollama unloaded the model during the run. Something else may be using it.'
@@ -575,10 +751,13 @@ export class CalibrationRun
 
   private owns(running: readonly RunningModel[]): boolean
   {
+    const { model, digest } = this.setup
     return (
+      this.loaded?.sent === true &&
       running.length === 1 &&
-      running[0]!.digest === this.setup.digest &&
-      running[0]!.contextLength === this.loaded?.window
+      running[0]!.digest === digest &&
+      running[0]!.contextLength === this.loaded.window &&
+      modelLookupKey(running[0]!.name) === modelLookupKey(model)
     )
   }
 
@@ -612,4 +791,22 @@ function describe(running: readonly RunningModel[]): string
   return running
     .map(({ name, contextLength }) => `${name} (${contextLength} tokens)`)
     .join(' and ')
+}
+
+// only these say the window itself is too large
+function isMemoryMiss(error: Error): boolean
+{
+  return error instanceof MemoryFloorError || OUT_OF_MEMORY.test(error.message)
+}
+
+// evidence that a question did not read the document again
+function isReused(reply: Reply, first: Reply): boolean
+{
+  if ((reply.cachedTokens ?? 0) >= reply.promptTokens * MIN_CACHED_SHARE)
+    return true
+  return (
+    reply.promptNs !== undefined &&
+    first.promptNs !== undefined &&
+    reply.promptNs < first.promptNs * MAX_REUSED_TIME_SHARE
+  )
 }

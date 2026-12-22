@@ -342,6 +342,8 @@ export function shortDocument(id: string, round: number): string
 // every question's modules spread through enough other modules to reach a size
 export function longDocument(id: string, chars: number): string
 {
+  if (!Number.isFinite(chars))
+    throw new RangeError('A document needs a finite size')
   const start = header(id)
   let room =
     chars -
@@ -382,14 +384,11 @@ function header(id: string): string
   return `Snapshot ${id}. These are the source files of one TypeScript project. Files under src/legacy are old copies with different values.\n\n`
 }
 
-// only the last line counts, so a model may think out loud before it
+// only the last line counts, so a model may think out loud before it. that line
+// must be the answer alone, w/ at most backticks, quotes, bold & a period
 export function isCorrect(question: Question, reply: string): boolean
 {
   const line = reply.trim().split('\n').at(-1) ?? ''
-  const word = line
-    .replace(/(\d),(?=\d)/g, '$1')
-    .split(/[^A-Za-z0-9]+/)
-    .filter(Boolean)
-    .at(-1)
-  return word?.toLowerCase() === question.answer.toLowerCase()
+  const bare = /^[`'"*_]*(.*?)[`'"*_]*\.?[`'"*_]*$/.exec(line.trim())?.[1]
+  return bare?.toLowerCase() === question.answer.toLowerCase()
 }
