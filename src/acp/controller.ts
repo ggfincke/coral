@@ -55,7 +55,6 @@ import { AcpEventProjection, AcpIdAllocator } from './events.js'
 import {
   availableModelNames,
   buildModelConfigOption,
-  DEFAULT_ACP_MODEL,
   isEmbeddingOnlyModel,
   selectedModelFromRequest,
 } from './model-config.js'
@@ -479,9 +478,8 @@ export class CoralAcpController
         'No Ollama chat models are installed; pull a local model or pass --model for a hosted model'
       )
     }
-    return localNames.includes(DEFAULT_ACP_MODEL)
-      ? DEFAULT_ACP_MODEL
-      : localNames[0]!
+    // names arrive with the startup model first
+    return localNames[0]!
   }
 
   private configOptions(

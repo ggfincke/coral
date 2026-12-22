@@ -11,8 +11,9 @@ CORAL_HOME=/absolute/path/to/app-coral-home coral acp \
 ```
 
 The host is an existing Ollama endpoint; Coral does not download models. The
-model option sets the new-session default. Without it, a new session picks an
-installed local chat model, never an embedding model or a hosted one, and an
+model option sets the new-session default. Without it, a new session uses
+[`ollama.defaultModel`](configuration.md#default-model) or another installed
+local chat model, never an embedding model or a hosted one, and an
 unreachable Ollama is reported as such. `--no-think` turns thinking requests
 off. Exact Ollama names are preserved.
 The normal `coral` command still opens the current TUI. ACP dispatch does not

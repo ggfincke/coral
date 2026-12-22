@@ -48,7 +48,7 @@ npm run dev -- --host http://localhost:11434
 1. Start Ollama and confirm `ollama list` shows a model.
 2. From a project directory, run `npm run dev` (or `npm start` after build).
 3. If you did not pass `--model`, Coral opens a **model picker** of tags already installed in Ollama.
-   - `orcarouter/Qwen4-35B-A3B-abliterated:latest` is pinned to the top and pre-selected **when that tag is installed**.
+   - User [`ollama.defaultModel`](configuration.md#default-model), or `orcarouter/Qwen4-35B-A3B-abliterated:latest` when unset, is pinned to the top and pre-selected **when that tag is installed**.
    - If it is not installed, the first row is the newest model by `modified_at`.
    - Exactly one installed model, or a resumed session whose stored model is still installed, skips the picker.
 4. Type a normal prompt and press Enter. `/` autocompletes slash commands. `@` picks a project file.

@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Default model setting:** user-only `ollama.defaultModel` picks the local
+  model new sessions start with, so each machine can prefer its own.
 - **`coral calibrate`:** measures the largest context windows a local model
   fits on this machine, with full prompts and an accuracy check, and saves them
   for the `safe`, `default`, and `aggressive` profiles. `--dry-run` prints the

@@ -5,11 +5,11 @@ import type {
   SessionConfigOption,
   SetSessionConfigOptionRequest,
 } from '@agentclientprotocol/sdk/unstable'
+import { resolveStartupModel } from '../config/startup-model.js'
 import type { Model } from '../types/inference.js'
 import { invalidAcpParams } from './errors.js'
 
 export const CORAL_MODEL_CONFIG_ID = 'model'
-export const DEFAULT_ACP_MODEL = 'orcarouter/Qwen4-35B-A3B-abliterated:latest'
 
 // hide embedding-only models from ACP chat model choices and default selection
 const EMBEDDING_ONLY_MODEL =
@@ -26,6 +26,7 @@ function modifiedAt(model: Model): number
   return Number.isNaN(timestamp) ? 0 : timestamp
 }
 
+// chat models with the startup model first, then newest
 export function availableModelNames(models: readonly Model[]): string[]
 {
   const byName = new Map<string, Model>()
@@ -36,11 +37,12 @@ export function availableModelNames(models: readonly Model[]): string[]
     byName.set(name, model)
   }
 
+  const startupModel = resolveStartupModel()
   return [...byName.values()]
     .sort((left, right) =>
     {
-      const leftDefault = left.name === DEFAULT_ACP_MODEL
-      const rightDefault = right.name === DEFAULT_ACP_MODEL
+      const leftDefault = left.name === startupModel
+      const rightDefault = right.name === startupModel
       if (leftDefault !== rightDefault) return leftDefault ? -1 : 1
 
       const dateDifference = modifiedAt(right) - modifiedAt(left)
