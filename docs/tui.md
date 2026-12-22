@@ -138,7 +138,7 @@ The model picker shows selection keys and whether Esc/Ctrl+C quits startup or re
 - After an error: `r` / `R` retry.
 - Empty: `No Ollama models found` / `Pull a model or pass --model explicitly.`
 
-Preferred pin: `orcarouter/Qwen4-35B-A3B-abliterated:latest`.
+Preferred pin: user [`ollama.defaultModel`](configuration.md#default-model), else `orcarouter/Qwen4-35B-A3B-abliterated:latest`.
 
 ---
 

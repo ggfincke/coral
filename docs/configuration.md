@@ -34,7 +34,7 @@ Numeric `context.maxNumCtx` is still clamped to supported token bounds later. St
 | MCP servers      | User `mcp` only                                                                                                                                           |
 | Theme            | `--theme` > `prefs.json` > `coral-reef`                                                                                                                   |
 | Ollama host      | `--host` else `http://localhost:11434` (not `OLLAMA_HOST`)                                                                                                |
-| Model            | `--model` else picker / resume session model                                                                                                              |
+| Model            | `--model` else resumed session's model else picker, which starts on user `ollama.defaultModel`                                                            |
 | Think requests   | `--no-think` else on                                                                                                                                      |
 | Permission mode  | `--yolo` else ask                                                                                                                                         |
 
@@ -177,6 +177,22 @@ layers to the CPU. Start a new session after changing it.
   "ollama": { "minNumCtx": 32768 }
 }
 ```
+
+### Default model
+
+New sessions start with `ollama.defaultModel` when that tag is installed. This
+applies to the model picker, ACP clients, and `coral calibrate` without a model:
+
+```json
+{
+  "ollama": { "defaultModel": "qwen3.8:27b" }
+}
+```
+
+Use the full tag from `ollama list`. When it is unset, Coral prefers
+`orcarouter/Qwen4-35B-A3B-abliterated:latest`. If the preferred tag is not
+installed, Coral uses the most recently modified model. `--model` still wins, and
+project files cannot set this.
 
 ### Measured windows
 

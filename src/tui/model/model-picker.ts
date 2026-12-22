@@ -2,15 +2,13 @@
 // format startup model selection for the TUI
 
 import chalk from 'chalk'
+import { resolveStartupModel } from '../../config/startup-model.js'
 import type { Model } from '../../types/inference.js'
 import { formatBytes } from '../../utils/bytes.js'
 import { clamp } from '../../utils/clamp.js'
 import { selectionStyle, style } from '../theme.js'
 import { sanitizeUntrustedLine } from '../../utils/untrusted-text.js'
 import { padEnd, truncateLine, visibleWidth } from '../wrap.js'
-
-// preferred default model, pinned to the top and selected at startup
-const DEFAULT_MODEL = 'orcarouter/Qwen4-35B-A3B-abliterated:latest'
 
 function parseModifiedAt(value: string | undefined): number
 {
@@ -26,11 +24,12 @@ function modelSizeLabel(model: Model): string
 
 export function sortModels(models: Model[]): Model[]
 {
+  const startupModel = resolveStartupModel()
   return [...models].sort((left, right) =>
   {
-    // pin the preferred default model to the top
-    const leftDefault = left.name === DEFAULT_MODEL
-    const rightDefault = right.name === DEFAULT_MODEL
+    // pin the startup model to the top, which also selects it
+    const leftDefault = left.name === startupModel
+    const rightDefault = right.name === startupModel
     if (leftDefault !== rightDefault) return leftDefault ? -1 : 1
 
     const dateDiff =
