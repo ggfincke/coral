@@ -36,8 +36,14 @@ interface FakeMachine
   used: (window: number, promptTokens: number) => number
   // full prompts above this many tokens answer wrong
   forgetsAbove?: number
-  // fails a request before anything loads
-  refuse?: (window: number, promptTokens: number) => Error | undefined
+  // fails a request before it runs. the empty request that loads a window has 0
+  // prompt tokens, & a repeated one asks about the cached document
+  refuse?: (
+    window: number,
+    promptTokens: number,
+    repeated: boolean,
+    server: FakeServer
+  ) => Error | undefined
   // runs before each /api/ps answer & each memory reading
   onList?: (server: FakeServer) => void
   onRead?: (server: FakeServer) => void
@@ -111,10 +117,15 @@ function calibration(machine: FakeMachine)
     async *chatStream(request, signal)
     {
       const window = request.num_ctx!
-      const content = request.messages[0]!.content
+      const content = request.messages[0]?.content ?? ''
       const promptTokens = Math.ceil(content.length / CHARS_PER_TOKEN)
+      const question = [...questionsFor(0), ...questionsFor(1)].find((each) =>
+        content.endsWith(each.text)
+      )
+      const document = content.slice(0, -(question?.text.length ?? 0))
+      const repeated = question !== undefined && document === cached
       server.chats++
-      const refusal = machine.refuse?.(window, promptTokens)
+      const refusal = machine.refuse?.(window, promptTokens, repeated, server)
       if (refusal) throw refusal
       if (promptTokens > window)
         throw new PromptOverflowError(promptTokens, window)
@@ -126,11 +137,11 @@ function calibration(machine: FakeMachine)
       // give the memory guard a reading, as a real prompt would
       await new Promise((resolve) => setTimeout(resolve, 5))
       signal?.throwIfAborted()
-      const question = [...questionsFor(0), ...questionsFor(1)].find((each) =>
-        content.endsWith(each.text)
-      )!
-      const document = content.slice(0, -question.text.length)
-      const reused = document === cached
+      if (!question)
+      {
+        yield { message: { role: 'assistant', content: '' }, done: true }
+        return
+      }
       cached = document
       yield {
         message: {
@@ -142,7 +153,7 @@ function calibration(machine: FakeMachine)
         },
         done: true,
         prompt_eval_count: promptTokens,
-        cached_prompt_count: reused ? promptTokens - 50 : 0,
+        cached_prompt_count: repeated ? promptTokens - 50 : 0,
       }
     },
   }
@@ -339,6 +350,28 @@ test('a request that fails for another reason stops the run', async () =>
   ).run.run()
   assert.ok(full.status === 'measured')
   assert.equal(full.windows.aggressive, 96 * K)
+
+  // the 1M prompt itself fits, then the next question about it fails
+  const stock = interpolate(STOCK_SHARE)
+  const asking = (error: Error) =>
+    calibration({
+      kind: 'unified',
+      native: 1_024 * K,
+      runner: 'mlx',
+      estimate: 1_024 * K,
+      used: (_, promptTokens) => stock(promptTokens) * MAC_BYTES,
+      refuse: (_, promptTokens, repeated) =>
+        repeated && promptTokens > 1_000_000 ? error : undefined,
+    })
+  const exhausted = await asking(
+    new OllamaApiError(500, 'insufficient memory')
+  ).run.run()
+  assert.ok(exhausted.status === 'measured')
+  assert.equal(exhausted.windows.aggressive, 960 * K)
+  await assert.rejects(
+    asking(new OllamaApiError(503, 'server busy')).run.run(),
+    /1048576 window failed: .*503 server busy/
+  )
 })
 
 test('answers that get worse at every confirmed window measure a smaller one', async () =>
@@ -407,6 +440,22 @@ test('a runner this run did not load stops it & is never unloaded', async () =>
   assert.equal(settling.server.chats, 0)
   assert.equal(settling.server.evictions, 0)
   assert.ok(settling.server.loaded)
+
+  // another client loads the same model & window right before this run's first
+  // request, which then fails. nothing proves whose runner that is
+  const raced = calibration({
+    ...rtx3090(QWEN38_FREE, 256 * K),
+    refuse: (window, _promptTokens, _repeated, state) =>
+    {
+      state.loaded = { digest: DIGEST, window, gpuShare: 1 }
+      return new OllamaApiError(503, 'server busy')
+    },
+  })
+  await assert.rejects(raced.run.run(), /503 server busy/)
+  await raced.run.release()
+  assert.equal(raced.server.evictions, 0)
+  assert.ok(raced.server.loaded)
+  assert.equal(raced.events.at(-1)?.type, 'left loaded')
 
   const own = calibration(rtx3090(QWEN38_FREE, 256 * K))
   await own.run.run()
