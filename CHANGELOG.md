@@ -18,6 +18,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Hard eval tasks:** `npm run eval` now ranks models on five streaming
   coding tasks with hidden checks, ten reps each. The earlier tasks moved to
   `--set smoke`.
+- **SWE-bench-Live pilot:** `scripts/swe-bench-live.py` runs headless Coral on
+  real GitHub issues in sealed containers and grades each change with the
+  repo's own tests.
 - **Eval preflight and metadata:** `npm run eval -- --preflight` checks a
   set's graders and the sandbox without a model, and also runs before each eval.
   Saved reports record the Coral build, model digest, Ollama version, context

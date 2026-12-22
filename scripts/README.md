@@ -52,3 +52,40 @@ UTF-8 payloads; the JSON field remains `estimatedTokens`.
 candidates: prompt/instruction files, tool-related files, permission/policy
 files, slash-command candidates, and tool-name candidates. Treat its matches as
 research leads, not proof.
+
+## SWE-bench-Live pilot
+
+`swe-bench-live.py` runs Coral's headless mode on real GitHub issues from
+[SWE-bench-Live](https://github.com/microsoft/SWE-bench-Live) and grades each
+change with that repo's own tests. It needs an x86-64 Linux machine with Docker
+and Ollama. `swe-bench-live/issues.json` pins the dataset revisions, the issues,
+and each image by digest.
+
+```bash
+npm run build
+uv run --with pyarrow python scripts/swe-bench-live.py prepare
+uv run python scripts/swe-bench-live.py check
+uv run python scripts/swe-bench-live.py run --name muse \
+  --model muse-glimmer-1.5:30b-q4_K --window 327680
+uv run python scripts/swe-bench-live.py report --name muse
+```
+
+- `prepare` downloads the issues and their Docker images.
+- `check` spends no model time. An issue is usable only when the real fix passes
+  three times out of three, the unchanged repo fails, and no trace of the fix is
+  left in the image or its Git history.
+- `run` handles one issue at a time and skips finished ones, so the same command
+  resumes a stopped run. Changed settings need a new `--name`.
+
+Coral runs inside the issue's container with no network. A socket reaches Ollama
+on the host and nothing else. The agent sees the issue text, never the hints or
+the hidden tests. Hidden tests run afterwards in a fresh container that does have
+a network, because most repos reinstall packages first.
+
+The official harness is not used. It prunes unused images across the whole
+machine, runs dataset code on the host, and in practice never times out a hung
+test. `grading.py` follows its order of steps and its rule for a solved issue,
+with one difference: a change that does not apply fails.
+
+Files go to `~/.cache/coral-swe-bench` unless `--work` says otherwise. Images
+stay until you remove them with `docker rmi`.

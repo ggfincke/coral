@@ -1,0 +1,163 @@
+{
+  "sources": [
+    {
+      "dataset": "SWE-bench-Live/MultiLang",
+      "revision": "dd79647e74fd1db6297b636edbed3a528bf0ef05",
+      "split": "js"
+    },
+    {
+      "dataset": "SWE-bench-Live/MultiLang",
+      "revision": "dd79647e74fd1db6297b636edbed3a528bf0ef05",
+      "split": "ts"
+    },
+    {
+      "dataset": "SWE-bench-Live/SWE-bench-Live",
+      "revision": "dab87cb04e8200db52ed385e6cb91af853a29595",
+      "split": "full"
+    }
+  ],
+  "issues": [
+    {
+      "id": "notionnext-org__NotionNext-4338",
+      "language": "JavaScript",
+      "created": "2026-07-28",
+      "image": "starryzhang/sweb.eval.x86_64.notionnext-org_1776_notionnext-4338@sha256:8ba630968b95e688a50a82ee00f905b69e6a0944cf8c0d5a5661b3699769bf96"
+    },
+    {
+      "id": "notionnext-org__NotionNext-4316",
+      "language": "JavaScript",
+      "created": "2026-07-26",
+      "image": "starryzhang/sweb.eval.x86_64.notionnext-org_1776_notionnext-4316@sha256:3f27f55e1354a34f0fcbcb0fc1c81a424f313500a4320fc9f8804a21d2276da5"
+    },
+    {
+      "id": "playcanvas__engine-9066",
+      "language": "JavaScript",
+      "created": "2026-07-17",
+      "image": "starryzhang/sweb.eval.x86_64.playcanvas_1776_engine-9066@sha256:bd17609b780e78570c4483f0c9af456b2d39e0c80b311c50e07780c177a30043"
+    },
+    {
+      "id": "jsonata-js__jsonata-817",
+      "language": "JavaScript",
+      "created": "2026-07-15",
+      "image": "starryzhang/sweb.eval.x86_64.jsonata-js_1776_jsonata-817@sha256:2c40a51435fd9d9fe06c24c156b247fc11a663f560c2163ac451ef186fb220aa"
+    },
+    {
+      "id": "gsd-build__get-shit-done-2186",
+      "language": "JavaScript",
+      "created": "2026-04-13",
+      "image": "starryzhang/sweb.eval.x86_64.gsd-build_1776_get-shit-done-2186@sha256:7d787eb0c31bfbacff36ec198ca87087f95b35b718d08355c7561e0cca39d364"
+    },
+    {
+      "id": "openai__codex-plugin-cc-83",
+      "language": "JavaScript",
+      "created": "2026-04-01",
+      "image": "starryzhang/sweb.eval.x86_64.openai_1776_codex-plugin-cc-83@sha256:bc34772f2b415c0c5fee686fa2613f21a688c52db5caaf9689f6b11342380465"
+    },
+    {
+      "id": "usebruno__bruno-7620",
+      "language": "JavaScript",
+      "created": "2026-03-30",
+      "image": "starryzhang/sweb.eval.x86_64.usebruno_1776_bruno-7620@sha256:1441aa42b9016868dfc3a83501292a7edb5a2c8f8c4bd892b4de0713dae616f1"
+    },
+    {
+      "id": "haraka__Haraka-3535",
+      "language": "JavaScript",
+      "created": "2026-03-24",
+      "image": "starryzhang/sweb.eval.x86_64.haraka_1776_haraka-3535@sha256:ab6b73fc6e52de7d5b74a2ba4d01bbc027207463620309949aaa61749d5d2700"
+    },
+    {
+      "id": "mnfst__manifest-1635",
+      "language": "TypeScript",
+      "created": "2026-04-20",
+      "image": "starryzhang/sweb.eval.x86_64.mnfst_1776_manifest-1635@sha256:3cf3a921fc36e31980a2dbc18137ebfa7fcdd9fdad7ebfb83b4a673a23ff6bfc"
+    },
+    {
+      "id": "gsd-build__gsd-2-4400",
+      "language": "TypeScript",
+      "created": "2026-04-17",
+      "image": "starryzhang/sweb.eval.x86_64.gsd-build_1776_gsd-2-4400@sha256:1bd8abaeb107e8a49c1cd90af73c3da71208f5167316fad44203b0bb35ad7d73"
+    },
+    {
+      "id": "RooCodeInc__Roo-Code-12135",
+      "language": "TypeScript",
+      "created": "2026-04-16",
+      "image": "starryzhang/sweb.eval.x86_64.roocodeinc_1776_roo-code-12135@sha256:fc2ce867c793648f39394c54c73428a396eba9dcea01a1d92087761748b9c4ca"
+    },
+    {
+      "id": "QwenLM__qwen-code-3310",
+      "language": "TypeScript",
+      "created": "2026-04-16",
+      "image": "starryzhang/sweb.eval.x86_64.qwenlm_1776_qwen-code-3310@sha256:60eb919e17aab38a581ee1c9384dbe57989f2b78c9616131d7ab605fd60967fa"
+    },
+    {
+      "id": "mui__mui-x-22062",
+      "language": "TypeScript",
+      "created": "2026-04-13",
+      "image": "starryzhang/sweb.eval.x86_64.mui_1776_mui-x-22062@sha256:1c8592aef80608d03c63954372155d7fe433e2225764c3d8e57331491c6dd1b9"
+    },
+    {
+      "id": "kepano__defuddle-243",
+      "language": "TypeScript",
+      "created": "2026-04-12",
+      "image": "starryzhang/sweb.eval.x86_64.kepano_1776_defuddle-243@sha256:39365bfa215db9b775c2e95af29840e99cb6361de78512a7c859107b846835e4"
+    },
+    {
+      "id": "openai__openai-agents-python-1633",
+      "language": "Python",
+      "created": "2025-09-02",
+      "image": "starryzhang/sweb.eval.x86_64.openai_1776_openai-agents-python-1633@sha256:9356090523c04ce80975d0140017c8a03d7e21856753d91c733cd3407ca73d7d"
+    },
+    {
+      "id": "openai__openai-agents-python-1636",
+      "language": "Python",
+      "created": "2025-09-02",
+      "image": "starryzhang/sweb.eval.x86_64.openai_1776_openai-agents-python-1636@sha256:11ed01dbbc02542a14eb2151503225926fa9fb2e99b0274dd5bb5732e5e02f05"
+    },
+    {
+      "id": "HypothesisWorks__hypothesis-4532",
+      "language": "Python",
+      "created": "2025-09-01",
+      "image": "starryzhang/sweb.eval.x86_64.hypothesisworks_1776_hypothesis-4532@sha256:842e36accd3520547a2fd39ba9b92addbfd6a9f5578f8812e2f648bce6cf72ef"
+    },
+    {
+      "id": "python__mypy-19767",
+      "language": "Python",
+      "created": "2025-08-31",
+      "image": "starryzhang/sweb.eval.x86_64.python_1776_mypy-19767@sha256:c47de6d1d1aeab0a8ff431d37d2c67a08c42c1c462d5f2e54896eaef67bac866"
+    }
+  ],
+  "dropped": [
+    {
+      "id": "jsonata-js__jsonata-814",
+      "reason": "the image holds the fix in old build output"
+    },
+    {
+      "id": "playcanvas__engine-9000",
+      "reason": "the image holds part of the fix in old build output"
+    },
+    {
+      "id": "wxt-dev__wxt-2267",
+      "reason": "a line of the fix is already in the image"
+    },
+    {
+      "id": "gsd-build__gsd-2-3946",
+      "reason": "the tests hang"
+    },
+    {
+      "id": "puppeteer__puppeteer-14826",
+      "reason": "one test run takes over 30 minutes"
+    },
+    {
+      "id": "TypeCellOS__BlockNote-2629",
+      "reason": "the real fix breaks another test on every run"
+    },
+    {
+      "id": "stanfordnlp__dspy-8739",
+      "reason": "passed the checks, but older than the four Python issues used"
+    },
+    {
+      "id": "networkx__networkx-8211",
+      "reason": "passed the checks, but older than the four Python issues used"
+    }
+  ]
+}
