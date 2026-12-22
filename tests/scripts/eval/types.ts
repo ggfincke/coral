@@ -1,22 +1,32 @@
 // tests/scripts/eval/types.ts
 // shared type contract for the model eval harness
 
+import type { ToolsConfig } from '../../../src/config/tools.js'
 import type {
   OllamaMessage,
   ReliabilityStats,
 } from '../../../src/types/inference.js'
 
+// smoke tasks check that the agent works at all; hard tasks rank models. a run
+// covers one set, so an easy pass never lifts a ranking
+export type TaskSet = 'smoke' | 'hard'
+
 // one benchmark case: seed a scratch dir, run the agent, then grade the result
 export interface EvalTask
 {
   id: string
+  set: TaskSet
   description: string
   prompt: string
   // later user turns sent to the same agent once the previous turn settles
   followUps?: string[]
   // seed the scratch dir before the agent runs
   setup(dir: string): Promise<void>
+  // throws only when the check itself broke, which leaves the run ungraded
   grade(ctx: GradeContext): Promise<GradeResult>
+  // turn the seeded dir into a passing one; preflight uses it to test the
+  // grader, so a task graded on the agent's answer has none
+  applyReference?(dir: string): Promise<void>
 }
 
 // inputs a grader inspects: the scratch dir & the agent's transcript
@@ -54,16 +64,21 @@ export interface RunMetrics
   wallMs: number
   // first round's prompt tokens: the system prompt plus task prompt cost
   firstRoundPromptTokens: number
-  aborted: boolean
-  errored: boolean
 }
 
-// a single rep: metrics plus its pass/fail verdict
+// stopped: the run ended before the agent finished, so its work has no verdict
+// (time limit, iteration limit, doom loop, server error); it scores as a miss.
+// ungraded: setup, the grader, or the sandbox broke, so it leaves the score
+export type RunVerdict = 'passed' | 'failed' | 'stopped' | 'ungraded'
+
+// a single rep: metrics plus how it ended
 export interface RunOutcome extends RunMetrics
 {
   rounds: RoundSample[]
-  passed: boolean
+  outcome: RunVerdict
   detail: string
+  // window the Agent planned its last request for; null when it sent none
+  contextWindow: number | null
 }
 
 export interface RoundSample
@@ -80,12 +95,26 @@ export interface RoundSample
   doneReason: string | null
 }
 
-// one task aggregated across reps; metrics are the mean across reps
+// passes over the runs that count, w/ a 95% interval on the rate
+export interface PassScore
+{
+  passes: number
+  // passed, failed, and stopped runs
+  scored: number
+  rate: number
+  low: number
+  high: number
+}
+
+// one task aggregated across reps; metrics leave out ungraded reps
 export interface TaskResult
 {
   taskId: string
   reps: number
-  passes: number
+  // null when every rep is ungraded
+  score: PassScore | null
+  stopped: number
+  ungraded: number
   passed: boolean
   detail: string
   metrics: RunMetrics
@@ -95,19 +124,60 @@ export interface TaskResult
 export interface ModelReport
 {
   model: string
+  // Ollama manifest digest, or 'hosted' for a hosted model
+  digest: string
+  // null when no run sent a request or the reps disagree
+  contextWindow: number | null
   results: TaskResult[]
-  passRate: number
+  score: PassScore | null
+  ungraded: number
   meanCleanliness: number
   meanTokensPerSecond: number
   // median across tasks of each task's median first-round prompt tokens
   firstRoundPromptTokens: number
 }
 
+// options w/ every default filled in
+export type EvalSettings = Required<Omit<EvalOptions, 'saveTelemetry'>>
+
+export interface Hardware
+{
+  // chip name on a Mac
+  cpu: string
+  // name & memory of each NVIDIA GPU
+  gpus: string[]
+  memoryGiB: number
+}
+
+// everything besides the model that decides whether two reports compare.
+// never holds a user name, a hostname, or a home path
+export interface RunMetadata
+{
+  // diff hashes the uncommitted changes; null for a clean checkout
+  coral: { revision: string; diff: string | null }
+  ollamaVersion: string
+  server: 'local' | 'remote'
+  // null for a remote server, whose hardware Coral cannot see
+  hardware: Hardware | null
+  set: TaskSet
+  // hash of the set's task, fixture, and grader sources
+  taskSet: string
+  tasks: string[]
+  reps: number
+  think: boolean | 'low' | 'medium' | 'high'
+  sampling: 'pinned' | 'model'
+  maxIterations: number
+  timeoutMs: number
+  // user settings that change what every eval agent is given
+  userConfig: { maxPromptTokens: number | null; tools: ToolsConfig }
+}
+
 export interface EvalReport
 {
+  metadata: RunMetadata
+  // false when any run is ungraded
+  complete: boolean
   models: ModelReport[]
-  host: string
-  reps: number
 }
 
 export interface EvalOptions
@@ -117,8 +187,8 @@ export interface EvalOptions
   maxIterations?: number
   timeoutMs?: number
   think?: boolean | 'low' | 'medium' | 'high'
-  // pinned (default) sends temperature 0 and seed = rep index so reps differ
-  // only by what changed under test; model leaves Ollama's own sampling in place
+  // pinned (smoke default) sends temperature 0 and seed = rep index so reps
+  // differ only by what changed; model (hard default) keeps Ollama's sampling
   sampling?: 'pinned' | 'model'
   // append each model's summed run reliability under ~/.coral/eval-telemetry.d
   saveTelemetry?: boolean

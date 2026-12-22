@@ -13,6 +13,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   fits on this machine, with full prompts and an accuracy check, and saves them
   for the `safe`, `default`, and `aggressive` profiles. `--dry-run` prints the
   plan and `--json` the result.
+- **Hard eval tasks:** `npm run eval` now ranks models on five streaming
+  coding tasks with hidden checks, ten reps each. The earlier tasks moved to
+  `--set smoke`.
+- **Eval preflight and metadata:** `npm run eval -- --preflight` checks a
+  set's graders and the sandbox without a model, and also runs before each eval.
+  Saved reports record the Coral build, model digest, Ollama version, context
+  window, settings, and hardware. `eval compare --models` compares two models
+  on the same build and settings.
 - **Measured context windows:** Coral reads calibration records from
   `CORAL_HOME/calibration.d/` and uses the measured window instead of the
   memory estimate when the model, server, and hardware match. User-only
@@ -50,6 +58,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Local cache counts:** `/status` and ACP usage include the prompt tokens
   Ollama served from its cache, as they already did for hosted models.
+- **Eval results:** a run now ends as passed, failed, stopped, or ungraded. A
+  broken grader no longer counts against the model. Graders run model-written
+  code only in a sandbox (Bubblewrap on Linux, `sandbox-exec` on macOS). Pass
+  rates show a 95% range, and overlapping ranges are called a tie. The
+  `compare` command refuses incomplete runs and runs that differ in anything
+  but the Coral build, including reports saved before this change.
 - **Default model:** the startup picker and new ACP sessions prefer
   `orcarouter/Qwen4-35B-A3B-abliterated:latest` instead of
   `gemma4:31b-mlx` when it is installed. Otherwise they still pick the newest

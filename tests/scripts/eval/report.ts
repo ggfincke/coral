@@ -5,15 +5,50 @@ import { median } from './harness.js'
 import type {
   EvalReport,
   ModelReport,
+  PassScore,
   RoundSample,
+  RunMetadata,
   RunOutcome,
   TaskResult,
+  TaskSet,
 } from './types.js'
 
 // format a 0..1 rate as a right-padded percent string
 function pct(rate: number): string
 {
   return `${(rate * 100).toFixed(0)}%`
+}
+
+// a pass rate w/ its 95% range
+export function formatScore(score: PassScore | null): string
+{
+  if (score === null) return 'n/a'
+  const range = `${(score.low * 100).toFixed(0)}-${pct(score.high)}`
+  return `${pct(score.rate)} (${range})`
+}
+
+// only the hard set's score ranks models; a smoke score says Coral works
+export const SCORE_LABELS: Record<TaskSet, string> = {
+  smoke: 'smoke passes',
+  hard: 'pass rate',
+}
+
+// ranges that overlap cannot tell two scores apart
+export function scoreVerdict(
+  before: PassScore | null,
+  after: PassScore | null
+): 'higher' | 'lower' | 'tie' | 'n/a'
+{
+  if (before === null || after === null) return 'n/a'
+  if (after.low > before.high) return 'higher'
+  return after.high < before.low ? 'lower' : 'tie'
+}
+
+// one line naming the Coral build a report measured
+export function formatRevision({ coral }: RunMetadata): string
+{
+  const diff = coral.diff ? ` + changes ${coral.diff.slice(0, 8)}` : ''
+  return `${coral.revision.slice(0, 10)}${diff}`
 }
 
 // format tokens/sec to one decimal
@@ -43,17 +78,17 @@ function followUpFirstRounds(run: RunOutcome): RoundSample[]
   )
 }
 
-// median of one per-rep figure, skipping reps that could not report it
+// median of one per-rep figure, skipping ungraded reps, which every figure
+// leaves out, & reps that could not report it
 function medianAcrossReps(
   task: TaskResult,
   figure: (run: RunOutcome) => number | null
 ): number | null
 {
-  const values = task.runs.flatMap((run) =>
-  {
-    const value = figure(run)
-    return value === null ? [] : [value]
-  })
+  const values = task.runs
+    .filter((run) => run.outcome !== 'ungraded')
+    .map(figure)
+    .filter((value) => value !== null)
   return values.length === 0 ? null : median(values)
 }
 
@@ -95,36 +130,35 @@ function prefillSecs(ms: number | null): string
   return ms === null ? 'n/a' : `${(ms / 1000).toFixed(1)}s`
 }
 
-// one line per task: id, passes/reps, cleanliness, tok/s, wall, prompt-eval
-// time, status, detail
+// one line per task: id, passes over scored reps, cleanliness, tok/s, wall,
+// prompt-eval time, status, notes
 function formatTaskLine(task: TaskResult, idWidth: number): string
 {
-  const status = task.metrics.aborted
-    ? 'ABORTED'
-    : task.metrics.errored
-      ? 'ERRORED'
-      : task.passed
-        ? 'PASS'
-        : 'FAIL'
+  const { score } = task
+  const status = score === null ? 'UNGRADED' : task.passed ? 'PASS' : 'FAIL'
 
   const cols = [
     `  ${padRight(task.taskId, idWidth)}`,
-    padLeft(`${task.passes}/${task.reps}`, 7),
+    padLeft(score ? `${score.passes}/${score.scored}` : 'n/a', 7),
     padLeft(pct(task.metrics.cleanlinessRate), 6),
     padLeft(tps(task.metrics.tokensPerSecond), 8),
     padLeft(secs(task.metrics.wallMs), 6),
     padLeft(prefillSecs(taskPromptEvalMs(task)), 7),
-    padRight(status, 7),
+    padRight(status, 8),
   ]
   const followUp = taskFollowUpPrefillMs(task)
-  const followUpNote =
-    followUp === null ? '' : `  follow-up prefill ${prefillSecs(followUp)}`
+  const notes = [
+    task.detail,
+    followUp === null ? '' : `follow-up prefill ${prefillSecs(followUp)}`,
+    task.stopped > 0 ? `${task.stopped} stopped` : '',
+    task.ungraded > 0 ? `${task.ungraded} ungraded` : '',
+  ].filter(Boolean)
 
-  return `${cols.join('  ')}  ${task.detail}${followUpNote}`
+  return `${cols.join('  ')}  ${notes.join('  ')}`
 }
 
 // per-model block: summary line then one line per task
-function formatModelBlock(model: ModelReport): string
+function formatModelBlock(model: ModelReport, set: TaskSet): string
 {
   const idWidth = model.results.reduce(
     (max, t) => Math.max(max, t.taskId.length),
@@ -133,10 +167,11 @@ function formatModelBlock(model: ModelReport): string
 
   const summary =
     `${model.model}  ` +
-    `passRate ${pct(model.passRate)}  ` +
+    `${SCORE_LABELS[set]} ${formatScore(model.score)}  ` +
     `cleanliness ${pct(model.meanCleanliness)}  ` +
     `tok/s ${tps(model.meanTokensPerSecond)}  ` +
-    `first-round ${model.firstRoundPromptTokens.toFixed(0)} tok`
+    `first-round ${model.firstRoundPromptTokens.toFixed(0)} tok  ` +
+    `window ${model.contextWindow ?? 'unknown'}`
 
   const lines = model.results.flatMap((task) => [
     formatTaskLine(task, idWidth),
@@ -156,13 +191,101 @@ function formatModelBlock(model: ModelReport): string
   return [summary, ...lines].join('\n')
 }
 
-// human-readable report: header, then a block per model
+// say how much an incomplete report is missing
+function incompleteNote(report: EvalReport): string[]
+{
+  if (report.complete) return []
+  const tasks = report.models.flatMap((model) => model.results)
+  const reps = tasks.reduce((total, task) => total + task.reps, 0)
+  const ungraded = tasks.reduce((total, task) => total + task.ungraded, 0)
+  return [
+    `INCOMPLETE: ${ungraded} of ${reps} runs could not be graded and are left out of the score`,
+  ]
+}
+
+// tasks w/o a scored run for every rep. ungraded runs leave the score, so a model
+// that lost its hard tasks that way would look better than one that ran them
+export function missingRuns(
+  { model, results }: ModelReport,
+  { tasks, reps }: RunMetadata
+): string[]
+{
+  return tasks.flatMap((id) =>
+  {
+    const task = results.find((result) => result.taskId === id)
+    const scored = task?.score?.scored ?? 0
+    return scored === reps
+      ? []
+      : [`${model} has ${scored} of ${reps} ${id} runs scored`]
+  })
+}
+
+// why the models in one report cannot be ranked. they share every setting but
+// the window, which Coral sizes per model
+function rankingProblems({ models, metadata }: EvalReport): string[]
+{
+  const windows = models.map((model) => model.contextWindow)
+  const listed = models.map(
+    ({ model, contextWindow }) => `${model} ${contextWindow ?? 'unknown'}`
+  )
+  return [
+    ...models.flatMap((model) => missingRuns(model, metadata)),
+    ...(windows.includes(null) || new Set(windows).size > 1
+      ? [`context windows are not the same: ${listed.join(', ')}`]
+      : []),
+  ]
+}
+
+// order models by pass rate & say which neighbours the runs cannot separate
+function formatRanking(report: EvalReport): string[]
+{
+  if (report.models.length < 2) return []
+  const problems = rankingProblems(report)
+  if (problems.length > 0)
+  {
+    return ['', 'No ranking', ...problems.map((problem) => `  ${problem}`)]
+  }
+  const ranked = [...report.models].sort(
+    (a, b) => b.score!.rate - a.score!.rate
+  )
+  return [
+    '',
+    'Ranking by pass rate',
+    ...ranked.map((model, index) =>
+    {
+      const above = ranked[index - 1]
+      const tie =
+        above && scoreVerdict(above.score, model.score) === 'tie'
+          ? `  tie with ${above.model}`
+          : ''
+      return `  ${model.model}  ${formatScore(model.score)}${tie}`
+    }),
+  ]
+}
+
+function formatMetadata(metadata: RunMetadata): string
+{
+  return [
+    `Coral eval: ${formatRevision(metadata)}`,
+    `${metadata.set} set`,
+    `Ollama ${metadata.ollamaVersion} (${metadata.server})`,
+    `reps ${metadata.reps}`,
+    `think ${metadata.think}`,
+    `sampling ${metadata.sampling}`,
+  ].join(', ')
+}
+
+// human-readable report: header, a block per model, then their order
 export function formatReport(report: EvalReport): string
 {
-  const header = `Coral eval — host ${report.host} — reps ${report.reps}`
-  const blocks = report.models.map(formatModelBlock)
-
-  return [header, '', ...interleave(blocks)].join('\n')
+  const { set } = report.metadata
+  return [
+    formatMetadata(report.metadata),
+    ...incompleteNote(report),
+    '',
+    ...interleave(report.models.map((model) => formatModelBlock(model, set))),
+    ...(set === 'hard' ? formatRanking(report) : []),
+  ].join('\n')
 }
 
 // join model blocks w/ a blank line between them

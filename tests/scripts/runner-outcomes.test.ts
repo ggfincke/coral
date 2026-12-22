@@ -46,13 +46,14 @@ function mockScratchWorkspace(t: TestContext)
   return { create, remove }
 }
 
-test('eval iteration limits fail successful grades and aggregation', async (t) =>
+test('eval runs that stop early are never graded & count as misses', async (t) =>
 {
   const workspace = mockScratchWorkspace(t)
   let graded = 0
   let disposed = 0
   const task: EvalTask = {
     id: 'stopped-eval',
+    set: 'smoke',
     description: 'mocked stopped outcome',
     prompt: 'finish',
     async setup(dir)
@@ -93,6 +94,7 @@ test('eval iteration limits fail successful grades and aggregation', async (t) =
           },
           getMessages: () => [{ role: 'assistant', content: 'partial answer' }],
           getReliabilityStats: () => makeReliabilityStats(),
+          getLastRequestBudget: () => undefined,
           async dispose()
           {
             disposed++
@@ -100,20 +102,21 @@ test('eval iteration limits fail successful grades and aggregation', async (t) =
         }),
       }
     )
-    assert.equal(result.passed, outcome === 'complete')
-    assert.equal(result.aborted, outcome === 'cap' || outcome === 'timeout')
-    assert.equal(result.errored, outcome === 'error')
-    assert.match(result.detail, /grader accepted partial answer/)
-    if (outcome === 'cap')
-      assert.match(result.detail, /iteration limit reached/)
-    else if (outcome === 'timeout') assert.match(result.detail, /^aborted:/)
-    else if (outcome === 'error') assert.match(result.detail, /^errored:/)
-    else assert.equal(result.detail, 'grader accepted partial answer')
+    const details = {
+      cap: 'iteration limit reached',
+      timeout: 'time limit reached (0.1s)',
+      error: 'run failed: simulated runtime failure',
+      complete: 'grader accepted partial answer',
+    }
+    assert.equal(result.outcome, outcome === 'complete' ? 'passed' : 'stopped')
+    assert.equal(result.detail, details[outcome])
+    // a stopped rep still counts against the score
     const aggregate = aggregateTask(task.id, [result])
     assert.equal(aggregate.passed, outcome === 'complete')
-    assert.equal(aggregate.passes, outcome === 'complete' ? 1 : 0)
+    assert.equal(aggregate.score?.passes, outcome === 'complete' ? 1 : 0)
+    assert.equal(aggregate.score?.scored, 1)
   }
-  assert.equal(graded, 4)
+  assert.equal(graded, 1)
   assert.equal(disposed, 4)
   assert.equal(workspace.create.mock.callCount(), 4)
   assert.equal(workspace.remove.mock.callCount(), 4)

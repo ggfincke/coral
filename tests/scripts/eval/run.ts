@@ -5,14 +5,20 @@ import { readFile } from 'node:fs/promises'
 import { runEval } from './harness.js'
 import { TASKS, taskById } from './tasks.js'
 import { formatReport, reportToJson } from './report.js'
-import { formatComparison } from './compare.js'
+import { comparisonProblems, formatComparison } from './compare.js'
+import { proveSandbox } from './check-runner.js'
+import { runPreflight } from './preflight.js'
 import {
   evalTelemetryPath,
   formatTelemetry,
   loadTelemetry,
 } from '../../../src/telemetry/store.js'
+import { toErrorMessage } from '../../../src/utils/errors.js'
 import { isPlainObject } from '../../../src/utils/guards.js'
-import type { EvalOptions, EvalReport, EvalTask } from './types.js'
+import type { EvalOptions, EvalReport, EvalTask, TaskSet } from './types.js'
+
+const COMPARE_USAGE =
+  'tsx tests/scripts/eval/run.ts compare [--models] <before.json> <after.json>'
 
 function fail(message: string): never
 {
@@ -114,20 +120,32 @@ function printUsageAndExit(): never
 {
   fail(
     'usage: tsx tests/scripts/eval/run.ts <model...> ' +
-      '[--host <url>] [--reps <n>] [--task <id>]... ' +
+      '[--set <hard|smoke> | --task <id>...] [--host <url>] [--reps <n>] ' +
       '[--max-iterations <n>] [--timeout <ms>] [--think <mode>] ' +
       '[--sampling <pinned|model>] [--json] [--save-telemetry]\n' +
-      '       tsx tests/scripts/eval/run.ts compare <before.json> <after.json>'
+      '       tsx tests/scripts/eval/run.ts --preflight ' +
+      '[--set <hard|smoke> | --task <id>...]\n' +
+      `       ${COMPARE_USAGE}`
   )
 }
 
-// resolve the task set via taskById so unknown ids fail loudly; a repeated
-// id runs once, in the order of its first flag
-function resolveTasks(taskFilter: string[]): EvalTask[]
+function parseSet(value: string): TaskSet
 {
-  if (taskFilter.length === 0) return TASKS
+  if (value === 'smoke' || value === 'hard') return value
+  fail('--set must be smoke or hard')
+}
 
-  return [...new Set(taskFilter)].map((id) =>
+// pick one whole set, or named tasks from one set. unknown ids fail loudly; a
+// repeated id runs once, in the order of its first flag
+function resolveTasks({ set, taskFilter }: RunArgs): EvalTask[]
+{
+  if (taskFilter.length === 0)
+  {
+    return TASKS.filter((task) => task.set === (set ?? 'hard'))
+  }
+  if (set) fail('--task already picks the set; drop --set')
+
+  const tasks = [...new Set(taskFilter)].map((id) =>
   {
     const task = taskById(id)
     if (!task)
@@ -136,6 +154,11 @@ function resolveTasks(taskFilter: string[]): EvalTask[]
     }
     return task
   })
+  if (tasks.some((task) => task.set !== tasks[0]!.set))
+  {
+    fail('smoke and hard tasks cannot share a run')
+  }
+  return tasks
 }
 
 // parse a saved --json report; fail loudly on a missing or malformed file
@@ -148,51 +171,94 @@ async function loadReport(path: string): Promise<EvalReport>
   }
   catch (err)
   {
-    fail(
-      `cannot read eval report ${path}: ${err instanceof Error ? err.message : String(err)}`
-    )
+    fail(`cannot read eval report ${path}: ${toErrorMessage(err)}`)
   }
-  if (
-    !isPlainObject(parsed) ||
-    !Array.isArray(parsed.models) ||
-    typeof parsed.host !== 'string' ||
-    typeof parsed.reps !== 'number'
-  )
+  if (!isPlainObject(parsed) || !Array.isArray(parsed.models))
   {
     fail(`${path} is not a Coral eval --json report`)
+  }
+  if (!isPlainObject(parsed.metadata))
+  {
+    fail(
+      `${path} has no run metadata, so there is no telling what it measured; run the eval again to compare it`
+    )
   }
   return parsed as unknown as EvalReport
 }
 
-// `compare <before.json> <after.json>` prints deltas instead of running models
+// `compare` prints deltas instead of running models
 async function compareMain(argv: string[]): Promise<void>
 {
-  const [beforePath, afterPath, ...rest] = argv
+  const acrossModels = argv.includes('--models')
+  const [beforePath, afterPath, ...rest] = argv.filter(
+    (arg) => arg !== '--models'
+  )
   if (beforePath === undefined || afterPath === undefined || rest.length > 0)
   {
-    fail(
-      'usage: tsx tests/scripts/eval/run.ts compare <before.json> <after.json>'
-    )
+    fail(`usage: ${COMPARE_USAGE}`)
   }
   const [before, after] = await Promise.all([
     loadReport(beforePath),
     loadReport(afterPath),
   ])
-  console.log(formatComparison(before, after))
+  const problems = comparisonProblems(before, after, { acrossModels })
+  if (problems.length > 0)
+  {
+    fail(['these runs cannot be compared:', ...problems].join('\n  '))
+  }
+  console.log(formatComparison(before, after, { acrossModels }))
 }
 
-async function main(): Promise<void>
+// stop before any model time when a grader cannot tell broken from fixed
+async function requirePreflight(
+  tasks: EvalTask[],
+  print: (line: string) => void
+): Promise<void>
 {
-  const argv = process.argv.slice(2)
-  if (argv[0] === 'compare')
+  const results = await runPreflight(tasks)
+  for (const { taskId, status, detail } of results)
   {
-    await compareMain(argv.slice(1))
-    return
+    print(`preflight ${taskId}: ${status}, ${detail}`)
   }
+  if (results.some((result) => result.status === 'broken'))
+  {
+    fail('preflight failed, so no model was run')
+  }
+}
+
+// `--preflight` alone also reports the sandbox, even for tasks that skip it
+async function preflightMain(tasks: EvalTask[]): Promise<void>
+{
+  try
+  {
+    await proveSandbox()
+    console.log('sandbox: denies network, outside writes, and home reads')
+  }
+  catch (err)
+  {
+    fail(`sandbox: ${toErrorMessage(err)}`)
+  }
+  await requirePreflight(tasks, console.log)
+}
+
+interface RunArgs
+{
+  models: string[]
+  set?: TaskSet
+  taskFilter: string[]
+  opts: EvalOptions
+  asJson: boolean
+  preflightOnly: boolean
+}
+
+function parseRunArgs(argv: string[]): RunArgs
+{
   const models: string[] = []
+  let set: TaskSet | undefined
   const taskFilter: string[] = []
   const opts: EvalOptions = {}
   let asJson = false
+  let preflightOnly = false
 
   for (let i = 0; i < argv.length; i++)
   {
@@ -205,6 +271,10 @@ async function main(): Promise<void>
         break
       case '--reps':
         opts.reps = parsePositiveIntegerFlag(argv, i, arg)
+        i++
+        break
+      case '--set':
+        set = parseSet(requireFlagValue(argv, i, arg))
         i++
         break
       case '--task':
@@ -233,6 +303,9 @@ async function main(): Promise<void>
       case '--save-telemetry':
         opts.saveTelemetry = true
         break
+      case '--preflight':
+        preflightOnly = true
+        break
       default:
         if (arg.startsWith('--'))
         {
@@ -243,12 +316,44 @@ async function main(): Promise<void>
     }
   }
 
+  return { models, set, taskFilter, opts, asJson, preflightOnly }
+}
+
+async function main(): Promise<void>
+{
+  const argv = process.argv.slice(2)
+  if (argv[0] === 'compare')
+  {
+    await compareMain(argv.slice(1))
+    return
+  }
+  const args = parseRunArgs(argv)
+  const { models, opts, asJson, preflightOnly } = args
+  if (preflightOnly)
+  {
+    if (models.length > 0)
+    {
+      fail('--preflight runs no model; drop the model name')
+    }
+    await preflightMain(resolveTasks(args))
+    return
+  }
   if (models.length === 0)
   {
     printUsageAndExit()
   }
+  const repeated = models.find((model, i) => models.indexOf(model) !== i)
+  if (repeated !== undefined)
+  {
+    fail(`${repeated} is listed twice`)
+  }
 
-  const report = await runEval(models, resolveTasks(taskFilter), opts)
+  const tasks = resolveTasks(args)
+  // stderr keeps --json stdout machine-parseable
+  await requirePreflight(tasks, console.error)
+  const report = await runEval(models, tasks, opts).catch((err: unknown) =>
+    fail(toErrorMessage(err))
+  )
 
   console.log(asJson ? reportToJson(report) : formatReport(report))
 

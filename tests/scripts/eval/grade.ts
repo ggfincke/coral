@@ -1,9 +1,9 @@
 // tests/scripts/eval/grade.ts
 // deterministic grader helpers used by eval tasks
 
-import { execFile } from 'node:child_process'
 import { readFile, readdir } from 'node:fs/promises'
 import { join, extname } from 'node:path'
+import { describeExit, runSandboxed } from './check-runner.js'
 import type { GradeResult } from './types.js'
 
 // default text extensions walked by treeContains/treeFreeOf
@@ -12,7 +12,8 @@ const DEFAULT_TEXT_EXTS = ['.js', '.mjs', '.ts', '.json', '.txt']
 // dirs never descended into during a tree walk
 const SKIP_DIRS = new Set(['node_modules', '.git'])
 
-// read a file under dir; null when missing
+// read a file under dir; null when missing. any other error says nothing about
+// the agent's work, so it throws & leaves the run ungraded
 export async function readFileSafe(
   dir: string,
   rel: string
@@ -22,9 +23,12 @@ export async function readFileSafe(
   {
     return await readFile(join(dir, rel), 'utf-8')
   }
-  catch
+  catch (err)
   {
-    return null
+    // ENOTDIR means a parent folder is gone, replaced by a file
+    const { code } = err as NodeJS.ErrnoException
+    if (code === 'ENOENT' || code === 'ENOTDIR') return null
+    throw err
   }
 }
 
@@ -52,37 +56,15 @@ export function answerContains(finalText: string, needle: string): boolean
   return finalText.toLowerCase().includes(needle.toLowerCase())
 }
 
-// run node in dir; exit code or 1 when it died w/o one. drop an inherited
-// NODE_TEST_CONTEXT so a nested node --test prints TAP, not the parent's protocol
-export function runNode(
-  dir: string,
-  args: string[],
-  timeoutMs?: number
-): Promise<{ code: number; stdout: string; stderr: string }>
+export function escapeRegExp(text: string): string
 {
-  const env = { ...process.env }
-  delete env.NODE_TEST_CONTEXT
-  return new Promise((resolve) =>
-  {
-    execFile(
-      'node',
-      args,
-      { cwd: dir, timeout: timeoutMs, env, encoding: 'utf-8' },
-      (err, stdout, stderr) =>
-      {
-        const code =
-          err === null ? 0 : typeof err.code === 'number' ? err.code : 1
-        resolve({ code, stdout, stderr })
-      }
-    )
-  })
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
 // escape a test name the way the TAP reporter does, then for a RegExp
 function tapNamePattern(name: string): string
 {
-  const tap = name.replace(/\\/g, '\\\\').replace(/#/g, '\\#')
-  return tap.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  return escapeRegExp(name.replace(/\\/g, '\\\\').replace(/#/g, '\\#'))
 }
 
 // run node --test w/ the TAP reporter & require each named test to report ok;
@@ -90,22 +72,24 @@ function tapNamePattern(name: string): string
 export async function runLockedTests(
   dir: string,
   testPaths: string[],
-  testNames: string[],
-  timeoutMs?: number
+  testNames: string[]
 ): Promise<GradeResult>
 {
   if (testNames.length === 0)
   {
     throw new Error('runLockedTests needs at least one expected test name')
   }
-  const { code, stdout } = await runNode(
-    dir,
-    ['--test', '--test-reporter=tap', ...testPaths],
-    timeoutMs
-  )
+  // the macOS sandbox denies forks, so the files share one process
+  const result = await runSandboxed(dir, [
+    '--test',
+    '--test-isolation=none',
+    '--test-reporter=tap',
+    ...testPaths,
+  ])
+  const { code, stdout } = result
   if (code !== 0)
   {
-    return { passed: false, detail: `node --test exited ${code}` }
+    return { passed: false, detail: `node --test ${describeExit(result)}` }
   }
   const missing = testNames.filter(
     (name) =>
