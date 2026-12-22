@@ -141,17 +141,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Cut-off replies:** when a local reply hits its output limit after visible
+  text, Coral asks the model to carry on, up to twice per turn, and saves the
+  result as one message. `coral exec` returns the whole answer. A cut tool
+  call still never runs.
 - **Qwen4 on discrete GPUs:** sizing no longer counts the per-layer lookup
   table that Ollama keeps in system RAM, so a 33 GB Qwen4 build on a 24 GiB
   card gets a 24,576-token window instead of the 8,192 minimum.
+- **Long local prompts:** Ollama chat requests no longer fail after five
+  minutes without a byte. A large uncached prompt can take longer than that
+  to read, so chat now waits until it is cancelled or the connection drops.
 - **Local reply length:** a local reply can use up to 8,192 tokens when its
   prompt leaves room, instead of stopping at the reserve (2,048 in an 8,192
   window with thinking). A reply that fills the window is replanned only when
   the prompt was larger than planned, and the error now says the context
   window filled up rather than blaming the output limit.
-- **Long local prompts:** Ollama chat requests no longer fail after five
-  minutes without a byte. A large uncached prompt can take longer than that
-  to read, so chat now waits until it is cancelled or the connection drops.
+- **Cancelled compaction:** cancelling while a hosted model writes a summary
+  no longer replaces the conversation with the unfinished text.
+- **ACP compaction:** a client that advertises `session.compaction` now sees
+  when Coral starts compacting history and whether it completed, failed, or was
+  cancelled, so it knows when to resend its instructions.
+- **ACP error code:** Coral's own request errors use `-31000` instead of
+  `-32000`, which ACP reserves for sign-in and clients showed that way.
 - **Local runner reloads:** compaction summaries, session titles, and job
   planning send the same `num_ctx` and strict-context flags as agent turns, so
   Ollama keeps the loaded runner instead of reloading it. A summary cut off by

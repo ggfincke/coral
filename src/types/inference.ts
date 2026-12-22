@@ -194,6 +194,8 @@ export interface ModelInfo
   contextLength: number
   // architecture id from general.architecture (e.g. 'gemma4', 'mistral3')
   architecture?: string
+  // Ollama's built-in chat renderer, absent for plain templates
+  renderer?: string
   // transformer block count
   blockCount?: number
   // stride between full-attention layers in hybrid SSM/DeltaNet architectures

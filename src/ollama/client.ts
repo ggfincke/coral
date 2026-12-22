@@ -637,6 +637,7 @@ export class OllamaClient
       model_info?: Record<string, unknown>
       parameters?: string
       details?: { runner?: unknown }
+      renderer?: string
     }>('/api/show', { body: { model }, signal })
 
     const info = data.model_info ?? {}
@@ -706,6 +707,7 @@ export class OllamaClient
     return {
       contextLength,
       architecture: arch,
+      renderer: data.renderer,
       blockCount: arch ? numAt(info, `${arch}.block_count`) : undefined,
       fullAttentionInterval,
       kvHeadCount,

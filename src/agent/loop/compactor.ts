@@ -7,10 +7,12 @@ import type {
   OllamaMessage,
 } from '../../types/inference.js'
 import {
+  buildCompactedMessages,
   buildCompactionPrompt,
   buildTurnSummaryMessage,
   DEFAULT_COMPACTION_CONFIG,
   estimateMessageTokens,
+  estimateTotalTokens,
   formatMessagesForSummary,
   hasFitHeadroom,
   pruneTargetTokens,
@@ -19,6 +21,7 @@ import {
   stripThinkingForCompaction,
   type CompactionConfig,
   type CompactionResult,
+  type CompactionStop,
 } from '../state/compaction.js'
 import {
   DEFAULT_MAX_HISTORY,
@@ -38,6 +41,7 @@ import {
   estimateRequestFramingTokens,
 } from '../request/projection.js'
 import { ellipsize } from '../../utils/ellipsize.js'
+import { toError } from '../../utils/errors.js'
 
 // in-turn compaction shrinks the turn to this share of the room that fixed
 // cost leaves, so the mid-history rewrite happens rarely
@@ -55,15 +59,21 @@ const REQUEST_EXCERPT_CHARS = 1_000
 const COMPACTION_SYSTEM_PROMPT =
   'You are a helpful assistant. Produce a concise structured summary of the conversation.'
 
-// a summary request either produced text or failed w/ a reportable cause
-type SummaryOutcome =
-  { status: 'ok'; summary: string } | { status: 'failed'; error: Error }
+// a commit found history changed since its plan was made
+const STALE_HISTORY_REASON = 'The conversation changed during compaction'
 
-function summaryFailure(error: unknown): SummaryOutcome
+// a summary request either produced text or failed w/ a reportable cause. the
+// reason is fixed wording, since a transport error can quote model output
+type SummaryOutcome =
+  | { status: 'ok'; summary: string }
+  | { status: 'failed'; error: Error; reason: string }
+
+function summaryFailure(reason: string, cause?: unknown): SummaryOutcome
 {
   return {
     status: 'failed',
-    error: error instanceof Error ? error : new Error(String(error)),
+    error: cause === undefined ? new Error(reason) : toError(cause),
+    reason,
   }
 }
 
@@ -84,6 +94,53 @@ export interface CompactionCallbacks
 {
   onStart?: () => void
   onResult?: (result: CompactionResult) => void
+  onStop?: (stop: CompactionStop) => void
+}
+
+// one operation reports one start and one ending, however many summaries it
+// asks for; each history change in between passes straight through
+class CompactionOperation implements CompactionCallbacks
+{
+  private started = false
+  private replaced = false
+  private failure = 'The conversation could not be compacted'
+
+  constructor(
+    private readonly callbacks?: CompactionCallbacks,
+    private readonly signal?: AbortSignal
+  )
+  {}
+
+  onStart(): void
+  {
+    if (this.started) return
+    this.started = true
+    this.callbacks?.onStart?.()
+  }
+
+  onResult(result: CompactionResult): void
+  {
+    if (result.type !== 'pruned') this.replaced = true
+    this.callbacks?.onResult?.(result)
+  }
+
+  noteFailure(reason: string): void
+  {
+    this.failure = reason
+  }
+
+  // replaced history outranks a later failure or abort
+  settle(): void
+  {
+    if (!this.started && !this.replaced) return
+    this.callbacks?.onStop?.(
+      this.replaced
+        ? { status: 'completed' }
+        : this.signal?.aborted
+          ? { status: 'cancelled' }
+          : { status: 'failed', error: this.failure }
+    )
+  }
 }
 
 export interface AutomaticCompactionOptions
@@ -112,6 +169,7 @@ interface HardFitAttempt extends HardFitCompactionOptions
   startTokens: number
   // a summarizer that failed once is not asked again in this attempt
   summaryFailed: boolean
+  operation: CompactionOperation
 }
 
 // * Coordinate compaction inference, state plans, and event snapshots
@@ -188,14 +246,32 @@ export class CompactionCoordinator
     if (this.state.getMessageCount() <= DEFAULT_MAX_HISTORY) return false
     const transition = this.state.trimToMax(HISTORY_TRIM_WATERMARK)
     if (transition.afterMessages === transition.beforeMessages) return false
-    this.resultForTransition(transition, runtime, callbacks, 'message_limit')
+    const operation = new CompactionOperation(callbacks)
+    this.resultForTransition(transition, runtime, operation, 'message_limit')
+    operation.settle()
     return true
   }
 
   // report awaited summary work even when it failed or could not commit
   async compactIfNeeded(options: AutomaticCompactionOptions): Promise<boolean>
   {
-    const { runtime, volatileTokens = 0, signal, callbacks } = options
+    const operation = new CompactionOperation(options.callbacks, options.signal)
+    try
+    {
+      return await this.compactAutomatically(options, operation)
+    }
+    finally
+    {
+      operation.settle()
+    }
+  }
+
+  private async compactAutomatically(
+    options: AutomaticCompactionOptions,
+    operation: CompactionOperation
+  ): Promise<boolean>
+  {
+    const { runtime, volatileTokens = 0, signal } = options
     if (signal?.aborted) return false
     const totalTokens = this.estimateContextTokens(
       runtime.toolDefinitionTokens,
@@ -215,7 +291,7 @@ export class CompactionCoordinator
       if (transition)
       {
         if (signal?.aborted) return false
-        this.resultForTransition(transition, runtime, callbacks)
+        this.resultForTransition(transition, runtime, operation)
       }
     }
 
@@ -243,11 +319,12 @@ export class CompactionCoordinator
     const outcome = await this.buildSummary(
       prepared.messages,
       runtime,
-      callbacks,
+      operation,
       signal
     )
     if (outcome.status === 'failed')
     {
+      operation.noteFailure(outcome.reason)
       // cancellation is not an automatic-compaction failure
       if (signal?.aborted) return true
       const failure = this.state.recordAutomaticSummaryFailure(
@@ -259,7 +336,7 @@ export class CompactionCoordinator
         this.resultForTransition(
           failure.transition,
           runtime,
-          callbacks,
+          operation,
           'summary_failed'
         )
       }
@@ -273,8 +350,9 @@ export class CompactionCoordinator
     )
     if (committed.status === 'committed')
     {
-      this.resultForTransition(committed.transition, runtime, callbacks)
+      this.resultForTransition(committed.transition, runtime, operation)
     }
+    else operation.noteFailure(STALE_HISTORY_REASON)
     return true
   }
 
@@ -285,11 +363,24 @@ export class CompactionCoordinator
   ): Promise<boolean>
   {
     options.signal?.throwIfAborted()
-    const attempt: HardFitAttempt = {
-      ...options,
-      startTokens: this.state.getEstimatedTokens(),
-      summaryFailed: false,
+    const operation = new CompactionOperation(options.callbacks, options.signal)
+    try
+    {
+      return await this.fitHistory({
+        ...options,
+        startTokens: this.state.getEstimatedTokens(),
+        summaryFailed: false,
+        operation,
+      })
     }
+    finally
+    {
+      operation.settle()
+    }
+  }
+
+  private async fitHistory(attempt: HardFitAttempt): Promise<boolean>
+  {
     let changed = this.pruneForHardFit(attempt)
     if (this.fitsWithHeadroom(attempt)) return changed
 
@@ -308,6 +399,29 @@ export class CompactionCoordinator
       changed = (await this.compactHistoryBeforeTurn(attempt)) || changed
     }
     return changed
+  }
+
+  // most stored tokens a hard fit could free while the newest round stays:
+  // all it may replace, less the note a drop leaves in each place
+  freeableTokens(budget: RequestBudgetBreakdown): number
+  {
+    const noteTokens = this.dropNoteTokens(budget)
+    const history = this.state.prepareSummary({ mode: 'hard-fit' })
+    const rounds = this.state.prepareSummary({
+      mode: 'in-turn',
+      limits: {
+        requiredTokens: Infinity,
+        targetTokens: Infinity,
+        replacementTokens: this.roundReplacementTokens(noteTokens),
+        keepNewestRound: true,
+      },
+    })
+    const historyTokens = history
+      ? estimateTotalTokens(history.messages) -
+        estimateTotalTokens(buildCompactedMessages([], '', [])) -
+        noteTokens
+      : 0
+    return Math.max(historyTokens, 0) + (rounds?.savedTokens ?? 0)
   }
 
   // prompt tokens the rejected request would have w/ the history kept so far
@@ -341,7 +455,7 @@ export class CompactionCoordinator
         overheadTokens
     )
     if (!transition) return false
-    this.resultForTransition(transition, attempt.runtime, attempt.callbacks)
+    this.resultForTransition(transition, attempt.runtime, attempt.operation)
     return true
   }
 
@@ -369,7 +483,7 @@ export class CompactionCoordinator
       attempt,
       this.state.commitDrop(
         prepared.plan,
-        this.dropNote(prepared.messages, this.dropNoteTokens(attempt))
+        this.dropNote(prepared.messages, this.dropNoteTokens(attempt.budget))
       )
     )
   }
@@ -420,7 +534,7 @@ export class CompactionCoordinator
     }
 
     if (this.hardFitOverflow(attempt) <= 0) return changed
-    const noteTokens = this.dropNoteTokens(attempt)
+    const noteTokens = this.dropNoteTokens(budget)
     const dropped = this.prepareRounds(attempt, noteTokens)
     if (!dropped) return changed
     const committed = this.state.commitDrop(
@@ -444,11 +558,15 @@ export class CompactionCoordinator
       limits: {
         requiredTokens: this.hardFitOverflow(attempt),
         targetTokens: this.hardFitPromptTokens(attempt) - keepTokens,
-        replacementTokens:
-          textTokens + estimateMessageTokens(buildTurnSummaryMessage('')),
+        replacementTokens: this.roundReplacementTokens(textTokens),
         keepNewestRound: attempt.keepNewestRound,
       },
     })
+  }
+
+  private roundReplacementTokens(textTokens: number): number
+  {
+    return textTokens + estimateMessageTokens(buildTurnSummaryMessage(''))
   }
 
   // prompt space left for history once everything else in the request is paid
@@ -458,11 +576,11 @@ export class CompactionCoordinator
     return Math.max(budget.promptLimit - fixedTokens, 0)
   }
 
-  private dropNoteTokens(attempt: HardFitAttempt): number
+  private dropNoteTokens(budget: RequestBudgetBreakdown): number
   {
     return Math.min(
       DROP_NOTE_MAX_TOKENS,
-      Math.floor(this.historyRoom(attempt.budget) / 8)
+      Math.floor(this.historyRoom(budget) / 8)
     )
   }
 
@@ -485,12 +603,13 @@ export class CompactionCoordinator
     const outcome = await this.buildSummary(
       messages,
       attempt.runtime,
-      attempt.callbacks,
+      attempt.operation,
       attempt.signal
     )
     attempt.signal?.throwIfAborted()
     if (outcome.status === 'ok') return outcome.summary
     attempt.summaryFailed = true
+    attempt.operation.noteFailure(outcome.reason)
     return null
   }
 
@@ -499,11 +618,15 @@ export class CompactionCoordinator
     committed: ConversationSummaryCommit
   ): boolean
   {
-    if (committed.status === 'stale') return false
+    if (committed.status === 'stale')
+    {
+      attempt.operation.noteFailure(STALE_HISTORY_REASON)
+      return false
+    }
     this.resultForTransition(
       committed.transition,
       attempt.runtime,
-      attempt.callbacks,
+      attempt.operation,
       committed.transition.type === 'trimmed' ? 'summary_failed' : undefined
     )
     return true
@@ -623,7 +746,7 @@ export class CompactionCoordinator
     if (compactionPrompt === null)
     {
       return summaryFailure(
-        new Error('The summary request does not fit the context window')
+        'The summary request does not fit the context window'
       )
     }
     let summary = ''
@@ -653,23 +776,23 @@ export class CompactionCoordinator
         if (chunk.message.content) summary += chunk.message.content
         if (chunk.done_reason !== undefined) doneReason = chunk.done_reason
       }
+      // hosted streams end quietly on abort, leaving a partial summary
+      signal?.throwIfAborted()
     }
     catch (error)
     {
-      return summaryFailure(error)
+      return summaryFailure('The summary request failed', error)
     }
 
     if (doneReason === 'length')
     {
       return summaryFailure(
-        new Error(
-          'The summary response reached its output token limit and was truncated'
-        )
+        'The summary response reached its output token limit and was truncated'
       )
     }
     if (!summary.trim())
     {
-      return summaryFailure(new Error('The model returned an empty summary'))
+      return summaryFailure('The model returned an empty summary')
     }
     return { status: 'ok', summary }
   }

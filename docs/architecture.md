@@ -622,6 +622,7 @@ Useful granularity for navigating behavior, not every file.
 These are Agent-loop features, not separate products:
 
 - **Name repair:** lowercase and strip non-alphanumerics so `Read_File` matches `read_file`. Unknown after that stays unknown.
+- **Cut replies** from local models: text cut off by the output limit is continued up to 2 times per turn and stored as one message. The held text and any continue instruction are request-only (`src/agent/loop/cut-reply.ts`).
 - **Stall nudges** (max 2) and **tool-call reprompts** (max 1) when the model emits empty or tool-shaped junk. Empty means no content **and** no thinking.
 - **Doom loop** pause (interactive) or stop (exec): 3 identical calls **or** identical errors in a window of 12.
 - **`/verify`** — off by default; project `.coral.json` `verify.enabled: true` can turn it on for new Agents. After an edit-producing completion, a read-only subagent must answer `VERDICT: PASS` or `VERDICT: FAIL`. FAIL gets one model retry (`onVerification` is warn-only). Headless ignores this (`verifyEdits: false`).

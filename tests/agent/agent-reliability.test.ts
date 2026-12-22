@@ -251,7 +251,11 @@ test('output cutoffs fail without repairing or executing tools, retrying only lo
         assert.equal(done, false)
         assert.deepEqual(
           thinkModes,
-          label === 'thinking only' ? [true, false] : [true]
+          label === 'thinking only'
+            ? [true, false]
+            : label === 'partial text'
+              ? [true, false, false]
+              : [true]
         )
         assert.deepEqual(calls, [])
         assert.equal(agent.getReliabilityStats().stallNudges, 0)
@@ -263,7 +267,11 @@ test('output cutoffs fail without repairing or executing tools, retrying only lo
         assert.equal(replies.length, content ? 1 : 0)
         if (content)
         {
-          assert.equal(replies[0]!.content, content)
+          // plain text is continued twice, then saved as one joined reply
+          assert.equal(
+            replies[0]!.content,
+            content.repeat(label === 'partial text' ? 3 : 1)
+          )
           assert.equal(replies[0]!.tool_calls, undefined)
         }
       }
