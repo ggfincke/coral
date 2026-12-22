@@ -68,7 +68,10 @@ import {
   type Question,
 } from './workload.js'
 
-const MAX_ANSWER_TOKENS = 64
+// some models think even when told not to. a short answer still ends early
+const MAX_ANSWER_TOKENS = 1_024
+// short prompt answers a model needs right before losing them means anything
+const MIN_CONTROL_CORRECT = 6
 // long documents came out up to 1.8% denser than the short one they are first
 // sized from, which is enough to pass the edge of a 1M window
 const FIRST_FILL_SHARE = 0.98
@@ -574,6 +577,11 @@ export class CalibrationRun
     if (!this.reusesPrompt)
       return this.skipAccuracy(
         'Ollama reads the whole prompt for each question'
+      )
+    const correct = this.control[0]?.filter(Boolean).length ?? 0
+    if (correct < MIN_CONTROL_CORRECT)
+      return this.skipAccuracy(
+        `the model got only ${correct} right with a short prompt`
       )
     if (this.loaded?.window !== window || !this.loaded.filled)
     {
