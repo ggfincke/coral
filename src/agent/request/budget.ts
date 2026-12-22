@@ -40,6 +40,7 @@ export interface RequestBudgetCategories
   toolDefinitions: number
   gitContext: number
   fileChanges: number
+  heldReply: number
   framing: number
 }
 
@@ -100,6 +101,7 @@ const REQUEST_BUDGET_CATEGORIES: readonly RequestBudgetCategory[] = [
   'toolDefinitions',
   'gitContext',
   'fileChanges',
+  'heldReply',
   'framing',
 ]
 
