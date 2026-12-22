@@ -43,8 +43,9 @@ import { toErrorMessage } from '../utils/errors.js'
 import {
   CalibrationStop,
   MemoryFloorError,
-  settledFree,
+  settledBaseline,
   watchMemory,
+  type Baseline,
   type MemoryMeter,
   type WatchedRequest,
 } from './machine.js'
@@ -291,7 +292,7 @@ export class CalibrationRun
   private reusesPrompt = false
   private loaded?: LoadedWindow
   // free memory before the first load
-  private firstFree?: number
+  private firstBaseline?: Baseline
   private documents = 0
   // from the last full prompt, or the short one until there is one
   private density?: { tokensPerChar: number; full: boolean }
@@ -431,13 +432,13 @@ export class CalibrationRun
     const { memoryBytes } = this.setup.plan
     await this.unload(signal)
     await meter.checkPower()
-    const baseline = await settledFree(
+    const baseline = await settledBaseline(
       meter,
       signal,
       memoryBytes,
-      this.firstFree
+      this.firstBaseline
     )
-    this.firstFree ??= baseline
+    this.firstBaseline ??= baseline
     this.onProgress({
       type: 'trial started',
       kind,
@@ -460,7 +461,7 @@ export class CalibrationRun
       kind === 'confirm' ? await this.fillWindow() : await this.readShort(0)
     const { runner } = this.loaded
     // rounded, since a Mac reports whole percents & 0.95 - 0.6 is not 0.35
-    const share = (baseline - lowestFree) / memoryBytes
+    const share = (baseline.freeBytes - lowestFree) / memoryBytes
     return {
       window,
       kind,

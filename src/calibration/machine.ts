@@ -36,6 +36,8 @@ export interface MemoryMeter
   intervalMs: number
   // free bytes on the fullest GPU, or in system RAM on a Mac
   readFree(): Promise<number>
+  // bytes macOS keeps in its memory compressor, 0 where there is none
+  readCompressed(): Promise<number>
   // reject when the machine should not run a long load now
   checkPower(): Promise<void>
 }
@@ -74,6 +76,7 @@ const nvidiaMeter: MemoryMeter = {
       throw new Error('nvidia-smi did not report free memory')
     return Math.min(...free.map(Number)) * MiB
   },
+  readCompressed: async () => 0,
   async checkPower()
   {},
 }
@@ -87,6 +90,17 @@ const macMeter: MemoryMeter = {
     if (!Number.isFinite(percent))
       throw new Error('memory_pressure did not report free memory')
     return (percent / 100) * totalmem()
+  },
+  async readCompressed()
+  {
+    const output = await commandOutput('vm_stat', [])
+    const pageBytes = Number(/page size of (\d+) bytes/.exec(output)?.[1])
+    const pages = Number(
+      /Pages occupied by compressor:\s+(\d+)/.exec(output)?.[1]
+    )
+    if (!Number.isFinite(pageBytes * pages))
+      throw new Error('vm_stat did not report compressed memory')
+    return pages * pageBytes
   },
   async checkPower()
   {
@@ -102,9 +116,10 @@ export function systemMemoryMeter(): MemoryMeter
 }
 
 // a long run must not end because one command was slow
-async function readFreeWithRetry(
+async function readWithRetry(
   meter: MemoryMeter,
-  signal: AbortSignal
+  signal: AbortSignal,
+  read: () => Promise<number>
 ): Promise<number>
 {
   for (let attempt = 1; ; attempt++)
@@ -112,7 +127,7 @@ async function readFreeWithRetry(
     signal.throwIfAborted()
     try
     {
-      return await meter.readFree()
+      return await read()
     }
     catch (error)
     {
@@ -122,33 +137,58 @@ async function readFreeWithRetry(
   }
 }
 
-// free memory once it stops moving. a Mac can report the old value for seconds
+// memory state w/ no model loaded
+export interface Baseline
+{
+  freeBytes: number
+  compressedBytes: number
+}
+
+// a large load makes macOS compress other apps' memory, & that stays used after
+// the model is gone. only a drop beyond it can be another app or a slow unload
+function missingBytes(now: Baseline, start: Baseline): number
+{
+  const compressed = Math.max(0, now.compressedBytes - start.compressedBytes)
+  return start.freeBytes - now.freeBytes - compressed
+}
+
+// memory state once it stops moving. a Mac can report the old value for seconds
 // after an unload, & a baseline read then would hide what the model uses
-export async function settledFree(
+export async function settledBaseline(
   meter: MemoryMeter,
   signal: AbortSignal,
   totalBytes: number,
-  firstFree = 0
-): Promise<number>
+  start?: Baseline
+): Promise<Baseline>
 {
   const recent: number[] = []
+  let missing = 0
   const points = (bytes: number) =>
     Math.round((bytes / totalBytes) * BASIS_POINTS)
   const steady = () =>
     recent.length === SETTLED_READINGS &&
     points(Math.max(...recent) - Math.min(...recent)) <= SETTLED_POINTS
-  const missing = () => firstFree - recent.at(-1)!
   for (let reading = 0; reading < MAX_SETTLE_READINGS; reading++)
   {
     if (reading > 0) await wait(meter.intervalMs, undefined, { signal })
-    recent.push(await readFreeWithRetry(meter, signal))
+    recent.push(await readWithRetry(meter, signal, () => meter.readFree()))
     if (recent.length > SETTLED_READINGS) recent.shift()
-    if (steady() && points(missing()) <= RECOVERED_POINTS) return recent.at(-1)!
+    if (!steady()) continue
+    const baseline: Baseline = {
+      freeBytes: recent.at(-1)!,
+      compressedBytes: await readWithRetry(meter, signal, () =>
+        meter.readCompressed()
+      ),
+    }
+    missing = start ? missingBytes(baseline, start) : 0
+    // wait longer for a drop that may still recover, then accept a small one
+    const limit =
+      reading === MAX_SETTLE_READINGS - 1 ? MAX_DRIFT_POINTS : RECOVERED_POINTS
+    if (points(missing) <= limit) return baseline
   }
-  if (steady() && points(missing()) <= MAX_DRIFT_POINTS) return recent.at(-1)!
   throw new CalibrationStop(
     steady()
-      ? `Free memory is ${formatBytes(missing())} below where this run began. Close what was opened since, check that no other model is loaded, then try again.`
+      ? `Free memory is ${formatBytes(missing)} below where this run began. Close what was opened since, check that no other model is loaded, then try again.`
       : 'Free memory keeps moving. Close apps that are busy, then try again.'
   )
 }

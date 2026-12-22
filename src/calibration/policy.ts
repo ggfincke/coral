@@ -69,7 +69,8 @@ export function promptLimit(window: number): number
 }
 
 // next window for a short request: double until one misses aggressive's limit,
-// then bisect. starting low keeps a huge native window from spilling to the CPU
+// then bisect. starting low keeps a huge native window from spilling to the CPU.
+// a Mac only tries what should fit, since a miss squeezes every other app
 export function nextSearch(
   plan: WindowPlan,
   trials: readonly CalibrationTrial[]
@@ -94,8 +95,21 @@ export function nextSearch(
   if (high - low <= 1) return undefined
   if (low === -1) return windows[0]
   if (high < windows.length) return windows[Math.floor((low + high) / 2)]
-  const doubled = windows.findLastIndex((next) => next <= windows[low]! * 2)
-  return windows[Math.max(low + 1, doubled)]
+  const doubled = Math.max(
+    low + 1,
+    windows.findLastIndex((next) => next <= windows[low]! * 2)
+  )
+  if (plan.memoryKind === 'discrete') return windows[doubled]
+  // small windows cost less per token, so only the two largest show the slope
+  const largest = searched
+    .filter(meets)
+    .sort((left, right) => left.window - right.window)
+    .slice(-2)
+  const expect = expectation(plan, largest, false)
+  if (!expect) return windows[doubled]
+  return windows
+    .slice(low + 1, doubled + 1)
+    .findLast((window) => meets(expect(window)))
 }
 
 // next window to fill for a profile, or undefined once nothing larger is
