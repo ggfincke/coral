@@ -29,12 +29,16 @@ export interface CliOptions
   resultFile?: string
   mcp: boolean
   json?: boolean
+  dryRun?: boolean
 }
 
 export type SkillsCliAction = 'list' | 'path'
 
 export type ParsedCli =
-  | { kind: 'interactive' | 'exec' | 'acp' | 'models'; options: CliOptions }
+  | {
+      kind: 'interactive' | 'exec' | 'acp' | 'models' | 'calibrate'
+      options: CliOptions
+    }
   | { kind: 'skills'; action: SkillsCliAction; options: CliOptions }
   | { kind: 'exit'; code: number }
 
@@ -134,6 +138,24 @@ export function parseCliArgs(argv: string[]): ParsedCli
       parsed = {
         kind: 'models',
         options: command.optsWithGlobals<CliOptions>(),
+      }
+    })
+  program
+    .command('calibrate')
+    .description('Measure the context windows an Ollama model fits here')
+    .argument('[model]', 'installed model, default the one Coral starts with')
+    .option('--json', 'print the result as JSON', false)
+    .option('--dry-run', 'check and print the plan without loading a model')
+    .addHelpText(
+      'after',
+      '\nShared options: -m/--model, --host.\nLeave Ollama alone during a run. Ctrl+C stops it and saves nothing.'
+    )
+    .action((model: string | undefined, _opts, command: Command) =>
+    {
+      const options = command.optsWithGlobals<CliOptions>()
+      parsed = {
+        kind: 'calibrate',
+        options: { ...options, model: model ?? options.model },
       }
     })
   const skills = program

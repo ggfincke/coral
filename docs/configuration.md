@@ -181,8 +181,8 @@ layers to the CPU. Start a new session after changing it.
 ### Measured windows
 
 Coral can use a window that was measured on this machine instead of its memory
-estimate. `coral calibrate` writes one record per model and server under
-`CORAL_HOME/calibration.d/`. `ollama.contextProfile` picks how much of the
+estimate. [`coral calibrate`](cli.md#measure-windows-coral-calibrate-model)
+writes one record per model and server under `CORAL_HOME/calibration.d/`. `ollama.contextProfile` picks how much of the
 hardware the window may use:
 
 ```json

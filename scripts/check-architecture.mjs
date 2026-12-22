@@ -45,6 +45,10 @@ const HOSTED_CLIENTS = [
   'src/providers/anthropic/client.ts',
   'src/providers/openai/client.ts',
 ]
+// calibration measures a server directly, so it takes only sizing policy from
+// the Agent & no runtime
+const CALIBRATION_DEPS = ['calibration', 'config', 'ollama', 'types', 'utils']
+const CALIBRATION_AGENT_DEP = 'src/agent/request/budget.ts'
 const SESSION_LAYER_RANKS = new Map([
   ['src/session/types.ts', 0],
   ['src/session/undo-state.ts', 1],
@@ -598,6 +602,22 @@ function dependencyErrors(edges)
     {
       errors.push(
         `utilities may depend only on utils and types: ${edge.source} -> ${edge.target}`
+      )
+    }
+    if (target === 'calibration' && !['calibration', 'cli'].includes(source))
+    {
+      errors.push(
+        `only CLI composition may enter calibration: ${edge.source} -> ${edge.target}`
+      )
+    }
+    if (
+      source === 'calibration' &&
+      !CALIBRATION_DEPS.includes(target) &&
+      edge.target !== CALIBRATION_AGENT_DEP
+    )
+    {
+      errors.push(
+        `calibration may depend only on config, Ollama, & request budgets: ${edge.source} -> ${edge.target}`
       )
     }
     if (source === 'config' && target === 'retrieval')

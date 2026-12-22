@@ -441,7 +441,7 @@ Example project `.coral.json`:
 window that fits its memory-aware budget and the model's native limit. A
 user-only `ollama.minNumCtx` in `~/.coral.json` can raise that budget, and a
 [window measured on this machine](docs/configuration.md#measured-windows)
-replaces it. The
+replaces it. Run `coral calibrate` to measure one. The
 resolved window remains stable for the session so Ollama does not reload the
 runner between turns.
 

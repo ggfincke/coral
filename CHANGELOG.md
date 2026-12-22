@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`coral calibrate`:** measures the largest context windows a local model
+  fits on this machine, with full prompts and an accuracy check, and saves them
+  for the `safe`, `default`, and `aggressive` profiles. `--dry-run` prints the
+  plan and `--json` the result.
 - **Hard eval tasks:** `npm run eval` now ranks models on five streaming
   coding tasks with hidden checks, ten reps each. The earlier tasks moved to
   `--set smoke`.
@@ -52,6 +56,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Local cache counts:** `/status` and ACP usage include the prompt tokens
+  Ollama served from its cache, as they already did for hosted models.
 - **Eval results:** a run now ends as passed, failed, stopped, or ungraded. A
   broken grader no longer counts against the model. Graders run model-written
   code only in a sandbox (Bubblewrap on Linux, `sandbox-exec` on macOS). Pass
