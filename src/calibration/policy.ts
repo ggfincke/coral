@@ -150,9 +150,10 @@ function expectation(
 ): ((window: number) => CalibrationTrial) | undefined
 {
   const discrete = plan.memoryKind === 'discrete'
-  // layers moved to the CPU free VRAM, so spilled readings say nothing
+  // layers moved to the CPU free VRAM, so spilled readings say nothing. a window
+  // dropped during its questions still read its prompt, so that reading counts
   const usable = trials.filter(
-    (trial) => trial.ok && (!discrete || trial.fullyOnGpu)
+    (trial) => trial.promptTokens > 0 && (!discrete || trial.fullyOnGpu)
   )
   const last = usable.at(-1)
   const line = fitLine(

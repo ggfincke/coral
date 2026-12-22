@@ -201,6 +201,10 @@ function describeProgress(
     }
     case 'accuracy skipped':
       return `accuracy skipped: ${event.reason}`
+    case 'window dropped':
+      return `${windowName(event.window)} dropped during its questions: ${event.reason}`
+    case 'left loaded':
+      return `Left ${event.running} loaded, since this run cannot prove it loaded it. Run ollama stop to unload it.`
   }
 }
 

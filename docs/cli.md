@@ -139,7 +139,8 @@ coral calibrate qwen3.8:27b
    prompt. If the full prompt loses at least 3, it asks 12 more of each. If the
    gap is then 6 or more of 24, Coral checks the next smaller window, and no
    profile goes above the first one that keeps its accuracy. If none does,
-   nothing is saved. Coral skips this step when Ollama does not reuse the cached
+   nothing is saved. A window that runs out of memory during its questions is
+   dropped too. Coral skips this step when Ollama does not reuse the cached
    prompt, since every question would then read the whole prompt again.
 4. **Save.** The record is written once at the end. A stopped or failed run
    leaves the old one in place.
@@ -147,7 +148,8 @@ coral calibrate qwen3.8:27b
 Leave Ollama alone during a run. Coral stops when `/api/ps` shows another model
 or a different window, but it cannot prove that no other client is using the
 server. On exit it unloads the model only if the server still holds what the run
-loaded. Ctrl+C stops the run and saves nothing.
+loaded. When it cannot tell whose model is loaded, it leaves it and says so.
+Ctrl+C stops the run and saves nothing.
 
 It refuses hosted models, a server on another machine, a server that already has
 a model loaded, a Mac on battery, and memory it cannot read. It needs an NVIDIA

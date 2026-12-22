@@ -11,16 +11,20 @@ const MiB = 1024 ** 2
 const COMMAND_TIMEOUT_MS = 3_000
 const SAMPLE_INTERVAL_MS = 200
 
+// the limits below are hundredths of a percent of total memory, compared as
+// whole numbers so a reading exactly on one does not fail on rounding
+const BASIS_POINTS = 10_000
+
 // memory counts as settled once this many readings in a row stay this close.
 // one step of the whole percents a Mac reports has to pass as steady
 const SETTLED_READINGS = 5
-const SETTLED_SHARE = 0.015
+const SETTLED_POINTS = 150
 const MAX_SETTLE_READINGS = 150
 
 // an unload should bring free memory back to about where the run began. other
 // apps move it, so a steady reading further off is still taken after the wait
-const RECOVERED_SHARE = 0.03
-const MAX_DRIFT_SHARE = 0.1
+const RECOVERED_POINTS = 300
+const MAX_DRIFT_POINTS = 1_000
 
 // one failed reading is a hiccup, a run of them means the numbers are gone
 const MAX_FAILED_READINGS = 5
@@ -128,20 +132,20 @@ export async function settledFree(
 ): Promise<number>
 {
   const recent: number[] = []
+  const points = (bytes: number) =>
+    Math.round((bytes / totalBytes) * BASIS_POINTS)
   const steady = () =>
     recent.length === SETTLED_READINGS &&
-    Math.max(...recent) - Math.min(...recent) <= SETTLED_SHARE * totalBytes
+    points(Math.max(...recent) - Math.min(...recent)) <= SETTLED_POINTS
   const missing = () => firstFree - recent.at(-1)!
   for (let reading = 0; reading < MAX_SETTLE_READINGS; reading++)
   {
     if (reading > 0) await wait(meter.intervalMs, undefined, { signal })
     recent.push(await readFreeWithRetry(meter, signal))
     if (recent.length > SETTLED_READINGS) recent.shift()
-    if (steady() && missing() <= RECOVERED_SHARE * totalBytes)
-      return recent.at(-1)!
+    if (steady() && points(missing()) <= RECOVERED_POINTS) return recent.at(-1)!
   }
-  if (steady() && missing() <= MAX_DRIFT_SHARE * totalBytes)
-    return recent.at(-1)!
+  if (steady() && points(missing()) <= MAX_DRIFT_POINTS) return recent.at(-1)!
   throw new CalibrationStop(
     steady()
       ? `Free memory is ${formatBytes(missing())} below where this run began. Close what was opened since, check that no other model is loaded, then try again.`
@@ -228,8 +232,10 @@ export async function watchMemory<T>(
   finished = true
   await watching
   signal.throwIfAborted()
-  // the last check can still fail a request that already answered
-  if (guard.signal.aborted) outcome = { error: toError(guard.signal.reason) }
+  // the last check can still fail a request that answered, but a request that
+  // broke on its own keeps its error, since low memory did not cause it
+  if (guard.signal.aborted && 'value' in outcome)
+    outcome = { error: toError(guard.signal.reason) }
   if ('error' in outcome && outcome.error instanceof CalibrationStop)
     throw outcome.error
   if (!Number.isFinite(lowestFree))

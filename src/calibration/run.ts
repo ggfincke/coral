@@ -27,13 +27,18 @@ import {
   type MemoryBudget,
 } from '../config/memory-budget.js'
 import type { OllamaClient, RunningModel } from '../ollama/client.js'
+import { OllamaApiError } from '../ollama/errors.js'
 import { isLoopbackOllamaHost, normalizeOllamaHost } from '../ollama/host.js'
 import {
   modelLookupKey,
   normalizedArtifactDigest,
 } from '../ollama/model-name.js'
 import { readOllamaVersion } from '../ollama/server-version.js'
-import { PromptOverflowError, type Model } from '../types/inference.js'
+import {
+  PromptOverflowError,
+  type Model,
+  type ModelRequestMessage,
+} from '../types/inference.js'
 import { toErrorMessage } from '../utils/errors.js'
 import {
   CalibrationStop,
@@ -74,11 +79,28 @@ const MIN_TOKENS_PER_CHAR = 0.05
 // prompt in a small part of the time the first read took
 const MIN_CACHED_SHARE = 0.5
 const MAX_REUSED_TIME_SHARE = 0.25
-// phrases Ollama's own IsOutOfMemoryMessage looks for
-const OUT_OF_MEMORY =
-  /out ?of ?memory|insufficient memory|not enough memory|allocation failed|(?:failed|unable) to allocate|(?:cuda|hip)malloc failed/i
+// outOfMemorySubstrings in Ollama 0.40.25 llm/status.go, in lowercase
+const OUT_OF_MEMORY = [
+  'out of memory',
+  'out of device memory',
+  'cudamalloc failed',
+  'hipmalloc failed',
+  'failed to allocate',
+  'allocation failed',
+  'not enough memory',
+  'insufficient memory',
+  'vk_error_out_of_device_memory',
+  'erroroutofmemory',
+  'failed to reserve graph',
+]
+// the load check in Ollama 0.40.25 mlxrunner/client.go
+const MLX_TOO_LARGE =
+  /model requires [\d.]+ [KMG]?i?B but only [\d.]+ [KMG]?i?B are available \(after [\d.]+ [KMG]?i?B overhead\)/
 const UNLOAD_POLL_MS = 250
 const UNLOAD_TIMEOUT_MS = 60_000
+// memory readings to wait for a cancelled load to leave the server
+const FAILED_LOAD_POLLS = 50
+const EXIT_POLLS = 10
 
 export type CalibrationClient = Pick<
   OllamaClient,
@@ -120,6 +142,9 @@ export type CalibrationProgress =
   | { type: 'refilling'; window: number }
   | { type: 'questions answered'; score: CalibrationScore }
   | { type: 'accuracy skipped'; reason: string }
+  | { type: 'window dropped'; window: number; reason: string }
+  // cleanup found a runner this run cannot call its own
+  | { type: 'left loaded'; running: string }
 
 export type CalibrationResult =
   | {
@@ -128,6 +153,9 @@ export type CalibrationResult =
       record: CalibrationRecord
     }
   | { status: 'no fit'; trials: CalibrationTrial[] }
+
+// whether a window kept its answers, or ran out of memory while asked
+type Verdict = 'kept' | 'lost' | 'missed' | 'unknown'
 
 interface Reply
 {
@@ -142,9 +170,11 @@ interface Reply
 interface LoadedWindow
 {
   window: number
-  // a request of ours went to an empty server, so a matching runner is ours
+  // a request of ours reached the server, so something may be left behind
   sent: boolean
-  // that runner as the server last reported it
+  // that request finished loading the window, so a matching runner is ours
+  owned: boolean
+  // our runner as the server last reported it
   runner?: RunningModel
   document: string
   // the document was made to fill the window, & a confirm accepted it
@@ -246,9 +276,9 @@ export async function prepareCalibration(
 /**
  * One calibration of one model.
  *
- * Owns only a runner that one of its own requests loaded into an empty server.
- * The server is checked right before and after every request, and nothing else
- * is ever unloaded.
+ * Owns only a runner that its own load request finished loading into an empty
+ * server. The server is checked right before and after every request, and
+ * nothing else is ever unloaded.
  */
 export class CalibrationRun
 {
@@ -285,12 +315,17 @@ export class CalibrationRun
       next = nextSearch(plan, this.trials)
     }
 
-    await this.confirm('aggressive')
-    const aggressive = confirmedWindows(plan, this.trials).at(-1)
-    if (aggressive === undefined)
-      return { status: 'no fit', trials: this.trials }
-    // ask now, while the prompt that filled this window is still cached
-    const verdict = await this.judge(aggressive)
+    let aggressive: number | undefined
+    let verdict: Verdict
+    do
+    {
+      await this.confirm('aggressive')
+      aggressive = confirmedWindows(plan, this.trials).at(-1)
+      if (aggressive === undefined)
+        return { status: 'no fit', trials: this.trials }
+      // ask now, while the prompt that filled this window is still cached
+      verdict = await this.judge(aggressive)
+    } while (verdict === 'missed')
     await this.confirm('default')
     await this.confirm('safe')
     return this.result(
@@ -299,13 +334,17 @@ export class CalibrationRun
   }
 
   // unload what this run loaded, on the way out of a finished or stopped run.
-  // anything else the server holds by now belongs to someone else
+  // anything else the server holds by now may belong to someone else
   async release(): Promise<void>
   {
     if (!this.loaded?.sent) return
     const signal = AbortSignal.timeout(UNLOAD_TIMEOUT_MS)
     if (this.owns(await this.deps.client.listRunning(signal)))
-      await this.unload(signal)
+      return this.unload(signal)
+    if (this.loaded.owned) return
+    const running = await this.untilEmpty(EXIT_POLLS, signal)
+    if (running.length > 0)
+      this.onProgress({ type: 'left loaded', running: describe(running) })
   }
 
   private result(capWindow: number | undefined): CalibrationResult
@@ -412,6 +451,7 @@ export class CalibrationRun
     this.loaded = {
       window,
       sent: false,
+      owned: false,
       document: '',
       long: false,
       filled: false,
@@ -519,9 +559,8 @@ export class CalibrationRun
   // === Accuracy ===
 
   // ask about modules across the whole prompt, & the same about a short one
-  private async judge(window: number): Promise<'kept' | 'lost' | 'unknown'>
+  private async judge(window: number): Promise<Verdict>
   {
-    if (!this.control[0]) return 'unknown'
     if (!this.reusesPrompt)
       return this.skipAccuracy(
         'Ollama reads the whole prompt for each question'
@@ -529,20 +568,21 @@ export class CalibrationRun
     if (this.loaded?.window !== window || !this.loaded.filled)
     {
       const trial = await this.measure('confirm', window)
-      if (!trial.ok) return 'unknown'
+      if (!trial.ok) return this.dropWindow(trial.failure!)
     }
     const long: boolean[] = []
     let verdict: ReturnType<typeof judgeAccuracy> = 'ask more'
     for (let round = 0; verdict === 'ask more'; round++)
     {
       const answers = await this.askRound(round)
+      if (!Array.isArray(answers)) return answers
       // the control replaces the cached prompt, so it always goes second
-      if (answers && !this.control[round])
+      if (!this.control[round])
       {
         const { error } = await this.readShort(round)
-        if (!error) await this.askControl(round)
+        if (error) return this.dropWindow(error.message)
+        if (!(await this.askControl(round))) return 'missed'
       }
-      if (!answers || !this.control[round]) return 'unknown'
       long.push(...answers)
       verdict = judgeAccuracy(
         long,
@@ -566,6 +606,7 @@ export class CalibrationRun
         throw new CalibrationStop(
           `Answers got worse at ${from} tokens and could not be checked at ${window}.`
         )
+      // worse answers & running out of memory both mean going smaller
       window = await this.confirmedBelow(window)
     }
     throw new CalibrationStop(
@@ -594,17 +635,22 @@ export class CalibrationRun
     return undefined
   }
 
-  // the short document of this round is loaded & its first question answered
-  private async askControl(round: number): Promise<void>
+  // the short document of this round is loaded & its first question answered.
+  // false when memory ran out
+  private async askControl(round: number): Promise<boolean>
   {
     const answers = await this.askRound(round)
+    if (!Array.isArray(answers)) return false
     this.control[round] = answers
-    if (answers) this.addScore('control', this.loaded!.window, answers)
+    this.addScore('control', this.loaded!.window, answers)
+    return true
   }
 
-  // one round against the loaded document, or undefined when memory ran out or
-  // every question would read a full window again
-  private async askRound(round: number): Promise<boolean[] | undefined>
+  // one round against the loaded document, or why it ended early: memory ran
+  // out, or every question would read a full window again
+  private async askRound(
+    round: number
+  ): Promise<boolean[] | 'missed' | 'unknown'>
   {
     const { filled, first } = this.loaded!
     const answers: boolean[] = []
@@ -615,19 +661,12 @@ export class CalibrationRun
       if (!reply)
       {
         const { value, error } = await this.ask(question)
-        if (!value)
-        {
-          this.skipAccuracy(toErrorMessage(error))
-          return undefined
-        }
+        if (!value) return this.dropWindow(toErrorMessage(error))
         reply = value
         reused &&= isReused(value, first!.reply)
       }
       if (filled && !reused)
-      {
-        this.skipAccuracy('Ollama read the whole prompt again')
-        return undefined
-      }
+        return this.skipAccuracy('Ollama read the whole prompt again')
       answers.push(isCorrect(question, reply.text))
     }
     if (!filled) this.reusesPrompt = reused
@@ -638,6 +677,22 @@ export class CalibrationRun
   {
     this.onProgress({ type: 'accuracy skipped', reason })
     return 'unknown'
+  }
+
+  // memory ran out after this window's trial had passed, so the trial no longer
+  // counts. a short request says nothing about a confirm, so it stays
+  private dropWindow(reason: string): 'missed'
+  {
+    const { window } = this.loaded!
+    const here = this.trials.filter((trial) => trial.window === window)
+    const confirms = here.filter((trial) => trial.kind === 'confirm')
+    for (const trial of confirms.length > 0 ? confirms : here)
+    {
+      trial.ok = false
+      trial.failure = reason
+    }
+    this.onProgress({ type: 'window dropped', window, reason })
+    return 'missed'
   }
 
   private addScore(
@@ -671,7 +726,6 @@ export class CalibrationRun
     const watched = await watchMemory(meter, floor, signal, (guarded) =>
       this.send(content, guarded)
     )
-    loaded.runner = await this.checkServer(!watched.error)
     if (watched.error && !isMemoryMiss(watched.error))
     {
       throw new CalibrationStop(
@@ -679,27 +733,53 @@ export class CalibrationRun
         { cause: watched.error }
       )
     }
+    loaded.runner = await this.checkServer(watched.error !== undefined)
     if (watched.value) this.sizeFrom(watched.value, content.length)
     return watched
   }
 
-  // the last look at the server happens here, since settling can take long
-  // enough for another client to load something
   private async send(content: string, signal: AbortSignal): Promise<Reply>
   {
-    const { client } = this.deps
+    if (!this.loaded!.owned) await this.loadWindow(signal)
+    this.requireOurs(await this.deps.client.listRunning(signal))
+    signal.throwIfAborted()
+    return this.chat([{ role: 'user', content }], signal)
+  }
+
+  // load the window w/ an empty request, which Ollama answers once the load is
+  // done. only that answer proves whose runner it is if a prompt fails later
+  private async loadWindow(signal: AbortSignal): Promise<void>
+  {
+    const { client, meter } = this.deps
     const loaded = this.loaded!
+    // settling can take long enough for another client to load something
     const running = await client.listRunning(signal)
-    if (running.length > 0 || loaded.runner) this.requireOurs(running)
+    if (running.length > 0) throw otherRunner(running)
     signal.throwIfAborted()
     loaded.sent = true
+    const started = performance.now()
+    await this.chat([], signal)
+    signal.throwIfAborted()
+    // no model loads within one reading, so another client got there first
+    if (performance.now() - started < meter.intervalMs)
+      throw new CalibrationStop(
+        `Something else loaded ${this.setup.model} first.`
+      )
+    loaded.owned = true
+  }
+
+  private async chat(
+    messages: ModelRequestMessage[],
+    signal: AbortSignal
+  ): Promise<Reply>
+  {
     const reply: Reply = { text: '', promptTokens: 0 }
-    for await (const chunk of client.chatStream(
+    for await (const chunk of this.deps.client.chatStream(
       {
         model: this.setup.model,
-        messages: [{ role: 'user', content }],
+        messages,
         think: false,
-        num_ctx: loaded.window,
+        num_ctx: this.loaded!.window,
         num_predict: MAX_ANSWER_TOKENS,
         strictContext: true,
         temperature: 0,
@@ -727,25 +807,44 @@ export class CalibrationRun
     if (full || !this.density?.full) this.density = { tokensPerChar, full }
   }
 
-  // the server must hold our runner & nothing else. after a failed request it
-  // may also be empty
+  // the server must hold our runner & nothing else. after running out of memory
+  // it may also be empty, & a load that failed gets time to be cleared away
   private async checkServer(
-    expectLoaded: boolean
+    ranOut: boolean
   ): Promise<RunningModel | undefined>
   {
-    const running = await this.deps.client.listRunning(this.deps.signal)
-    if (running.length === 0 && !expectLoaded) return undefined
+    const { client, signal } = this.deps
+    const running =
+      ranOut && !this.loaded!.owned
+        ? await this.untilEmpty(FAILED_LOAD_POLLS, signal)
+        : await client.listRunning(signal)
+    if (running.length === 0 && ranOut) return undefined
     this.requireOurs(running)
     return running[0]
+  }
+
+  // what the server still holds once it is empty or the polls run out
+  private async untilEmpty(
+    polls: number,
+    signal: AbortSignal
+  ): Promise<RunningModel[]>
+  {
+    const { client, meter } = this.deps
+    let running = await client.listRunning(signal)
+    for (let poll = 1; running.length > 0 && poll < polls; poll++)
+    {
+      await wait(meter.intervalMs, undefined, { signal })
+      running = await client.listRunning(signal)
+    }
+    return running
   }
 
   private requireOurs(running: readonly RunningModel[]): void
   {
     if (this.owns(running)) return
+    if (running.length > 0) throw otherRunner(running)
     throw new CalibrationStop(
-      running.length === 0
-        ? 'Ollama unloaded the model during the run. Something else may be using it.'
-        : `Something else is using Ollama: it now has ${describe(running)} loaded.`
+      'Ollama unloaded the model during the run. Something else may be using it.'
     )
   }
 
@@ -753,7 +852,7 @@ export class CalibrationRun
   {
     const { model, digest } = this.setup
     return (
-      this.loaded?.sent === true &&
+      this.loaded?.owned === true &&
       running.length === 1 &&
       running[0]!.digest === digest &&
       running[0]!.contextLength === this.loaded.window &&
@@ -778,10 +877,7 @@ export class CalibrationRun
         await wait(UNLOAD_POLL_MS, undefined, { signal })
       }
     }
-    if (running.length > 0)
-      throw new CalibrationStop(
-        `Something else is using Ollama: it now has ${describe(running)} loaded.`
-      )
+    if (running.length > 0) throw otherRunner(running)
     this.loaded = undefined
   }
 }
@@ -793,17 +889,37 @@ function describe(running: readonly RunningModel[]): string
     .join(' and ')
 }
 
-// only these say the window itself is too large
-function isMemoryMiss(error: Error): boolean
+function otherRunner(running: readonly RunningModel[]): CalibrationStop
 {
-  return error instanceof MemoryFloorError || OUT_OF_MEMORY.test(error.message)
+  return new CalibrationStop(
+    `Something else is using Ollama: it now has ${describe(running)} loaded.`
+  )
 }
 
-// evidence that a question did not read the document again
+// only these say the window itself is too large. the wording is matched in what
+// Ollama sent, since this process can run out of memory on its own
+function isMemoryMiss(error: Error): boolean
+{
+  if (error instanceof MemoryFloorError) return true
+  const { message } = error
+  if (
+    !(error instanceof OllamaApiError) &&
+    !message.startsWith('Ollama stream error:')
+  )
+    return false
+  const text = message.toLowerCase()
+  return (
+    OUT_OF_MEMORY.some((phrase) => text.includes(phrase)) ||
+    MLX_TOO_LARGE.test(message)
+  )
+}
+
+// evidence that a question did not read the document again. a reported count
+// settles it, & timing only stands in for a server that reports none
 function isReused(reply: Reply, first: Reply): boolean
 {
-  if ((reply.cachedTokens ?? 0) >= reply.promptTokens * MIN_CACHED_SHARE)
-    return true
+  if (reply.cachedTokens !== undefined)
+    return reply.cachedTokens >= reply.promptTokens * MIN_CACHED_SHARE
   return (
     reply.promptNs !== undefined &&
     first.promptNs !== undefined &&
