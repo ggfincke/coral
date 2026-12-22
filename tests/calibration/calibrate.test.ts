@@ -34,6 +34,9 @@ interface FakeMachine
   estimate?: number
   // bytes in use for a loaded window & prompt
   used: (window: number, promptTokens: number) => number
+  // other apps' memory a Mac compresses once the model takes 60% of RAM. it
+  // stays used after the unload
+  compresses?: number
   // full prompts above this many tokens answer wrong
   forgetsAbove?: number
   // fails a request before it runs. the empty request that loads a window has 0
@@ -87,6 +90,7 @@ function calibration(machine: FakeMachine)
   const events: CalibrationProgress[] = []
   const total = machine.kind === 'discrete' ? GPU_BYTES : MAC_BYTES
   let used = 0
+  let compressed = 0
   // document the runner holds in its prompt cache
   let cached = ''
   const client: CalibrationClient = {
@@ -130,6 +134,7 @@ function calibration(machine: FakeMachine)
       if (promptTokens > window)
         throw new PromptOverflowError(promptTokens, window)
       used = machine.used(window, promptTokens)
+      if (used > 0.6 * total) compressed = machine.compresses ?? 0
       // llama.cpp moves layers to the CPU rather than leave under 1 GiB
       const spills = machine.kind === 'discrete' && total - used < 1_024 * MiB
       if (spills) used = total - 1_500 * MiB
@@ -162,8 +167,9 @@ function calibration(machine: FakeMachine)
     async readFree()
     {
       machine.onRead?.(server)
-      return total - used
+      return total - used - compressed
     },
+    readCompressed: async () => compressed,
     checkPower: async () =>
     {},
   }
@@ -240,6 +246,10 @@ const STOCK_SHARE: Readings = [
   [471_885, 0.38],
 ]
 const ORCAROUTER_SHARE: Readings = [
+  [16, 0.17],
+  [32, 0.19],
+  [64, 0.21],
+  [128, 0.23],
   [256, 0.31],
   [512, 0.48],
   [768, 0.64],
@@ -327,6 +337,24 @@ test('a model that spills at 16K or never passes aggressive saves nothing', asyn
       .every((trial) => !trial.ok && /ran too low/.test(trial.failure ?? ''))
   )
   assert.equal(grown.trials.at(-1)?.window, 16 * K)
+})
+
+test('a Mac run survives memory that macOS compressed & skips a hopeless window', async () =>
+{
+  const share = interpolate(ORCAROUTER_SHARE)
+  const { run, events } = calibration({
+    kind: 'unified',
+    native: 1_024 * K,
+    runner: 'llamacpp',
+    used: (window) => share(window / K) * MAC_BYTES,
+    compresses: 0.12 * MAC_BYTES,
+  })
+  const result = await run.run()
+  assert.ok(result.status === 'measured', trail(events))
+  assert.ok(
+    result.record.trials.every((trial) => trial.window < 1_024 * K),
+    trail(events)
+  )
 })
 
 test('a request that fails for another reason stops the run', async () =>
