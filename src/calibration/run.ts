@@ -80,6 +80,9 @@ const MIN_TOKENS_PER_CHAR = 0.05
 // prompt in a small part of the time the first read took
 const MIN_CACHED_SHARE = 0.5
 const MAX_REUSED_TIME_SHARE = 0.25
+// hybrid models on llama.cpp only rewind to a checkpoint one batch (up to 2,048
+// tokens) before the end, which is most of a short prompt
+const MAX_REREAD_TOKENS = 4_096
 // outOfMemorySubstrings in Ollama 0.40.25 llm/status.go, in lowercase
 const OUT_OF_MEMORY = [
   'out of memory',
@@ -919,8 +922,12 @@ function isMemoryMiss(error: Error): boolean
 // settles it, & timing only stands in for a server that reports none
 function isReused(reply: Reply, first: Reply): boolean
 {
-  if (reply.cachedTokens !== undefined)
-    return reply.cachedTokens >= reply.promptTokens * MIN_CACHED_SHARE
+  const { cachedTokens, promptTokens } = reply
+  if (cachedTokens !== undefined)
+    return (
+      cachedTokens >= promptTokens * MIN_CACHED_SHARE ||
+      (cachedTokens > 0 && promptTokens - cachedTokens <= MAX_REREAD_TOKENS)
+    )
   return (
     reply.promptNs !== undefined &&
     first.promptNs !== undefined &&
