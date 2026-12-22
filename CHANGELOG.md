@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Eval preflight and metadata:** `npm run eval -- --preflight` checks every
+  grader and the sandbox without a model, and also runs before each eval.
+  Saved reports record the Coral build, model digest, Ollama version, context
+  window, settings, and hardware. `eval compare --models` compares two models
+  on the same build and settings.
 - **Measured context windows:** Coral reads calibration records from
   `CORAL_HOME/calibration.d/` and uses the measured window instead of the
   memory estimate when the model, server, and hardware match. User-only
@@ -44,6 +49,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Eval results:** a run now ends as passed, failed, stopped, or ungraded. A
+  broken grader no longer counts against the model. Graders run model-written
+  code only in a sandbox (Bubblewrap on Linux, `sandbox-exec` on macOS). Pass
+  rates show a 95% range, and overlapping ranges are called a tie. The
+  `compare` command refuses runs that differ in anything but the Coral build,
+  including reports saved before this change.
 - **Default model:** the startup picker and new ACP sessions prefer
   `orcarouter/Qwen4-35B-A3B-abliterated:latest` instead of
   `gemma4:31b-mlx` when it is installed. Otherwise they still pick the newest
