@@ -64,7 +64,7 @@ function interpolate(readings: Readings): (x: number) => number
 }
 
 // llama.cpp on the RTX 3090: MiB left at each window in K, all claimed at load
-function furnace(freeMiB: Readings, native: number): FakeMachine
+function rtx3090(freeMiB: Readings, native: number): FakeMachine
 {
   const free = interpolate(freeMiB)
   return {
@@ -240,10 +240,10 @@ test('recorded readings give each machine its picks', async () =>
   const stock = interpolate(STOCK_SHARE)
   const orcarouter = interpolate(ORCAROUTER_SHARE)
   const cases: [string, FakeMachine, number[]][] = [
-    ['furnace Orcarouter', furnace(ORCAROUTER_FREE, 1_024 * K), [16, 32, 48]],
-    ['furnace Qwen3.8', furnace(QWEN38_FREE, 256 * K), [88, 96, 104]],
+    ['RTX 3090 Orcarouter', rtx3090(ORCAROUTER_FREE, 1_024 * K), [16, 32, 48]],
+    ['RTX 3090 Qwen3.8', rtx3090(QWEN38_FREE, 256 * K), [88, 96, 104]],
     [
-      'Benson Orcarouter',
+      'M4 Max Orcarouter',
       {
         kind: 'unified',
         native: 1_024 * K,
@@ -253,7 +253,7 @@ test('recorded readings give each machine its picks', async () =>
       [256, 512, 768],
     ],
     [
-      'Benson stock Qwen4',
+      'M4 Max stock Qwen4',
       {
         kind: 'unified',
         native: 1_024 * K,
@@ -280,9 +280,9 @@ test('recorded readings give each machine its picks', async () =>
 
 test('a model that spills at 16K or never passes aggressive saves nothing', async () =>
 {
-  // the stock Qwen4 build left less than 1 GiB on furnace even at 8K
+  // the stock Qwen4 build left less than 1 GiB on the 3090 even at 8K
   const spills = calibration(
-    furnace(
+    rtx3090(
       [
         [16, 700],
         [32, 400],
@@ -322,7 +322,7 @@ test('a request that fails for another reason stops the run', async () =>
 {
   const failing = (error: Error) =>
     calibration({
-      ...furnace(QWEN38_FREE, 256 * K),
+      ...rtx3090(QWEN38_FREE, 256 * K),
       refuse: (window, promptTokens) =>
         window === 104 * K && promptTokens > 16 * K ? error : undefined,
     })
@@ -345,7 +345,7 @@ test('answers that get worse at every confirmed window measure a smaller one', a
 {
   // 104K, 96K & 88K are confirmed for the profiles. 80K is not
   const { run } = calibration({
-    ...furnace(QWEN38_FREE, 256 * K),
+    ...rtx3090(QWEN38_FREE, 256 * K),
     forgetsAbove: 75_000,
   })
   const result = await run.run()
@@ -366,7 +366,7 @@ test('answers that get worse at every confirmed window measure a smaller one', a
 
   // nothing is called good when even the smallest window forgets
   const hopeless = calibration({
-    ...furnace(QWEN38_FREE, 24 * K),
+    ...rtx3090(QWEN38_FREE, 24 * K),
     forgetsAbove: 5_000,
   })
   await assert.rejects(hopeless.run.run(), /every window down to 16384/)
@@ -381,7 +381,7 @@ test('a runner this run did not load stops it & is never unloaded', async () =>
   for (const takeover of takeovers)
   {
     const { run, server } = calibration({
-      ...furnace(QWEN38_FREE, 256 * K),
+      ...rtx3090(QWEN38_FREE, 256 * K),
       onList: (state) =>
       {
         if (state.loaded) state.loaded = takeover
@@ -396,7 +396,7 @@ test('a runner this run did not load stops it & is never unloaded', async () =>
   // the server is empty when checked & taken while memory settles, even by the
   // very model & window this run was about to load
   const settling = calibration({
-    ...furnace(QWEN38_FREE, 256 * K),
+    ...rtx3090(QWEN38_FREE, 256 * K),
     onRead: (state) =>
     {
       state.loaded ??= takeovers[1] && { ...takeovers[1], window: 16 * K }
@@ -408,7 +408,7 @@ test('a runner this run did not load stops it & is never unloaded', async () =>
   assert.equal(settling.server.evictions, 0)
   assert.ok(settling.server.loaded)
 
-  const own = calibration(furnace(QWEN38_FREE, 256 * K))
+  const own = calibration(rtx3090(QWEN38_FREE, 256 * K))
   await own.run.run()
   assert.ok(own.server.loaded)
   await own.run.release()
