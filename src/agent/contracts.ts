@@ -46,6 +46,20 @@ export interface TokenUsage
   totalEvalDurationNs: number
 }
 
+// the pinned window & what decided it, for /status
+export interface ContextCap
+{
+  window: number
+  // the model's own limit, equal to window when nothing narrowed it
+  native: number
+  // setting, measurement, or estimate that set the window
+  source: string
+  // why the measurement that set the window may be out of date
+  stale?: string
+  // why a measurement for this model was not used
+  ignored?: string
+}
+
 // settled turn status is reported independently of onDone and onError;
 // doom_loop_stopped means the host declined to continue a stuck loop, &
 // a length_limit reason that the failed reply hit its output token cap
@@ -152,8 +166,13 @@ export interface AgentOptions
   maxIterations?: number
   // inherit the parent's num_ctx so subagents preserve the Ollama KV cache
   numCtx?: number
+  // inherit the parent's local prompt cap, which a measured window can lift;
+  // numCtx alone never does
+  maxPromptTokens?: number
   // inherit the parent's hosted output cap alongside its pinned window
   hostedOutputTokens?: number
+  // inherit the parent's chat renderer, since a pinned window skips the lookup
+  renderer?: string
   // pin local sampling for repeatable runs (evals); hosted transports ignore it
   sampling?: SamplingOverrides
   // run a read-only self-check after edit-producing turns

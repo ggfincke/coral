@@ -52,6 +52,8 @@ export interface ModelRequestPlanInput extends RequestPlanningSnapshot
   fileChanges?: OllamaMessage | null
   // stored-message index the notice goes in front of; omitted -> the tail
   fileChangesAt?: number
+  // cut reply being continued; always the last messages of the request
+  heldReply?: readonly OllamaMessage[]
   pendingAttachments?: PendingAttachmentPlan
   historyCompactionAvailable: boolean
 }
@@ -96,6 +98,7 @@ export interface RequestMeasurementInput
   // snapshot suffix on the active message; earlier turns count as history
   gitContext: string | null
   fileChanges?: OllamaMessage | null
+  heldReply?: readonly OllamaMessage[]
 }
 
 export interface SystemPromptFitInput
@@ -173,10 +176,16 @@ export class RequestPlanner
   private promptScale = 1
 
   constructor(
-    private readonly maxPromptTokens?: number,
+    // local prompt cap; undefined keeps the generic one
+    private maxPromptTokens?: number,
     private readonly thinking = true
   )
   {}
+
+  setMaxPromptTokens(tokens: number | undefined): void
+  {
+    this.maxPromptTokens = tokens
+  }
 
   setHostedOutputTokens(tokens: number | undefined): void
   {
@@ -561,12 +570,16 @@ export class RequestPlanner
           toModelRequestMessage(input.fileChanges)
         )
       : 0
+    const heldReplyTokens = estimateModelRequestMessagesTokens(
+      input.heldReply ?? []
+    )
     const messageTokens = estimateModelRequestMessagesTokens(input.messages)
     const storedHistory = Math.max(
       messageTokens -
         estimateModelRequestMessageTokens(system) -
         estimateModelRequestMessageTokens(active) -
-        fileChangeTokens,
+        fileChangeTokens -
+        heldReplyTokens,
       0
     )
 
@@ -587,6 +600,7 @@ export class RequestPlanner
         toolDefinitions: estimateModelRequestToolTokens(input.tools),
         gitContext: gitContextTokens,
         fileChanges: fileChangeTokens,
+        heldReply: heldReplyTokens,
         framing: estimateRequestFramingTokens(input.messages.length),
       },
       this.hostedOutputTokens,
@@ -635,7 +649,7 @@ export class RequestPlanner
   }
 
   private requestCandidate(
-    input: RequestPlanningSnapshot & { fileChangesAt?: number },
+    input: ModelRequestPlanInput,
     systemContent: string,
     gitContext: string | null,
     fileChanges: OllamaMessage | null,
@@ -668,6 +682,7 @@ export class RequestPlanner
       messages.splice(at, 0, toModelRequestMessage(fileChanges))
       if (at <= activeIndex) activeIndex++
     }
+    messages.push(...(input.heldReply ?? []).map(toModelRequestMessage))
 
     return {
       messages,
@@ -680,6 +695,7 @@ export class RequestPlanner
         tools: input.tools,
         gitContext,
         fileChanges,
+        heldReply: input.heldReply,
       }),
     }
   }

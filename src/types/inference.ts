@@ -190,6 +190,8 @@ export interface ModelInfo
   contextLength: number
   // architecture id from general.architecture (e.g. 'gemma4', 'mistral3')
   architecture?: string
+  // Ollama's built-in chat renderer, absent for plain templates
+  renderer?: string
   // transformer block count
   blockCount?: number
   // stride between full-attention layers in hybrid SSM/DeltaNet architectures
@@ -201,6 +203,12 @@ export interface ModelInfo
   // per-head key and value dimensions
   keyLength?: number
   valueLength?: number
+  // weights the llama.cpp runner keeps in system RAM beside a discrete GPU;
+  // set only for architectures whose placement was confirmed
+  cpuWeightBytes?: number
+  // runner Ollama loads the model with ('llamacpp' or 'mlx'); servers before
+  // 0.40.24 do not report it
+  runner?: string
   // present for hosted APIs, which skip local memory sizing; contextLength there
   // is already capped, so nativeContextTokens keeps the model's own limit
   hosted?: { maxOutputTokens: number; nativeContextTokens?: number }

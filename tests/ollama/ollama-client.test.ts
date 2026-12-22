@@ -614,6 +614,54 @@ test('metadata requests pass the abort signal to fetch', async () =>
   )
 })
 
+test('showModel sizes the system RAM table only for its confirmed architecture', async () =>
+{
+  const bodies: { model?: string; verbose?: boolean }[] = []
+  await withFetch(
+    async (_input, init) =>
+    {
+      const body = parseFetchJsonBody<{ model: string; verbose?: boolean }>(
+        init
+      )
+      bodies.push(body)
+      return new Response(
+        JSON.stringify({
+          model_info: {
+            'general.architecture': body.model,
+            [`${body.model}.context_length`]: 8_192,
+            [`${body.model}.embedding_length_per_layer_input`]: 128,
+          },
+          ...(body.verbose
+            ? {
+                tensors: [
+                  { name: 'output.weight', type: 'Q4_K', shape: [2_048, 10] },
+                  {
+                    name: 'per_layer_token_embd.weight',
+                    type: 'IQ4_NL',
+                    shape: [128, 160_003_584],
+                  },
+                ],
+              }
+            : {}),
+        })
+      )
+    },
+    async () =>
+    {
+      const client = new OllamaClient('http://ollama.test')
+      const confirmed = await client.showModel('qwen4exp')
+      const other = await client.showModel('gemma3n')
+      assert.equal(confirmed.cpuWeightBytes, 11_520_258_048)
+      assert.equal(other.cpuWeightBytes, undefined)
+      assert.deepEqual(bodies, [
+        { model: 'qwen4exp' },
+        { model: 'qwen4exp', verbose: true },
+        { model: 'gemma3n' },
+      ])
+    }
+  )
+})
+
 test('resolveModelArtifact uses the exact /api/tags manifest digest', async () =>
 {
   await withFetch(
