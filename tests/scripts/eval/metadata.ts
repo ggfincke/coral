@@ -14,17 +14,27 @@ import { modelLookupKey } from '../../../src/ollama/model-name.js'
 import { parseModelRef } from '../../../src/providers/model-ref.js'
 import { execFileCommand } from '../../../src/utils/process.js'
 import { escapeRegExp } from './grade.js'
-import type { EvalSettings, EvalTask, Hardware, RunMetadata } from './types.js'
+import type {
+  EvalSettings,
+  EvalTask,
+  Hardware,
+  RunMetadata,
+  TaskSet,
+} from './types.js'
 
 const REPO_ROOT = fileURLToPath(new URL('../../../', import.meta.url))
 
 // a change to any of these can change a verdict
-const TASK_SET_SOURCES = [
-  'tasks.ts',
-  'long-context-fixture.ts',
-  'grade.ts',
-  'check-runner.ts',
-]
+const SHARED_SOURCES = ['grade.ts', 'check-runner.ts']
+const TASK_SET_SOURCES: Record<TaskSet, string[]> = {
+  smoke: [...SHARED_SOURCES, 'tasks.ts', 'long-context-fixture.ts'],
+  hard: [
+    ...SHARED_SOURCES,
+    'hard-tasks.ts',
+    'hard-checks.ts',
+    'check-child.ts',
+  ],
+}
 
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]'])
 
@@ -84,10 +94,10 @@ function workingDiff(): string | null
   return hash.digest('hex')
 }
 
-function taskSetHash(): string
+function taskSetHash(set: TaskSet): string
 {
   const hash = createHash('sha256')
-  for (const name of TASK_SET_SOURCES)
+  for (const name of TASK_SET_SOURCES[set])
   {
     hash.update(readFileSync(new URL(name, import.meta.url)))
   }
@@ -141,6 +151,7 @@ export async function collectMetadata(
 {
   const { host, ...rest } = settings
   const local = isLocalServer(host)
+  const { set } = tasks[0]!
   // eval workspaces hold no project config, so any empty dir resolves the same
   const { maxPromptTokens = null } = resolveContextConfig(tmpdir())
   return {
@@ -153,7 +164,8 @@ export async function collectMetadata(
       ollamaVersion: await readOllamaVersion(host),
       server: local ? 'local' : 'remote',
       hardware: local ? await readHardware() : null,
-      taskSet: taskSetHash(),
+      set,
+      taskSet: taskSetHash(set),
       tasks: tasks.map((task) => task.id),
       ...rest,
       userConfig: { maxPromptTokens, tools: resolveToolsConfig(tmpdir()) },

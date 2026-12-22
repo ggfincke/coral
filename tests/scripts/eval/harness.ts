@@ -11,6 +11,7 @@ import {
 } from '../../../src/agent/agent.js'
 import type { AgentRunOutcome } from '../../../src/agent/contracts.js'
 import { defaultToolPermissions } from '../../../src/config/permissions.js'
+import { allTools } from '../../../src/tools/registry.js'
 import {
   DEFAULT_OLLAMA_HOST,
   normalizeOllamaHost,
@@ -39,12 +40,26 @@ import type {
   RunVerdict,
   RoundSample,
   TaskResult,
+  TaskSet,
 } from './types.js'
 
-// use bounded defaults when EvalOptions leaves a field unset
-const DEFAULT_REPS = 1
 const DEFAULT_MAX_ITERATIONS = 15
-const DEFAULT_TIMEOUT_MS = 120000
+
+// a ranking needs reps that differ, which temperature 0 does not give
+const SET_DEFAULTS = {
+  smoke: { reps: 1, timeoutMs: 120_000, sampling: 'pinned' },
+  hard: { reps: 10, timeoutMs: 600_000, sampling: 'model' },
+} as const satisfies Record<TaskSet, Partial<EvalOptions>>
+
+// no shell on hard tasks: this checkout holds their checks & reference fixes
+const HARD_TOOLS = new Set([
+  'read_file',
+  'write_file',
+  'edit_file',
+  'grep',
+  'glob',
+  'list_files',
+])
 
 type EvalAgent = Pick<
   Agent,
@@ -71,15 +86,16 @@ interface AgentRun
   rounds: RoundSample[]
 }
 
-function evalSettings(opts: EvalOptions): EvalSettings
+function evalSettings(opts: EvalOptions, set: TaskSet): EvalSettings
 {
+  const defaults = SET_DEFAULTS[set]
   return {
     host: normalizeOllamaHost(opts.host ?? DEFAULT_OLLAMA_HOST),
-    reps: opts.reps ?? DEFAULT_REPS,
+    reps: opts.reps ?? defaults.reps,
     maxIterations: opts.maxIterations ?? DEFAULT_MAX_ITERATIONS,
-    timeoutMs: opts.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+    timeoutMs: opts.timeoutMs ?? defaults.timeoutMs,
     think: opts.think ?? true,
-    sampling: opts.sampling ?? 'pinned',
+    sampling: opts.sampling ?? defaults.sampling,
   }
 }
 
@@ -166,7 +182,7 @@ interface RunTally
 }
 
 // collect only the callbacks needed for the eval metrics
-function evalEvents(tally: RunTally): AgentEvents
+function evalEvents(tally: RunTally, set: TaskSet): AgentEvents
 {
   const ignore = () =>
   {}
@@ -180,8 +196,10 @@ function evalEvents(tally: RunTally): AgentEvents
       tally.toolCalls++
       if (error !== undefined) tally.toolErrors++
     },
-    // keep eval runs headless by approving gated tools
-    onToolApproval: async () => true,
+    // keep eval runs headless by approving gated tools, except a hard task's
+    // call that leaves the workspace
+    onToolApproval: async (_name, _args, _presentation, _callId, promoted) =>
+      set === 'smoke' || promoted !== true,
     // stop a run when the agent reports a doom loop
     onDoomLoop: async () => false,
     onUsage: (usage) =>
@@ -210,7 +228,7 @@ async function runTurns(
   tally: RunTally
 ): Promise<string | null>
 {
-  const events = evalEvents(tally)
+  const events = evalEvents(tally, task.set)
   // turn a timeout into the cancellation signal received by Agent.run
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), timeoutMs)
@@ -299,11 +317,16 @@ function emptyRun(): AgentRun
 function createEvalAgent(
   model: string,
   dir: string,
+  set: TaskSet,
   settings: EvalSettings,
   rep: number
 ): EvalAgent
 {
   return new Agent(model, settings.host, dir, {
+    tools:
+      set === 'hard'
+        ? allTools.filter((tool) => HARD_TOOLS.has(tool.name))
+        : undefined,
     maxIterations: settings.maxIterations,
     think: settings.think,
     // pinned reps should differ from an earlier run only by what changed
@@ -324,7 +347,7 @@ export async function runRep(
   rep = 0
 ): Promise<RunOutcome>
 {
-  const settings = evalSettings(opts)
+  const settings = evalSettings(opts, task.set)
   const dir = await mkdtemp(join(tmpdir(), 'coral-eval-'))
   let run: AgentRun | undefined
   const settle = (outcome: RunVerdict, detail: string): RunOutcome =>
@@ -343,7 +366,8 @@ export async function runRep(
   {
     await task.setup(dir)
     const agent =
-      dependencies.createAgent?.() ?? createEvalAgent(model, dir, settings, rep)
+      dependencies.createAgent?.() ??
+      createEvalAgent(model, dir, task.set, settings, rep)
     try
     {
       run = await driveAgent(agent, task, settings.timeoutMs)
@@ -511,14 +535,14 @@ export function aggregateModel(
   }
 }
 
-// run tasks sequentially so one local Ollama runner can keep the model warm
+// run one set's tasks in sequence so a local Ollama runner keeps the model warm
 export async function runEval(
   models: string[],
   tasks: EvalTask[],
   opts: EvalOptions
 ): Promise<EvalReport>
 {
-  const settings = evalSettings(opts)
+  const settings = evalSettings(opts, tasks[0]!.set)
   const { metadata, digests } = await collectMetadata(models, tasks, settings)
 
   const modelReports: ModelReport[] = []

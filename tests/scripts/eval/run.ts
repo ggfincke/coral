@@ -15,7 +15,7 @@ import {
 } from '../../../src/telemetry/store.js'
 import { toErrorMessage } from '../../../src/utils/errors.js'
 import { isPlainObject } from '../../../src/utils/guards.js'
-import type { EvalOptions, EvalReport, EvalTask } from './types.js'
+import type { EvalOptions, EvalReport, EvalTask, TaskSet } from './types.js'
 
 const COMPARE_USAGE =
   'tsx tests/scripts/eval/run.ts compare [--models] <before.json> <after.json>'
@@ -120,21 +120,32 @@ function printUsageAndExit(): never
 {
   fail(
     'usage: tsx tests/scripts/eval/run.ts <model...> ' +
-      '[--host <url>] [--reps <n>] [--task <id>]... ' +
+      '[--set <hard|smoke> | --task <id>...] [--host <url>] [--reps <n>] ' +
       '[--max-iterations <n>] [--timeout <ms>] [--think <mode>] ' +
       '[--sampling <pinned|model>] [--json] [--save-telemetry]\n' +
-      '       tsx tests/scripts/eval/run.ts --preflight [--task <id>]...\n' +
+      '       tsx tests/scripts/eval/run.ts --preflight ' +
+      '[--set <hard|smoke> | --task <id>...]\n' +
       `       ${COMPARE_USAGE}`
   )
 }
 
-// resolve the task set via taskById so unknown ids fail loudly; a repeated
-// id runs once, in the order of its first flag
-function resolveTasks(taskFilter: string[]): EvalTask[]
+function parseSet(value: string): TaskSet
 {
-  if (taskFilter.length === 0) return TASKS
+  if (value === 'smoke' || value === 'hard') return value
+  fail('--set must be smoke or hard')
+}
 
-  return [...new Set(taskFilter)].map((id) =>
+// pick one whole set, or named tasks from one set. unknown ids fail loudly; a
+// repeated id runs once, in the order of its first flag
+function resolveTasks({ set, taskFilter }: RunArgs): EvalTask[]
+{
+  if (taskFilter.length === 0)
+  {
+    return TASKS.filter((task) => task.set === (set ?? 'hard'))
+  }
+  if (set) fail('--task already picks the set; drop --set')
+
+  const tasks = [...new Set(taskFilter)].map((id) =>
   {
     const task = taskById(id)
     if (!task)
@@ -143,6 +154,11 @@ function resolveTasks(taskFilter: string[]): EvalTask[]
     }
     return task
   })
+  if (tasks.some((task) => task.set !== tasks[0]!.set))
+  {
+    fail('smoke and hard tasks cannot share a run')
+  }
+  return tasks
 }
 
 // parse a saved --json report; fail loudly on a missing or malformed file
@@ -228,6 +244,7 @@ async function preflightMain(tasks: EvalTask[]): Promise<void>
 interface RunArgs
 {
   models: string[]
+  set?: TaskSet
   taskFilter: string[]
   opts: EvalOptions
   asJson: boolean
@@ -237,6 +254,7 @@ interface RunArgs
 function parseRunArgs(argv: string[]): RunArgs
 {
   const models: string[] = []
+  let set: TaskSet | undefined
   const taskFilter: string[] = []
   const opts: EvalOptions = {}
   let asJson = false
@@ -253,6 +271,10 @@ function parseRunArgs(argv: string[]): RunArgs
         break
       case '--reps':
         opts.reps = parsePositiveIntegerFlag(argv, i, arg)
+        i++
+        break
+      case '--set':
+        set = parseSet(requireFlagValue(argv, i, arg))
         i++
         break
       case '--task':
@@ -294,7 +316,7 @@ function parseRunArgs(argv: string[]): RunArgs
     }
   }
 
-  return { models, taskFilter, opts, asJson, preflightOnly }
+  return { models, set, taskFilter, opts, asJson, preflightOnly }
 }
 
 async function main(): Promise<void>
@@ -305,14 +327,15 @@ async function main(): Promise<void>
     await compareMain(argv.slice(1))
     return
   }
-  const { models, taskFilter, opts, asJson, preflightOnly } = parseRunArgs(argv)
+  const args = parseRunArgs(argv)
+  const { models, opts, asJson, preflightOnly } = args
   if (preflightOnly)
   {
     if (models.length > 0)
     {
       fail('--preflight runs no model; drop the model name')
     }
-    await preflightMain(resolveTasks(taskFilter))
+    await preflightMain(resolveTasks(args))
     return
   }
   if (models.length === 0)
@@ -325,7 +348,7 @@ async function main(): Promise<void>
     fail(`${repeated} is listed twice`)
   }
 
-  const tasks = resolveTasks(taskFilter)
+  const tasks = resolveTasks(args)
   // stderr keeps --json stdout machine-parseable
   await requirePreflight(tasks, console.error)
   const report = await runEval(models, tasks, opts).catch((err: unknown) =>

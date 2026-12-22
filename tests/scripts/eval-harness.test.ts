@@ -109,6 +109,7 @@ function evalReport(
       ollamaVersion: '0.40.25',
       server: 'local',
       hardware: { cpu: 'cpu', gpus: [], memoryGiB: 64 },
+      set: 'hard',
       taskSet: 'tasks',
       tasks: ['t'],
       reps: 1,
@@ -180,6 +181,7 @@ describe('runRep lifecycle', () =>
     let disposed = false
     const task: EvalTask = {
       id: 'lifecycle',
+      set: 'smoke',
       description: 'lifecycle',
       prompt: 'finish',
       async setup(dir)
@@ -234,6 +236,7 @@ describe('runRep follow-up turns', () =>
     let agents = 0
     const task: EvalTask = {
       id: 'followups',
+      set: 'smoke',
       description: 'multi-turn',
       prompt: 'first',
       followUps: ['second', 'third'],
@@ -554,6 +557,7 @@ describe('ungraded runs', () =>
   {
     const task: EvalTask = {
       id: 'broken-grader',
+      set: 'smoke',
       description: 'grader crash',
       prompt: 'finish',
       async setup()
@@ -611,7 +615,7 @@ describe('compare', () =>
     contextWindow: number | null = 65536
   ) =>
     evalReport(
-      [{ ...aggregateModel(model, digest, []), contextWindow }],
+      [{ ...aggregateModel(model, digest, [taskResult()]), contextWindow }],
       overrides
     )
   const base = report('a')
@@ -673,6 +677,7 @@ describe('per-round diagnostics', () =>
   {
     const task: EvalTask = {
       id: 'rounds',
+      set: 'smoke',
       description: 'round capture',
       prompt: 'inspect',
       async setup()

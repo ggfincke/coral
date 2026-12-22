@@ -7,10 +7,15 @@ import type {
   ReliabilityStats,
 } from '../../../src/types/inference.js'
 
+// smoke tasks check that the agent works at all; hard tasks rank models. a run
+// covers one set, so an easy pass never lifts a ranking
+export type TaskSet = 'smoke' | 'hard'
+
 // one benchmark case: seed a scratch dir, run the agent, then grade the result
 export interface EvalTask
 {
   id: string
+  set: TaskSet
   description: string
   prompt: string
   // later user turns sent to the same agent once the previous turn settles
@@ -154,7 +159,8 @@ export interface RunMetadata
   server: 'local' | 'remote'
   // null for a remote server, whose hardware Coral cannot see
   hardware: Hardware | null
-  // hash of the task, fixture, and grader sources
+  set: TaskSet
+  // hash of the set's task, fixture, and grader sources
   taskSet: string
   tasks: string[]
   reps: number
@@ -181,8 +187,8 @@ export interface EvalOptions
   maxIterations?: number
   timeoutMs?: number
   think?: boolean | 'low' | 'medium' | 'high'
-  // pinned (default) sends temperature 0 and seed = rep index so reps differ
-  // only by what changed under test; model leaves Ollama's own sampling in place
+  // pinned (smoke default) sends temperature 0 and seed = rep index so reps
+  // differ only by what changed; model (hard default) keeps Ollama's sampling
   sampling?: 'pinned' | 'model'
   // append each model's summed run reliability under ~/.coral/eval-telemetry.d
   saveTelemetry?: boolean

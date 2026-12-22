@@ -5,7 +5,8 @@ import { isDeepStrictEqual } from 'node:util'
 import {
   formatRevision,
   formatScore,
-  incompleteNote,
+  missingRuns,
+  SCORE_LABELS,
   scoreVerdict,
   taskFollowUpPrefillMs,
   taskPromptEvalMs,
@@ -16,6 +17,7 @@ import type {
   PassScore,
   RunMetadata,
   TaskResult,
+  TaskSet,
 } from './types.js'
 
 export interface CompareOptions
@@ -30,6 +32,7 @@ const METADATA_FIELDS: Record<keyof RunMetadata, true> = {
   ollamaVersion: true,
   server: true,
   hardware: true,
+  set: true,
   taskSet: true,
   tasks: true,
   reps: true,
@@ -65,12 +68,28 @@ function reportProblems(
       .filter((field) => metadata[field] === undefined)
       .map((field) => `the ${label} report does not record ${field}`),
     ...models
-      .filter(({ digest }) => typeof digest !== 'string')
-      .map(({ model }) => `the ${label} report has no digest for ${model}`),
+      .filter(
+        ({ digest, results }) =>
+          typeof digest !== 'string' || !Array.isArray(results)
+      )
+      .map(
+        ({ model }) =>
+          `the ${label} report has no digest or results for ${model}`
+      ),
     ...[...repeated].map(
       (model) => `the ${label} report lists ${model} more than once`
     ),
   ]
+}
+
+function coverageProblems(
+  label: string,
+  { metadata, models }: EvalReport
+): string[]
+{
+  return models
+    .flatMap((model) => missingRuns(model, metadata))
+    .map((missing) => `the ${label} report is incomplete: ${missing}`)
 }
 
 // match models by name, or the single model in each report across models
@@ -127,11 +146,15 @@ export function comparisonProblems(
   if (unusable.length > 0) return unusable
 
   const recorded = { ...before.metadata, ...after.metadata }
-  const problems = (Object.keys(recorded) as (keyof RunMetadata)[])
-    .filter((key) => key !== 'coral' || options.acrossModels)
-    .flatMap((key) =>
-      difference(key, before.metadata[key], after.metadata[key])
-    )
+  const problems = [
+    ...coverageProblems('first', before),
+    ...coverageProblems('second', after),
+    ...(Object.keys(recorded) as (keyof RunMetadata)[])
+      .filter((key) => key !== 'coral' || options.acrossModels)
+      .flatMap((key) =>
+        difference(key, before.metadata[key], after.metadata[key])
+      ),
+  ]
   if (before.metadata.hardware === null || after.metadata.hardware === null)
   {
     problems.push(
@@ -229,7 +252,10 @@ function formatScoreChange(
 }
 
 // one line per task; refused reports aside, both sides ran the same tasks
-function formatModelComparison([before, after]: ModelPair): string[]
+function formatModelComparison(
+  [before, after]: ModelPair,
+  set: TaskSet
+): string[]
 {
   const afterTasks = new Map(after.results.map((t) => [t.taskId, t]))
   const idWidth = Math.max(...before.results.map((t) => t.taskId.length))
@@ -240,7 +266,7 @@ function formatModelComparison([before, after]: ModelPair): string[]
 
   const lines = [
     `${name}  ` +
-      `pass rate ${formatScoreChange(before.score, after.score)}  ` +
+      `${SCORE_LABELS[set]} ${formatScoreChange(before.score, after.score)}  ` +
       `cleanliness ${deltaPct(before.meanCleanliness, after.meanCleanliness)}  ` +
       `tok/s ${deltaNum(before.meanTokensPerSecond, after.meanTokensPerSecond, '')}`,
   ]
@@ -271,20 +297,15 @@ export function formatComparison(
   options: CompareOptions
 ): string
 {
-  const side = (label: string, report: EvalReport) =>
-    [
-      `${label} ${formatRevision(report.metadata)}`,
-      ...incompleteNote(report),
-    ].join('  ')
   const body = pairModels(before, after, options).flatMap((pair, i) => [
     ...(i > 0 ? [''] : []),
-    ...formatModelComparison(pair),
+    ...formatModelComparison(pair, before.metadata.set),
   ])
 
   return [
     'Coral eval compare (after minus before)',
-    side('before:', before),
-    side('after: ', after),
+    `before: ${formatRevision(before.metadata)}`,
+    `after:  ${formatRevision(after.metadata)}`,
     '',
     ...body,
   ].join('\n')

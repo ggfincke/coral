@@ -10,6 +10,7 @@ import type {
   RunMetadata,
   RunOutcome,
   TaskResult,
+  TaskSet,
 } from './types.js'
 
 // format a 0..1 rate as a right-padded percent string
@@ -24,6 +25,12 @@ export function formatScore(score: PassScore | null): string
   if (score === null) return 'n/a'
   const range = `${(score.low * 100).toFixed(0)}-${pct(score.high)}`
   return `${pct(score.rate)} (${range})`
+}
+
+// only the hard set's score ranks models; a smoke score says Coral works
+export const SCORE_LABELS: Record<TaskSet, string> = {
+  smoke: 'smoke passes',
+  hard: 'pass rate',
 }
 
 // ranges that overlap cannot tell two scores apart
@@ -151,7 +158,7 @@ function formatTaskLine(task: TaskResult, idWidth: number): string
 }
 
 // per-model block: summary line then one line per task
-function formatModelBlock(model: ModelReport): string
+function formatModelBlock(model: ModelReport, set: TaskSet): string
 {
   const idWidth = model.results.reduce(
     (max, t) => Math.max(max, t.taskId.length),
@@ -160,7 +167,7 @@ function formatModelBlock(model: ModelReport): string
 
   const summary =
     `${model.model}  ` +
-    `pass rate ${formatScore(model.score)}  ` +
+    `${SCORE_LABELS[set]} ${formatScore(model.score)}  ` +
     `cleanliness ${pct(model.meanCleanliness)}  ` +
     `tok/s ${tps(model.meanTokensPerSecond)}  ` +
     `first-round ${model.firstRoundPromptTokens.toFixed(0)} tok  ` +
@@ -185,7 +192,7 @@ function formatModelBlock(model: ModelReport): string
 }
 
 // say how much an incomplete report is missing
-export function incompleteNote(report: EvalReport): string[]
+function incompleteNote(report: EvalReport): string[]
 {
   if (report.complete) return []
   const tasks = report.models.flatMap((model) => model.results)
@@ -196,13 +203,51 @@ export function incompleteNote(report: EvalReport): string[]
   ]
 }
 
-// order models by pass rate & say which neighbours the runs cannot separate
-function formatRanking(models: ModelReport[]): string[]
+// tasks w/o a scored run for every rep. ungraded runs leave the score, so a model
+// that lost its hard tasks that way would look better than one that ran them
+export function missingRuns(
+  { model, results }: ModelReport,
+  { tasks, reps }: RunMetadata
+): string[]
 {
-  const ranked = models
-    .filter((model) => model.score !== null)
-    .sort((a, b) => b.score!.rate - a.score!.rate)
-  if (ranked.length < 2) return []
+  return tasks.flatMap((id) =>
+  {
+    const task = results.find((result) => result.taskId === id)
+    const scored = task?.score?.scored ?? 0
+    return scored === reps
+      ? []
+      : [`${model} has ${scored} of ${reps} ${id} runs scored`]
+  })
+}
+
+// why the models in one report cannot be ranked. they share every setting but
+// the window, which Coral sizes per model
+function rankingProblems({ models, metadata }: EvalReport): string[]
+{
+  const windows = models.map((model) => model.contextWindow)
+  const listed = models.map(
+    ({ model, contextWindow }) => `${model} ${contextWindow ?? 'unknown'}`
+  )
+  return [
+    ...models.flatMap((model) => missingRuns(model, metadata)),
+    ...(windows.includes(null) || new Set(windows).size > 1
+      ? [`context windows are not the same: ${listed.join(', ')}`]
+      : []),
+  ]
+}
+
+// order models by pass rate & say which neighbours the runs cannot separate
+function formatRanking(report: EvalReport): string[]
+{
+  if (report.models.length < 2) return []
+  const problems = rankingProblems(report)
+  if (problems.length > 0)
+  {
+    return ['', 'No ranking', ...problems.map((problem) => `  ${problem}`)]
+  }
+  const ranked = [...report.models].sort(
+    (a, b) => b.score!.rate - a.score!.rate
+  )
   return [
     '',
     'Ranking by pass rate',
@@ -222,6 +267,7 @@ function formatMetadata(metadata: RunMetadata): string
 {
   return [
     `Coral eval: ${formatRevision(metadata)}`,
+    `${metadata.set} set`,
     `Ollama ${metadata.ollamaVersion} (${metadata.server})`,
     `reps ${metadata.reps}`,
     `think ${metadata.think}`,
@@ -232,12 +278,13 @@ function formatMetadata(metadata: RunMetadata): string
 // human-readable report: header, a block per model, then their order
 export function formatReport(report: EvalReport): string
 {
+  const { set } = report.metadata
   return [
     formatMetadata(report.metadata),
     ...incompleteNote(report),
     '',
-    ...interleave(report.models.map(formatModelBlock)),
-    ...formatRanking(report.models),
+    ...interleave(report.models.map((model) => formatModelBlock(model, set))),
+    ...(set === 'hard' ? formatRanking(report) : []),
   ].join('\n')
 }
 
