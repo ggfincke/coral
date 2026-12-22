@@ -7,31 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-22
+
 ### Added
 
-- **Default model setting:** user-only `ollama.defaultModel` picks the local
-  model new sessions start with, so each machine can prefer its own.
+- **Hosted models:** choose `anthropic/<id>` (Anthropic Messages API) or
+  `openai/<id>` (OpenAI Responses API) with `-m`, the picker, or `/model`.
+  Coral checks `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` first, then the Linux
+  keyring via `secret-tool`. Bare model names and embeddings stay on Ollama.
+  Signed thinking and encrypted reasoning carry across tool rounds, prompt
+  caching is on, and `/status` reports cached prompt tokens. Hosted context
+  defaults to a 200,000-token ceiling and `high` effort, tunable in
+  `~/.coral.json` under `providers`.
+- **Default model setting:** set `ollama.defaultModel` in `~/.coral.json` to
+  pick the local model for the startup picker, new ACP sessions, and
+  `coral calibrate` on each machine.
 - **`coral calibrate`:** measures the largest context windows a local model
   fits on this machine, with full prompts and an accuracy check, and saves them
   for the `safe`, `default`, and `aggressive` profiles. `--dry-run` prints the
-  plan and `--json` the result.
-- **Hard eval tasks:** `npm run eval` now ranks models on five streaming
-  coding tasks with hidden checks, ten reps each. The earlier tasks moved to
-  `--set smoke`.
-- **SWE-bench-Live pilot:** `scripts/swe-bench-live.py` runs headless Coral on
-  real GitHub issues in sealed containers and grades each change with the
-  repo's own tests.
-- **Eval preflight and metadata:** `npm run eval -- --preflight` checks a
-  set's graders and the sandbox without a model, and also runs before each eval.
-  Saved reports record the Coral build, model digest, Ollama version, context
-  window, settings, and hardware. `eval compare --models` compares two models
-  on the same build and settings.
+  plan and `--json` the result. Coral checks for prompt reuse with a longer
+  document when needed on Ollama's MLX runner. Thinking models get up to
+  1,024 tokens per answer. Accuracy is unknown if the model gets fewer than
+  6 of 12 short-prompt questions right or Ollama cannot reuse the prompt.
 - **Measured context windows:** Coral reads calibration records from
   `CORAL_HOME/calibration.d/` and uses the measured window instead of the
   memory estimate when the model, server, and hardware match. User-only
   `ollama.contextProfile` or `CORAL_CONTEXT_PROFILE` picks `safe`, `default`,
   or `aggressive`. A measured window can lift the 57,344 prompt cap for that
   model. `/status` shows the profile and why a record is stale or ignored.
+- **Local context override:** set `ollama.minNumCtx` in `~/.coral.json` to
+  raise the window above the memory estimate or measured profile. The
+  model's native window and explicit context and prompt limits still apply.
 - **Local model controls:** configure the prompt cap with
   `context.maxPromptTokens` or `CORAL_MAX_PROMPT_TOKENS`, disable built-in
   tools with `tools.disabled`, and opt into local subagents with
@@ -43,21 +49,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   option (`low` to `max`) that overrides the `~/.coral.json` provider effort
   for the session. It can change mid-turn and is not saved. For each hosted
   model, `coral models --json` lists the default and the levels.
-
-- **Hosted models:** pick `anthropic/<id>` (Anthropic Messages API) or
-  `openai/<id>` (OpenAI Responses API) with `-m`, the picker, or `/model` to
-  spend subscription API credits from Coral. Keys come from
-  `ANTHROPIC_API_KEY` / `OPENAI_API_KEY`; bare model names stay on Ollama and
-  embeddings never leave it. Signed thinking and encrypted reasoning carry
-  across tool rounds, prompt caching is on, and `/status` reports cached
-  prompt tokens. Hosted context defaults to a 200,000-token ceiling and
-  `high` effort, tunable in `~/.coral.json` `providers`.
 - **ACP runtime modes:** the `coral.runtime-mode` config option accepts
   `approval-required`, `auto-accept-edits` (in-workspace `write_file` /
   `edit_file` run without asking), and `full-access` (every gated call, like
   TUI yolo). The mode can change mid-turn, resets to `approval-required` for
   every new or resumed session, and never overrides `always_deny`. Approval
   prompts add an "Always allow this session" option kept in memory only.
+- **Hard eval tasks:** `npm run eval` now ranks models on five streaming
+  coding tasks with hidden checks, ten reps each at the model's own sampling
+  settings. The earlier tasks moved to `--set smoke`, which defaults to one
+  rep with temperature zero and the rep index as the seed.
+- **Eval preflight and metadata:** `npm run eval -- --preflight` checks a
+  set's graders and the sandbox without a model. This check also runs before
+  each eval. Saved reports record the Coral build, model digest, Ollama
+  version, context window, settings, and hardware.
+- **SWE-bench-Live pilot:** `scripts/swe-bench-live.py` runs headless Coral on
+  real GitHub issues in sealed containers and grades each change with the
+  repo's own tests.
 
 ### Changed
 
@@ -67,45 +75,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   broken grader no longer counts against the model. Graders run model-written
   code only in a sandbox (Bubblewrap on Linux, `sandbox-exec` on macOS). Pass
   rates show a 95% range, and overlapping ranges are called a tie. The
-  `compare` command refuses incomplete runs and runs that differ in anything
-  but the Coral build, including reports saved before this change.
-- **Default model:** the startup picker and new ACP sessions prefer
-  `orcarouter/Qwen4-35B-A3B-abliterated:latest` instead of
-  `gemma4:31b-mlx` when it is installed. Otherwise they still pick the newest
-  installed model.
+  `compare` command rejects incomplete or incompatible reports. By default
+  it compares Coral builds, and `--models` compares models on the same build.
+- **Default model:** when `ollama.defaultModel` is unset, Coral prefers
+  `orcarouter/Qwen4-35B-A3B-abliterated:latest` over the previous
+  `gemma4:31b-mlx`. If the preferred tag is missing, Coral picks the most
+  recently modified local chat model.
 - **Local context sizing:** the KV estimate counts only layers that keep a KV
   cache (`<arch>.full_attention_interval`, per-layer `head_count_kv`) and
   falls back to `embedding_length / head_count`, so hybrid models such as
   qwen3.8 and Nemotron-H get windows that match their real memory use. A
   discrete GPU keeps 4 GiB of VRAM for the runtime and desktop instead of
-  2 GiB, so qwen3.8:27b on a 24 GiB card is sized to about 106K instead of a
-  window that spills to the CPU, and a model whose weights barely fit or
-  overflow VRAM keeps at least a 256 MiB KV budget instead of dropping to
-  8,192. The default local prompt cap rises from 32,768 to 57,344 tokens (a
-  65,536 pin, still bounded by memory), the prompt-cap trim is 1,024-aligned,
-  `context` can be set in `~/.coral.json` (a project can only lower the user's
-  `maxNumCtx` and `maxPromptTokens`), and `/status` shows why a local window
-  sits below the model's native context.
-- **Local prompt budget:** pin the local context window no larger than the
-  prompt cap can fill, cut an over-budget AGENTS_HOME section at a paragraph
-  boundary, and offer `code_intel` only inside TypeScript/JavaScript
-  projects. The eval report shows per-round prefill share and flags rounds
-  that missed the prefix cache; a `long-context-fix` task seeds a ~35 file
-  project with a cross-module bug, and `eval compare <before> <after>` diffs
-  two saved `--json` reports per task. Eval runs pin local sampling
-  (`temperature: 0`, `seed: <rep>`) unless `--sampling model` is passed,
-  aggregate wall time and token totals by median, and show per-task wall
-  seconds, prefill share, and first-round prompt tokens.
+  2 GiB. Models whose weights barely fit or overflow VRAM keep at least a
+  256 MiB KV budget. `/status` shows why a window sits below native context.
+- **Local prompt budget:** the default prompt cap rises from 32,768 to 57,344
+  tokens. Coral trims the window to what the prompt can fill, typically up
+  to 65,536 tokens with the reply reserve. Projects can only lower the
+  user's `context.maxNumCtx` and `context.maxPromptTokens`. Coral trims
+  oversized `AGENTS_HOME` instructions at a paragraph boundary and offers
+  `code_intel` only in TypeScript and JavaScript projects.
 - **Quantized K/V cache sizing:** user `~/.coral.json` `ollama.kvCacheType`
   (`f16`, `q8_0`, or `q4_0`) tells Coral which K/V cache type the Ollama
   server runs, so a full-attention model on a small GPU can pin a larger
   window when the server uses `OLLAMA_KV_CACHE_TYPE`. The default stays f16.
-- **Eval cache signal:** eval tasks can carry follow-up turns, and a
-  `long-context-followup` task runs two short turns after the long-context
-  fix. Reports and `eval compare` now show prompt-eval time per task and the
-  time spent opening each later turn, replacing the prefill share and
-  `cold rounds` line. Ollama reports the full prompt in `prompt_eval_count`
-  even on a cache hit, so only time shows a re-read.
+- **Long-context evals:** the smoke set adds `long-context-fix`, a cross-module
+  bug in a large project, and `long-context-followup`, which adds two more
+  turns after the fix. Reports and `eval compare` show median wall time,
+  prompt tokens, and prompt processing time, including time spent opening
+  follow-up turns. Ollama counts the full prompt even on a cache hit.
 - **Local tool rounds:** gather the labeled automatic Git snapshot once per
   turn, type the todo item schema, reserve todos for four or more steps with
   milestone updates, and disable thinking for local compaction summaries.
@@ -113,7 +110,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   characters, and `task` defaults off. Hosted defaults remain unchanged.
 - **Repository instructions:** a compact `.coral.md` supplies routine commands
   and conventions, with `AGENTS.md` available for architecture on demand.
-
 - **Leaner system prompt:** the prompt no longer repeats the tool catalog that
   every provider already receives as native tool schemas, and drops rules that
   pushed the model to stop and ask or to re-read files after each edit.
@@ -125,7 +121,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   delegation's cold prefill is much smaller.
 - **Standing instructions:** `AGENTS_HOME/AGENTS.md` is read up to 32 KiB, and
   hosted models now receive it in full. Ollama models keep the 4 KiB share.
-
 - **Local tool set:** Ollama models no longer get `git_add`, `git_commit`,
   `git_switch`, or `git_push` by default, which removes their schemas and most
   of the commit rules from the fixed prompt (about 700 tokens). Set
@@ -152,6 +147,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`/diff`:** shows staged, unstaged, and untracked changes.
 - **Platforms:** Coral supports macOS and Linux.
 - **Tests:** CI typechecks every test file (`npm run typecheck:tests`).
+- **Dependencies:** updated the ACP SDK from 1.9.0 to 2.15.0 and
+  `vscode-jsonrpc` from 9.x to 10.x, and added the Anthropic and OpenAI SDKs.
 
 ### Removed
 
@@ -162,8 +159,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Cut-off replies:** when a local reply hits its output limit after visible
   text, Coral asks the model to carry on, up to twice per turn, and saves the
-  result as one message. `coral exec` returns the whole answer. A cut tool
-  call still never runs.
+  result as one message. `coral exec` returns the whole answer. If thinking
+  uses the entire budget, Coral retries once with thinking off. A cut tool
+  call never runs, and ACP reports unresolved cutoffs as `max_tokens`.
+- **Tool call recovery:** if thinking leaves too little room for local tool
+  calls and their results, Coral drops that round's reasoning and checks
+  again. If the calls still cannot fit, Coral says that no tools ran.
 - **Qwen4 on discrete GPUs:** sizing no longer counts the per-layer lookup
   table that Ollama keeps in system RAM, so a 33 GB Qwen4 build on a 24 GiB
   card gets a 24,576-token window instead of the 8,192 minimum.
@@ -182,6 +183,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   cancelled, so it knows when to resend its instructions.
 - **ACP error code:** Coral's own request errors use `-31000` instead of
   `-32000`, which ACP reserves for sign-in and clients showed that way.
+- **ACP turn failures:** Coral sends the reason as a message so clients that
+  hide request errors still show it. At the 100-round limit, Coral explains
+  that another prompt can continue the work.
 - **Local runner reloads:** compaction summaries, session titles, and job
   planning send the same `num_ctx` and strict-context flags as agent turns, so
   Ollama keeps the loaded runner instead of reloading it. A summary cut off by
@@ -226,10 +230,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Premature local completion:** retry thinking-only responses within the
   existing stall limit and nudge once when a response ends with a concrete
   promised action followed by a colon, without a tool call.
-- **Cut-off replies:** a local reply that spends its whole output cap on
-  thinking is retried once with thinking off, and ACP reports any other cutoff
-  as `max_tokens` instead of a generic request error.
-
+- **Interrupted tools:** a failed tool round now stays in history with
+  interrupted results, so later turns can account for edits already made.
+- **Self-checks:** Coral recognizes more verdict formats, reports a failed
+  check as unknown, and ignores project requests to enable checks for hosted
+  models.
+- **File discovery:** tracked files under `build`, `dist`, `target`, and
+  `coverage` appear in project file searches.
+- **MCP and code intelligence:** a new turn retries cancelled MCP startup,
+  disconnected servers report their status, and tools with older tuple
+  schemas load correctly. The language server gets a fresh retry budget
+  after a successful start.
 - **Prompt cache across turns:** the Git snapshot is now stored with its turn
   and resent unchanged, so a new user turn no longer makes Ollama re-read the
   whole previous turn. A turn gets a snapshot only when the repository changed
@@ -243,7 +254,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Local session titles:** the background title request turns thinking off, so
   thinking models no longer spend the whole 32-token budget on reasoning and
   return no title.
-
 - **Ollama prompt cache:** the per-round Git context snapshot no longer rewrites
   the leading system message, so an edit no longer forces Ollama to re-prefill
   the whole conversation on the next round. Later system text now stays in
@@ -300,6 +310,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is skipped with a notice. Paths starting with `~` are rejected.
 - **Child environments:** `bash`, git, `rg`, task commands, and language
   servers no longer inherit hosted API keys.
+- **MCP results:** Coral redacts secrets in structured output before
+  truncating it, so the cutoff cannot expose part of a secret.
+- **Code intelligence:** the TypeScript server no longer downloads type
+  packages automatically.
 
 ## [0.17.10] - 2026-10-21
 
@@ -1148,7 +1162,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `bash` tool — execute shell commands with timeout (30s default)
   - ESM throughout with `NodeNext` module resolution
 
-[Unreleased]: https://github.com/ggfincke/coral/compare/v0.17.10...HEAD
+[Unreleased]: https://github.com/ggfincke/coral/compare/v0.18.0...HEAD
+[0.18.0]: https://github.com/ggfincke/coral/compare/v0.17.10...v0.18.0
 [0.17.10]: https://github.com/ggfincke/coral/compare/v0.17.1...v0.17.10
 [0.17.1]: https://github.com/ggfincke/coral/compare/v0.17.0...v0.17.1
 [0.17.0]: https://github.com/ggfincke/coral/compare/v0.16.0...v0.17.0
