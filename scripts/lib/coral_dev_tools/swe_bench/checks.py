@@ -1,0 +1,123 @@
+# scripts/lib/coral_dev_tools/swe_bench/checks.py
+# decide which issues are fair to run before any model time is spent
+
+from __future__ import annotations
+
+import json
+import re
+import shutil
+from pathlib import Path
+
+from coral_dev_tools.swe_bench.containers import Job, interactive, run_job
+from coral_dev_tools.swe_bench.dataset import Issue
+from coral_dev_tools.swe_bench.grading import Grade, grade
+from coral_dev_tools.swe_bench.toolbox import tool_mounts
+
+# upstream asks for repeated runs, because some rows are flaky
+GOLD_RUNS = 3
+# shorter lines, such as a closing brace, appear everywhere. a small fix may
+# have none this long, so it falls back to the second length
+TELLING_CHARS = (40, 16)
+MIN_TELLING_LINES = 3
+# a few shared lines are normal, while a leaked fix brings most of them
+MAX_LEAKED_SHARE = 0.2
+
+
+# return why an issue cannot be used, with the evidence for it
+def check_issue(issue: Issue, work: Path) -> dict:
+    out = work / "checks" / issue.id
+    done = out / "check.json"
+    if done.exists():
+        return json.loads(done.read_text())
+    problems, evidence = _probe(issue, work, out / "probe")
+    # the slow part, so each step runs only while the issue still looks usable
+    if not problems:
+        evidence["fix"] = []
+        for number in range(1, GOLD_RUNS + 1):
+            fixed = _graded(issue, issue.row["patch"], out / f"fix-{number}")
+            evidence["fix"].append(f"{fixed.verdict}: {fixed.detail}")
+            if fixed.verdict != "resolved":
+                problems.append("the real fix does not pass every time")
+                break
+    if not problems:
+        untouched = _graded(issue, "", out / "no-change")
+        evidence["no change"] = f"{untouched.verdict}: {untouched.detail}"
+        if untouched.verdict != "failed":
+            problems.append(f"the unchanged repo is {untouched.verdict}")
+    result = {"id": issue.id, "problems": problems, "evidence": evidence}
+    done.write_text(json.dumps(result, indent=2))
+    return result
+
+
+# return added lines long enough to identify a patch
+def telling_lines(patch: str) -> list[str]:
+    added = set()
+    nested = False
+    for line in patch.splitlines():
+        if line.startswith("+++ "):
+            nested = line.endswith((".patch", ".diff"))
+        elif line.startswith("+"):
+            text = line[1:]
+            # a patch inside a patch quotes old code, so keep only what it adds
+            if nested:
+                text = text[1:] if text.startswith("+") else ""
+            added.add(text.strip())
+    lines: list[str] = []
+    for length in TELLING_CHARS:
+        lines = sorted(line for line in added if len(line) >= length)
+        if len(lines) >= MIN_TELLING_LINES:
+            break
+    return lines
+
+
+# grade a patch, or return the result an interrupted check already has
+def _graded(issue: Issue, patch: str, out: Path) -> Grade:
+    done = out / "grade.json"
+    if done.exists():
+        return Grade(**json.loads(done.read_text()))
+    return grade(issue, patch, out)
+
+
+def _probe(issue: Issue, work: Path, out: Path) -> tuple[list[str], dict]:
+    if out.exists():
+        shutil.rmtree(out)
+    inputs = out / "in"
+    inputs.mkdir(parents=True)
+    row = issue.row
+    commits = re.findall(r"[0-9a-f]{40}", " ".join(issue.lines("commit_urls")))
+    lines = telling_lines(row["patch"]) + telling_lines(row["test_patch"])
+    (inputs / "fix-commits.txt").write_text("".join(f"{c}\n" for c in commits))
+    (inputs / "fix-lines.txt").write_text("".join(f"{line}\n" for line in lines))
+    mounts = {inputs: "/w", **tool_mounts(work)}
+    code = run_job(Job(issue.image, interactive("probe.sh"), out, mounts=mounts))
+
+    def saved(name: str) -> str:
+        path = out / name
+        return path.read_text(errors="ignore").strip() if path.exists() else ""
+
+    problems = []
+    if code != 0:
+        problems.append(f"the probe exited with {code}")
+    if not saved("node.txt").startswith("v"):
+        problems.append("Node does not run in the image")
+    if not saved("rg.txt").startswith("ripgrep"):
+        problems.append("ripgrep does not run in the image")
+    if saved("head.txt") != row["base_commit"]:
+        problems.append("the image is not at the issue's base commit")
+    if saved("surviving-commits.txt"):
+        problems.append("the fix is still in the Git history")
+    in_base = saved("lines-in-base.txt")
+    elsewhere = saved("lines-found.txt")
+    leaked = {}
+    # judged apart, because a long test file would hide a short leaked fix
+    for part in ("patch", "test_patch"):
+        new = [n for n in telling_lines(row[part]) if n not in in_base]
+        found = [n for n in new if n in elsewhere]
+        leaked[part] = f"{len(found)}/{len(new)}"
+        if new and len(found) / len(new) > MAX_LEAKED_SHARE:
+            problems.append(f"the image already holds text from the {part}")
+    evidence = {
+        "head": saved("head.txt"),
+        "leaked lines": leaked,
+    }
+    return problems, evidence
