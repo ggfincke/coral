@@ -3,6 +3,8 @@
 
 export const DEFAULT_OLLAMA_HOST = 'http://localhost:11434'
 
+const LOOPBACK_HOSTNAMES = new Set(['localhost', '127.0.0.1', '[::1]'])
+
 // canonicalize host identity and reject URL parts Coral cannot safely preserve
 export function normalizeOllamaHost(host: string): string
 {
@@ -39,4 +41,11 @@ export function normalizeOllamaHost(host: string): string
 
   const path = parsed.pathname.replace(/\/+$/, '')
   return `${parsed.origin}${path === '/' ? '' : path}`
+}
+
+// true when the server runs on this machine, on any port. a tunnel that ends
+// on a loopback port looks the same from here
+export function isLoopbackOllamaHost(host: string): boolean
+{
+  return LOOPBACK_HOSTNAMES.has(new URL(normalizeOllamaHost(host)).hostname)
 }

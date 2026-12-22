@@ -52,6 +52,7 @@ import {
 } from './state/conversation.js'
 import {
   envMaxPromptTokens,
+  MAX_REQUEST_PROMPT_TOKENS,
   MIN_NUM_CTX,
   resolveContextConfig,
   resolvePinnedContextWindow,
@@ -165,6 +166,7 @@ import {
   type AgentEvents,
   type AgentOptions,
   type AgentRunOutcome,
+  type ContextCap,
   type SamplingOverrides,
 } from './contracts.js'
 
@@ -296,8 +298,8 @@ export class Agent
   private promptScale = 1
   // lowest ratio seen on it, the fallback when one dense prompt locks a turn out
   private lowestPromptScale?: number
-  // set when the pinned window is narrower than the model allows
-  private contextCap?: { native: number; source: string }
+  // set when something other than the model limit set the pinned window
+  private contextCap?: Omit<ContextCap, 'window'>
   // share one in-flight context-window resolution and clear it after settlement
   private contextWindowPromise?: Promise<number>
   private contextResolutionAbort?: AbortController
@@ -323,7 +325,8 @@ export class Agent
   private readonly turnContext: TurnContextAssembler
   private readonly replay: ReplayCoordinator
   private readonly compactor: CompactionCoordinator
-  private readonly maxPromptTokens?: number
+  // local prompt cap from config, or lifted by a measured window once resolved
+  private maxPromptTokens?: number
   private readonly requestPlanner: RequestPlanner
   private readonly toolRounds: ToolRoundExecutor
   private acceptedTurn?: ActiveAcceptedTurn
@@ -353,7 +356,8 @@ export class Agent
     this.model = model
     this.baseUrl = baseUrl
     this.cwd = resolve(cwd ?? getCwd())
-    this.maxPromptTokens = resolveContextConfig(this.cwd).maxPromptTokens
+    this.maxPromptTokens =
+      options.maxPromptTokens ?? resolveContextConfig(this.cwd).maxPromptTokens
     this.requestPlanner = new RequestPlanner(
       this.maxPromptTokens,
       options.think !== false
@@ -472,6 +476,7 @@ export class Agent
         : subagentTools,
       maxIterations: SUBAGENT_MAX_ITERATIONS,
       numCtx: this.contextWindowSize,
+      maxPromptTokens: this.maxPromptTokens ?? MAX_REQUEST_PROMPT_TOKENS,
       hostedOutputTokens: this.hostedOutputTokens,
       renderer: this.renderer,
       verifyEdits: false,
@@ -849,6 +854,7 @@ export class Agent
     this.hostedOutputTokens = undefined
     this.renderer = undefined
     this.contextCap = undefined
+    this.setMaxPromptTokens(resolveContextConfig(this.cwd).maxPromptTokens)
     this.requestPlanner.setHostedOutputTokens(undefined)
     this.setPromptScale(1)
     this.lowestPromptScale = undefined
@@ -923,11 +929,10 @@ export class Agent
     return this.client
   }
 
-  // pinned window narrower than the model's own limit & the setting that set
-  // it, for /status
-  getContextCap():
-    { window: number; native: number; source: string } | undefined
-    {
+  // what set the pinned window, for /status; undefined while nothing narrows it
+  // & no measurement applies
+  getContextCap(): ContextCap | undefined
+  {
     return this.contextCap
       ? { window: this.contextWindowSize, ...this.contextCap }
       : undefined
@@ -1079,6 +1084,7 @@ export class Agent
       {
         model: requestedModel,
         cwd: this.cwd,
+        host: this.baseUrl,
         memory: resolveMemoryBudget(),
         showModel: async (model, requestSignal) =>
         {
@@ -1127,6 +1133,8 @@ export class Agent
         : new Error(`Could not read the limits of ${requestedModel}`)
     }
 
+    if (resolved) this.setMaxPromptTokens(resolved.maxPromptTokens)
+
     // use the request-budget fallback when model metadata is unavailable;
     // a local pin above what the prompt cap can fill only wastes KV memory,
     // and the resolved window stays the hard cap for models native below 8K
@@ -1157,11 +1165,11 @@ export class Agent
     return this.contextWindowSize
   }
 
-  // name the bound that holds the pinned window below the model's limit
+  // name what set the pinned window when that is not the model's own limit
   private describeContextCap(
     resolved: ResolvedContextWindow,
     contextWindow: number
-  ): { native: number; source: string } | undefined
+  ): Omit<ContextCap, 'window'> | undefined
   {
     if (resolved.hostedOutputTokens !== undefined)
     {
@@ -1177,15 +1185,32 @@ export class Agent
             : `providers.${parseModelRef(this.model).provider}.maxContextTokens`,
       }
     }
-    if (contextWindow >= resolved.nativeContext) return undefined
-    return {
-      native: resolved.nativeContext,
-      source:
-        contextWindow < resolved.contextWindow
-          ? envMaxPromptTokens() !== undefined
+    const { capSource, staleMeasurement, ignoredMeasurement } = resolved
+    if (
+      contextWindow >= resolved.nativeContext &&
+      !capSource &&
+      !ignoredMeasurement
+    )
+      return undefined
+    const native = resolved.nativeContext
+    // the prompt cap trimmed the window further, so it is the reason to name
+    if (contextWindow < resolved.contextWindow)
+    {
+      return {
+        native,
+        source:
+          envMaxPromptTokens() !== undefined
             ? 'CORAL_MAX_PROMPT_TOKENS'
-            : 'context.maxPromptTokens'
-          : (resolved.capSource ?? 'memory estimate'),
+            : 'context.maxPromptTokens',
+        stale: staleMeasurement,
+        ignored: ignoredMeasurement,
+      }
+    }
+    return {
+      native,
+      source: capSource ?? 'memory estimate',
+      stale: staleMeasurement,
+      ignored: ignoredMeasurement,
     }
   }
 
@@ -1223,6 +1248,12 @@ export class Agent
       this.thinkMode !== false,
       this.promptScale
     ).promptLimit
+  }
+
+  private setMaxPromptTokens(tokens: number | undefined): void
+  {
+    this.maxPromptTokens = tokens
+    this.requestPlanner.setMaxPromptTokens(tokens)
   }
 
   private setPromptScale(scale: number): void

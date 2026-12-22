@@ -5,11 +5,7 @@ import { randomBytes } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import type { AgentInferenceClient } from '../agent/inference-client.js'
 import { usefulLocalContextWindow } from '../agent/request/budget.js'
-import {
-  MIN_NUM_CTX,
-  resolveContextConfig,
-  resolvePinnedContextWindow,
-} from '../config/context.js'
+import { MIN_NUM_CTX, resolvePinnedContextWindow } from '../config/context.js'
 import { resolveMemoryBudget } from '../config/memory-budget.js'
 import { parseModelRef } from '../providers/model-ref.js'
 import { createInferenceClient } from '../providers/router.js'
@@ -151,6 +147,7 @@ async function resolveLocalNumCtx(
   client: AgentInferenceClient,
   model: string,
   cwd: string,
+  host: string,
   signal: AbortSignal
 ): Promise<number | undefined>
 {
@@ -159,6 +156,7 @@ async function resolveLocalNumCtx(
     {
       model,
       cwd,
+      host,
       memory: resolveMemoryBudget(),
       showModel: (targetModel, requestSignal) =>
         client.showModel(targetModel, requestSignal),
@@ -169,10 +167,12 @@ async function resolveLocalNumCtx(
   )
   if (resolved === undefined) return MIN_NUM_CTX
   if (resolved.hostedOutputTokens !== undefined) return undefined
-  const maxPromptTokens = resolveContextConfig(cwd).maxPromptTokens
   return Math.min(
     resolved.contextWindow,
-    Math.max(MIN_NUM_CTX, usefulLocalContextWindow(maxPromptTokens, true))
+    Math.max(
+      MIN_NUM_CTX,
+      usefulLocalContextWindow(resolved.maxPromptTokens, true)
+    )
   )
 }
 
@@ -245,6 +245,7 @@ export async function createJobPlan(
     client,
     options.model,
     repository.source,
+    host,
     planningSignal
   )
   let proposal: Proposal | undefined

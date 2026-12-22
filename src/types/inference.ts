@@ -206,6 +206,9 @@ export interface ModelInfo
   // weights the llama.cpp runner keeps in system RAM beside a discrete GPU;
   // set only for architectures whose placement was confirmed
   cpuWeightBytes?: number
+  // runner Ollama loads the model with ('llamacpp' or 'mlx'); servers before
+  // 0.40.24 do not report it
+  runner?: string
   // present for hosted APIs, which skip local memory sizing; contextLength there
   // is already capped, so nativeContextTokens keeps the model's own limit
   hosted?: { maxOutputTokens: number; nativeContextTokens?: number }

@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Measured context windows:** Coral reads calibration records from
+  `CORAL_HOME/calibration.d/` and uses the measured window instead of the
+  memory estimate when the model, server, and hardware match. User-only
+  `ollama.contextProfile` or `CORAL_CONTEXT_PROFILE` picks `safe`, `default`,
+  or `aggressive`. A measured window can lift the 57,344 prompt cap for that
+  model. `/status` shows the profile and why a record is stale or ignored.
 - **Local model controls:** configure the prompt cap with
   `context.maxPromptTokens` or `CORAL_MAX_PROMPT_TOKENS`, disable built-in
   tools with `tools.disabled`, and opt into local subagents with

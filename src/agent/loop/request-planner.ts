@@ -176,10 +176,16 @@ export class RequestPlanner
   private promptScale = 1
 
   constructor(
-    private readonly maxPromptTokens?: number,
+    // local prompt cap; undefined keeps the generic one
+    private maxPromptTokens?: number,
     private readonly thinking = true
   )
   {}
+
+  setMaxPromptTokens(tokens: number | undefined): void
+  {
+    this.maxPromptTokens = tokens
+  }
 
   setHostedOutputTokens(tokens: number | undefined): void
   {

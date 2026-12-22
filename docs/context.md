@@ -6,13 +6,13 @@ Coral pins one context window per Agent+model, keeps conversation history in `Co
 
 ## Pinned context window
 
-On first need (and again after `/model`), Coral chooses `num_ctx` and sends it as Ollama `options.num_ctx`. The value is stable for that Agent so the host does not reload the runner between turns. It is **not** saved in the session file. Subagents inherit the parent's pin.
+On first need (and again after `/model`), Coral chooses `num_ctx` and sends it as Ollama `options.num_ctx`. The value is stable for that Agent so the host does not reload the runner between turns. It is **not** saved in the session file. Subagents inherit the parent's pin and prompt cap.
 
 ### How the size is chosen
 
 Constants in `src/config/context.ts`:
 
-- Memory pool (`src/config/memory-budget.ts`, probed once per process): on Linux and Windows, total VRAM summed across GPUs from `nvidia-smi`; otherwise (macOS, no NVIDIA GPU, or the probe fails) `os.totalmem()`. AMD and Intel discrete GPUs fall back to RAM, so set `CORAL_NUM_CTX` there. The probe runs on the Coral machine, so a remote `--host` is sized by local memory
+- Memory pool (`src/config/memory-budget.ts`, probed once per process): on Linux and Windows, total VRAM summed across GPUs from `nvidia-smi`; otherwise (macOS, no NVIDIA GPU, or the probe fails) `os.totalmem()`. AMD and Intel discrete GPUs fall back to RAM, so set `CORAL_NUM_CTX` there. The probe runs on the Coral machine, so a remote `--host` is sized by local memory, and `/status` says the estimate comes from this machine
 - Unified memory: **75%** of RAM, minus a **6 GiB** reserve and model weight bytes (from `/api/tags` `size`; missing → 0)
 - Discrete GPU: all of VRAM, minus a **4 GiB** reserve and model weight bytes. The reserve covers the CUDA context, the compute graph, hybrid recurrent state, and a desktop sharing the card; with 2 GiB, qwen3.8:27b on a 24 GiB card was sized past 160K and spilled to the CPU at 131,072. When the weights are at most **1.1×** VRAM and the KV estimate is known, the KV budget never drops below **256 MiB** (partial offload), so tiny-KV hybrids such as a 25 GB Nemotron-H on a 24 GiB card keep a large window while heavy-KV dense models still land at the minimum. Larger weights or an unknown KV estimate fall to the minimum window unless `ollama.minNumCtx` raises it
 - Weights kept off the GPU: llama.cpp leaves the per-layer lookup table of `qwen4exp` models (Qwen4) in system RAM, so on a discrete GPU Coral subtracts it from the weight bytes. It reads the table size from the verbose `/api/show` listing, for that architecture only. The smaller figure counts only when it leaves at least **3 GiB** of VRAM free. A 33.1 GB build with an 11.5 GB table gets 24,576 tokens on a 24 GiB card with a q8_0 K/V cache, while a 37 GB build of the same model stays at the minimum. Unified memory holds the table too, so nothing changes there
@@ -21,9 +21,10 @@ Constants in `src/config/context.ts`:
 - Sliding-window architectures **`gemma` / `gemma2` / `gemma3` / `gemma4`**: treated as KV-light → pin **native** context after the weight check (no 1024 rounding from KV math)
 - Full-attention: `floor(remainingBytes / kvBytesPerToken)`, clamp to native and minimum, round down to **1024**
 - User ceiling: `CORAL_NUM_CTX` if it parses as an integer `> 0`, else `context.maxNumCtx` (JSON **number** only) from `~/.coral.json` or the project file, the smaller when both set it
+- Measured window (`src/config/calibration.ts`): a [calibration record](configuration.md#measured-windows) for this exact model digest, server, and machine replaces the memory estimate. `ollama.contextProfile` picks `safe`, `default`, or `aggressive`. The records are read only for a local server, and Coral reads the Ollama version and the Mac chip only when one exists
 - User minimum: `~/.coral.json` `ollama.minNumCtx` (positive integer, user file only) raises the memory cap for local models
 - Final: `min(native, max(8192, min(max(memoryCap, minNumCtx), ceiling)))`, then trimmed to the smallest 1,024-aligned window whose prompt limit reaches the local prompt cap (65,536 at the default 57,344), never below 8,192. If native is smaller than 8192, the pin is native.
-- Local prompt cap: `CORAL_MAX_PROMPT_TOKENS`, else `context.maxPromptTokens` from `~/.coral.json`, else **57,344**; a project `context.maxPromptTokens` can only lower it
+- Local prompt cap: `CORAL_MAX_PROMPT_TOKENS`, else `context.maxPromptTokens` from `~/.coral.json`, else **57,344** or the measured window when that is larger; a project `context.maxPromptTokens` can only lower it
 
 If `showModel` fails or native length is `<= 0`, Coral falls back to **8192**. Compaction uses **32,768** as a conservative window when the live pin is still unknown.
 
@@ -39,7 +40,7 @@ Ollama chat requests have no idle time limit, since a large uncached prompt can 
 
 Hosted models (`anthropic/<id>`, `openai/<id>`) skip the memory math. Their window is the model's input limit capped by `providers.<name>.maxContextTokens` (default **200,000**) and then by `CORAL_NUM_CTX`; `context.maxNumCtx` does not apply. The local prompt cap does not apply either, the whole window is prompt budget, and the response reserve (up to **64,000**, within the model's output limit) is sent as `max_tokens` on top of it.
 
-`/status` shows estimated tokens (history + tool defs + framing) and, when Ollama has reported them, prompt/decode counts and average speeds. For a local model pinned below its native context it also shows `Context: <window> cap (model allows <native>; <reason>)`, where the reason is `context.maxPromptTokens` (the prompt-cap trim, default included), `CORAL_NUM_CTX`, `context.maxNumCtx`, `memory estimate`, or `ollama.minNumCtx`.
+`/status` shows estimated tokens (history + tool defs + framing) and, when Ollama has reported them, prompt/decode counts and average speeds. For a local model pinned below its native context it also shows `Context: <window> cap (model allows <native>; <reason>)`, where the reason is `context.maxPromptTokens` (the prompt-cap trim, default included), `CORAL_NUM_CTX`, `context.maxNumCtx`, `memory estimate`, `memory estimate from this machine` (a remote server), `ollama.minNumCtx`, or `measured, <profile> profile`. A measured window is shown even at the native limit. The line adds `stale: <reason>` when a measurement may be out of date and `measurement ignored: <reason>` when one no longer applies.
 
 ---
 
