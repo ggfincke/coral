@@ -364,6 +364,19 @@ test('a Mac run survives memory that macOS compressed & skips a hopeless window'
   )
 })
 
+test('a model that fails the short questions gets no accuracy verdict', async () =>
+{
+  const { run, events } = calibration({
+    ...rtx3090(QWEN38_FREE, 256 * K),
+    forgetsAbove: 0,
+  })
+  const result = await run.run()
+  assert.ok(result.status === 'measured')
+  assert.equal(result.windows.aggressive, 104 * K)
+  assert.ok(events.some((event) => event.type === 'accuracy skipped'))
+  assert.equal(result.record.accuracy, undefined)
+})
+
 test('a request that fails for another reason stops the run', async () =>
 {
   const failing = (error: Error) =>
