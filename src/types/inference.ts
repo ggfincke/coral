@@ -151,12 +151,15 @@ export class PromptOverflowError extends Error
 
 export interface ChatResponse
 {
+  // set locally when Ollama rejects the think field
+  thinkingOmitted?: true
   message: OllamaMessage
   done: boolean
   done_reason?: string
   // emitted independently of semantic response validation and token counters
   billingUsage?: BillingUsage
   billingRejected?: boolean
+  requestCostUsd?: number
   prompt_eval_count?: number
   prompt_eval_duration?: number
   eval_count?: number
@@ -190,6 +193,7 @@ export interface Model
 
 export interface ModelInfo
 {
+  thinkingValues?: readonly string[]
   // native max context (max position embeddings) reported by the model
   contextLength: number
   // architecture id from general.architecture (e.g. 'gemma4', 'mistral3')

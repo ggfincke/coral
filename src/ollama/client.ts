@@ -18,6 +18,14 @@ import {
 } from '../types/inference.js'
 import { DEFAULT_OLLAMA_HOST, normalizeOllamaHost } from './host.js'
 import { OllamaApiError, OllamaModelIdentityError } from './errors.js'
+import {
+  parseOllamaCapabilities,
+  parseOllamaThinkingMetadata,
+  parseRunningModels,
+  type OllamaShowMetadata,
+  type OllamaThinkingMetadata,
+  type RunningModel,
+} from './metadata.js'
 import { modelLookupKey, normalizedArtifactDigest } from './model-name.js'
 import { toErrorMessage } from '../utils/errors.js'
 import { isPlainObject } from '../utils/guards.js'
@@ -46,23 +54,12 @@ const TENSOR_ELEMENT_BYTES: ReadonlyMap<string, number> = new Map([
 ])
 type ThinkSupport = 'unknown' | 'supported' | 'unsupported'
 
+export type { OllamaShowMetadata, OllamaThinkingMetadata, RunningModel }
+
 export interface OllamaModelArtifact
 {
   model: string
   digest: string
-}
-
-// one model the server has loaded, from /api/ps
-export interface RunningModel
-{
-  name: string
-  // null when the server sent no usable digest
-  digest: string | null
-  // window the runner was loaded with
-  contextLength: number
-  // memory the runner holds, & how much of it is on the GPU
-  sizeBytes: number
-  gpuBytes: number
 }
 
 type ChatMessage = ChatRequest['messages'][number]
@@ -397,6 +394,7 @@ export class OllamaClient
   private baseUrl: string
   private lastModel: string | null = null
   private thinkSupportByModel = new Map<string, ThinkSupport>()
+  private readonly thinkingDigests = new Map<string, string>()
 
   constructor(baseUrl = DEFAULT_OLLAMA_HOST)
   {
@@ -630,14 +628,19 @@ export class OllamaClient
     }
   }
 
-  // fetch model details such as context window and KV dimensions
-  async showModel(model: string, signal?: AbortSignal): Promise<ModelInfo>
+  // fetch model details plus /api/show capabilities and thinking metadata
+  async showModelMetadata(
+    model: string,
+    signal?: AbortSignal
+  ): Promise<OllamaShowMetadata>
   {
     const data = await this.jsonRequest<{
       model_info?: Record<string, unknown>
       parameters?: string
       details?: { runner?: unknown }
       renderer?: string
+      capabilities?: unknown
+      thinking?: unknown
     }>('/api/show', { body: { model }, signal })
 
     const info = data.model_info ?? {}
@@ -704,22 +707,36 @@ export class OllamaClient
         ? firstPositiveAt(info, `${arch}.attention.value_length`)
         : undefined) ?? fallbackHeadDim
 
+    const capabilities = parseOllamaCapabilities(data.capabilities)
+    const thinking = parseOllamaThinkingMetadata(data.thinking)
+
     return {
-      contextLength,
-      architecture: arch,
-      renderer: data.renderer,
-      blockCount: arch ? numAt(info, `${arch}.block_count`) : undefined,
-      fullAttentionInterval,
-      kvHeadCount,
-      totalKvHeads,
-      keyLength,
-      valueLength,
-      cpuWeightBytes: await this.cpuTableBytes(model, arch, info, signal),
-      runner:
-        typeof data.details?.runner === 'string' && data.details.runner
-          ? data.details.runner
-          : undefined,
+      info: {
+        contextLength,
+        architecture: arch,
+        renderer: data.renderer,
+        blockCount: arch ? numAt(info, `${arch}.block_count`) : undefined,
+        fullAttentionInterval,
+        kvHeadCount,
+        totalKvHeads,
+        keyLength,
+        valueLength,
+        cpuWeightBytes: await this.cpuTableBytes(model, arch, info, signal),
+        runner:
+          typeof data.details?.runner === 'string' && data.details.runner
+            ? data.details.runner
+            : undefined,
+      },
+      ...(capabilities ? { capabilities } : {}),
+      ...(thinking ? { thinking } : {}),
     }
+  }
+
+  // fetch model details such as context window and KV dimensions
+  async showModel(model: string, signal?: AbortSignal): Promise<ModelInfo>
+  {
+    const { info, thinking } = await this.showModelMetadata(model, signal)
+    return thinking ? { ...info, thinkingValues: thinking.values } : info
   }
 
   // size the lookup table llama.cpp leaves in system RAM. tensor sizes need the
@@ -767,30 +784,21 @@ export class OllamaClient
         'Ollama /api/tags response did not include a models array'
       )
     }
+    for (const model of data.models)
+    {
+      if (!model.digest) continue
+      if (this.thinkingDigests.get(model.name) !== model.digest)
+        this.thinkSupportByModel.delete(model.name)
+      this.thinkingDigests.set(model.name, model.digest)
+    }
     return data.models
   }
 
   // list what the server has loaded right now
   async listRunning(signal?: AbortSignal): Promise<RunningModel[]>
   {
-    const data = await this.jsonRequest<{
-      models?: {
-        name?: string
-        digest?: string
-        context_length?: number
-        size?: number
-        size_vram?: number
-      }[]
-    }>('/api/ps', { signal })
-    if (!Array.isArray(data?.models))
-      throw new Error('Ollama /api/ps response did not include a models array')
-    return data.models.map((model) => ({
-      name: model.name ?? '',
-      digest: normalizedArtifactDigest(model.digest),
-      contextLength: model.context_length ?? 0,
-      sizeBytes: model.size ?? 0,
-      gpuBytes: model.size_vram ?? 0,
-    }))
+    const data = await this.jsonRequest<unknown>('/api/ps', { signal })
+    return parseRunningModels(data)
   }
 
   // resolve a display label to Ollama's immutable local manifest digest
@@ -906,6 +914,9 @@ export class OllamaClient
   ): AsyncGenerator<ChatResponse>
   {
     const res = await this.postChat(request, signal)
+    const omitted =
+      request.think !== undefined &&
+      this.getThinkSupport(request.model) === 'unsupported'
     if (!res.body) throw new Error('No response body')
 
     const reader = res.body.getReader()
@@ -950,7 +961,9 @@ export class OllamaClient
           if (line.trim())
           {
             const chunk = streamResponse(line)
-            yield chunk
+            yield omitted && chunk.done
+              ? { ...chunk, thinkingOmitted: true }
+              : chunk
             if (chunk.done) return
           }
         }
@@ -964,7 +977,9 @@ export class OllamaClient
         if (final.trim())
         {
           const chunk = streamResponse(final)
-          yield chunk
+          yield omitted && chunk.done
+            ? { ...chunk, thinkingOmitted: true }
+            : chunk
           if (chunk.done) return
         }
         if (!signal?.aborted)

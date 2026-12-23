@@ -28,6 +28,7 @@ import type { HostedEffort } from '../types/inference.js'
 // token usage reported by the inference backend; durations use nanoseconds
 export interface TokenUsage
 {
+  thinkingOmitted?: true
   doneReason?: string
   promptTokens: number
   completionTokens: number
@@ -42,8 +43,18 @@ export interface TokenUsage
   // current-turn durations when the server reports them
   promptEvalDurationNs?: number
   evalDurationNs?: number
+  loadDurationNs?: number
   totalPromptEvalDurationNs: number
   totalEvalDurationNs: number
+  // client-observed monotonic timings from request dispatch in milliseconds
+  requestCostUsd?: number
+  firstTokenMs?: number
+  firstThinkingMs?: number
+  firstContentMs?: number
+  elapsedMs?: number
+  // set when the backend omitted a count so callers distinguish missing from 0
+  missingPromptTokens?: boolean
+  missingCompletionTokens?: boolean
 }
 
 // the pinned window & what decided it, for /status
@@ -121,6 +132,8 @@ export interface AgentEvents
   // report the warn-only post-edit self-check result
   onVerification?: (result: VerificationResult) => void
   onUsage?: (usage: TokenUsage) => void
+  // the last inference produced the accepted answer after all retry checks
+  onAnswer?: () => void
   // report one atomic attachment materialization for transcript notices
   onAttachments?: (result: AttachmentMaterialization) => void
   // report once per operation, before its first summary request

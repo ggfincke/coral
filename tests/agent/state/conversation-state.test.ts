@@ -480,7 +480,11 @@ describe('ConversationState', () =>
     for (let index = 0; index < 3; index++)
     {
       state.appendMessages([
-        { role: 'user', content: `hard fit history ${index}` },
+        {
+          role: 'user',
+          content: `hard fit history ${index}`,
+          gitContext: 'branch: feat/coral',
+        },
         { role: 'assistant', content: `hard fit answer ${index}` },
       ])
     }
@@ -502,6 +506,7 @@ describe('ConversationState', () =>
       'committed'
     )
     assert.equal(state.getCompactionMetrics().failureCount, 0)
+    assert.equal(state.getMessage(hardAnchor)?.gitContext, 'branch: feat/coral')
     assert.deepEqual(state.finalizeActiveTurn(hardAnchor), {
       recorded: true,
       warningAdded: false,

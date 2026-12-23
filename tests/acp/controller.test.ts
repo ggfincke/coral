@@ -15,6 +15,7 @@ import type {
   AgentEvents,
   AgentRunOutcome,
 } from '../../src/agent/contracts.js'
+import { createRequestBudgetBreakdown } from '../../src/agent/request/budget.js'
 import { CoralAcpController } from '../../src/acp/controller.js'
 import { OllamaClient } from '../../src/ollama/client.js'
 import { SessionPersistenceError } from '../../src/session/errors.js'
@@ -46,6 +47,7 @@ type FakeRunMode =
 
 interface FakeAgentHooks
 {
+  onCompact?: import('../../src/agent/agent.js').Agent['forceCompactOutcome']
   onBlocked?: () => void
   onDispose?: () => Promise<void>
   onStart?: () => void
@@ -86,6 +88,14 @@ class FakeAcpAgent
       { role: 'system', content: `System for ${model}` },
       ...structuredClone(tail),
     ]
+  }
+
+  forceCompactOutcome(signal?: AbortSignal)
+  {
+    return (
+      this.hooks.onCompact?.(signal) ??
+      Promise.resolve({ status: 'unchanged' } as const)
+    )
   }
 
   acceptTurn(input: string): AcceptedTurn
@@ -244,6 +254,8 @@ class FakeAcpAgent
     events.onUsage?.({
       promptTokens: 10,
       completionTokens: 4,
+      firstContentMs: 125,
+      evalDurationNs: 100_000_000,
       totalPromptTokens: this.turnCount * 10,
       totalCompletionTokens: this.turnCount * 4,
       totalCachedPromptTokens: 0,
@@ -251,6 +263,7 @@ class FakeAcpAgent
       totalPromptEvalDurationNs: 0,
       totalEvalDurationNs: 0,
     })
+    events.onAnswer?.()
     this.messages.push({ role: 'assistant', content: response })
     this.produced = true
     events.onDone()
@@ -313,6 +326,23 @@ class FakeAcpAgent
   getLastCompactedAt(): null
   {
     return null
+  }
+
+  getIdleBudget()
+  {
+    return createRequestBudgetBreakdown(
+      32_768,
+      {
+        storedHistory: this.messages.length * 10,
+        activeTurnBase: 7,
+        toolDefinitions: 500,
+        systemBase: 100,
+      },
+      undefined,
+      12_000,
+      true,
+      1.2
+    )
   }
 
   getFrozenPrefix(): { contextWindow: number }
@@ -456,6 +486,9 @@ async function initialize(
     clientCapabilities,
   })
   assert.deepEqual(response.agentCapabilities, {
+    ...(clientCapabilities._meta?.['coral.dev/session'] === 1
+      ? { _meta: clientCapabilities._meta }
+      : {}),
     loadSession: false,
     promptCapabilities: {},
     mcpCapabilities: {},
@@ -501,6 +534,153 @@ test('shutdown cancels pending session setup without acquiring a session', async
       const { existsSync } = await import('node:fs')
       assert.equal(existsSync(join(process.env.CORAL_HOME!, 'sessions')), false)
     })
+  })
+})
+
+test('negotiated snapshots survive settlement and resume without replaying counters', async () =>
+{
+  await withCoralHome(async (cwd) =>
+  {
+    let sessionId = ''
+    const generations = new Set<unknown>()
+    for (const resume of [false, true])
+    {
+      const run = controller('complete')
+      const updates: acp.SessionNotification[] = []
+      await client(updates).connectWith(
+        run.controller.createApp(),
+        async (cx) =>
+        {
+          const capabilities = { _meta: { 'coral.dev/session': 1 } }
+          await initialize(cx, capabilities)
+          if (resume)
+            await cx.request(acp.methods.agent.session.resume, {
+              cwd,
+              sessionId,
+              mcpServers: [],
+            })
+          else
+          {
+            const created = await cx.request(acp.methods.agent.session.new, {
+              cwd,
+              mcpServers: [],
+            })
+            sessionId = created.sessionId
+            await cx.request(acp.methods.agent.session.prompt, {
+              sessionId,
+              prompt: [{ type: 'text', text: 'private draft' }],
+            })
+          }
+          const samples = updates.flatMap(({ update }) =>
+            update.sessionUpdate === 'usage_update'
+              ? [update._meta?.['coral.dev/session'] as Record<string, unknown>]
+              : []
+          )
+          assert.deepEqual(
+            samples.map((s) => s.revision),
+            resume ? [1] : [1, 2, 3]
+          )
+          assert.equal(JSON.stringify(samples).includes('private draft'), false)
+          generations.add(samples[0]!.generation)
+          const idle = samples.at(-1)!
+          assert.equal(idle.turn, undefined)
+          assert.equal(
+            (idle.budget as { promptLimit: number }).promptLimit,
+            10_000
+          )
+          if (!resume)
+          {
+            assert.equal(
+              (samples[1]!.turn as { inputTokens: number }).inputTokens,
+              10
+            )
+            assert.equal((idle.lastReply as { evalMs: number }).evalMs, 100)
+          }
+        }
+      )
+      await run.controller.shutdown()
+    }
+    assert.equal(generations.size, 2)
+  })
+})
+
+test('manual compaction only acknowledges a persisted replacement', async () =>
+{
+  await withCoralHome(async (cwd) =>
+  {
+    let saves = 0
+    let rolledBack = false
+    let result: 'unchanged' | 'cancelled' | 'stale' | 'replaced' = 'unchanged'
+    const run = controller(
+      'complete',
+      {
+        saveTurn: (input) =>
+        {
+          if (++saves === 1) throw new Error('disk full')
+          return saveProviderSession(input)
+        },
+        retryTurn: () => assert.fail('a rolled-back summary cannot be retried'),
+      },
+      {
+        onCompact: async () =>
+        {
+          if (result === 'stale') return { status: result, error: 'changed' }
+          if (result !== 'replaced') return { status: result }
+          return {
+            status: result,
+            rollback: () =>
+            {
+              rolledBack = true
+              return true
+            },
+            result: {
+              type: 'summarized',
+              beforeTokens: 4000,
+              afterTokens: 400,
+              beforeMessages: 7,
+              afterMessages: 2,
+            },
+          }
+        },
+      }
+    )
+    const updates: acp.SessionNotification[] = []
+    await client(updates).connectWith(
+      run.controller.createApp(),
+      async (cx) =>
+      {
+        await initialize(cx, {
+          _meta: { 'coral.dev/session': 1, 'coral.dev/compact': 1 },
+          session: { compaction: {} },
+        })
+        const { sessionId } = await cx.request(acp.methods.agent.session.new, {
+          cwd,
+          mcpServers: [],
+        })
+        const compact = () => cx.request('_coral/compact', { sessionId })
+        await assert.rejects(
+          cx.request('_coral/compact', { sessionId, extra: 'no' })
+        )
+        for (const status of ['unchanged', 'cancelled', 'stale'] as const)
+        {
+          result = status
+          assert.deepEqual(await compact(), { status })
+        }
+        assert.equal(saves, 0)
+        result = 'replaced'
+        await assert.rejects(compact(), /Saving failed/)
+        assert.equal(rolledBack, true)
+        assert.deepEqual(await compact(), { status: 'saved' })
+        assert.equal(saves, 2)
+        assert.deepEqual(
+          updates.flatMap(({ update }) =>
+            update.sessionUpdate === 'compaction_update' ? [update.status] : []
+          ),
+          ['failed', 'completed']
+        )
+      }
+    )
+    await run.controller.shutdown()
   })
 })
 

@@ -1,6 +1,7 @@
 // src/acp/events.ts
 // project Coral run callbacks into ordered ACP session updates
 
+import { completeCost, type SessionInsights } from './session-insights.js'
 import { randomUUID } from 'node:crypto'
 import { isAbsolute, resolve } from 'node:path'
 import type {
@@ -64,6 +65,7 @@ export interface AcpEventProjectionOptions
   sessionToolGrants: Set<string>
   // negotiated from initialize clientCapabilities.session.compaction
   supportsCompaction?: boolean
+  insights?: SessionInsights
 }
 
 export class AcpIdAllocator
@@ -257,9 +259,19 @@ export class AcpEventProjection
   // replacement may send it; a trim w/o a summary request has no start to reuse
   private endCompaction(stop: CompactionStop): void
   {
+    if (stop.status !== 'completed') this.options.insights?.record(stop.status)
     if (!this.options.supportsCompaction) return
     this.resetMessageSegments()
-    const summary = trimNotice(this.replacement)
+    const summary =
+      trimNotice(this.replacement) ??
+      (this.options.insights && this.replacement?.type === 'summarized'
+        ? [
+            {
+              type: 'text' as const,
+              text: `History summarized automatically (~${this.replacement.beforeTokens} to ~${this.replacement.afterTokens} tokens)`,
+            },
+          ]
+        : undefined)
     this.enqueue({
       sessionUpdate: 'compaction_update',
       compactionId: this.openCompactionId ?? this.ids.next('compaction'),
@@ -473,6 +485,7 @@ export class AcpEventProjection
         this.announceStop(sanitizeUntrustedText(message))
         return false
       },
+      onAnswer: () => this.options.insights?.acceptAnswer(),
       onUsage: (usage) =>
       {
         this.promptInputTokens += usage.promptTokens
@@ -496,37 +509,21 @@ export class AcpEventProjection
         }
         const size = this.options.getContextWindow()
         if (size <= 0) return
-        const costs = this.options.getSessionCost?.()
-        // ACP cannot mark partial estimates, so omit an incomplete session total
-        const knownCost =
-          costs &&
-          !costs.historicalUsageUnknown &&
-          costs.entries.length > 0 &&
-          costs.entries.every(
-            (entry) =>
-              entry.unpricedRequests === 0 && entry.missingUsageRequests === 0
-          )
+        const cost = completeCost(this.options.getSessionCost?.())
+        const meta = this.options.insights?.observe(usage, this.latestUsage)
         this.enqueue({
           sessionUpdate: 'usage_update',
           used: Math.min(Math.max(usage.contextTokens, 0), size),
           size,
-          ...(knownCost
-            ? {
-                cost: {
-                  amount: costs.entries.reduce(
-                    (sum, entry) => sum + entry.usd,
-                    0
-                  ),
-                  currency: 'USD',
-                },
-              }
-            : {}),
+          ...(cost ? { cost } : {}),
+          ...(meta ? { _meta: meta } : {}),
         })
       },
       onCompactionStart: () => this.startCompaction(),
       // pruning keeps the client's instructions, so it is not reported
       onCompaction: (result) =>
       {
+        this.options.insights?.record(result.type, result)
         if (result.type !== 'pruned') this.replacement = result
       },
       onCompactionStop: (stop) => this.endCompaction(stop),

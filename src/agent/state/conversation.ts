@@ -7,6 +7,7 @@ import {
   buildTurnSummaryMessage,
   clearStaleGitContexts,
   countFrozenPrefix,
+  countRemovedContent,
   estimateMessageTokens,
   estimateTotalTokens,
   MAX_COMPACT_FAILURES,
@@ -88,6 +89,8 @@ export interface ConversationTransition
   afterMessages: number
   prunedResults?: number
   prunedThinking?: number
+  removedToolResults?: number
+  removedReasoning?: number
 }
 
 export type PrepareConversationSummaryOptions =
@@ -193,6 +196,8 @@ interface SummaryPlanRecord
   activeMessage?: OllamaMessage
   beforeStoredTokens: number
   beforeMessages: number
+  removedToolResults: number
+  removedReasoning: number
 }
 
 interface ReplayPlanRecord
@@ -609,6 +614,15 @@ export class ConversationState
         relaxedConfig,
         1
       ))
+      // re-summarizing a lone frozen summary with zero live messages is a no-op
+      if (
+        toSummarize.length === 1 &&
+        this.frozenPrefixLength > 1 &&
+        toSummarize[0] === this.messages[1]
+      )
+      {
+        return null
+      }
       prefix = [this.messages[0]!]
     }
     else
@@ -640,6 +654,7 @@ export class ConversationState
 
     if (toSummarize.length === 0) return null
 
+    const removed = countRemovedContent(toSummarize)
     const plan = Object.freeze({}) as ConversationSummaryPlan
     summaryPlans.set(plan, {
       owner: this,
@@ -653,8 +668,37 @@ export class ConversationState
         : undefined,
       beforeStoredTokens: this.estimatedTokenCount,
       beforeMessages: this.messages.length,
+      removedToolResults: removed.removedToolResults,
+      removedReasoning: removed.removedReasoning,
     })
     return { plan, messages: cloneMessages(toSummarize), savedTokens }
+  }
+
+  // a manual summary replaces these arrays and clears undo before the
+  // session store can commit it. never roll back across a subsequent edit
+  guardManualSummary(): () => boolean
+  {
+    const revision = this.revision
+    const messages = this.messages
+    const frozen = this.frozenPrefixLength
+    const undo = this.undoStack
+    const redo = this.redoStack
+    const count = this.compactionCount
+    const last = this.lastCompactedAt
+    return () =>
+    {
+      if (this.revision !== revision + 1 || this.compactionCount !== count + 1)
+        return false
+      this.messages = messages
+      this.frozenPrefixLength = frozen
+      this.undoStack = undo
+      this.redoStack = redo
+      this.compactionCount = count
+      this.lastCompactedAt = last
+      this.rebuildTokenEstimate()
+      this.touch()
+      return true
+    }
   }
 
   commitSummary(
@@ -682,7 +726,11 @@ export class ConversationState
       transition: this.makeTransition(
         'summarized',
         record.beforeStoredTokens,
-        record.beforeMessages
+        record.beforeMessages,
+        {
+          removedToolResults: record.removedToolResults,
+          removedReasoning: record.removedReasoning,
+        }
       ),
     }
   }
@@ -709,7 +757,11 @@ export class ConversationState
       transition: this.makeTransition(
         'trimmed',
         record.beforeStoredTokens,
-        record.beforeMessages
+        record.beforeMessages,
+        {
+          removedToolResults: record.removedToolResults,
+          removedReasoning: record.removedReasoning,
+        }
       ),
     }
   }
@@ -736,20 +788,29 @@ export class ConversationState
       }
     }
 
-    this.trimInternal(maxHistory, record.activeMessage)
+    const trimmed = this.trimInternal(maxHistory, record.activeMessage)
     this.compactFailureCount = 0
     this.touch()
+    if (trimmed.removedCount === 0)
+    {
+      return {
+        status: 'recorded',
+        failureCount: 0,
+      }
+    }
     const transition = this.makeTransition(
       'trimmed',
       record.beforeStoredTokens,
-      record.beforeMessages
+      record.beforeMessages,
+      {
+        removedToolResults: trimmed.removedToolResults,
+        removedReasoning: trimmed.removedReasoning,
+      }
     )
     return {
       status: 'recorded',
       failureCount: 0,
-      ...(transition.beforeMessages === transition.afterMessages
-        ? {}
-        : { transition }),
+      transition,
     }
   }
 
@@ -813,7 +874,10 @@ export class ConversationState
     this.recordSuccessfulCompaction(compactedAt)
     this.touch()
     return {
-      ...this.makeTransition('pruned', beforeStoredTokens, beforeMessages),
+      ...this.makeTransition('pruned', beforeStoredTokens, beforeMessages, {
+        removedToolResults: prunedCount,
+        removedReasoning: prunedThinking,
+      }),
       prunedResults: prunedCount,
       prunedThinking,
     }
@@ -828,9 +892,19 @@ export class ConversationState
     const activeMessage = this.activeAnchor
       ? this.resolveAnchor(this.activeAnchor)
       : undefined
-    this.trimInternal(maxHistory, activeMessage)
-    this.touch()
-    return this.makeTransition('trimmed', beforeStoredTokens, beforeMessages)
+    const trimmed = this.trimInternal(maxHistory, activeMessage)
+    if (trimmed.removedCount > 0) this.touch()
+    return this.makeTransition(
+      'trimmed',
+      beforeStoredTokens,
+      beforeMessages,
+      trimmed.removedCount > 0
+        ? {
+            removedToolResults: trimmed.removedToolResults,
+            removedReasoning: trimmed.removedReasoning,
+          }
+        : undefined
+    )
   }
 
   prepareUndo(): PreparedConversationReplay<'undo'>
@@ -995,7 +1069,14 @@ export class ConversationState
     this.rebuildTokenEstimate()
   }
 
-  private trimInternal(maxHistory: number, preserve?: OllamaMessage): void
+  private trimInternal(
+    maxHistory: number,
+    preserve?: OllamaMessage
+  ): {
+    removedCount: number
+    removedToolResults: number
+    removedReasoning: number
+  }
   {
     if (!Number.isInteger(maxHistory) || maxHistory < 0)
     {
@@ -1004,8 +1085,14 @@ export class ConversationState
 
     const start = this.trimStart(maxHistory, preserve)
     const removed = start - this.frozenPrefixLength
-    if (removed <= 0) return
+    if (removed <= 0)
+    {
+      return { removedCount: 0, removedToolResults: 0, removedReasoning: 0 }
+    }
 
+    const counts = countRemovedContent(
+      this.messages.slice(this.frozenPrefixLength, start)
+    )
     const gitContext = this.newestGitContext()
     const frozen = this.messages.slice(0, this.frozenPrefixLength)
     this.messages = [...frozen, ...this.messages.slice(start)]
@@ -1022,6 +1109,11 @@ export class ConversationState
     this.undoStack = rebase(this.undoStack)
     this.redoStack = rebase(this.redoStack)
     this.rebuildTokenEstimate()
+    return {
+      removedCount: removed,
+      removedToolResults: counts.removedToolResults,
+      removedReasoning: counts.removedReasoning,
+    }
   }
 
   // first kept index: the oldest turn start that fits the budget, never past
@@ -1057,13 +1149,20 @@ export class ConversationState
     }
     const live = this.messages.slice(this.frozenPrefixLength)
     const holder = live.find((message) => message.role === 'user')
-    if (holder) holder.gitContext = gitContext
+    if (!holder) return
+    // a hard fit can leave the active request as the first live user message.
+    // keep its identity while leaving saved manual rollback messages untouched
+    if (this.activeAnchor && this.resolveAnchor(this.activeAnchor) === holder)
+      holder.gitContext = gitContext
+    else
+      this.messages[this.messages.indexOf(holder)] = { ...holder, gitContext }
   }
 
   private makeTransition(
     type: ConversationTransition['type'],
     beforeStoredTokens: number,
-    beforeMessages: number
+    beforeMessages: number,
+    removed?: { removedToolResults: number; removedReasoning: number }
   ): ConversationTransition
   {
     return {
@@ -1072,6 +1171,12 @@ export class ConversationState
       afterStoredTokens: this.estimatedTokenCount,
       beforeMessages,
       afterMessages: this.messages.length,
+      ...(removed
+        ? {
+            removedToolResults: removed.removedToolResults,
+            removedReasoning: removed.removedReasoning,
+          }
+        : {}),
     }
   }
 

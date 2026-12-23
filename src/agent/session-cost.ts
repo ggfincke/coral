@@ -156,6 +156,7 @@ export class SessionInferenceClient implements AgentInferenceClient
   {
     if (signal?.aborted) return
     const hosted = parseModelRef(request.model).provider !== 'ollama'
+    let requestCostUsd: number | undefined
     let accounted = false
     let rejected = false
     try
@@ -166,6 +167,7 @@ export class SessionInferenceClient implements AgentInferenceClient
         {
           accounted = true
           this.costs.record(chunk.billingUsage)
+          requestCostUsd = estimateRequestCost(chunk.billingUsage)
         }
         rejected ||= Boolean(chunk.billingRejected)
         const { billingUsage, billingRejected, ...response } = chunk
@@ -177,7 +179,9 @@ export class SessionInferenceClient implements AgentInferenceClient
           !chunk.message.tool_calls?.length
         )
           continue
-        yield response
+        yield chunk.done && requestCostUsd !== undefined
+          ? { ...response, requestCostUsd }
+          : response
       }
     }
     finally

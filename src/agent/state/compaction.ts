@@ -80,6 +80,10 @@ export const DEFAULT_COMPACTION_CONFIG: CompactionConfig = {
   minMessagesForCompaction: MIN_MESSAGES_FOR_COMPACTION,
 }
 
+// what triggered a committed compaction transition
+export type CompactionCause =
+  'manual' | 'automatic' | 'hard_fit' | 'in_turn' | 'message_limit'
+
 // result of a compaction operation
 export interface CompactionResult
 {
@@ -92,9 +96,23 @@ export interface CompactionResult
   prunedResults?: number
   // number of completed assistant reasoning fields removed
   prunedThinking?: number
+  // tool results removed by this transition (pruned in place or dropped with history)
+  removedToolResults?: number
+  // assistant reasoning fields removed by this transition
+  removedReasoning?: number
+  // what triggered this compaction transition
+  cause?: CompactionCause
   // why a trim ran: the stored message cap or repeated summary failures
   trimReason?: 'message_limit' | 'summary_failed'
 }
+
+// outcome of an explicit manual compaction request
+export type ForceCompactOutcome =
+  | { status: 'replaced'; result: CompactionResult }
+  | { status: 'unchanged' }
+  | { status: 'cancelled' }
+  | { status: 'stale'; error: string }
+  | { status: 'failed'; error: string }
 
 // how one compaction operation ended; completed always means history was
 // replaced, and an error is fixed wording that never quotes the conversation
@@ -167,6 +185,31 @@ function isPruneMarker(content: string): boolean
     content.slice(PRUNE_MARKER_PREFIX.length).includes(': ') &&
     PRUNE_MARKER_SUFFIX.test(content)
   )
+}
+
+// count unpruned tool results and assistant reasoning fields in removed messages
+export function countRemovedContent(messages: readonly OllamaMessage[]): {
+  removedToolResults: number
+  removedReasoning: number
+}
+{
+  let removedToolResults = 0
+  let removedReasoning = 0
+  for (const msg of messages)
+  {
+    if (msg.role === 'tool' && !isPruneMarker(msg.content))
+    {
+      removedToolResults++
+    }
+    else if (
+      msg.role === 'assistant' &&
+      (msg.thinking || msg.providerState)
+    )
+    {
+      removedReasoning++
+    }
+  }
+  return { removedToolResults, removedReasoning }
 }
 
 // replace old tool results with compact markers while preserving the frozen prefix

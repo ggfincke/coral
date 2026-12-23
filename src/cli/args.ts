@@ -29,6 +29,7 @@ export interface CliOptions
   resultFile?: string
   mcp: boolean
   json?: boolean
+  details?: string[]
   dryRun?: boolean
 }
 
@@ -133,6 +134,11 @@ export function parseCliArgs(argv: string[]): ParsedCli
     .command('models')
     .description('List reachable Ollama and configured hosted models')
     .option('--json', 'print the model inventory as JSON', false)
+    .option(
+      '--details <names...>',
+      'fetch sizing and capability details for named models'
+    )
+    .addHelpText('after', '\nShared options: --host, -C/--cwd.')
     .action((_opts, command: Command) =>
     {
       parsed = {

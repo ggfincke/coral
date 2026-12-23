@@ -22,6 +22,19 @@ import {
 
 export type HostedClientLoader = () => Promise<AgentInferenceClient>
 
+export interface BackendAvailability
+{
+  ollama: boolean
+  openai: boolean
+  anthropic: boolean
+}
+
+export interface ListedModelsByBackend
+{
+  models: Model[]
+  backends: BackendAvailability
+}
+
 // load each SDK only when a hosted model is first used so Ollama-only runs
 // never import it
 const DEFAULT_LOADERS: Record<HostedProvider, HostedClientLoader> = {
@@ -104,13 +117,22 @@ export class RoutingInferenceClient implements AgentInferenceClient
     return client.showModel(ref.name, signal)
   }
 
-  // list every reachable backend; one failing backend only hides its models
-  async listModels(
+  // list every reachable backend and report per-backend reachability so a
+  // hosted listing cannot mask an Ollama outage
+  async listModelsByBackend(
     signal?: AbortSignal,
     options: ListModelsOptions = {}
-  ): Promise<Model[]>
+  ): Promise<ListedModelsByBackend>
   {
-    if (options.localOnly) return this.ollama.listModels(signal)
+    if (options.localOnly)
+    {
+      const models = await this.ollama.listModels(signal)
+      return {
+        models,
+        backends: { ollama: true, openai: false, anthropic: false },
+      }
+    }
+
     const available = await Promise.all(
       HOSTED_PROVIDERS.map((provider) => this.hasCredentials(provider))
     )
@@ -129,15 +151,51 @@ export class RoutingInferenceClient implements AgentInferenceClient
     ])
     signal?.throwIfAborted()
 
+    const backends: BackendAvailability = {
+      ollama: false,
+      openai: false,
+      anthropic: false,
+    }
     const models: Model[] = []
     const errors: unknown[] = []
-    for (const result of results)
+
+    const ollamaResult = results[0]!
+    if (ollamaResult.status === 'fulfilled')
     {
-      if (result.status === 'fulfilled') models.push(...result.value)
-      else errors.push(result.reason)
+      backends.ollama = true
+      models.push(...ollamaResult.value)
     }
+    else
+    {
+      errors.push(ollamaResult.reason)
+    }
+
+    for (let index = 0; index < providers.length; index += 1)
+    {
+      const provider = providers[index]!
+      const result = results[index + 1]!
+      if (result.status === 'fulfilled')
+      {
+        backends[provider] = true
+        models.push(...result.value)
+      }
+      else
+      {
+        errors.push(result.reason)
+      }
+    }
+
     if (errors.length === results.length) throw errors[0]
-    return models
+    return { models, backends }
+  }
+
+  // list every reachable backend; one failing backend only hides its models
+  async listModels(
+    signal?: AbortSignal,
+    options: ListModelsOptions = {}
+  ): Promise<Model[]>
+  {
+    return (await this.listModelsByBackend(signal, options)).models
   }
 
   async *chatStream(
