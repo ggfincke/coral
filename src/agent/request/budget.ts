@@ -4,6 +4,10 @@
 import {
   MAX_REQUEST_PROMPT_TOKENS,
   NUM_CTX_GRANULARITY,
+  MIN_NUM_CTX,
+  resolveContextConfig,
+  type ContextProfileOption,
+  type ResolvedContextWindow,
 } from '../../config/context.js'
 import { CHARS_PER_TOKEN, MAX_TOOL_OUTPUT_CHARS } from '../../utils/limits.js'
 
@@ -190,6 +194,43 @@ export function requestBudgetCapacity(
     summaryResponseReserve,
     summaryPromptLimit,
   }
+}
+
+// inventory and live sessions pin only the window their prompt cap can fill
+export function effectiveWindow(
+  resolved: ResolvedContextWindow,
+  thinking = true
+): number
+{
+  if (resolved.hostedOutputTokens !== undefined) return resolved.contextWindow
+  const useful = usefulLocalContextWindow(resolved.maxPromptTokens, thinking)
+  return Math.min(resolved.contextWindow, Math.max(MIN_NUM_CTX, useful))
+}
+
+// apply each measured tier's own prompt ceiling before comparing the windows
+export function effectiveProfiles(
+  cwd: string,
+  resolved: ResolvedContextWindow,
+  thinking = true
+): ContextProfileOption[]
+{
+  const options = (resolved.profileOptions ?? []).map((option) =>
+  {
+    const window = effectiveWindow(
+      {
+        ...resolved,
+        contextWindow: option.window,
+        maxPromptTokens: resolveContextConfig(cwd, option.measuredWindow)
+          .maxPromptTokens,
+      },
+      thinking
+    )
+    return { ...option, window, capped: window !== option.measuredWindow }
+  })
+  const middle = options.find((option) => option.profile === 'default')
+  return options.filter(
+    (option) => option === middle || option.window !== middle?.window
+  )
 }
 
 // smallest 1,024-aligned local window whose prompt limit still reaches the

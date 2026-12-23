@@ -6,6 +6,7 @@ import {
   CONTEXT_PROFILES,
   readCalibrationRecord,
   selectCalibratedWindows,
+  type CalibratedWindows,
   type ContextProfile,
 } from './calibration.js'
 import {
@@ -87,12 +88,28 @@ export type LocalContextCapSource =
   | 'memory estimate from this machine'
   | `measured, ${ContextProfile} profile`
 
+export interface ContextProfileOption
+{
+  profile: ContextProfile
+  // effective pinned window after applying native, min, and explicit ceilings
+  window: number
+  // raw calibrated window before ceilings and minimums
+  measuredWindow: number
+  // true when an explicit ceiling, minimum, or native limit changed the window
+  capped: boolean
+}
+
+export type ContextWindowProvenance =
+  'measured' | 'estimated' | 'stale' | 'ignored' | 'unavailable'
+
 export interface ContextWindowResolverDependencies
 {
   model: string
   cwd: string
   // Ollama server the model runs on, the default local one when omitted
   host?: string
+  // optional per-session profile override; unset falls back to env/config/'default'
+  contextProfile?: ContextProfile
   // awaited after the model lookups so a slow GPU probe never delays them
   memory: MemoryBudget | Promise<MemoryBudget>
   showModel: (model: string, signal?: AbortSignal) => Promise<ModelInfo>
@@ -119,6 +136,13 @@ export interface ResolvedContextWindow
   staleMeasurement?: string
   // why a measurement for this model was not used
   ignoredMeasurement?: string
+  // active profile from profileOptions when a usable local measurement exists
+  activeProfile?: ContextProfile
+  // distinct effective profile choices from a usable local measurement,
+  // honoring limits and filtering window collisions
+  profileOptions?: ContextProfileOption[]
+  // local sizing provenance; omitted for hosted models
+  provenance?: Exclude<ContextWindowProvenance, 'unavailable'>
 }
 
 function envInteger(name: string): number | undefined
@@ -195,7 +219,9 @@ export function resolveKvElementBytes(): number
   return KV_ELEMENT_BYTES.get(resolveKvCacheType()) ?? F16_KV_ELEMENT_BYTES
 }
 
-function parseContextProfile(value: unknown): ContextProfile | undefined
+export function parseContextProfile(
+  value: unknown
+): ContextProfile | undefined
 {
   const name = typeof value === 'string' ? value.trim().toLowerCase() : ''
   return CONTEXT_PROFILES.find((profile) => profile === name)
@@ -203,7 +229,7 @@ function parseContextProfile(value: unknown): ContextProfile | undefined
 
 // how much of the hardware a measured window may use. user-only like the rest
 // of the ollama section, and an unusable env value leaves the file in charge
-function resolveContextProfile(): ContextProfile
+export function resolveContextProfile(): ContextProfile
 {
   const raw = loadUserConfig().ollama
   return (
@@ -211,6 +237,53 @@ function resolveContextProfile(): ContextProfile
     parseContextProfile(isPlainObject(raw) ? raw.contextProfile : undefined) ??
     'default'
   )
+}
+
+// apply local min, ceiling, and native bounds to one raw candidate window
+function clampLocalWindow(
+  window: number,
+  limits: {
+    nativeContext: number
+    maxNumCtx?: number
+    minNumCtx?: number
+  }
+): number
+{
+  const raised = Math.max(window, limits.minNumCtx ?? 0)
+  const budget = Math.min(raised, limits.maxNumCtx ?? Number.POSITIVE_INFINITY)
+  return Math.min(limits.nativeContext, Math.max(MIN_NUM_CTX, budget))
+}
+
+// derive distinct profile choices from calibrated windows after honoring local
+// bounds, anchoring on default so collisions never drop the default selection
+export function filterContextProfileOptions(
+  windows: CalibratedWindows,
+  limits: {
+    nativeContext: number
+    maxNumCtx?: number
+    minNumCtx?: number
+  }
+): ContextProfileOption[]
+{
+  const optionFor = (profile: ContextProfile): ContextProfileOption =>
+  {
+    const measuredWindow = windows[profile]
+    const window = clampLocalWindow(measuredWindow, limits)
+    return {
+      profile,
+      window,
+      measuredWindow,
+      capped: window !== measuredWindow,
+    }
+  }
+  const safe = optionFor('safe')
+  const middle = optionFor('default')
+  const aggressive = optionFor('aggressive')
+  const options: ContextProfileOption[] = []
+  if (safe.window < middle.window) options.push(safe)
+  options.push(middle)
+  if (aggressive.window > middle.window) options.push(aggressive)
+  return options
 }
 
 // read the local window the user wants even when the memory estimate is lower,
@@ -365,8 +438,18 @@ export async function resolvePinnedContextWindow(
 
 // what a calibration record for this model says: a window, or why not to use it
 type ContextMeasurement =
-  | { window: number; profile: ContextProfile; stale?: string }
-  | { window?: undefined; stale?: undefined; ignored: string }
+  | {
+      window: number
+      profile: ContextProfile
+      windows: CalibratedWindows
+      stale?: string
+    }
+  | {
+      window?: undefined
+      windows?: undefined
+      stale?: undefined
+      ignored: string
+    }
 
 // look up a measurement for these exact weights on this machine. the version &
 // chip probes run only once a record exists, so nobody else waits for them
@@ -375,6 +458,7 @@ async function resolveMeasurement(
   host: string,
   runner: string | undefined,
   memory: MemoryBudget,
+  requestedProfile: ContextProfile | undefined,
   signal?: AbortSignal
 ): Promise<ContextMeasurement | undefined>
 {
@@ -398,10 +482,11 @@ async function resolveMeasurement(
     record.accuracy?.capWindow
   )
   if (!windows) return { ignored: 'no measured window fits' }
-  const profile = resolveContextProfile()
+  const profile = requestedProfile ?? resolveContextProfile()
   return {
     window: windows[profile],
     profile,
+    windows,
     stale: check.status === 'stale' ? check.reason : undefined,
   }
 }
@@ -414,7 +499,13 @@ async function resolveLocalWindow(
   signal?: AbortSignal
 ): Promise<ResolvedContextWindow>
 {
-  const { model, cwd, listModels, host = DEFAULT_OLLAMA_HOST } = deps
+  const {
+    model,
+    cwd,
+    listModels,
+    host = DEFAULT_OLLAMA_HOST,
+    contextProfile,
+  } = deps
   const nativeContext = info.contextLength
   const manifest = await resolveModelManifest(model, listModels, signal)
   const memory = await deps.memory
@@ -423,6 +514,7 @@ async function resolveLocalWindow(
     host,
     info.runner,
     memory,
+    contextProfile,
     signal
   )
   const config = resolveContextConfig(cwd, measured?.window)
@@ -439,10 +531,11 @@ async function resolveLocalWindow(
     kvBytesPerToken: estimateKvBytesPerToken(info, resolveKvElementBytes()),
   })
   const memoryCap = measured?.window ?? estimate
+  const minNumCtx = userMinNumCtx()
 
   // raise the memory cap before the user ceiling so an explicit ceiling wins,
   // then enforce the minimum and native bounds
-  const raise = (cap: number) => Math.max(cap, userMinNumCtx() ?? 0)
+  const raise = (cap: number) => Math.max(cap, minNumCtx ?? 0)
   const clamp = (cap: number) =>
     Math.min(cap, config.maxNumCtx ?? Number.POSITIVE_INFINITY)
   const pin = (cap: number) =>
@@ -452,6 +545,26 @@ async function resolveLocalWindow(
   const contextWindow = pin(budget)
   // a measurement that something else overrode has nothing to explain
   const used = measured?.window === budget ? measured : undefined
+  const profileOptions = measured?.windows
+    ? filterContextProfileOptions(measured.windows, {
+        nativeContext,
+        maxNumCtx: config.maxNumCtx,
+        minNumCtx,
+      })
+    : undefined
+  const activeProfile =
+    measured?.windows && profileOptions
+      ? (profileOptions.find((option) => option.window === contextWindow)
+          ?.profile ?? 'default')
+      : undefined
+  const provenance: Exclude<ContextWindowProvenance, 'unavailable'> =
+    measured?.window !== undefined
+      ? measured.stale
+        ? 'stale'
+        : 'measured'
+      : measured?.ignored !== undefined
+        ? 'ignored'
+        : 'estimated'
 
   return {
     contextWindow,
@@ -472,6 +585,9 @@ async function resolveLocalWindow(
         : undefined,
     ignoredMeasurement:
       measured?.window === undefined ? measured?.ignored : undefined,
+    ...(activeProfile ? { activeProfile } : {}),
+    ...(profileOptions ? { profileOptions } : {}),
+    provenance,
   }
 }
 

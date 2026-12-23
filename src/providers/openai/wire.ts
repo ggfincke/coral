@@ -368,9 +368,9 @@ export function finalChunkFrom(
     },
     done: true,
     ...(truncated ? { done_reason: 'length' } : {}),
-    prompt_eval_count: usage?.input_tokens ?? 0,
-    eval_count: usage?.output_tokens ?? 0,
-    cached_prompt_count: usage?.input_tokens_details?.cached_tokens ?? 0,
+    prompt_eval_count: usage?.input_tokens,
+    eval_count: usage?.output_tokens,
+    cached_prompt_count: usage?.input_tokens_details?.cached_tokens,
     cache_write_count: usage?.input_tokens_details?.cache_write_tokens,
   }
 }

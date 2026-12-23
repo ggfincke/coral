@@ -19,9 +19,16 @@ import {
   shouldCompactByTotal,
   shouldPrune,
   stripThinkingForCompaction,
+  type CompactionCause,
   type CompactionConfig,
   type CompactionResult,
   type CompactionStop,
+  type ForceCompactOutcome,
+} from '../state/compaction.js'
+
+export type {
+  CompactionCause,
+  ForceCompactOutcome,
 } from '../state/compaction.js'
 import {
   DEFAULT_MAX_HISTORY,
@@ -68,6 +75,14 @@ type SummaryOutcome =
   | { status: 'ok'; summary: string }
   | { status: 'failed'; error: Error; reason: string }
 
+// internal manual outcome keeps the original Error so forceCompact can rethrow it
+type InternalForceCompactOutcome =
+  | { status: 'replaced'; result: CompactionResult }
+  | { status: 'unchanged' }
+  | { status: 'cancelled' }
+  | { status: 'stale'; error: string }
+  | { status: 'failed'; error: string; cause: Error }
+
 function summaryFailure(reason: string, cause?: unknown): SummaryOutcome
 {
   return {
@@ -103,6 +118,7 @@ class CompactionOperation implements CompactionCallbacks
 {
   private started = false
   private replaced = false
+  private settled = false
   private failure = 'The conversation could not be compacted'
 
   constructor(
@@ -132,6 +148,8 @@ class CompactionOperation implements CompactionCallbacks
   // replaced history outranks a later failure or abort
   settle(): void
   {
+    if (this.settled) return
+    this.settled = true
     if (!this.started && !this.replaced) return
     this.callbacks?.onStop?.(
       this.replaced
@@ -209,11 +227,34 @@ export class CompactionCoordinator
     signal?: AbortSignal
   ): Promise<CompactionResult | null>
   {
+    const outcome = await this.runForceCompact(runtime, signal)
+    if (outcome.status === 'failed') throw outcome.cause
+    return outcome.status === 'replaced' ? outcome.result : null
+  }
+
+  async forceCompactOutcome(
+    runtime: CompactionRuntime,
+    signal?: AbortSignal
+  ): Promise<ForceCompactOutcome>
+  {
+    const outcome = await this.runForceCompact(runtime, signal)
+    return outcome.status === 'failed'
+      ? { status: 'failed', error: outcome.error }
+      : outcome
+  }
+
+  private async runForceCompact(
+    runtime: CompactionRuntime,
+    signal?: AbortSignal
+  ): Promise<InternalForceCompactOutcome>
+  {
+    if (signal?.aborted) return { status: 'cancelled' }
+
     const prepared = this.state.prepareSummary({
       mode: 'manual',
       config: this.config,
     })
-    if (!prepared) return null
+    if (!prepared) return { status: 'unchanged' }
 
     const outcome = await this.buildSummary(
       prepared.messages,
@@ -223,17 +264,24 @@ export class CompactionCoordinator
     )
     if (outcome.status === 'failed')
     {
-      // a failed request is reported, not mistaken for too little history
-      if (signal?.aborted) return null
-      throw outcome.error
+      if (signal?.aborted) return { status: 'cancelled' }
+      return { status: 'failed', error: outcome.reason, cause: outcome.error }
     }
+    if (signal?.aborted) return { status: 'cancelled' }
+
     const committed = this.state.commitSummary(
       prepared.plan,
       outcome.summary,
       new Date().toISOString()
     )
-    if (committed.status === 'stale') return null
-    return this.resultForTransition(committed.transition, runtime)
+    if (committed.status === 'stale')
+    {
+      return { status: 'stale', error: STALE_HISTORY_REASON }
+    }
+    return {
+      status: 'replaced',
+      result: this.resultForTransition(committed.transition, runtime, 'manual'),
+    }
   }
 
   // when the stored count passes the cap, trim once to the watermark,
@@ -247,7 +295,13 @@ export class CompactionCoordinator
     const transition = this.state.trimToMax(HISTORY_TRIM_WATERMARK)
     if (transition.afterMessages === transition.beforeMessages) return false
     const operation = new CompactionOperation(callbacks)
-    this.resultForTransition(transition, runtime, operation, 'message_limit')
+    this.resultForTransition(
+      transition,
+      runtime,
+      'message_limit',
+      operation,
+      'message_limit'
+    )
     operation.settle()
     return true
   }
@@ -290,8 +344,9 @@ export class CompactionCoordinator
       )
       if (transition)
       {
+        // report the already-committed prune before honoring a late abort
+        this.resultForTransition(transition, runtime, 'automatic', operation)
         if (signal?.aborted) return false
-        this.resultForTransition(transition, runtime, operation)
       }
     }
 
@@ -336,12 +391,15 @@ export class CompactionCoordinator
         this.resultForTransition(
           failure.transition,
           runtime,
+          'automatic',
           operation,
           'summary_failed'
         )
       }
       return true
     }
+
+    if (signal?.aborted) return true
 
     const committed = this.state.commitSummary(
       prepared.plan,
@@ -350,7 +408,12 @@ export class CompactionCoordinator
     )
     if (committed.status === 'committed')
     {
-      this.resultForTransition(committed.transition, runtime, operation)
+      this.resultForTransition(
+        committed.transition,
+        runtime,
+        'automatic',
+        operation
+      )
     }
     else operation.noteFailure(STALE_HISTORY_REASON)
     return true
@@ -455,7 +518,12 @@ export class CompactionCoordinator
         overheadTokens
     )
     if (!transition) return false
-    this.resultForTransition(transition, attempt.runtime, attempt.operation)
+    this.resultForTransition(
+      transition,
+      attempt.runtime,
+      'hard_fit',
+      attempt.operation
+    )
     return true
   }
 
@@ -475,7 +543,7 @@ export class CompactionCoordinator
         summary,
         new Date().toISOString()
       )
-      return this.reportHardFit(attempt, committed)
+      return this.reportHardFit(attempt, committed, 'hard_fit')
     }
 
     if (this.hardFitOverflow(attempt) <= 0) return false
@@ -484,7 +552,8 @@ export class CompactionCoordinator
       this.state.commitDrop(
         prepared.plan,
         this.dropNote(prepared.messages, this.dropNoteTokens(attempt.budget))
-      )
+      ),
+      'hard_fit'
     )
   }
 
@@ -529,11 +598,12 @@ export class CompactionCoordinator
           fitted,
           new Date().toISOString()
         )
-        changed = this.reportHardFit(attempt, committed)
+        changed = this.reportHardFit(attempt, committed, 'in_turn')
       }
     }
 
     if (this.hardFitOverflow(attempt) <= 0) return changed
+    attempt.signal?.throwIfAborted()
     const noteTokens = this.dropNoteTokens(budget)
     const dropped = this.prepareRounds(attempt, noteTokens)
     if (!dropped) return changed
@@ -541,7 +611,7 @@ export class CompactionCoordinator
       dropped.plan,
       this.dropNote(dropped.messages, noteTokens)
     )
-    return this.reportHardFit(attempt, committed) || changed
+    return this.reportHardFit(attempt, committed, 'in_turn') || changed
   }
 
   private prepareRounds(
@@ -599,6 +669,7 @@ export class CompactionCoordinator
     messages: OllamaMessage[]
   ): Promise<string | null>
   {
+    attempt.signal?.throwIfAborted()
     if (attempt.summaryFailed) return null
     const outcome = await this.buildSummary(
       messages,
@@ -615,7 +686,8 @@ export class CompactionCoordinator
 
   private reportHardFit(
     attempt: HardFitAttempt,
-    committed: ConversationSummaryCommit
+    committed: ConversationSummaryCommit,
+    cause: CompactionCause
   ): boolean
   {
     if (committed.status === 'stale')
@@ -626,6 +698,7 @@ export class CompactionCoordinator
     this.resultForTransition(
       committed.transition,
       attempt.runtime,
+      cause,
       attempt.operation,
       committed.transition.type === 'trimmed' ? 'summary_failed' : undefined
     )
@@ -650,6 +723,7 @@ export class CompactionCoordinator
   private resultForTransition(
     transition: ConversationTransition,
     runtime: CompactionRuntime,
+    cause: CompactionCause,
     callbacks?: CompactionCallbacks,
     trimReason?: CompactionResult['trimReason']
   ): CompactionResult
@@ -668,12 +742,19 @@ export class CompactionCoordinator
       ),
       beforeMessages: transition.beforeMessages,
       afterMessages: transition.afterMessages,
+      cause,
       ...(transition.prunedResults === undefined
         ? {}
         : { prunedResults: transition.prunedResults }),
       ...(transition.prunedThinking === undefined
         ? {}
         : { prunedThinking: transition.prunedThinking }),
+      ...(transition.removedToolResults === undefined
+        ? {}
+        : { removedToolResults: transition.removedToolResults }),
+      ...(transition.removedReasoning === undefined
+        ? {}
+        : { removedReasoning: transition.removedReasoning }),
       ...(trimReason === undefined ? {} : { trimReason }),
     }
     callbacks?.onResult?.(result)

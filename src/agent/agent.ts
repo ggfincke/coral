@@ -9,6 +9,7 @@ import {
   makeReliabilityStats,
   type HostedEffort,
   type Model,
+  type ModelInfo,
   type ModelRequestMessage,
   type OllamaMessage,
   type OllamaToolCall,
@@ -58,10 +59,12 @@ import {
   resolvePinnedContextWindow,
   type ResolvedContextWindow,
 } from '../config/context.js'
+import type { ContextProfile } from '../config/calibration.js'
 import { resolveMemoryBudget } from '../config/memory-budget.js'
 
 export type { CompactionResult } from './state/compaction.js'
 export type { AgentInferenceClient } from './inference-client.js'
+export type { RequestBudgetBreakdown } from './request/budget.js'
 export type { TurnInput } from './request/turn-context.js'
 export type {
   AcceptedTurn,
@@ -152,7 +155,8 @@ import {
   replyTokenLimit,
   requestBudgetCapacity,
   RequestBudgetError,
-  usefulLocalContextWindow,
+  effectiveWindow,
+  effectiveProfiles,
   type RequestBudgetBreakdown,
 } from './request/budget.js'
 import {
@@ -278,6 +282,13 @@ export class Agent
   private cwd: string
   private permissions: ToolPermissions
   private thinkMode: boolean | 'low' | 'medium' | 'high'
+  private readonly initialThinking: Agent['thinkMode']
+  private thinkingOverride?: Agent['thinkMode']
+  private effectiveProfile?: ContextProfile
+  private contextProfile?: ContextProfile
+  private thinkingChoices: readonly string[] = []
+  private profileChoices: readonly ContextProfile[] = []
+  private nativeWindow?: number
   // session override for the configured hosted effort; local models ignore it
   private effort?: HostedEffort
   // keep the instance toolset and Ollama schema separate for restricted subagents
@@ -315,9 +326,13 @@ export class Agent
   // root listing frozen per session so a new top-level entry never rewrites
   // the leading system message; a model switch or /clear refreshes it
   private rootSummary?: string
+  // base system prompt matching index 0 w/o project context, for zero-IO idle measurement
+  private baseSystemContent!: string
   // keeps an outstanding file-change notice where it first went out
   private readonly fileNotices = new FileNoticePlacement()
   private lastRequestBudget?: RequestBudgetBreakdown
+  // last request plan accepted before inference, separate from rejected plans
+  private lastAcceptedRequestBudget?: RequestBudgetBreakdown
   private reliabilityStats: ReliabilityStats = makeReliabilityStats()
   private telemetryStatsByModel = new Map<string, ReliabilityStats>()
   private producedModels = new Set<string>()
@@ -327,7 +342,7 @@ export class Agent
   private readonly compactor: CompactionCoordinator
   // local prompt cap from config, or lifted by a measured window once resolved
   private maxPromptTokens?: number
-  private readonly requestPlanner: RequestPlanner
+  private requestPlanner: RequestPlanner
   private readonly toolRounds: ToolRoundExecutor
   private acceptedTurn?: ActiveAcceptedTurn
   // self-check edits after a clean completion (warn-only); off by default
@@ -374,7 +389,7 @@ export class Agent
       transport instanceof SessionInferenceClient
         ? transport
         : new SessionInferenceClient(transport, this.sessionCosts)
-    this.thinkMode = options.think ?? true
+    this.initialThinking = this.thinkMode = options.think ?? true
     this.effort = options.effort
     this.sampling = options.sampling
     this.skills = options.skills ?? EMPTY_SKILL_INDEX
@@ -434,8 +449,13 @@ export class Agent
       this.requestPlanner.setHostedOutputTokens(this.hostedOutputTokens)
     }
 
-    const systemContent = this.buildSystemContent(model)
-    this.state = new ConversationState(systemContent)
+    const initialSystem = this.buildSystemPair(
+      model,
+      this.projectContextBudget(this.contextWindowSize),
+      this.toolCatalog
+    )
+    this.baseSystemContent = initialSystem.baseContent
+    this.state = new ConversationState(initialSystem.content)
     this.replay = new ReplayCoordinator(this.state, this.todoState, this.cwd)
     this.compactor = new CompactionCoordinator(this.state, this.client)
     if (options.numCtx && options.numCtx > 0)
@@ -677,6 +697,7 @@ export class Agent
   {
     this.assertNoAcceptedTurn('restore messages')
     this.turnContext.clearFileObservations()
+    this.lastAcceptedRequestBudget = undefined
     this.state.restoreMessages(savedMessages)
   }
 
@@ -750,14 +771,18 @@ export class Agent
   {
     if (this.acceptedTurn)
       return { ok: false, message: 'Cannot undo during an active turn' }
-    return this.replay.undoLastTurn(signal)
+    const result = await this.replay.undoLastTurn(signal)
+    if (result.ok) this.lastAcceptedRequestBudget = undefined
+    return result
   }
 
   async redoLastTurn(signal?: AbortSignal): Promise<UndoResult>
   {
     if (this.acceptedTurn)
       return { ok: false, message: 'Cannot redo during an active turn' }
-    return this.replay.redoLastTurn(signal)
+    const result = await this.replay.redoLastTurn(signal)
+    if (result.ok) this.lastAcceptedRequestBudget = undefined
+    return result
   }
 
   // drop stored history from an earlier user turn onward;
@@ -765,7 +790,9 @@ export class Agent
   truncateToTurn(startIndex: number): number | null
   {
     if (this.acceptedTurn) return null
-    return this.state.truncateToTurn(startIndex)
+    const removed = this.state.truncateToTurn(startIndex)
+    if (removed !== null) this.lastAcceptedRequestBudget = undefined
+    return removed
   }
 
   getModel(): string
@@ -838,7 +865,7 @@ export class Agent
     const catalog = this.createToolCatalog([], nextModel)
     this.rootSummary = undefined
     this.fileNotices.clear()
-    const systemContent = this.buildSystemContent(
+    const nextSystem = this.buildSystemPair(
       nextModel,
       this.projectContextBudget(this.contextWindowSize),
       catalog
@@ -849,18 +876,29 @@ export class Agent
 
     // reset context state because a different model uses a cold runner
     this.model = nextModel
+    this.thinkingChoices = []
+    this.profileChoices = []
+    this.nativeWindow = undefined
+    this.thinkingOverride = this.contextProfile = undefined
+    this.thinkMode = this.initialThinking
+    this.requestPlanner = new RequestPlanner(
+      undefined,
+      this.thinkMode !== false
+    )
     this.toolCatalog = catalog
     this.contextWindowSize = 0
     this.hostedOutputTokens = undefined
     this.renderer = undefined
     this.contextCap = undefined
+    this.lastAcceptedRequestBudget = undefined
     this.setMaxPromptTokens(resolveContextConfig(this.cwd).maxPromptTokens)
     this.requestPlanner.setHostedOutputTokens(undefined)
     this.setPromptScale(1)
     this.lowestPromptScale = undefined
 
     // rebuild the system prompt with the new model name
-    this.replaceSystemPrompt(systemContent)
+    this.baseSystemContent = nextSystem.baseContent
+    this.replaceSystemPrompt(nextSystem.content)
 
     // record the new model as the client's eviction target
     this.client.startKeepAlive(nextModel)
@@ -874,6 +912,7 @@ export class Agent
     // the next turn rewrites the whole prefix, so refresh the root listing
     this.rootSummary = undefined
     this.fileNotices.clear()
+    this.lastAcceptedRequestBudget = undefined
     return this.state.clearHistory()
   }
 
@@ -886,8 +925,81 @@ export class Agent
     // resolve the exact window before direct /compact so summary requests use the real budget
     await this.fetchContextWindow(signal)
     signal?.throwIfAborted()
+    this.assertNoAcceptedTurn('compact')
 
-    return this.compactor.forceCompact(this.compactionRuntime(), signal)
+    const result = await this.compactor.forceCompact(
+      this.compactionRuntime(),
+      signal
+    )
+    if (result) this.lastAcceptedRequestBudget = undefined
+    return result
+  }
+
+  // force compaction and return a typed outcome distinguishing replacement,
+  // no-change, cancellation, concurrent drift, and failure
+  async forceCompactOutcome(
+    signal?: AbortSignal
+  ): Promise<
+    | { status: 'replaced'; result: CompactionResult; rollback: () => boolean }
+    | { status: 'unchanged' }
+    | { status: 'cancelled' }
+    | { status: 'stale'; error: string }
+    | { status: 'failed'; error: string }
+  >
+  {
+    if (signal?.aborted || this.lifecycleAbort.signal.aborted)
+    {
+      return { status: 'cancelled' }
+    }
+    if (this.acceptedTurn)
+    {
+      return { status: 'failed', error: 'Cannot compact during an active turn' }
+    }
+    if (this.state.getMessageCount() < 4)
+    {
+      return { status: 'unchanged' }
+    }
+
+    const startModel = this.model
+    try
+    {
+      await this.fetchContextWindow(signal)
+    }
+    catch (error)
+    {
+      if (signal?.aborted || this.lifecycleAbort.signal.aborted)
+      {
+        return { status: 'cancelled' }
+      }
+      return { status: 'failed', error: toError(error).message }
+    }
+
+    if (signal?.aborted || this.lifecycleAbort.signal.aborted)
+    {
+      return { status: 'cancelled' }
+    }
+    if (this.acceptedTurn || this.model !== startModel)
+    {
+      return {
+        status: 'stale',
+        error: 'The conversation changed during compaction',
+      }
+    }
+
+    const compactSignal = signal
+      ? AbortSignal.any([signal, this.lifecycleAbort.signal])
+      : this.lifecycleAbort.signal
+    const rollback = this.state.guardManualSummary()
+    const outcome = await this.compactor.forceCompactOutcome(
+      this.compactionRuntime(),
+      compactSignal
+    )
+    if (outcome.status === 'replaced')
+    {
+      this.lastAcceptedRequestBudget = undefined
+      return { ...outcome, rollback }
+    }
+    return outcome
   }
 
   getEstimatedTokens(): number
@@ -897,15 +1009,62 @@ export class Agent
     )
   }
 
-  // expose the exact last request plan without exposing mutable state
-  getLastRequestBudget(): RequestBudgetBreakdown | undefined
+  private cloneBudget(
+    budget: RequestBudgetBreakdown | undefined
+  ): RequestBudgetBreakdown | undefined
   {
-    const budget = this.lastRequestBudget
     if (!budget) return undefined
     return {
       ...budget,
       categories: { ...budget.categories },
     }
+  }
+
+  // measure the next idle request against the resolved context window using
+  // cached system prompt, tool catalog, and projected history w/o I/O
+  getIdleBudget(): RequestBudgetBreakdown | undefined
+  {
+    if (this.contextWindowSize <= 0) return undefined
+    return this.measureIdle(
+      this.requestPlanner,
+      this.contextWindowSize,
+      this.toolCatalog
+    )
+  }
+
+  private measureIdle(
+    planner: RequestPlanner,
+    contextWindow: number,
+    catalog: ToolCatalog,
+    system?: { content: string; baseContent: string }
+  ): RequestBudgetBreakdown
+  {
+    const messages = this.state.getMessages().map(toModelRequestMessage)
+    if (system) messages[0] = { role: 'system', content: system.content }
+    const activeIndex = messages.length
+    messages.push({ role: 'user', content: '' })
+    return planner.measureRequest({
+      contextWindow,
+      messages,
+      activeIndex,
+      cleanActiveContent: '',
+      baseSystemContent: system?.baseContent ?? this.baseSystemContent,
+      tools: catalog.ollamaTools,
+      gitContext: null,
+    })
+  }
+
+  // expose the exact last request plan without exposing mutable state
+  getLastRequestBudget(): RequestBudgetBreakdown | undefined
+  {
+    return this.cloneBudget(this.lastRequestBudget)
+  }
+
+  // expose the last request plan accepted before inference, separate from
+  // rejected attempts
+  getLastAcceptedRequestBudget(): RequestBudgetBreakdown | undefined
+  {
+    return this.cloneBudget(this.lastAcceptedRequestBudget)
   }
 
   getMessageCount(): number
@@ -1072,10 +1231,50 @@ export class Agent
     return raceAbort(this.contextWindowPromise, callerSignal)
   }
 
-  // size the context window to memory and user limits, then pin it for the session
-  private async resolveContextWindow(signal?: AbortSignal): Promise<number>
+  getModelControls()
   {
-    const requestedModel = this.model
+    return {
+      thinking: this.thinkingOverride,
+      contextProfile: this.contextProfile,
+      ...(this.effectiveProfile
+        ? { effectiveProfile: this.effectiveProfile }
+        : {}),
+      thinkingChoices: this.thinkingChoices,
+      profileChoices: this.profileChoices,
+      native: this.nativeWindow,
+    }
+  }
+
+  async configureModel(
+    model: string,
+    selection: {
+      thinking?: Agent['thinkMode']
+      contextProfile?: ContextProfile
+    },
+    signal: AbortSignal
+  ): Promise<void>
+  {
+    this.assertNoAcceptedTurn('configure model')
+    await this.resolveContextWindow(signal, { model, ...selection })
+  }
+
+  private async resolveContextWindow(
+    signal?: AbortSignal,
+    change?: {
+      model: string
+      thinking?: Agent['thinkMode']
+      contextProfile?: ContextProfile
+    }
+  ): Promise<number>
+  {
+    const original = this.model
+    const requestedModel = change?.model ?? original
+    const changingModel = requestedModel !== original
+    const profile = change ? change.contextProfile : this.contextProfile
+    const mode = change
+      ? (change.thinking ?? this.initialThinking)
+      : this.thinkMode
+    let metadata: ModelInfo | undefined
     // keep the listing local sizing already fetches so search_code can be
     // gated on it w/o a second /api/tags request
     let listedModels: Model[] | undefined
@@ -1083,6 +1282,7 @@ export class Agent
     const resolved = await resolvePinnedContextWindow(
       {
         model: requestedModel,
+        contextProfile: profile,
         cwd: this.cwd,
         host: this.baseUrl,
         memory: resolveMemoryBudget(),
@@ -1091,7 +1291,7 @@ export class Agent
           try
           {
             const info = await this.client.showModel(model, requestSignal)
-            if (this.model === model) this.renderer = info.renderer
+            metadata = info
             return info
           }
           catch (err)
@@ -1111,58 +1311,86 @@ export class Agent
       signal
     )
 
-    if (this.model !== requestedModel) return this.contextWindowSize
-
-    // a listing that never arrived keeps the tool. this runs before the first
-    // request & before MCP tools are admitted, so the catalog is rebuilt bare
-    const embeddingModelMissing =
-      listedModels !== undefined && !this.embeddingModelListed(listedModels)
-    if (embeddingModelMissing !== this.embeddingModelMissing)
-    {
-      this.embeddingModelMissing = embeddingModelMissing
-      this.toolCatalog = this.createToolCatalog()
-    }
-
-    // a hosted ref whose limits could not be read stays unpinned and fails
-    // this turn, since the local fallback budget would cap its output; the
-    // next turn retries the lookup
-    if (resolved === undefined && this.isHostedModel())
-    {
+    signal?.throwIfAborted()
+    if (this.model !== original) return this.contextWindowSize
+    if (
+      !resolved &&
+      (change || parseModelRef(requestedModel).provider !== 'ollama')
+    )
       throw lookupError instanceof Error
         ? lookupError
         : new Error(`Could not read the limits of ${requestedModel}`)
+
+    const thinkingChoices: readonly string[] = metadata?.thinkingValues ?? []
+    const profileChoices: readonly ContextProfile[] = resolved
+      ? effectiveProfiles(this.cwd, resolved, mode !== false).map(
+          (entry) => entry.profile
+        )
+      : []
+    if (
+      change?.thinking !== undefined &&
+      !thinkingChoices.includes(String(change.thinking))
+    )
+      throw new Error('Unsupported thinking value for this model')
+    if (profile && !profileChoices.includes(profile))
+      throw new Error('This profile is not available for the installed model')
+
+    const maxPrompt = resolved ? resolved.maxPromptTokens : this.maxPromptTokens
+    const contextWindow = resolved
+      ? effectiveWindow(resolved, mode !== false)
+      : MIN_NUM_CTX
+    const missing =
+      listedModels !== undefined && !this.embeddingModelListed(listedModels)
+    const catalog =
+      changingModel || (!change && this.embeddingModelMissing !== missing)
+        ? this.createToolCatalog([], requestedModel, missing)
+        : this.toolCatalog
+    const system = this.buildSystemPair(
+      requestedModel,
+      this.projectContextBudget(contextWindow),
+      catalog
+    )
+    const planner = new RequestPlanner(maxPrompt, mode !== false)
+    planner.setPromptScale(changingModel ? 1 : this.promptScale)
+    planner.setHostedOutputTokens(resolved?.hostedOutputTokens)
+
+    // reject overflow before retiring any tools, touching history or changing settings
+    if (change)
+    {
+      const budget = this.measureIdle(planner, contextWindow, catalog, system)
+      if (
+        !budget.fits &&
+        (changingModel ||
+          contextWindow < this.contextWindowSize ||
+          budget.promptLimit < this.promptLimitFor(this.contextWindowSize))
+      )
+        throw new Error(
+          `Current conversation needs ~${budget.promptTokens} tokens, but only ${budget.promptLimit} fit. Compact now on the current model, then retry.`
+        )
+      if (changingModel) await this.switchModel(requestedModel, signal)
+      this.thinkingOverride = change.thinking
+      this.contextProfile = profile
+      this.lastAcceptedRequestBudget = undefined
     }
-
-    if (resolved) this.setMaxPromptTokens(resolved.maxPromptTokens)
-
-    // use the request-budget fallback when model metadata is unavailable;
-    // a local pin above what the prompt cap can fill only wastes KV memory,
-    // and the resolved window stays the hard cap for models native below 8K
-    const contextWindow =
-      resolved === undefined
-        ? MIN_NUM_CTX
-        : resolved.hostedOutputTokens !== undefined
-          ? resolved.contextWindow
-          : Math.min(
-              resolved.contextWindow,
-              Math.max(
-                MIN_NUM_CTX,
-                usefulLocalContextWindow(
-                  this.maxPromptTokens,
-                  this.thinkMode !== false
-                )
-              )
-            )
+    this.embeddingModelMissing = missing
+    this.toolCatalog = catalog
+    this.thinkMode = mode
+    this.thinkingChoices = thinkingChoices
+    this.profileChoices = profileChoices
+    this.effectiveProfile = resolved?.activeProfile
+    this.nativeWindow = resolved?.hostedNativeContext ?? resolved?.nativeContext
+    this.renderer = metadata?.renderer
+    this.requestPlanner = planner
+    this.maxPromptTokens = maxPrompt
     this.contextWindowSize = contextWindow
     this.hostedOutputTokens = resolved?.hostedOutputTokens
     this.contextCap = resolved
       ? this.describeContextCap(resolved, contextWindow)
       : undefined
-    this.requestPlanner.setHostedOutputTokens(this.hostedOutputTokens)
     this.compactor.setPromptLimit(this.promptLimitFor(contextWindow))
-    this.replaceSystemPrompt(this.buildSystemContent(this.model))
-
-    return this.contextWindowSize
+    this.baseSystemContent = system.baseContent
+    this.replaceSystemPrompt(system.content)
+    return contextWindow
   }
 
   // name what set the pinned window when that is not the model's own limit
@@ -1320,14 +1548,15 @@ export class Agent
 
   private createToolCatalog(
     dynamicTools: readonly Tool[] = [],
-    model = this.model
+    model = this.model,
+    missing = this.embeddingModelMissing
   ): ToolCatalog
   {
     const local = parseModelRef(model).provider === 'ollama'
     return new ToolCatalog({
       // retain the source tools so a provider switch can restore them
       trustedTools: this.baseTools.filter(
-        (tool) => !local || this.offeredLocally(tool.name)
+        (tool) => !local || this.offeredLocally(tool.name, missing)
       ),
       dynamicTools,
     })
@@ -1335,11 +1564,11 @@ export class Agent
 
   // local models get a leaner tool set to keep the fixed prompt small; each
   // cut has its own opt-in or a concrete reason the tool cannot work
-  private offeredLocally(name: string): boolean
+  private offeredLocally(name: string, missing: boolean): boolean
   {
     if (name === 'task') return this.toolsConfig.localTask
     if (LOCAL_GIT_WRITE_TOOLS.has(name)) return this.toolsConfig.localGitWrite
-    if (name === 'search_code') return !this.embeddingModelMissing
+    if (name === 'search_code') return !missing
     return true
   }
 
@@ -1362,13 +1591,14 @@ export class Agent
   private refreshTools(): void
   {
     const catalog = this.createToolCatalog()
-    const systemContent = this.buildSystemContent(
+    const nextSystem = this.buildSystemPair(
       this.model,
       this.projectContextBudget(this.contextWindowSize),
       catalog
     )
     this.toolCatalog = catalog
-    this.replaceSystemPrompt(systemContent)
+    this.baseSystemContent = nextSystem.baseContent
+    this.replaceSystemPrompt(nextSystem.content)
   }
 
   private initializeMcp(
@@ -1392,11 +1622,13 @@ export class Agent
   {
     const catalog = this.createToolCatalog(tools)
     let systemContent: string
+    let baseSystemContent: string
     let promptLimit: number | undefined
 
     if (this.acceptedTurn)
     {
-      const plan = this.planSystemPromptFit(this.acceptedTurn.anchor, catalog)
+      const fitted = this.planSystemPromptFit(this.acceptedTurn.anchor, catalog)
+      const { plan } = fitted
       if (!plan.budget.fits)
       {
         this.lastRequestBudget = plan.budget
@@ -1411,22 +1643,45 @@ export class Agent
         )
       }
       systemContent = plan.content
+      baseSystemContent = fitted.baseSystemContent
       promptLimit = plan.promptLimit
     }
     else
     {
-      systemContent = this.buildSystemContent(
+      const nextSystem = this.buildSystemPair(
         this.model,
         this.projectContextBudget(this.contextWindowSize),
         catalog
       )
+      systemContent = nextSystem.content
+      baseSystemContent = nextSystem.baseContent
     }
 
     this.toolCatalog = catalog
+    this.baseSystemContent = baseSystemContent
     this.replaceSystemPrompt(systemContent)
     if (promptLimit !== undefined)
     {
       this.compactor.setPromptLimit(promptLimit)
+    }
+  }
+
+  // build full and base system prompts from one project-context snapshot
+  private buildSystemPair(
+    model: string,
+    projectContextBudget: number,
+    catalog: ToolCatalog
+  ): { content: string; baseContent: string }
+  {
+    const snapshot = this.captureProjectContext(projectContextBudget)
+    return {
+      content: this.buildSystemContent(
+        model,
+        projectContextBudget,
+        catalog,
+        snapshot
+      ),
+      baseContent: this.buildSystemContent(model, 0, catalog, snapshot),
     }
   }
 
@@ -1466,7 +1721,7 @@ export class Agent
   private planSystemPromptFit(
     anchor: ConversationMessageAnchor,
     catalog: ToolCatalog
-  ): SystemPromptPlan
+  ): { plan: SystemPromptPlan; baseSystemContent: string }
   {
     const activeMessage = this.state.getMessage(anchor)
     if (!activeMessage)
@@ -1475,6 +1730,7 @@ export class Agent
     }
     const contextWindow = this.effectiveContextWindow
     const projectContextSnapshot = this.captureProjectContext()
+    let baseSystemContent = this.baseSystemContent
     const fit = () =>
       this.requestPlanner.fitSystemPrompt({
         contextWindow,
@@ -1482,21 +1738,32 @@ export class Agent
         tools: catalog.ollamaTools,
         desiredProjectContextBudget: this.projectContextBudget(contextWindow),
         systemContentAt: (projectContextBudget) =>
-          this.buildSystemContent(
+        {
+          const content = this.buildSystemContent(
             this.model,
             projectContextBudget,
             catalog,
             projectContextSnapshot
-          ),
+          )
+          if (projectContextBudget === 0) baseSystemContent = content
+          return content
+        },
       })
     const plan = fit()
-    return plan.budget.fits || !this.relaxPromptScale() ? plan : fit()
+    return {
+      plan: plan.budget.fits || !this.relaxPromptScale() ? plan : fit(),
+      baseSystemContent,
+    }
   }
 
   // shrink only auto-loaded project context until fixed request sources fit
   private fitSystemPromptToBudget(anchor: ConversationMessageAnchor): void
   {
-    const plan = this.planSystemPromptFit(anchor, this.toolCatalog)
+    const { plan, baseSystemContent } = this.planSystemPromptFit(
+      anchor,
+      this.toolCatalog
+    )
+    this.baseSystemContent = baseSystemContent
     this.replaceSystemPrompt(plan.content)
     if (!plan.budget.fits)
     {
@@ -1545,7 +1812,7 @@ export class Agent
       messages,
       activeIndex,
       cleanActiveContent: cleanContent,
-      baseSystemContent: this.buildSystemContent(this.model, 0),
+      baseSystemContent: this.baseSystemContent,
       tools: this.toolCatalog.ollamaTools,
       gitContext,
     })
@@ -1575,7 +1842,7 @@ export class Agent
         storedMessages: this.state.getMessages(),
         activeIndex,
         cleanActiveContent: cleanContent,
-        baseSystemContent: this.buildSystemContent(this.model, 0),
+        baseSystemContent: this.baseSystemContent,
         tools: this.toolCatalog.ollamaTools,
         assistantMessage,
         minimumResultMessages: minimumMessages,
@@ -1637,7 +1904,7 @@ export class Agent
   // past it, history would be lost & the request would still not fit
   private heldReplyRoom(): number
   {
-    const budget = this.lastRequestBudget
+    const budget = this.lastAcceptedRequestBudget
     if (!budget) return 0
     const keptTokens =
       budget.promptTokens -
@@ -2017,7 +2284,7 @@ export class Agent
               storedMessages,
               activeIndex,
               cleanActiveContent: userMessage,
-              baseSystemContent: this.buildSystemContent(this.model, 0),
+              baseSystemContent: this.baseSystemContent,
               tools: this.toolCatalog.ollamaTools,
               fileChanges: fileChangeContext,
               fileChangesAt,
@@ -2122,7 +2389,14 @@ export class Agent
             }
           }
 
+          // capture the accepted plan right before inference so rejected attempts
+          // cannot overwrite it
+          this.lastAcceptedRequestBudget = requestBudget
           const replyLimit = replyTokenLimit(requestBudget, this.promptScale)
+          const dispatchStartedAt = performance.now()
+          let firstTokenMs: number | undefined
+          let firstThinkingMs: number | undefined
+          let firstContentMs: number | undefined
           for await (const chunk of this.client.chatStream(
             {
               model: this.model,
@@ -2141,12 +2415,26 @@ export class Agent
           {
             if (signal?.aborted) break
 
-            if (chunk.message.thinking)
+            const rawThinking = chunk.message.thinking
+            const rawContent = chunk.message.content ?? ''
+            const text = cutReply.dropRepeatedSpace(rawContent)
+            const hasToolCalls = Boolean(chunk.message.tool_calls?.length)
+            if (rawThinking || rawContent || hasToolCalls)
             {
-              fullThinking += chunk.message.thinking
-              events.onThinking?.(chunk.message.thinking)
+              const sinceDispatch = Math.max(
+                0,
+                performance.now() - dispatchStartedAt
+              )
+              firstTokenMs ??= sinceDispatch
+              if (rawThinking) firstThinkingMs ??= sinceDispatch
+              if (text) firstContentMs ??= sinceDispatch
             }
-            const text = cutReply.dropRepeatedSpace(chunk.message.content ?? '')
+
+            if (rawThinking)
+            {
+              fullThinking += rawThinking
+              events.onThinking?.(rawThinking)
+            }
             if (text)
             {
               fullContent += text
@@ -2163,11 +2451,18 @@ export class Agent
             // capture token usage and model time from the final chunk
             if (chunk.done)
             {
+              const elapsedMs = Math.max(
+                0,
+                performance.now() - dispatchStartedAt
+              )
               doneReason = chunk.done_reason
+              const missingPromptTokens = chunk.prompt_eval_count === undefined
+              const missingCompletionTokens = chunk.eval_count === undefined
               const promptTokens = chunk.prompt_eval_count ?? 0
               const completionTokens = chunk.eval_count ?? 0
               const promptEvalDurationNs = chunk.prompt_eval_duration
               const evalDurationNs = chunk.eval_duration
+              const loadDurationNs = chunk.load_duration
               const cachedPromptTokens = chunk.cached_prompt_count
               this.calibratePrompt(requestBudget, promptTokens)
               windowCut =
@@ -2206,8 +2501,21 @@ export class Agent
                 totalCachedPromptTokens: this.totalCachedPromptTokens,
                 promptEvalDurationNs,
                 evalDurationNs,
+                ...(loadDurationNs !== undefined ? { loadDurationNs } : {}),
                 totalPromptEvalDurationNs: this.totalPromptEvalDurationNs,
                 totalEvalDurationNs: this.totalEvalDurationNs,
+                ...(firstTokenMs !== undefined ? { firstTokenMs } : {}),
+                ...(firstThinkingMs !== undefined ? { firstThinkingMs } : {}),
+                ...(firstContentMs !== undefined ? { firstContentMs } : {}),
+                elapsedMs,
+                ...(chunk.requestCostUsd !== undefined
+                  ? { requestCostUsd: chunk.requestCostUsd }
+                  : {}),
+                ...(chunk.thinkingOmitted ? { thinkingOmitted: true } : {}),
+                ...(missingPromptTokens ? { missingPromptTokens: true } : {}),
+                ...(missingCompletionTokens
+                  ? { missingCompletionTokens: true }
+                  : {}),
               })
             }
           }
@@ -2228,8 +2536,8 @@ export class Agent
             err instanceof PromptOverflowError &&
             !fullContent &&
             !overflowRetried &&
-            this.lastRequestBudget &&
-            this.calibrateOverflow(this.lastRequestBudget, err)
+            this.lastAcceptedRequestBudget &&
+            this.calibrateOverflow(this.lastAcceptedRequestBudget, err)
           )
           {
             overflowRetried = true
@@ -2488,6 +2796,7 @@ export class Agent
             }
           }
 
+          if (reply.content.trim() && !signal?.aborted) events.onAnswer?.()
           return finish()
         }
 

@@ -24,7 +24,8 @@ const EFFORT_NAMES: Record<HostedEffort, string> = {
 // w/o a session override it shows the provider's configured value
 export function buildEffortConfigOption(
   model: string,
-  override: HostedEffort | undefined
+  override: HostedEffort | undefined,
+  allowReset = false
 ): SessionConfigOption | undefined
 {
   const { provider } = parseModelRef(model)
@@ -35,11 +36,19 @@ export function buildEffortConfigOption(
     description: 'How hard the hosted model reasons before it answers',
     category: 'thought_level',
     type: 'select',
-    currentValue: override ?? configuredHostedEffort(provider),
-    options: HOSTED_EFFORTS.map((value) => ({
-      value,
-      name: EFFORT_NAMES[value],
-    })),
+    currentValue:
+      override ?? (allowReset ? 'auto' : configuredHostedEffort(provider)),
+    options: [
+      ...(allowReset
+        ? [
+            {
+              value: 'auto',
+              name: `Auto (${EFFORT_NAMES[configuredHostedEffort(provider)]})`,
+            },
+          ]
+        : []),
+      ...HOSTED_EFFORTS.map((value) => ({ value, name: EFFORT_NAMES[value] })),
+    ],
   }
 }
 
@@ -52,13 +61,16 @@ export function isEffortConfigRequest(
 
 export function selectedEffort(
   request: SetSessionConfigOptionRequest,
-  model: string
-): HostedEffort
+  model: string,
+  allowReset = false
+): HostedEffort | undefined
 {
   if (parseModelRef(model).provider === 'ollama')
   {
     throw invalidAcpParams('Reasoning effort applies to hosted models only')
   }
+  if (allowReset && isEffortConfigRequest(request) && request.value === 'auto')
+    return undefined
   const effort =
     isEffortConfigRequest(request) && !('type' in request)
       ? HOSTED_EFFORTS.find((entry) => entry === request.value)
