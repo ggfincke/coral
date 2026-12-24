@@ -2,10 +2,12 @@
 // progressive markdown styling for streaming assistant text
 
 import chalk from 'chalk'
-import { renderMarkdownToAnsi } from './markdown.js'
+import { foldText, needsGap, renderMarkdownToAnsi } from './markdown.js'
 import { sanitizeUntrustedText } from './sanitize.js'
 import { getThemeGeneration } from '../theme.js'
-import { wrapLines } from '../wrap.js'
+
+// lines the body up under the name beside the sprig
+const BODY_INDENT = '    '
 
 export interface StreamingSplit
 {
@@ -136,7 +138,7 @@ function renderStableRegion(
   const cached = STABLE_RENDER_CACHES.get(key)
   if (cached && cached.key === stableText) return cached.lines
 
-  const lines = wrapLines(renderMarkdownToAnsi(stableText), width - 3, '   ')
+  const lines = renderMarkdownToAnsi(stableText, width).split('\n')
   STABLE_RENDER_CACHES.set(key, { key: stableText, lines })
   // one entry per (generation,width) keeps memory bounded across themes
   if (STABLE_RENDER_CACHES.size > 8)
@@ -145,6 +147,20 @@ function renderStableRegion(
     if (oldest !== undefined) STABLE_RENDER_CACHES.delete(oldest)
   }
   return lines
+}
+
+const bodyWidth = (width: number): number =>
+  Math.max(width - BODY_INDENT.length, 1)
+
+// a settled answer, w/ the same rows its stream ended on
+export function renderAssistantMarkdown(
+  content: string,
+  width: number
+): string[]
+{
+  return renderMarkdownToAnsi(content, bodyWidth(width))
+    .split('\n')
+    .map((row) => BODY_INDENT + row)
 }
 
 // styled completed paragraphs + plain live tail; malformed mid-stream
@@ -156,16 +172,17 @@ export function renderStreamingMarkdown(
 ): string[]
 {
   const { stableText, unstableTail } = splitStableMarkdown(content)
-  const lines = [...renderStableRegion(stableText, width, themeGeneration)]
+  const inner = bodyWidth(width)
+  const lines = [...renderStableRegion(stableText, inner, themeGeneration)]
 
   if (unstableTail)
   {
+    const tail = foldText(sanitizeUntrustedText(unstableTail), inner)
     // the tail starts a new block, so keep the blank row the final render has
-    if (lines.length > 0) lines.push('   ')
-    lines.push(
-      ...wrapLines(sanitizeUntrustedText(unstableTail), width - 3, '   ')
-    )
+    const above = lines.at(-1)
+    if (above !== undefined && needsGap(above, tail[0]!)) lines.push('')
+    lines.push(...tail)
   }
 
-  return lines
+  return lines.map((row) => BODY_INDENT + row)
 }

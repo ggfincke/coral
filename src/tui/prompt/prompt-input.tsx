@@ -9,7 +9,8 @@ import {
   useRef,
   useState,
 } from 'react'
-import { Box, Text, usePaste } from 'ink'
+import { usePaste } from 'ink'
+import { LineList } from '../components/line-list.js'
 import { style } from '../theme.js'
 import { useCoralInput } from '../input/use-coral-input.js'
 import { useLiveState } from '../input/use-live-state.js'
@@ -72,7 +73,10 @@ import {
   type CommandSummary,
   type CompletionItem,
 } from './completion.js'
-import CompletionMenu, { buildCompletionMenuRows } from './completion-menu.js'
+import {
+  buildCompletionMenuRows,
+  renderCompletionRow,
+} from './completion-menu.js'
 import {
   buildPromptRenderModel,
   movePromptVertically,
@@ -98,6 +102,8 @@ export interface PromptInputProps
   maxHeight?: number
   allocatedHeight?: number
   onHeightChange?: (rows: number) => void
+  // paint one composer row edge to edge, blank allocated rows included
+  frameRow?: (row: string, index: number) => string
   filesCacheKey?: string
   completionCommands?: CommandSummary[]
   refreshFiles?: () => Promise<string[]>
@@ -167,6 +173,7 @@ export default function PromptInput({
   maxHeight = 17,
   allocatedHeight = maxHeight,
   onHeightChange,
+  frameRow = (row) => row,
   filesCacheKey,
   completionCommands = [],
   refreshFiles,
@@ -1308,23 +1315,16 @@ export default function PromptInput({
 
   useCoralInput(handleInput, { isActive: focus })
 
-  return (
-    <Box flexDirection="column" width={contentWidth} flexShrink={0}>
-      {displayedDraft.map((row, index) => (
-        <Box key={index} height={1} flexShrink={0}>
-          <Text wrap="truncate-end">
-            {displayPlaceholder ? style('muted')(row) : row || ' '}
-          </Text>
-        </Box>
-      ))}
-      {visibleHintRows > 0 && (
-        <Box height={1} flexShrink={0}>
-          <Text wrap="truncate-end">
-            {style('muted')(fitPromptLine(hint ?? '', contentWidth))}
-          </Text>
-        </Box>
-      )}
-      <CompletionMenu rows={completionRows} width={contentWidth} />
-    </Box>
-  )
+  const rows = [
+    ...displayedDraft.map((row) =>
+      displayPlaceholder ? style('muted')(row) : row
+    ),
+    ...(visibleHintRows > 0
+      ? [style('muted')(fitPromptLine(hint ?? '', contentWidth))]
+      : []),
+    ...completionRows.map(renderCompletionRow),
+  ]
+  while (rows.length < allocatedRows) rows.push('')
+
+  return <LineList lines={rows.map(frameRow)} />
 }

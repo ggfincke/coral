@@ -2,15 +2,18 @@
 // format conversation blocks into viewport-ready lines with visual hierarchy
 
 import chalk from 'chalk'
-import wrapAnsi from 'wrap-ansi'
 import { renderUnifiedDiff } from './diff.js'
 import {
   resolveToolResultView,
   toolResultCacheKey,
   toolResultExpansionRevision,
 } from './expansion.js'
-import { renderMarkdownToAnsi } from './markdown.js'
-import { renderStreamingMarkdown } from './stream-markdown.js'
+import { foldExact, foldText } from './markdown.js'
+import {
+  renderAssistantMarkdown,
+  renderStreamingMarkdown,
+} from './stream-markdown.js'
+import { band, bandEdge, fork, sprig, TREE_INDENT, trunk } from '../paint.js'
 import {
   hyperlinksRequested,
   prefersReducedMotion,
@@ -18,14 +21,8 @@ import {
 import { buildFileLink } from '../shell/links.js'
 import { formatElapsed } from '../shell/metrics.js'
 import { shimmerText } from './shimmer.js'
-import { getThemeGeneration, style } from '../theme.js'
-import {
-  expandTabs,
-  physicalLines,
-  SOFT_WRAP_OPTIONS,
-  visibleWidth,
-  wrapLines,
-} from '../wrap.js'
+import { getThemeGeneration, style, type Role } from '../theme.js'
+import { expandTabs, physicalLines, visibleWidth } from '../wrap.js'
 import type { ToolCallPresentation } from '../../tools/tool.js'
 import { ellipsize } from '../../utils/ellipsize.js'
 import {
@@ -33,7 +30,24 @@ import {
   stringifyForDisplay,
 } from '../../utils/untrusted-text.js'
 import { sanitizeUntrustedText, sanitizeStyledText } from './sanitize.js'
-import type { OutputBlock, ToolCallBlock } from './types.js'
+import type {
+  DiffBlock,
+  OutputBlock,
+  ToolCallBlock,
+  ToolResultBlock,
+} from './types.js'
+
+// the prompt mark & the thinking rail both put text in the fourth column
+const TEXT_INDENT = 3
+// tool output starts under the tool name, past the branch & status mark
+const OUTPUT_INDENT = TREE_INDENT + 2
+
+// a failed call's fill
+const BAND_INDENT = 3
+
+// columns left for text after an indent; tiny terminals wrap again later
+const textWidth = (width: number, indent: number): number =>
+  Math.max(width - indent, 8)
 
 // settle every call still owned by a terminal turn so none keeps animating
 export function failPendingToolCalls(
@@ -58,8 +72,144 @@ export function failPendingToolCalls(
 // braille spinner frames for in-progress tools
 const SPINNER_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏']
 
+// where a block sits in the tree of tool calls
+interface Placed
+{
+  block: OutputBlock
+  // a call, or output drawn under one
+  inGroup: boolean
+  // a later call follows in the group, so the trunk runs on past this block
+  more: boolean
+}
+
+interface Plan
+{
+  placed: Placed[]
+  // blocks before the first pending call; everything after ticks live
+  settled: number
+}
+
+type ToolOutput = ToolResultBlock | DiffBlock
+
+const isOutput = (block: OutputBlock | undefined): block is ToolOutput =>
+  block?.type === 'tool_result' || block?.type === 'diff'
+
+const place = (block: OutputBlock, inGroup: boolean): Placed => ({
+  block,
+  inGroup,
+  more: false,
+})
+
+// parallel calls are listed before their outputs, so draw each output under
+// the call that made it; a diff no call made is its own block
+function placeBlocks(blocks: readonly OutputBlock[]): Placed[]
+{
+  const placed: Placed[] = []
+  let at = 0
+  while (at < blocks.length)
+  {
+    const calls: ToolCallBlock[] = []
+    for (let block = blocks[at]; block?.type === 'tool_call';)
+    {
+      calls.push(block)
+      block = blocks[++at]
+    }
+    const outputs: ToolOutput[] = []
+    for (let block = blocks[at]; isOutput(block);)
+    {
+      outputs.push(block)
+      block = blocks[++at]
+    }
+    if (calls.length === 0 && outputs.length === 0)
+    {
+      placed.push(place(blocks[at++]!, false))
+      continue
+    }
+
+    // ids start over each round, & a round w/o output runs into the next one,
+    // so an output belongs to the latest call w/ its id
+    const owners = outputs.map(({ callId }) =>
+      callId === undefined
+        ? -1
+        : calls.findLastIndex((call) => call.callId === callId)
+    )
+    calls.forEach((call, index) =>
+    {
+      placed.push(place(call, true))
+      const owned = outputs.filter((_, at) => owners[at] === index)
+      placed.push(...owned.map((output) => place(output, true)))
+    })
+    const loose = outputs.filter((_, at) => owners[at]! < 0)
+    placed.push(...loose.map((output) => place(output, false)))
+  }
+  return placed
+}
+
+function buildPlan(
+  blocks: readonly OutputBlock[],
+  showThinking: boolean
+): Plan
+{
+  const placed = placeBlocks(blocks).filter(
+    ({ block }) => showThinking || block.type !== 'thinking'
+  )
+  let more = false
+  for (const entry of placed.toReversed())
+  {
+    entry.more = entry.inGroup && more
+    more = entry.inGroup && (more || entry.block.type === 'tool_call')
+  }
+  const pending = placed.findIndex(
+    ({ block }) => block.type === 'tool_call' && !block.status
+  )
+  return { placed, settled: pending < 0 ? placed.length : pending }
+}
+
+// one plan per blocks array & thinking view, so a tick never walks the blocks
+const PLAN_CACHE = new WeakMap<readonly OutputBlock[], Map<boolean, Plan>>()
+
+function planFor(blocks: readonly OutputBlock[], showThinking: boolean): Plan
+{
+  const plans = PLAN_CACHE.get(blocks) ?? new Map<boolean, Plan>()
+  PLAN_CACHE.set(blocks, plans)
+  const plan = plans.get(showThinking) ?? buildPlan(blocks, showThinking)
+  plans.set(showThinking, plan)
+  return plan
+}
+
+// a filled band closes w/ a half-row edge that already spaces what follows
+function endsInEdge({ block }: Placed): boolean
+{
+  return (
+    block.type === 'user' ||
+    (block.type === 'tool_result' && !!block.isError && block.content !== '')
+  )
+}
+
+// spacing between two neighbors; the trunk runs through it inside a turn
+function gapBetween(above: Placed | undefined, below?: Placed): string[]
+{
+  if (above && endsInEdge(above)) return []
+  if (isOutput(below?.block) && below?.inGroup) return []
+  const hangs =
+    below?.block.type === 'tool_call' &&
+    (above?.inGroup ||
+      above?.block.type === 'assistant' ||
+      above?.block.type === 'thinking')
+  return [hangs || above?.more ? trunk() : '']
+}
+
+// what a block's rows depend on besides the block itself
+interface View
+{
+  width: number
+  themeGeneration: number
+  forceExpanded: boolean
+  cwd?: string
+}
+
 // cached lines are only valid for the theme generation & expansion state they
-// were rendered under; width and expansion share one composite inner key
+// were rendered under; width, expansion & tree place share one inner key
 interface CachedLines
 {
   generation: number
@@ -72,9 +222,10 @@ const FINALIZED_BLOCK_CACHE = new WeakMap<
   Map<number, CachedLines>
 >()
 
-function blockCacheKey(width: number, expansion: number): number
+function blockCacheKey(placed: Placed, view: View): number
 {
-  return width * 2 + expansion
+  const expansion = toolResultCacheKey(placed.block, view.forceExpanded)
+  return (view.width * 2 + expansion) * 2 + Number(placed.more)
 }
 
 function getSpinnerFrame(tick: number): string
@@ -94,16 +245,11 @@ export function summarizeToolArgs(
   return ellipsize(flattenUntrustedText(summary), 60)
 }
 
-function getCachedBlockLines(
-  block: OutputBlock,
-  width: number,
-  generation: number,
-  render: () => string[],
-  cwd?: string,
-  forceExpanded = false
-): string[]
+function getCachedBlockLines(placed: Placed, view: View): string[]
 {
-  const key = blockCacheKey(width, toolResultCacheKey(block, forceExpanded))
+  const { block } = placed
+  const { themeGeneration: generation, cwd } = view
+  const key = blockCacheKey(placed, view)
   const widthCache = FINALIZED_BLOCK_CACHE.get(block)
   const cached = widthCache?.get(key)
   if (
@@ -118,7 +264,7 @@ function getCachedBlockLines(
     return cached.lines
   }
 
-  const lines = physicalLines(render(), width)
+  const lines = physicalLines(formatFinalizedBlock(placed, view), view.width)
   const nextWidthCache = widthCache ?? new Map<number, CachedLines>()
   nextWidthCache.delete(key)
   nextWidthCache.set(key, { generation, colorLevel: chalk.level, lines, cwd })
@@ -140,51 +286,77 @@ function toolDisplayLabel(
   return flattenUntrustedText(display?.label ?? toolName)
 }
 
-// format an in-progress tool call that depends on the current spinner frame
-function formatPendingToolCall(
+function callMark(
+  { status }: ToolCallBlock,
+  spinnerTick: number
+): { mark: string; branch?: Role }
+{
+  switch (status)
+  {
+    case 'recorded':
+      return { mark: style('muted')('·') }
+    case 'success':
+      return { mark: style('success')('✓') }
+    case 'error':
+      return { mark: style('error')('✗'), branch: 'error' }
+    case undefined:
+      return {
+        mark: style('primary')(getSpinnerFrame(spinnerTick)),
+        branch: 'primary',
+      }
+  }
+}
+
+// columns left of a call's output; the trunk only runs on to a later call
+const stemFor = (more: boolean): string =>
+  more ? trunk() : ' '.repeat(TREE_INDENT)
+
+// the newline that ends most output would draw a second blank row
+const dropFinalNewline = (text: string): string => text.replace(/\n$/, '')
+
+// only a pending call depends on the spinner frame
+function formatToolCall(
   block: ToolCallBlock,
-  width: number,
-  spinnerTick: number,
-  cwd?: string
+  more: boolean,
+  { width, cwd }: View,
+  spinnerTick = 0
 ): string[]
 {
-  const spinner = style('primary')(getSpinnerFrame(spinnerTick))
-  const label = toolDisplayLabel(block.toolName, block.display)
-  const argDisplay = formatToolArgDisplay(
+  const { mark, branch } = callMark(block, spinnerTick)
+  const label = chalk.bold(toolDisplayLabel(block.toolName, block.display))
+  const args = formatToolArgDisplay(
     block.toolName,
     block.args,
     block.display,
     cwd
   )
-
-  const header = `   ${chalk.dim('│')} ${spinner} ${chalk.bold(label)} ${argDisplay}`
-
-  return wrapLines(header, width)
+  const duration =
+    block.duration != null
+      ? style('muted')(` ${formatElapsed(block.duration)}`)
+      : ''
+  return foldText(
+    `${label} ${args}${duration}`,
+    textWidth(width, OUTPUT_INDENT)
+  ).map((row, index) =>
+    index === 0
+      ? `${fork(!more, branch)}${mark} ${row}`
+      : `${stemFor(more)}  ${row}`
+  )
 }
 
-// format assistant markdown into the '● Coral' header + wrapped body lines
-function formatAssistantText(content: string, width: number): string[]
-{
-  return [
-    '',
-    ` ${style('primary').bold('●')} ${chalk.bold('Coral')}`,
-    ...wrapLines(renderMarkdownToAnsi(content), width - 3, '   '),
-  ]
-}
+const speaker = (label: string): string => `${sprig()} ${label}`
 
-// live text: completed paragraphs style progressively while the unterminated
-// tail stays plain until it settles (see stream-markdown.ts)
-function formatStreamingAssistantText(
-  content: string,
-  width: number,
-  themeGeneration: number
-): string[]
+const thinkingRow = (text: string): string =>
+  `${style('thinking')(' ┊')} ${text}`
+
+const thinkingLabel = (): string => thinkingRow(style('thinking')('Thinking'))
+
+// one line of reasoning, wrapped beside its rail
+function formatThinkingLine(line: string, width: number): string[]
 {
-  return [
-    '',
-    ` ${style('primary').bold('●')} ${chalk.bold('Coral')}`,
-    ...renderStreamingMarkdown(content, width, themeGeneration),
-  ]
+  return foldText(expandTabs(line), textWidth(width, TEXT_INDENT)).map((row) =>
+    thinkingRow(style('muted')(row))
+  )
 }
 
 interface ThinkingCache
@@ -215,7 +387,6 @@ function formatStreamingThinking(
     return []
   }
   const sanitized = sanitizeUntrustedText(content)
-  const border = style('thinking')('│')
   const cached = thinkingCache
   const reusable =
     cached &&
@@ -229,18 +400,7 @@ function formatStreamingThinking(
   let lineChars = reusable ? cached.lineChars : 0
   const previousLength = reusable ? cached.completed.length : 0
   const formatLine = (line: string): string[] =>
-  {
-    // chalk styles empty interior lines when dimming a multiline string
-    const styled = line
-      ? chalk.dim(line)
-      : sanitized
-        ? chalk.dim('\n').split('\n')[0]!
-        : ''
-    return physicalLines(
-      wrapLines(styled, width - 6, '').map((row) => `   ${border} ${row}`),
-      width
-    )
-  }
+    physicalLines(formatThinkingLine(line, width), width)
   if (completed.length > previousLength)
   {
     for (const line of completed.slice(previousLength, -1).split('\n'))
@@ -264,16 +424,13 @@ function formatStreamingThinking(
         }
       : undefined
   return [
-    ...physicalLines(
-      ['', `   ${border} ${style('thinking').dim('Thinking')}`],
-      width
-    ),
+    ...physicalLines([thinkingLabel()], width),
     ...lines,
     ...formatLine(sanitized.slice(completed.length)),
   ]
 }
 
-// styled tool-arg summary — bash gets a '$ ' prefix, others dimmed
+// styled tool-arg summary; bash gets a '$ ' prefix
 // format a tool call's arg summary; with CORAL_HYPERLINKS=1 a recognized
 // path field is wrapped in an OSC 8 link after sanitization (the sanitizer
 // would strip the escape sequence, so linking happens last)
@@ -287,11 +444,10 @@ function formatToolArgDisplay(
   const argSummary = summarizeToolArgs(args, display)
   if (toolName === 'bash')
   {
-    return chalk.dim('$ ') + argSummary
+    return style('muted')('$ ') + argSummary
   }
 
-  const linked = maybeLinkifyPathArg(args, argSummary, display, cwd)
-  return chalk.dim(linked)
+  return maybeLinkifyPathArg(args, argSummary, display, cwd)
 }
 
 const PATH_ARG_FIELDS = ['path', 'file_path', 'notebook_path'] as const
@@ -320,185 +476,152 @@ function maybeLinkifyPathArg(
   return argSummary
 }
 
-// format a finalized output block into styled terminal lines
-function formatFinalizedBlock(
-  block: OutputBlock,
-  width: number,
-  cwd?: string,
-  forceExpanded = false
+function formatUserMessage(content: string, width: number): string[]
+{
+  const rows = expandTabs(sanitizeUntrustedText(content))
+    .split('\n')
+    .flatMap((line) => foldText(line, textWidth(width, TEXT_INDENT)))
+  return [
+    ...rows.map((row, index) =>
+      band(
+        'panel',
+        ` ${index === 0 ? style('user')('›') : ' '} ${chalk.bold(row)}`,
+        width
+      )
+    ),
+    bandEdge('panel', width),
+  ]
+}
+
+// tool output under its call: quiet when it worked, a tinted band when not
+function formatToolResult(
+  block: ToolResultBlock,
+  more: boolean,
+  { width, forceExpanded }: View
 ): string[]
 {
+  // collapse is decided here, not at construction, so ctrl+o reaches the
+  // full (bounded) content the block retained
+  const { text } = resolveToolResultView(block, forceExpanded)
+  if (!text) return []
+  const stem = stemFor(more)
+  const rows = expandTabs(sanitizeUntrustedText(dropFinalNewline(text)))
+    .split('\n')
+    .map((line) => foldExact(line, textWidth(width, OUTPUT_INDENT)))
+  if (!block.isError)
+  {
+    return rows.flat().map((row) => `${stem}  ${style('output')(row)}`)
+  }
+  // the fill starts one column before the status mark, so its stem is shorter
+  const edge = more ? style('stem')(' │ ') : ' '.repeat(BAND_INDENT)
+  const bandWidth = textWidth(width, BAND_INDENT)
+  // the first line says what failed
+  const [reason = [], ...rest] = rows
+  return [
+    ...[...reason.map((row) => style('error').bold(row)), ...rest.flat()].map(
+      (row) => edge + band('fail', `   ${row}`, bandWidth)
+    ),
+    edge + bandEdge('fail', bandWidth),
+  ]
+}
+
+// format a finalized output block into styled terminal lines
+function formatFinalizedBlock(placed: Placed, view: View): string[]
+{
+  const { block, more } = placed
+  const { width } = view
   switch (block.type)
   {
     case 'user':
-    {
-      const contentLines = sanitizeUntrustedText(block.content).split('\n')
-      const lines: string[] = []
-      lines.push('')
-      lines.push(` ${style('user').bold('›')} ${contentLines[0] ?? ''}`)
-      for (let i = 1; i < contentLines.length; i++)
-      {
-        lines.push(`   ${contentLines[i]!}`)
-      }
-      return lines
-    }
+      return formatUserMessage(block.content, width)
 
     case 'assistant':
-      return formatAssistantText(block.content, width)
+      return [
+        speaker(chalk.bold('Coral')),
+        ...renderAssistantMarkdown(block.content, width),
+      ]
 
     case 'thinking':
-    {
-      const lines: string[] = []
-      const border = style('thinking')('│')
-      lines.push('')
-      lines.push(`   ${border} ${style('thinking').dim('Thinking')}`)
-      const thinkLines = wrapLines(
-        chalk.dim(sanitizeUntrustedText(block.content)),
-        width - 6,
-        ''
-      )
-      for (const line of thinkLines)
-      {
-        lines.push(`   ${border} ${line}`)
-      }
-      return lines
-    }
+      return [
+        thinkingLabel(),
+        ...sanitizeUntrustedText(block.content)
+          .split('\n')
+          .flatMap((line) => formatThinkingLine(line, width)),
+      ]
 
     case 'tool_call':
-    {
-      const label = toolDisplayLabel(block.toolName, block.display)
-      const isError = block.status === 'error'
-      const statusMark =
-        block.status === 'recorded'
-          ? chalk.dim('·')
-          : isError
-            ? style('error')('✗')
-            : style('success')('✓')
-      const duration =
-        block.duration != null
-          ? chalk.dim(` ${formatElapsed(block.duration)}`)
-          : ''
-      const border = isError ? style('error')('│') : chalk.dim('│')
-      const argDisplay = formatToolArgDisplay(
-        block.toolName,
-        block.args,
-        block.display,
-        cwd
-      )
-
-      const header = `   ${border} ${statusMark} ${chalk.bold(label)} ${argDisplay}${duration}`
-      return wrapLines(header, width)
-    }
+      return formatToolCall(block, more, view)
 
     case 'tool_result':
-    {
-      // collapse is decided here, not at construction, so ctrl+o reaches the
-      // full (bounded) content the block retained
-      const view = resolveToolResultView(block, forceExpanded)
-      if (!view.text) return []
-      return formatToolResultLines(view.text, block.isError ?? false, width)
-    }
+      return formatToolResult(block, more, view)
 
     case 'diff':
-    {
-      const border = chalk.dim('│')
-      const rendered = renderUnifiedDiff(block.unified, Math.max(width - 8, 12))
-      return rendered.map((line) => `   ${border}   ${line}`)
-    }
+      return renderUnifiedDiff(
+        dropFinalNewline(block.unified),
+        Math.max(width - OUTPUT_INDENT, 12)
+      ).map((line) => `${stemFor(more)}  ${line}`)
 
     case 'error':
-    {
-      const lines: string[] = []
-      lines.push('')
-      lines.push(` ${style('error').bold('✗')} ${style('error')('Error')}`)
-      lines.push(
-        ...wrapLines(
+      return [
+        ` ${style('error').bold('✗')} ${style('error')('Error')}`,
+        ...foldText(
           style('error')(sanitizeUntrustedText(block.content)),
-          width - 3,
-          '   '
-        )
-      )
-      return lines
-    }
+          textWidth(width, TEXT_INDENT)
+        ).map((row) => ' '.repeat(TEXT_INDENT) + row),
+      ]
 
     case 'system':
-    {
-      const lines: string[] = []
-      lines.push('')
-      // preserve app-built chalk styling while stripping dangerous controls —
+      // preserve app-built chalk styling while stripping dangerous controls;
       // system blocks carry styled formatter output (/status, /theme, etc.)
-      for (const line of sanitizeStyledText(block.content).split('\n'))
-      {
-        lines.push(`   ${chalk.dim(line)}`)
-      }
-      return lines
-    }
+      return sanitizeStyledText(block.content)
+        .split('\n')
+        .flatMap((line) =>
+          foldExact(style('muted')(line), textWidth(width, TEXT_INDENT))
+        )
+        .map((row) => ' '.repeat(TEXT_INDENT) + row)
   }
 }
 
-// format a block while caching finalized content by identity, width, and theme
+// a pending call changes w/ every tick; all else is cached by identity, width,
+// theme & place in the tree
 function formatBlock(
-  block: OutputBlock,
-  width: number,
-  spinnerTick: number,
-  themeGeneration: number,
-  cwd?: string,
-  forceExpanded = false
+  placed: Placed,
+  view: View,
+  spinnerTick: number
 ): string[]
 {
-  if (block.type === 'tool_call' && !block.status)
-  {
-    return physicalLines(
-      formatPendingToolCall(block, width, spinnerTick, cwd),
-      width
-    )
-  }
-
-  return getCachedBlockLines(
-    block,
-    width,
-    themeGeneration,
-    () => formatFinalizedBlock(block, width, cwd, forceExpanded),
-    cwd,
-    forceExpanded
-  )
+  const { block, more } = placed
+  return block.type === 'tool_call' && !block.status
+    ? physicalLines(formatToolCall(block, more, view, spinnerTick), view.width)
+    : getCachedBlockLines(placed, view)
 }
 
-// format tool result output with left-border continuation style
-function formatToolResultLines(
-  content: string,
-  isError: boolean,
-  width: number
-): string[]
+interface Rows
 {
-  const textStyle = isError ? style('error') : chalk.dim
-  const border = isError ? style('error')('│') : chalk.dim('│')
-  const maxWidth = Math.max(width - 8, 12)
-  const contentLines = expandTabs(sanitizeUntrustedText(content)).split('\n')
-  const result: string[] = []
+  lines: string[]
+  results: ToolResultSpan[]
+}
 
-  for (const raw of contentLines)
+function renderPlaced(
+  { placed }: Plan,
+  from: number,
+  to: number,
+  view: View,
+  spinnerTick = 0
+): Rows
+{
+  const lines: string[] = []
+  const results: ToolResultSpan[] = []
+  for (let index = from; index < to; index++)
   {
-    if (visibleWidth(raw) > maxWidth)
-    {
-      // hard-break words wider than the row (CJK runs, long paths) so every
-      // continuation keeps the gutter instead of a later bare wrap
-      const wrapped = wrapAnsi(raw, maxWidth, {
-        ...SOFT_WRAP_OPTIONS,
-        hard: true,
-      }).split('\n')
-      for (const segment of wrapped)
-      {
-        result.push(`   ${border}   ${textStyle(segment)}`)
-      }
-    }
-    else
-    {
-      result.push(`   ${border}   ${textStyle(raw)}`)
-    }
+    const entry = placed[index]!
+    lines.push(...gapBetween(placed[index - 1], entry))
+    const start = lines.length
+    lines.push(...formatBlock(entry, view, spinnerTick))
+    if (entry.block.type === 'tool_result')
+      results.push({ block: entry.block, start, end: lines.length })
   }
-
-  return result
+  return { lines, results }
 }
 
 export interface TranscriptOptions
@@ -535,7 +658,7 @@ export interface CommittedTranscript
   // shared w/ every caller: never mutate these arrays
   lines: string[]
   results: ToolResultSpan[]
-  // blocks before the first pending tool call; everything after ticks live
+  // blocks above the first pending tool call; everything below ticks live
   blockCount: number
 }
 
@@ -544,14 +667,6 @@ const COMMITTED_CACHE = new WeakMap<
   Map<string, CommittedTranscript>
 >()
 const MAX_COMMITTED_CACHE_ENTRIES = 4
-
-function committedBoundary(blocks: readonly OutputBlock[]): number
-{
-  const pending = blocks.findIndex(
-    (block) => block.type === 'tool_call' && !block.status
-  )
-  return pending < 0 ? blocks.length : pending
-}
 
 // rows for the settled prefix of the transcript, cached on the blocks array
 // identity: React replaces that array on every block change but not on the
@@ -567,7 +682,8 @@ export function buildCommittedTranscript(
     themeGeneration = getThemeGeneration(),
     forceExpanded = false,
   } = opts
-  const blockCount = committedBoundary(blocks)
+  const plan = planFor(blocks, showThinking)
+  const blockCount = plan.settled
   const key = [
     width,
     forceExpanded ? 1 : 0,
@@ -587,19 +703,8 @@ export function buildCommittedTranscript(
     return cached
   }
 
-  const lines: string[] = []
-  const results: ToolResultSpan[] = []
-  for (const block of blocks.slice(0, blockCount))
-  {
-    if (!showThinking && block.type === 'thinking') continue
-    const start = lines.length
-    lines.push(
-      ...formatBlock(block, width, 0, themeGeneration, opts.cwd, forceExpanded)
-    )
-    if (block.type === 'tool_result')
-      results.push({ block, start, end: lines.length })
-  }
-  const built = { lines, results, blockCount }
+  const view = { width, themeGeneration, forceExpanded, cwd: opts.cwd }
+  const built = { ...renderPlaced(plan, 0, blockCount, view), blockCount }
   if (!byKey)
   {
     byKey = new Map()
@@ -616,11 +721,12 @@ export function buildCommittedTranscript(
 }
 
 // rows after the committed prefix: pending calls, streaming reasoning and
-// text, and the waiting indicator. spans are relative to this tail
+// text, and the waiting indicator. spans are relative to this tail, & fromBlock
+// counts blocks as drawn, like blockCount
 export function buildLiveTranscript(
   opts: TranscriptOptions,
   fromBlock: number
-): { lines: string[]; results: ToolResultSpan[] }
+): Rows
 {
   const {
     blocks,
@@ -634,72 +740,48 @@ export function buildLiveTranscript(
     themeGeneration = getThemeGeneration(),
     forceExpanded = false,
   } = opts
-  const transcript: string[] = []
-  const results: ToolResultSpan[] = []
+  const plan = planFor(blocks, showThinking)
+  const view = { width, themeGeneration, forceExpanded, cwd: opts.cwd }
+  const { lines, results } = renderPlaced(
+    plan,
+    fromBlock,
+    plan.placed.length,
+    view,
+    spinnerTick
+  )
+  // the first live row needs a gap only if the block above left none
+  let gap = gapBetween(plan.placed.at(-1))
 
-  for (const block of blocks.slice(fromBlock))
+  const thinking = formatStreamingThinking(
+    showThinking ? streamingThinking : '',
+    width,
+    themeGeneration
+  )
+  if (thinking.length > 0) lines.push(...gap, ...thinking)
+  else if (streamingThinking)
   {
-    if (!showThinking && block.type === 'thinking')
-    {
-      continue
-    }
-    const start = transcript.length
-    transcript.push(
-      ...formatBlock(
-        block,
-        width,
-        spinnerTick,
-        themeGeneration,
-        opts.cwd,
-        forceExpanded
-      )
-    )
-    if (block.type === 'tool_result')
-      results.push({ block, start, end: transcript.length })
+    const hint = `${thinkingLabel()} ${style('muted')('· ctrl+t to show')}`
+    lines.push(...gap, ...physicalLines([hint], width))
   }
-
-  if (showThinking)
-  {
-    transcript.push(
-      ...formatStreamingThinking(streamingThinking, width, themeGeneration)
-    )
-  }
-  else
-  {
-    thinkingCache = undefined
-    if (streamingThinking)
-    {
-      const border = style('thinking')('│')
-      transcript.push(
-        ...physicalLines(
-          [
-            '',
-            `   ${border} ${style('thinking').dim('Thinking')} ${chalk.dim('· ctrl+t to show')}`,
-          ],
-          width
-        )
-      )
-    }
-  }
+  if (streamingThinking) gap = ['']
 
   // render streaming assistant text after reasoning
   const live: string[] = []
   if (streaming)
   {
     live.push(
-      ...formatStreamingAssistantText(streaming, width, themeGeneration)
+      ...gap,
+      speaker(chalk.bold('Coral')),
+      ...renderStreamingMarkdown(streaming, width, themeGeneration)
     )
   }
   else if (showWaitingIndicator)
   {
-    live.push('')
-    live.push(
-      ` ${style('primary').bold('●')} ${shimmerText('thinking...', waitingElapsed)}`
-    )
+    live.push(...gap, speaker(shimmerText('thinking...', waitingElapsed)))
   }
 
-  transcript.push(...physicalLines(live, width))
-  return { lines: transcript, results }
+  lines.push(...physicalLines(live, width))
+  return { lines, results }
 }
 
 export function buildTranscriptLayout(opts: TranscriptOptions): {
@@ -731,6 +813,16 @@ export function maxScrollOffset(
   return Math.max(totalLines - viewportHeight, 0)
 }
 
+// an edge row w/o the band it closes is only a stray strip; an edge under a
+// failed call keeps its trunk
+export function blankCutEdge(row: string): string
+{
+  const width = visibleWidth(row)
+  if (row === bandEdge('panel', width)) return ''
+  const edge = bandEdge('fail', width - BAND_INDENT)
+  return edge && row.endsWith(edge) ? row.slice(0, -edge.length) : row
+}
+
 export function sliceViewport(
   lines: string[],
   viewportHeight: number,
@@ -743,7 +835,9 @@ export function sliceViewport(
   )
   const end = Math.max(lines.length - clampedOffset, 0)
   const start = Math.max(end - viewportHeight, 0)
-  return lines.slice(start, end)
+  const visible = lines.slice(start, end)
+  if (start > 0 && visible.length > 0) visible[0] = blankCutEdge(visible[0]!)
+  return visible
 }
 
 export function padLinesTop(lines: string[], height: number): string[]

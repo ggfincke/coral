@@ -218,10 +218,10 @@ sandboxing and automatic integration are not included.
 
 ## Interactive use
 
-The header identifies the workspace, active model, and permission mode. Above
-the framed composer, separate rows show activity and elapsed time, the latest
-reported decode and prefill speeds, context usage, and cumulative session
-tokens. Statistics wrap onto additional rows in narrow terminals; unavailable
+The header identifies the workspace, active model, and permission mode. A
+status row above the message box shows activity and elapsed time. Below it are
+the latest reported decode and prefill speeds, context usage, and cumulative
+session tokens, then the keys that work right now. Statistics wrap onto additional rows in narrow terminals; unavailable
 measurements show a dash. `/status` includes the session ID and message count.
 
 - Type a normal prompt to start an agent turn.

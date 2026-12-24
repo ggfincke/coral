@@ -116,7 +116,7 @@ function formatTurnRow(
   width: number
 ): string[]
 {
-  const marker = selected ? style('accent')('›') : chalk.dim(' ')
+  const marker = selected ? '›' : ' '
   const preview = previewBacktrackTurn(turn.content)
   const text = selected ? chalk.bold(preview) : preview
   const row = truncateLine(` ${marker} ${text}`, width)
@@ -125,20 +125,20 @@ function formatTurnRow(
 
 export function buildBacktrackLines(opts: BacktrackLinesOptions): string[]
 {
-  const width = Math.max(opts.width, 1)
-  const height = Math.max(opts.height, 0)
-  if (height === 0) return []
+  const width = Math.max(Math.floor(opts.width), 0)
+  const height = Math.max(Math.floor(opts.height), 0)
+  if (width === 0 || height === 0) return []
   const lines: string[] = [
-    `${style('primary').bold('backtrack')} ${chalk.dim('fork from this prompt')}`,
-    chalk.dim('enter forks · esc cancels'),
-    chalk.dim('Original saved; files and todo board stay current.'),
+    `${style('primary').bold('backtrack')} ${style('muted')('fork from this prompt')}`,
+    style('muted')('enter forks · esc cancels'),
+    style('muted')('Original saved; files and todo board stay current.'),
   ]
     .slice(0, Math.max(height - 1, 0))
     .map((line) => truncateLine(line, width))
 
   if (opts.turns.length === 0)
   {
-    lines.push(chalk.dim('  no earlier prompts'))
+    lines.push(truncateLine(style('muted')('  no earlier prompts'), width))
     return lines.slice(0, height)
   }
 

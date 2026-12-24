@@ -168,7 +168,7 @@ Child: 24 tool-round cap; read-only tools listed above; no MCP; no `todo_write`;
 
 ### `todo_write`
 
-Replace the whole list each call. **Required:** `todos` array of `{ content, status }` where status is `pending` | `in_progress` | `completed`. **At most** one `in_progress` (zero is allowed). Empty list: `Cleared the task list`. Glyphs: `[ ]` `[~]` `[x]` in `/todo` text; the live panel uses `○` `◐` `●`.
+Replace the whole list each call. **Required:** `todos` array of `{ content, status }` where status is `pending` | `in_progress` | `completed`. **At most** one `in_progress` (zero is allowed). Empty list: `Cleared the task list`. Glyphs: `[ ]` `[~]` `[x]` in `/todo` text; the live panel uses `○` `●` `✓`.
 
 `/todo` and `/todo clear` are the user-facing views. State is per primary Agent and persisted with the session. Undo restores todo snapshots when the turn recorded a change.
 

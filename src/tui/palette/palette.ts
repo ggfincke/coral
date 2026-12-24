@@ -2,11 +2,20 @@
 // command palette entries, ranking, and terminal-line rendering
 
 import chalk from 'chalk'
-import { selectionStyle, style } from '../theme.js'
+import { style } from '../theme.js'
+import {
+  band,
+  chip,
+  panelBottom,
+  panelInnerWidth,
+  panelRow,
+  panelTop,
+  type Panel,
+} from '../paint.js'
 import { sanitizeUntrustedLine } from '../../utils/untrusted-text.js'
-import { padEnd, truncateLine, visibleWidth } from '../wrap.js'
+import { padEnd, physicalLines, truncateLine, visibleWidth } from '../wrap.js'
 import { appendDraftInput, deleteDraftGrapheme } from '../prompt/grapheme.js'
-import type { CommandInfo } from '../commands/contracts.js'
+import { COMMAND_SECTIONS, type CommandInfo } from '../commands/contracts.js'
 import type {
   KeybindingAction,
   KeybindingSummary,
@@ -202,6 +211,90 @@ export function reducePaletteInput(
   return { handled: false, state }
 }
 
+// fixed name column matches the approved palette mock for built-in commands
+const NAME_COLUMN = 17
+// transcript width for 98+ column terminals (App subtracts 2 for paddingX)
+const SECTION_MIN_WIDTH = 96
+
+function entrySection(
+  entries: PaletteEntry[],
+  index: number,
+  query: string
+): string | undefined
+{
+  if (query.trim()) return undefined
+  const entry = entries[index]
+  if (!entry) return undefined
+  if (entry.kind === 'command')
+  {
+    const section = COMMAND_SECTIONS[entry.command?.slice(1) ?? '']
+    if (section) return section
+    if (index > 0 && entries[index - 1]?.command === '/exit') return 'Skills'
+    return undefined
+  }
+  if (index === 0 || entries[index - 1]?.kind !== 'keybinding')
+    return 'Keybindings'
+  return undefined
+}
+
+function formatFilterContent(query: string, budget: number): string
+{
+  const clean = sanitizeUntrustedLine(query)
+  const prompt = `${style('user')('›')} `
+  const fieldBudget = Math.max(budget - 2, 1)
+  if (!clean)
+  {
+    const shown = truncateLine('type to filter', fieldBudget)
+    return `${prompt}${chalk.inverse(shown[0] ?? ' ')}${style('muted')(shown.slice(1))}`
+  }
+  const textBudget = Math.max(fieldBudget - 1, 0)
+  if (textBudget === 0) return `${prompt}${chalk.inverse(' ')}`
+  if (visibleWidth(clean) <= textBudget)
+    return `${prompt}${clean}${chalk.inverse(' ')}`
+  const tail = Array.from(clean).slice(-textBudget)
+  while (tail.length > 0 && visibleWidth(`…${tail.join('')}`) > textBudget)
+  {
+    tail.shift()
+  }
+  return `${prompt}${truncateLine(`…${tail.join('')}`, textBudget)}${chalk.inverse(' ')}`
+}
+
+function buildFilterBox(
+  query: string,
+  selectedIndex: number,
+  total: number,
+  width: number,
+  height: number
+): string[]
+{
+  if (height < 2) return []
+  if (height < 4 || width < 8)
+  {
+    return [truncateLine(formatFilterContent(query, width), width)]
+  }
+  const count = `${total > 0 ? selectedIndex + 1 : 0}/${total}`
+  const tabBudget = Math.max(width - 6, 0)
+  const fullTab = `command palette · ${count} · ctrl+p`
+  const shortTab = `palette · ${count}`
+  const tabText =
+    visibleWidth(fullTab) <= tabBudget
+      ? fullTab
+      : visibleWidth(shortTab) <= tabBudget
+        ? shortTab
+        : count
+  const panel: Panel = {
+    fill: 'panel',
+    width,
+    tab: style('user')(tabText),
+    outline: 'muted',
+  }
+  return [
+    panelTop(panel),
+    panelRow(panel, formatFilterContent(query, panelInnerWidth(width))),
+    panelBottom(panel),
+  ]
+}
+
 // preserve the complete filter while keeping its newest text visible
 export function formatPickerQuery(
   query: string,
@@ -210,38 +303,99 @@ export function formatPickerQuery(
 ): string
 {
   const clean = sanitizeUntrustedLine(query)
-  if (!clean) return chalk.dim(truncateLine(placeholder, width))
+  if (!clean) return style('muted')(truncateLine(placeholder, width))
   const full = `query: ${clean}`
-  if (visibleWidth(full) <= width) return chalk.dim(full)
+  if (visibleWidth(full) <= width) return style('muted')(full)
   const tail = Array.from(clean).slice(-Math.max(width, 1))
   while (tail.length > 0 && visibleWidth(`query: …${tail.join('')}`) > width)
   {
     tail.shift()
   }
-  return chalk.dim(truncateLine(`query: …${tail.join('')}`, width))
+  return style('muted')(truncateLine(`query: …${tail.join('')}`, width))
 }
 
-function formatEntry(
+interface FormattedEntry
+{
+  line: string
+  cut: boolean
+  detailText: string
+}
+
+function formatEntryRow(
   entry: PaletteEntry,
   selected: boolean,
-  width: number
-): string
+  width: number,
+  section?: string
+): FormattedEntry
 {
-  const marker = selected ? '›' : ' '
-  const title = selected
-    ? chalk.bold(sanitizeUntrustedLine(entry.title))
-    : sanitizeUntrustedLine(entry.title)
-  const detail = selected
-    ? sanitizeUntrustedLine(entry.detail)
-    : chalk.dim(sanitizeUntrustedLine(entry.detail))
+  const cleanTitle = sanitizeUntrustedLine(entry.title)
+  const cleanDetail = sanitizeUntrustedLine(entry.detail)
   const disabled = entry.kind === 'keybinding' && !entry.action
-  const suffix = disabled
-    ? selected
-      ? ' · press key'
-      : chalk.dim(' · press key')
-    : ''
-  const row = truncateLine(` ${marker} ${title}${suffix}  ${detail}`, width)
-  return selected ? selectionStyle()(padEnd(row, width)) : row
+  // the note outlives a long description, since enter does nothing here
+  const note = disabled ? ' · press key' : ''
+  const fullDetail = cleanDetail + note
+  const maxTitle = Math.max(width - 6, 1)
+  const titleText = truncateLine(cleanTitle, maxTitle)
+  const titleCut = visibleWidth(cleanTitle) > maxTitle
+  const nameCol = Math.min(
+    Math.max(NAME_COLUMN, visibleWidth(titleText) + 4),
+    Math.max(width - 2, 0)
+  )
+  const prefix = selected ? style('primary')(' ›') : '  '
+  const shown = selected
+    ? ` ${chip('primary', titleText)}`
+    : `  ${chalk.bold(titleText)}`
+  const left = `${prefix}${padEnd(shown, nameCol)}`
+  const leftWidth = visibleWidth(left)
+  const rawTag = section && width >= SECTION_MIN_WIDTH ? `${section} ` : ''
+  const tagText =
+    rawTag && width - leftWidth - visibleWidth(rawTag) - 1 >= 16 ? rawTag : ''
+  const tagWidth = tagText ? visibleWidth(tagText) : 0
+  const descRoom = Math.max(width - leftWidth - tagWidth - 1, 0)
+  const cut = titleCut || visibleWidth(fullDetail) > descRoom
+  const shownDesc = truncateLine(
+    truncateLine(cleanDetail, Math.max(descRoom - visibleWidth(note), 0)) +
+      note,
+    descRoom
+  )
+  let row = `${left}${selected ? shownDesc : style('output')(shownDesc)}`
+  if (tagText)
+  {
+    const gap = Math.max(width - visibleWidth(row) - tagWidth, 1)
+    row = `${row}${' '.repeat(gap)}${style('primary')(tagText)}`
+  }
+  const bounded = truncateLine(row, width)
+  return {
+    line: selected ? band('panel', bounded, width) : bounded,
+    cut,
+    detailText: titleCut ? `${cleanTitle}: ${fullDetail}` : fullDetail,
+  }
+}
+
+function wrapDetail(text: string, width: number): string[]
+{
+  // the space at a break stays behind, so every line starts flush
+  return physicalLines([text], Math.max(width - 2, 1)).map((line) =>
+    line.trimStart()
+  )
+}
+
+// the picked row's full text, ending in … when the rows run out
+function detailBlock(text: string, width: number, rows: number): string[]
+{
+  const wrapped = wrapDetail(text, width)
+  const shown = wrapped.slice(0, rows)
+  if (wrapped.length > rows && rows > 0)
+    shown[rows - 1] = truncateLine(
+      wrapped.slice(rows - 1).join(' '),
+      Math.max(width - 2, 1)
+    )
+  return shown.map((line) => style('muted')(`  ${line}`))
+}
+
+function blankRows(count: number): string[]
+{
+  return Array<string>(Math.max(count, 0)).fill('')
 }
 
 export function buildPaletteLines(opts: PaletteLinesOptions): string[]
@@ -249,54 +403,63 @@ export function buildPaletteLines(opts: PaletteLinesOptions): string[]
   const width = Math.max(Math.floor(opts.width), 0)
   const height = Math.max(Math.floor(opts.height), 0)
   if (width === 0 || height === 0) return []
-  const lines: string[] = []
-  if (height >= 2)
-    lines.push(
-      `${style('primary').bold('command palette')} ${chalk.dim('ctrl+p')}`
-    )
-  if (height >= 3)
-    lines.push(
-      formatPickerQuery(
-        opts.query,
-        width,
-        'type to filter · enter to run · esc cancels'
-      )
-    )
-  if (height >= 6)
-    lines.push(
-      chalk.dim(
-        `${opts.entries.length ? opts.selectedIndex + 1 : 0}/${opts.entries.length}`
-      )
-    )
+  const selectedIndex =
+    opts.entries.length > 0
+      ? Math.min(Math.max(opts.selectedIndex, 0), opts.entries.length - 1)
+      : 0
+  const boxLines = buildFilterBox(
+    opts.query,
+    selectedIndex,
+    opts.entries.length,
+    width,
+    height
+  )
+  const above = height - boxLines.length
 
   if (opts.entries.length === 0)
   {
-    lines.push(chalk.dim('  no matches'))
+    const lines = [
+      style('muted')('  no matches'),
+      ...blankRows(above - 1),
+      ...boxLines,
+    ]
     return lines.slice(0, height).map((line) => truncateLine(line, width))
   }
 
-  const availableHeight = height - lines.length
-  const selectedIndex = Math.min(
-    Math.max(opts.selectedIndex, 0),
-    opts.entries.length - 1
+  const rows = opts.entries.map((entry, index) =>
+    formatEntryRow(
+      entry,
+      index === selectedIndex,
+      width,
+      entrySection(opts.entries, index, opts.query)
+    )
   )
-  const detailRows = availableHeight >= 5 ? 2 : 0
-  const listRows = availableHeight - detailRows
+  // room for the longest cut text in the list, so moving the selection never
+  // resizes the list; short windows keep the rows for entries
+  const detailRows = Math.min(
+    Math.max(
+      ...rows.map((row) =>
+        row.cut ? wrapDetail(row.detailText, width).length : 0
+      )
+    ),
+    Math.max(above - 5, 0)
+  )
+  const gapRows = above >= 2 ? 1 : 0
+  const listRows = Math.max(above - gapRows - detailRows, 1)
   const start = Math.min(
     Math.max(selectedIndex - Math.floor(listRows / 2), 0),
-    Math.max(opts.entries.length - listRows, 0)
+    Math.max(rows.length - listRows, 0)
   )
-  const end = Math.min(start + listRows, opts.entries.length)
-  for (let index = start; index < end; index++)
-  {
-    lines.push(
-      formatEntry(opts.entries[index]!, index === selectedIndex, width)
-    )
-  }
-  if (detailRows)
-  {
-    const selected = opts.entries[selectedIndex]!
-    lines.push('', chalk.dim(sanitizeUntrustedLine(selected.detail)))
-  }
+  const listLines = rows.slice(start, start + listRows).map((row) => row.line)
+  const picked = rows[selectedIndex]!
+  const detailLines = picked.cut
+    ? detailBlock(picked.detailText, width, detailRows)
+    : []
+  const lines = [
+    ...listLines,
+    ...blankRows(above - listLines.length - detailLines.length),
+    ...detailLines,
+    ...boxLines,
+  ]
   return lines.slice(0, height).map((line) => truncateLine(line, width))
 }

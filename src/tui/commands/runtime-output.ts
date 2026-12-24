@@ -13,7 +13,13 @@ import {
   type SkillIndex,
   type SkillRecord,
 } from '../../skills/types.js'
-import { getTheme, style, type Role, type RoleColor } from '../theme.js'
+import {
+  colorStyle,
+  getTheme,
+  style,
+  type Role,
+  type RoleColor,
+} from '../theme.js'
 import { THEMES } from '../themes.js'
 import { sanitizeUntrustedText } from '../transcript/sanitize.js'
 import { coralHeader } from './output.js'
@@ -21,7 +27,7 @@ import { coralHeader } from './output.js'
 function formatRejectedSkill(record: SkillRecord): string
 {
   const { name, source, root } = skillDisplayFields(record)
-  return `    ${style('warning')('Rejected collision:')} ${name}  ${source}\n      ${chalk.dim(root)}`
+  return `    ${style('warning')('Rejected collision:')} ${name}  ${source}\n      ${style('muted')(root)}`
 }
 
 // keep MCP availability copy consistent across status and mode formatters
@@ -44,7 +50,7 @@ export function formatPermissionsHelp(yolo: boolean): string
     `  ${style('user')('/permissions yolo')}            — auto-approve gated calls; exact pre-trusted MCP yoloTools only\n` +
     `  ${style('user')('/permissions grants')}          — list this workspace's persistent tool grants\n` +
     `  ${style('user')('/permissions revoke <tool>')}   — forget a grant (or ${chalk.bold('all')}); the tool prompts again\n` +
-    `  ${chalk.dim('ctrl+y')}                       — quick toggle`
+    `  ${style('muted')('ctrl+y')}                       — quick toggle`
   )
 }
 
@@ -57,13 +63,13 @@ export function formatToolGrants(
   const where = sanitizeUntrustedText(workspace)
   if (records.length === 0)
   {
-    return `No persistent tool grants for ${where}\n${chalk.dim('Press (p) on a tool approval to remember it for this workspace.')}`
+    return `No persistent tool grants for ${where}\n${style('muted')('Press (p) on a tool approval to remember it for this workspace.')}`
   }
   const lines = records.map(
     (record) =>
-      `  ${style('warning')(record.toolName)}  ${chalk.dim(`granted ${record.approvedAt}`)}`
+      `  ${style('warning')(record.toolName)}  ${style('muted')(`granted ${record.approvedAt}`)}`
   )
-  return `Persistent tool grants for ${where}:\n${lines.join('\n')}\n${chalk.dim('/permissions revoke <tool> forgets one; /permissions revoke all forgets every grant here.')}`
+  return `Persistent tool grants for ${where}:\n${lines.join('\n')}\n${style('muted')('/permissions revoke <tool> forgets one; /permissions revoke all forgets every grant here.')}`
 }
 
 export function formatToolGrantRevoked(
@@ -127,7 +133,7 @@ function formatMcpServer(status: McpServerStatus): string[]
     status.state === 'ready'
       ? style('success')(status.state)
       : status.state === 'configured'
-        ? chalk.dim(status.state)
+        ? style('muted')(status.state)
         : style('warning')(status.state)
   const lines = [
     `  ${style('user')(clean(status.alias))}  ${state}`,
@@ -167,7 +173,7 @@ export function formatMcpStatus(status: McpStatus): string
       style('warning')(
         '  Only exact yoloTools with current persisted launch trust can start.'
       ),
-      chalk.dim(
+      style('muted')(
         '  Missing or stale trust is skipped without prompting; switch to ask and send a turn to review it.'
       )
     )
@@ -188,7 +194,9 @@ export function formatMcpStatus(status: McpStatus): string
   {
     if (status.configIssues.length === 0)
     {
-      lines.push(chalk.dim('  No MCP servers are configured in ~/.coral.json.'))
+      lines.push(
+        style('muted')('  No MCP servers are configured in ~/.coral.json.')
+      )
     }
     return lines.join('\n')
   }
@@ -199,7 +207,10 @@ export function formatMcpStatus(status: McpStatus): string
     if (index > 0) lines.push('')
     lines.push(...formatMcpServer(server))
   }
-  lines.push('', chalk.dim('  Config changes require a new Coral session.'))
+  lines.push(
+    '',
+    style('muted')('  Config changes require a new Coral session.')
+  )
   return lines.join('\n')
 }
 
@@ -208,7 +219,7 @@ export function formatSkillsStatus(skills: SkillIndex): string
   const lines = [coralHeader('skills'), '']
   if (skills.size === 0)
   {
-    lines.push(chalk.dim(`  No skills installed. ${PERSONAL_SKILLS_HINT}`))
+    lines.push(style('muted')(`  No skills installed. ${PERSONAL_SKILLS_HINT}`))
     return lines.join('\n')
   }
 
@@ -220,8 +231,8 @@ export function formatSkillsStatus(skills: SkillIndex): string
     if (index > 0) lines.push('')
     const { name, source, root, description } = skillDisplayFields(skill)
     lines.push(
-      `  ${style('user')(name)}  ${chalk.dim(source)}`,
-      `    ${chalk.dim(root)}`,
+      `  ${style('user')(name)}  ${style('muted')(source)}`,
+      `    ${style('muted')(root)}`,
       `    ${description}`
     )
     const collision = collisions.get(canonicalSkillName(skill.name))
@@ -232,16 +243,16 @@ export function formatSkillsStatus(skills: SkillIndex): string
   }
   lines.push(
     '',
-    chalk.dim('  Type /name to run a skill. /skills does not load a package.')
+    style('muted')(
+      '  Type /name to run a skill. /skills does not load a package.'
+    )
   )
   return lines.join('\n')
 }
 
 function swatch(color: RoleColor): string
 {
-  return 'ansi' in color
-    ? chalk[color.ansi]('●')
-    : chalk.rgb(color.r, color.g, color.b)('●')
+  return colorStyle(color)('●')
 }
 
 const SWATCH_ROLES: Role[] = ['primary', 'accent', 'user', 'code', 'muted']
@@ -256,10 +267,10 @@ export function formatThemeList(): string
     const dots = SWATCH_ROLES.map((role) => swatch(theme.roles[role])).join(' ')
     const marker = theme === current ? style('primary')('›') : ' '
     lines.push(
-      `${marker} ${dots}  ${theme.name.padEnd(maxName)}  ${chalk.dim(theme.description)}`
+      `${marker} ${dots}  ${theme.name.padEnd(maxName)}  ${style('muted')(theme.description)}`
     )
   }
   lines.push('')
-  lines.push(chalk.dim(`Switch with ${style('user')('/theme <name>')}`))
+  lines.push(style('muted')(`Switch with ${style('user')('/theme <name>')}`))
   return lines.join('\n')
 }

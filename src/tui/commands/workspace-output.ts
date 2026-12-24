@@ -1,7 +1,7 @@
 // src/tui/commands/workspace-output.ts
 // format semantic-index command progress and failures
 
-import chalk from 'chalk'
+import { style } from '../theme.js'
 import type { IndexStats } from '../../retrieval/types.js'
 import { withPullHint } from '../../utils/errors.js'
 
@@ -10,13 +10,13 @@ const MAX_SKIPPED_PATHS_SHOWN = 3
 export function formatIndexStart(cwd: string, force: boolean): string
 {
   return force
-    ? `Rebuilding semantic index for ${chalk.dim(cwd)}…`
-    : `Indexing ${chalk.dim(cwd)}…`
+    ? `Rebuilding semantic index for ${style('muted')(cwd)}…`
+    : `Indexing ${style('muted')(cwd)}…`
 }
 
 export function formatIndexProgress(processed: number, total: number): string
 {
-  return chalk.dim(`  embedded ${processed}/${total} files`)
+  return style('muted')(`  embedded ${processed}/${total} files`)
 }
 
 // name a few skipped paths so an unreadable or busy file stays diagnosable

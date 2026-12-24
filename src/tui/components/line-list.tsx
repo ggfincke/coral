@@ -3,21 +3,13 @@
 
 import { Box, Text } from 'ink'
 
-interface LineListProps
-{
-  lines: string[]
-  dim?: boolean
-}
-
-export function LineList({ lines, dim }: LineListProps)
+export function LineList({ lines }: { lines: string[] })
 {
   return (
     <Box flexDirection="column" flexShrink={0}>
       {lines.map((line, index) => (
         <Box key={index} height={1} flexShrink={0}>
-          <Text dimColor={dim} wrap="truncate-end">
-            {line || ' '}
-          </Text>
+          <Text wrap="truncate-end">{line || ' '}</Text>
         </Box>
       ))}
     </Box>

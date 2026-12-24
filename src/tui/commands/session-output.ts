@@ -58,12 +58,12 @@ export function formatTuiSessionList(
     const isCurrent = session.id === currentSessionId
     const marker = isCurrent ? style('success')(' ●') : '  '
     lines.push(
-      `${marker} ${style('user')(cleanSessionId(session))}  ${chalk.white(cleanSessionModel(session))}  ${chalk.dim(formatSessionDate(session))}  ${chalk.dim(`(${formatSessionCount(session)})`)}`
+      `${marker} ${style('user')(cleanSessionId(session))}  ${chalk.white(cleanSessionModel(session))}  ${style('muted')(formatSessionDate(session))}  ${style('muted')(`(${formatSessionCount(session)})`)}`
     )
-    lines.push(`     ${chalk.dim(sanitizeUntrustedText(session.title))}`)
+    lines.push(`     ${style('muted')(sanitizeUntrustedText(session.title))}`)
   }
   lines.push('')
-  lines.push(chalk.dim(`Resume with ${style('user')('/resume <id>')}`))
+  lines.push(style('muted')(`Resume with ${style('user')('/resume <id>')}`))
   return lines.join('\n')
 }
 
@@ -78,7 +78,7 @@ function formatResumeMatches(matches: SessionMeta[]): string
     .slice(0, 5)
     .map(
       (session) =>
-        `  ${style('user')(cleanSessionId(session))}  ${chalk.dim(sanitizeUntrustedText(session.title))}`
+        `  ${style('user')(cleanSessionId(session))}  ${style('muted')(sanitizeUntrustedText(session.title))}`
     )
     .join('\n')
 }

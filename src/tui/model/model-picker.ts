@@ -55,7 +55,7 @@ export function buildModelPickerLines(
   {
     return [
       style('error').bold('No models found'),
-      chalk.dim(
+      style('muted')(
         'Pull an Ollama model, set ANTHROPIC_API_KEY or OPENAI_API_KEY, or pass --model.'
       ),
     ]
@@ -70,7 +70,7 @@ export function buildModelPickerLines(
   if (rows >= 3)
   {
     lines.push(
-      chalk.dim(
+      style('muted')(
         `enter selects · ↑↓ or j/k moves · esc/ctrl+c ${hasSession ? 'returns to chat' : 'quits'}`
       )
     )
@@ -101,7 +101,7 @@ export function buildModelPickerLines(
       nameWidth
     )
     const row = truncateLine(
-      ` ${active ? '›' : ' '} ${active ? chalk.bold(name) : name}${size ? `  ${active ? size : chalk.dim(size)}` : ''}`,
+      ` ${active ? '›' : ' '} ${active ? chalk.bold(name) : name}${size ? `  ${active ? size : style('muted')(size)}` : ''}`,
       columns
     )
     lines.push(active ? selectionStyle()(padEnd(row, columns)) : row)
@@ -109,15 +109,19 @@ export function buildModelPickerLines(
 
   if (countRows)
   {
-    lines.push(chalk.dim(`Showing ${start + 1}-${end} of ${models.length}`))
+    lines.push(
+      style('muted')(`Showing ${start + 1}-${end} of ${models.length}`)
+    )
   }
   if (detailRows >= 3) lines.push('')
   if (detailRows >= 1)
-    lines.push(chalk.dim(`Selected: ${sanitizeUntrustedLine(selected.name)}`))
+    lines.push(
+      style('muted')(`Selected: ${sanitizeUntrustedLine(selected.name)}`)
+    )
   if (detailRows >= 3)
   {
     lines.push(
-      chalk.dim(
+      style('muted')(
         selected.size === undefined
           ? 'Hosted API · billed per token'
           : `Size: ${formatBytes(selected.size)} · Modified: ${sanitizeUntrustedLine(selected.modified_at ?? '')}`

@@ -67,6 +67,15 @@ export interface Command
   execute: (args: string, ctx: CommandContext) => void | Promise<void>
 }
 
+// /help & palette headings, keyed by the first command of each group
+export const COMMAND_SECTIONS: Record<string, string> = {
+  help: 'Conversation',
+  status: 'Runtime',
+  undo: 'History and output',
+  index: 'Project and sessions',
+  telemetry: 'Diagnostics',
+}
+
 export interface ParsedCommand
 {
   name: string

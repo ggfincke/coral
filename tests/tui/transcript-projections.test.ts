@@ -3,6 +3,7 @@
 
 import { strict as assert } from 'node:assert'
 import { test } from 'node:test'
+import chalk from 'chalk'
 import { lexer } from 'marked'
 import { buildCompactedMessages } from '../../src/agent/state/compaction.js'
 import { failedToolResultText } from '../../src/tui/run/use-agent-turn.js'
@@ -166,8 +167,15 @@ test('plain lines prefix every line of a multi-line prompt', () =>
   ])
 })
 
-test('todo panel rows drop terminal controls and newlines', () =>
+test('todo panel rows drop terminal controls and newlines', (t) =>
 {
+  // no styles, so any escape left in a row came from the task text
+  const level = chalk.level
+  chalk.level = 0
+  t.after(() =>
+  {
+    chalk.level = level
+  })
   const rows = buildTodoPanel(
     [
       { content: 'a\u001b]8;;x://y\u0007b\nc', status: 'pending' },

@@ -59,7 +59,7 @@ import { RetrievalBuildError } from '../../src/retrieval/build.js'
 import { OllamaModelIdentityError } from '../../src/ollama/errors.js'
 import { buildTodoPanel } from '../../src/tui/transcript/todo-panel.js'
 import { AgentTodoState } from '../../src/agent/state/todos.js'
-import { visibleWidth, wrapLines } from '../../src/tui/wrap.js'
+import { visibleWidth } from '../../src/tui/wrap.js'
 import { makeFakeAgent } from '../helpers/agent-harness.js'
 import { blockText } from '../helpers/blocks.js'
 import { makeSessionMeta } from '../helpers/session.js'
@@ -517,9 +517,9 @@ test('streaming markdown never styles an unclosed fence mid-block', () =>
     renderStreamingMarkdown(quoted, 80, 3).map((row) =>
       stripAnsi(row).trimEnd()
     ),
-    stripAnsi(renderMarkdownToAnsi(quoted))
+    stripAnsi(renderMarkdownToAnsi(quoted, 76))
       .split('\n')
-      .map((row) => `   ${row}`.trimEnd())
+      .map((row) => `    ${row}`.trimEnd())
   )
 
   // the live tail sits one blank row below the settled region, as it will
@@ -527,7 +527,7 @@ test('streaming markdown never styles an unclosed fence mid-block', () =>
   const partial = renderStreamingMarkdown('para one\n\n- a', 80, 3)
   assert.deepEqual(
     partial.map((row) => stripAnsi(row)),
-    ['   para one', '   ', '   - a']
+    ['    para one', '    ', '    - a']
   )
 })
 
@@ -556,7 +556,9 @@ test('streaming Markdown reuses highlighting while later references update earli
   const rendered = renderStreamingMarkdown(complete, 80)
   assert.deepEqual(
     rendered,
-    wrapLines(renderMarkdownToAnsi(complete), 77, '   ')
+    renderMarkdownToAnsi(complete, 76)
+      .split('\n')
+      .map((row) => `    ${row}`)
   )
   assert.match(plain(rendered), /guide \(https:\/\/example.com\/docs\)/)
   assert.equal(highlighted.mock.callCount(), 1)
@@ -850,20 +852,17 @@ test('approval and confirm boxes share framed prompt rendering', () =>
   assert.ok(hostileTitle.includes('Allow unsafe\\x1b[2J name?'))
 
   // full MCP launch identity must stay inspectable before trust persists
-  const mcpContent = buildMcpApprovalContent(
-    {
-      alias: 'fixture',
-      command: 'node',
-      executable: '/usr/local/bin/node',
-      args: ['server.js', '--flag'],
-      launchCwd: '/home/user',
-      passEnv: ['API_TOKEN_NAME'],
-      enabledTools: ['echo'],
-      yoloTools: ['echo'],
-      fingerprint: 'f'.repeat(64),
-    },
-    80
-  )
+  const mcpContent = buildMcpApprovalContent({
+    alias: 'fixture',
+    command: 'node',
+    executable: '/usr/local/bin/node',
+    args: ['server.js', '--flag'],
+    launchCwd: '/home/user',
+    passEnv: ['API_TOKEN_NAME'],
+    enabledTools: ['echo'],
+    yoloTools: ['echo'],
+    fingerprint: 'f'.repeat(64),
+  })
   const mcp = plain(renderPromptBox(mcpContent, 80, 200, 0).lines)
   assert.ok(mcp.includes('Resolved executable: /usr/local/bin/node'))
   assert.ok(mcp.includes('Arguments: ["server.js","--flag"]'))
@@ -893,20 +892,17 @@ test('approval and confirm boxes share framed prompt rendering', () =>
   assert.notEqual(boundedText, scrolled)
 
   // legal narrow geometry stays inside both hard viewport dimensions
-  const narrow = buildMcpApprovalContent(
-    {
-      alias: 'a'.repeat(32),
-      command: 'node',
-      executable: '/usr/local/bin/node',
-      args: ['x'.repeat(4_096)],
-      launchCwd: '/home/user',
-      passEnv: [],
-      enabledTools: ['t'.repeat(128)],
-      yoloTools: [],
-      fingerprint: 'f'.repeat(64),
-    },
-    20
-  )
+  const narrow = buildMcpApprovalContent({
+    alias: 'a'.repeat(32),
+    command: 'node',
+    executable: '/usr/local/bin/node',
+    args: ['x'.repeat(4_096)],
+    launchCwd: '/home/user',
+    passEnv: [],
+    enabledTools: ['t'.repeat(128)],
+    yoloTools: [],
+    fingerprint: 'f'.repeat(64),
+  })
   const narrowTop = renderPromptBox(narrow, 20, 10, 0)
   assert.ok(narrowTop.lines.length <= 10)
   assert.ok(narrowTop.lines.every((line) => visibleWidth(line) <= 20))
@@ -919,25 +915,25 @@ test('approval and confirm boxes share framed prompt rendering', () =>
 
   // tool approvals offer a session-scoped allow-always action; MCP launch
   // trust keeps its y/n-only actions because grants never cover launches
-  const approvalActions = buildApprovalContent('bash', {}, 60).actionLine
-  assert.ok(approvalActions.includes('(y) approve'))
-  assert.ok(approvalActions.includes('(a) allow always (session)'))
-  assert.ok(approvalActions.includes('(n) reject'))
-  const mcpActions = buildMcpApprovalContent(
-    {
-      alias: 'fixture',
-      command: 'node',
-      executable: '/usr/bin/node',
-      args: [],
-      launchCwd: '/tmp',
-      passEnv: [],
-      enabledTools: ['echo'],
-      yoloTools: [],
-      fingerprint: 'f'.repeat(64),
-    },
-    60
-  ).actionLine
-  assert.ok(!mcpActions.includes('allow always'))
+  const keys = ({ choices }: ReturnType<typeof buildApprovalContent>) =>
+    choices.map(({ key, label }) => `${key} ${label}`)
+  assert.deepEqual(keys(buildApprovalContent('bash', {}, 60)), [
+    'y approve',
+    'a allow always (session)',
+    'n reject',
+  ])
+  const mcpTrust = buildMcpApprovalContent({
+    alias: 'fixture',
+    command: 'node',
+    executable: '/usr/bin/node',
+    args: [],
+    launchCwd: '/tmp',
+    passEnv: [],
+    enabledTools: ['echo'],
+    yoloTools: [],
+    fingerprint: 'f'.repeat(64),
+  })
+  assert.deepEqual(keys(mcpTrust), ['y trust & launch', 'n reject'])
 })
 
 test('todo panel and commands follow the active Agent session lifecycle', async () =>
@@ -1500,8 +1496,10 @@ test('approval shortcuts cannot grant permission and complete diffs remain inspe
     undefined
   )
   const sessionOnly = buildApprovalContent('bash', { command: 'ls' }, 80)
-  assert.doesNotMatch(stripAnsi(sessionOnly.actionLine), /\(p\)/)
-  assert.match(stripAnsi(sessionOnly.actionLine), /\(n\) reject \+ reason/)
+  assert.deepEqual(
+    sessionOnly.choices.map(({ key }) => key),
+    ['y', 'a', 'n']
+  )
   const reasonRows = stripAnsi(
     renderPromptBox(
       sessionOnly,
@@ -1512,7 +1510,7 @@ test('approval shortcuts cannot grant permission and complete diffs remain inspe
     ).lines.join('\n')
   )
   assert.match(reasonRows, /reason › use rg▌/)
-  assert.doesNotMatch(reasonRows, /\(y\) approve/)
+  assert.doesNotMatch(reasonRows, /approve/)
   assert.match(stripAnsi(formatRejectReasonRow('', 76)), /why\? enter rejects/)
   const persistable = buildApprovalContent(
     'bash',
@@ -1523,9 +1521,9 @@ test('approval shortcuts cannot grant permission and complete diffs remain inspe
     undefined,
     { persistable: true }
   )
-  assert.match(
-    stripAnsi(persistable.actionLine),
-    /\(p\) allow always \(workspace\)/
+  assert.deepEqual(
+    persistable.choices.map(({ key }) => key),
+    ['y', 'a', 'p', 'n']
   )
   const diff =
     '--- a/file\n+++ b/file\n@@ -1 +1,50 @@\n-old\n' +

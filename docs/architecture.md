@@ -335,7 +335,7 @@ One round:
 5. Bound the result (~100,000 characters) and, if needed, omit it to fit the next request.
 6. Append assistant + tool messages. Repeat.
 
-If the model returns an empty turn, Coral injects a stall nudge (up to 2). If the text looks like a tool call but is not valid JSON, Coral reprompts once. Repeated identical calls or errors (3 in a window of 12) trip a **doom loop**: the TUI asks `(y) continue  (n) stop`; `coral exec` stops.
+If the model returns an empty turn, Coral injects a stall nudge (up to 2). If the text looks like a tool call but is not valid JSON, Coral reprompts once. Repeated identical calls or errors (3 in a window of 12) trip a **doom loop**: the TUI asks to continue (`y`) or stop (`n`); `coral exec` stops.
 
 Tool names and schemas reach the model only through the native `tools` payload; the system prompt does not repeat them, and it tells the model to treat the provided tools as **exhaustive**. Project files (`.coral.md`, `AGENTS.md`, …) cannot grant a tool that is not in the catalog.
 
@@ -443,7 +443,7 @@ flowchart TB
   registry --> sess["sessions"]
 ```
 
-**App retains:** columns/rows, palette open, prompt text, thinking **visibility**, theme generation, command-running flag, transcript scroll, header (`coral · model · ask|YOLO`, then `session {id}` only when bound, then `{n} messages` only when count > 0), welcome vs transcript, todo panel (max 8 rows), approval box, status line.
+**App retains:** columns/rows, palette open, prompt text, thinking **visibility**, theme generation, command-running flag, transcript scroll, header (workspace, model, permission mode), welcome vs transcript, status row, todo panel (max 8 rows), approval box, stats and key hints.
 
 **Runtime retains:** the live Agent, generation numbers so stale events are ignored, session id/meta. Turn completion persistence is `'saved' | 'error' | 'not_attempted'`. Slash-command `SessionSaveResult` is `'saved' | 'empty' | 'error' | 'stale'`. SIGINT/SIGTERM are owned by the React hook plus `src/tui/shell/shutdown.ts`, not by the runtime class itself.
 
@@ -588,7 +588,7 @@ Useful granularity for navigating behavior, not every file.
 | `src/tui/prompt/`               | Input, `@`/`/` completion, Emacs-style edit, history JSONL                                                                                                         |
 | `src/tui/model/`                | Picker; pins the startup model from `src/config/startup-model.ts`                                                                                                  |
 | `src/tui/input/`                | Keybindings, keypress                                                                                                                                              |
-| `src/tui/shell/`                | Shutdown coordinator, copy, welcome, metrics                                                                                                                       |
+| `src/tui/shell/`                | Shutdown coordinator, copy, welcome, screen frame, metrics                                                                                                         |
 | `src/tui/transcript/`           | Transcript, todo panel, markdown, sanitize                                                                                                                         |
 | `src/tui/palette/`              | Command palette                                                                                                                                                    |
 | `src/tui/jobs/`                 | `/jobs` task panel and its presentation                                                                                                                            |

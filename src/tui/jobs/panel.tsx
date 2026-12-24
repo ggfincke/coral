@@ -2,6 +2,7 @@
 // view and control durable coding tasks independently of the chat session
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import chalk from 'chalk'
 import { Box } from 'ink'
 import { controlJob } from '../../jobs/client.js'
 import { getJobDiff } from '../../jobs/git.js'
@@ -31,7 +32,7 @@ import { useLiveState } from '../input/use-live-state.js'
 import { runInExternalEditor } from '../prompt/editor-handoff.js'
 import PromptInput from '../prompt/prompt-input.js'
 import { selectionStyle, style } from '../theme.js'
-import { physicalLines, truncateLine } from '../wrap.js'
+import { padEnd, physicalLines, truncateLine } from '../wrap.js'
 import {
   JOB_TABS,
   jobDetailLines,
@@ -494,16 +495,18 @@ export default function JobPanel({
       return [
         ...CREATE_FIELDS.map((field, index) =>
         {
+          const selected = index === screen.field
           const value =
             screen.fields[field.key] ||
             (field.key === 'ref'
               ? '(current HEAD; requires a clean checkout)'
               : '(empty)')
+          const label = selected ? chalk.bold(field.label) : field.label
           const line = truncateLine(
-            `${index === screen.field ? '› ' : '  '}${field.label}: ${sanitizeUntrustedText(value).replaceAll('\n', ' ')}`,
+            ` ${selected ? '›' : ' '} ${label}: ${sanitizeUntrustedText(value).replaceAll('\n', ' ')}`,
             width
           )
-          return index === screen.field ? selectionStyle()(line) : line
+          return selected ? selectionStyle()(padEnd(line, width)) : line
         }),
         '',
         ...physicalLines(
@@ -530,7 +533,7 @@ export default function JobPanel({
     if (screen.kind === 'resume')
       return physicalLines(
         [
-          style('accent').bold(`Continue task ${current.id}`),
+          style('primary').bold(`Continue task ${current.id}`),
           'Consumed time and repair attempts are retained. Review the worktree and command evidence before continuing.',
           '',
           'Additional instructions:',
@@ -595,15 +598,15 @@ export default function JobPanel({
       ? jobs.length
         ? jobs.slice(listStart, listStart + bodyHeight).map((job) =>
           {
+            const selected = job.id === jobs[selectedIndex]?.id
+            const id = selected ? chalk.bold(job.id) : job.id
             const line = truncateLine(
-              `${job.id === jobs[selectedIndex]?.id ? '›' : ' '} ${job.id} · ${job.status}${job.phase ? `/${job.phase}` : ''} · ${sanitizeUntrustedText(job.spec.objective).replaceAll('\n', ' ')}`,
+              ` ${selected ? '›' : ' '} ${id} · ${job.status}${job.phase ? `/${job.phase}` : ''} · ${sanitizeUntrustedText(job.spec.objective).replaceAll('\n', ' ')}`,
               width
             )
-            return job.id === jobs[selectedIndex]?.id
-              ? selectionStyle()(line)
-              : line
+            return selected ? selectionStyle()(padEnd(line, width)) : line
           })
-        : ['No durable tasks yet. Press n to prepare one.']
+        : [truncateLine('No durable tasks yet. Press n to prepare one.', width)]
       : body.slice(shownOffset, shownOffset + bodyHeight)
 
   useCoralInput(
@@ -809,7 +812,7 @@ export default function JobPanel({
     screen.kind === 'detail'
       ? JOB_TABS.map((name, index) =>
           name === screen.tab
-            ? style('accent').bold(`${index + 1} ${name}`)
+            ? style('primary').bold(`${index + 1} ${name}`)
             : style('muted')(`${index + 1} ${name}`)
         ).join('  ')
       : style('muted')(

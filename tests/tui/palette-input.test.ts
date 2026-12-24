@@ -112,8 +112,8 @@ describe('command palette', () =>
     })
     const rendered = plain(lines)
 
-    assert.match(rendered, /› ctrl\+y/)
-    assert.doesNotMatch(rendered, /› \/status/)
+    assert.match(rendered, /›\W*ctrl\+y/)
+    assert.doesNotMatch(rendered, /\/status/)
   })
 })
 

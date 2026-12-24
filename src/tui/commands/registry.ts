@@ -19,11 +19,12 @@ import {
 import type { CommandSummary } from '../prompt/completion.js'
 import { style } from '../theme.js'
 import { conversationCommands } from './conversation.js'
-import type {
-  Command,
-  CommandContext,
-  CommandInfo,
-  ParsedCommand,
+import {
+  COMMAND_SECTIONS,
+  type Command,
+  type CommandContext,
+  type CommandInfo,
+  type ParsedCommand,
 } from './contracts.js'
 import { coralHeader, systemBlock } from './output.js'
 import { runtimeCommands } from './runtime.js'
@@ -77,15 +78,6 @@ function findCommand(
   )
 }
 
-// headings follow contiguous command groups without changing registry order
-const helpSections: Record<string, string> = {
-  help: 'Conversation',
-  status: 'Runtime',
-  undo: 'History and output',
-  index: 'Project and sessions',
-  telemetry: 'Diagnostics',
-}
-
 // /help reflects this module's canonical order
 const helpCommand: Command = {
   name: 'help',
@@ -96,19 +88,19 @@ const helpCommand: Command = {
 
     for (const command of commands)
     {
-      const section = helpSections[command.name]
+      const section = COMMAND_SECTIONS[command.name]
       if (section)
       {
         if (command !== commands[0]) lines.push('')
         lines.push(`  ${chalk.bold(section)}`)
       }
       const aliases = command.aliases?.length
-        ? chalk.dim(
+        ? style('muted')(
             ` (${command.aliases.map((alias) => `/${alias}`).join(', ')})`
           )
         : ''
       lines.push(
-        `  ${style('user')(`/${command.name}`)}${aliases}  ${chalk.dim(command.description)}`
+        `  ${style('user')(`/${command.name}`)}${aliases}  ${style('muted')(command.description)}`
       )
     }
 
@@ -119,7 +111,7 @@ const helpCommand: Command = {
       for (const skill of skillInfos)
       {
         lines.push(
-          `  ${style('user')(`/${skill.name}`)}  ${chalk.dim(skill.description)}`
+          `  ${style('user')(`/${skill.name}`)}  ${style('muted')(skill.description)}`
         )
       }
     }
@@ -128,13 +120,13 @@ const helpCommand: Command = {
     for (const binding of sharedKeybindingInfos())
     {
       lines.push(
-        `  ${style('user')(binding.keys.padEnd(8))} ${chalk.dim(binding.description)}`
+        `  ${style('user')(binding.keys.padEnd(8))} ${style('muted')(binding.description)}`
       )
     }
 
     lines.push(
       '',
-      chalk.dim(
+      style('muted')(
         'Type /command to run. Skill names start a chat turn; other commands are not sent to the model.'
       )
     )
