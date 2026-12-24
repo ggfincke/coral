@@ -553,7 +553,8 @@ export default function SessionPicker({
             selectedIndex: safeIndex,
             width,
             height,
-            previewLines: preview?.id === selectedId ? preview.lines : [],
+            previewLines:
+              preview && preview.id === selectedId ? preview.lines : [],
             themeGeneration,
           })
         : state === 'loading'
