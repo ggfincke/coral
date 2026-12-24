@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Dependencies:** update the MCP, Anthropic, and OpenAI SDKs, and move to
+  `strip-ansi` 8.
+
+### Security
+
+- **Dependencies:** refresh vulnerable transitive dependencies for Coral and
+  the image-inspector helper, including `hono` to 4.13.28
+  (GHSA-mw99-gmf7-9h45), `@hono/node-server` to 2.1.13 (GHSA-v2xw-v38h-4hcm),
+  and `flatted` to 3.6.1 (GHSA-362p-2g6x-jgj9). Coral does not run the affected
+  HTTP server code, and `flatted` is only used by the linter.
+
 ## [0.18.0] - 2026-12-22
 
 ### Added
