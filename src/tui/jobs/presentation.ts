@@ -50,7 +50,7 @@ export function orderJobs(jobs: JobRecord[]): JobRecord[]
 function commandLines(title: string, commands: string[]): string[]
 {
   return [
-    style('accent').bold(title),
+    style('primary').bold(title),
     ...(commands.length
       ? commands.map(
           (command, index) => `${index + 1}. ${sanitizeUntrustedText(command)}`
@@ -66,7 +66,7 @@ export function jobOverview(job: JobRecord, now: number): string[]
     job.consumedMs +
     (job.activeSince ? Math.max(0, now - Date.parse(job.activeSince)) : 0)
   const lines = [
-    style('accent').bold('Objective'),
+    style('primary').bold('Objective'),
     sanitizeUntrustedText(job.spec.objective),
     '',
     `Repository: ${sanitizeUntrustedText(job.spec.repository.source)}`,
@@ -78,7 +78,7 @@ export function jobOverview(job: JobRecord, now: number): string[]
     `Worktree: ${job.worktree ? sanitizeUntrustedText(job.worktree.path) : '(created after start)'}`,
     ...(job.worktree ? [`Branch: ${job.worktree.branch}`] : []),
     '',
-    style('accent').bold('Plan'),
+    style('primary').bold('Plan'),
     sanitizeUntrustedText(job.spec.plan),
     '',
     ...commandLines('Setup commands', job.spec.setup),
@@ -103,7 +103,7 @@ export function jobOverview(job: JobRecord, now: number): string[]
     )
   if (job.summary)
     lines.push(
-      style('accent').bold('Summary'),
+      style('primary').bold('Summary'),
       sanitizeUntrustedText(job.summary),
       ''
     )

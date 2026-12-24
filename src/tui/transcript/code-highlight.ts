@@ -2,8 +2,8 @@
 // bounded reuse of successful terminal code highlighting
 
 import chalk from 'chalk'
-import highlighter from 'cli-highlight'
-import { getThemeGeneration } from '../theme.js'
+import highlighter, { type Theme } from 'cli-highlight'
+import { getThemeGeneration, style } from '../theme.js'
 
 const MAX_ENTRIES = 32
 const MAX_PAYLOAD_BYTES = 4 * 1_024 * 1_024
@@ -14,6 +14,40 @@ const AUTO_DETECT_MAX_CHARS = 1_000
 const cache = new Map<string, { output: string; bytes: number }>()
 let payloadBytes = 0
 let presentation = ''
+
+// the library fills every missing token from its own palette, so start w/ all
+// of them plain & color only what has a role
+function codeTheme(): Theme
+{
+  const plain = (text: string): string => text
+  const [call, value] = [style('user'), style('warning')]
+  const note = style('muted')
+  return {
+    ...Object.fromEntries(
+      Object.keys(highlighter.DEFAULT_THEME).map((token) => [token, plain])
+    ),
+    keyword: style('primary'),
+    name: style('primary'),
+    function: call,
+    built_in: call,
+    class: call,
+    type: call,
+    attr: call,
+    string: style('success'),
+    regexp: style('success'),
+    addition: style('success'),
+    deletion: style('error'),
+    number: value,
+    literal: value,
+    comment: note,
+    quote: note,
+    doctag: note,
+    meta: note,
+    emphasis: chalk.italic,
+    strong: chalk.bold,
+    link: chalk.underline,
+  }
+}
 
 export function highlightCode(text: string, language?: string): string
 {
@@ -43,6 +77,7 @@ export function highlightCode(text: string, language?: string): string
     const output = highlighter.highlight(trimmed, {
       ...(language ? { language } : {}),
       ignoreIllegals: true,
+      theme: codeTheme(),
     })
     const bytes = (key.length + output.length) * 2
     if (bytes <= MAX_PAYLOAD_BYTES)

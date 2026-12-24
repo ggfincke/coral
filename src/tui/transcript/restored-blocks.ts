@@ -95,6 +95,7 @@ export function buildRestoredBlocks(
           type: 'tool_call',
           toolName: call.function.name,
           args: call.function.arguments,
+          callId: restoredBlocks.length,
           status: 'recorded',
         }
         restoredBlocks.push(block)
@@ -111,6 +112,7 @@ export function buildRestoredBlocks(
       restoredBlocks.push({
         type: 'tool_result',
         toolName: msg.tool_name ?? 'tool',
+        ...(call ? { callId: call.callId } : {}),
         // restored blocks keep the persisted (bounded) text; collapse is a
         // render-time decision so ctrl+o reaches everything that survived
         content: capStoredOutput(stored.text).text,

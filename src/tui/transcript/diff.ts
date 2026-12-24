@@ -1,16 +1,21 @@
 // src/tui/transcript/diff.ts
-// render unified diffs as tinted gutter rows w/ word pairing & side-by-side
+// render unified diffs as filled, wrapped rows w/ word pairing & side-by-side
 
 import { diffWords } from 'diff'
-import chalk, { type ChalkInstance } from 'chalk'
-import { getTheme, style, type Role } from '../theme.js'
-import { expandTabs, padEnd, visibleWidth } from '../wrap.js'
+import chalk from 'chalk'
+import { band } from '../paint.js'
+import { fillStyle, style } from '../theme.js'
+import { expandTabs, padEnd, physicalLines, visibleWidth } from '../wrap.js'
 import { revealUntrustedText } from '../../utils/untrusted-text.js'
 
 const HUNK_HEADER = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/
 
 // two panes only pay off once both fit beside the shared gutter
 const SIDE_BY_SIDE_MIN_WIDTH = 120
+// a wrapped line hangs this far under its own code
+const HANG = 2
+// line numbers give way when they would leave less than this for the code
+const MIN_CODE_WIDTH = 6
 const WORD_DIFF_MAX_CHARS = 4_096
 const WORD_DIFF_MAX_EDITS = 128
 const WORD_DIFF_BUDGET_MS = 8
@@ -43,46 +48,6 @@ function gutterWidth(lines: string[]): number
     max = Math.max(max, oldEnd, newEnd)
   }
   return Math.max(String(max).length, 2)
-}
-
-// background chalk instance for a theme role, resolved at call time
-function bgStyle(role: Role): ChalkInstance
-{
-  const color = getTheme().roles[role]
-  if ('ansi' in color)
-  {
-    // retain the terminal's default background for default-colored line numbers
-    if (role === 'gutter') return chalk
-    const key = `bg${color.ansi[0]!.toUpperCase()}${color.ansi.slice(1)}`
-    return (chalk as unknown as Record<string, ChalkInstance>)[key]!
-  }
-  return chalk.bgRgb(color.r, color.g, color.b)
-}
-
-// slice plain text to maxWidth visible columns, code-point & wide-char safe
-function sliceToWidth(text: string, maxWidth: number): string
-{
-  let out = ''
-  let width = 0
-  for (const ch of Array.from(text))
-  {
-    const w = visibleWidth(ch)
-    if (width + w > maxWidth) break
-    out += ch
-    width += w
-  }
-  return out
-}
-
-// truncate raw text to fit and mark the cut with an ellipsis; measures by
-// visible width so CJK and other double-width text cannot overflow the budget
-function fitContent(
-  raw: string,
-  maxWidth: number
-): { text: string; cut: boolean }
-{
-  if (visibleWidth(raw) <= maxWidth) return { text: raw, cut: false }
-  return { text: sliceToWidth(raw, Math.max(maxWidth - 1, 1)), cut: true }
 }
 
 type RowKind = 'add' | 'del' | 'ctx'
@@ -188,6 +153,16 @@ function parseItems(rawLines: string[]): Item[]
   return items
 }
 
+// a changed first word starts at the word, not at the indent before it
+function plainIndent(cells: CellSegment[]): CellSegment[]
+{
+  const [first, ...rest] = cells
+  if (!first?.emph) return cells
+  const word = first.text.trimStart()
+  const indent = first.text.slice(0, first.text.length - word.length)
+  return [{ text: indent, emph: false }, { text: word, emph: true }, ...rest]
+}
+
 // jsdiff word segmentation for an adjacent -/+ pair; undefined when the
 // tokens do not reconstruct both originals exactly (fallback -> plain rows)
 function wordSegments(
@@ -228,12 +203,16 @@ function wordSegments(
   if (kept !== oldBody || added !== newBody) return undefined
 
   return [
-    parts
-      .filter((p) => !p.added)
-      .map((p) => ({ text: p.value, emph: p.removed })),
-    parts
-      .filter((p) => !p.removed)
-      .map((p) => ({ text: p.value, emph: p.added })),
+    plainIndent(
+      parts
+        .filter((p) => !p.added)
+        .map((p) => ({ text: p.value, emph: p.removed }))
+    ),
+    plainIndent(
+      parts
+        .filter((p) => !p.removed)
+        .map((p) => ({ text: p.value, emph: p.added }))
+    ),
   ]
 }
 
@@ -297,206 +276,229 @@ function paneSides(group: PairGroup): {
   }
 }
 
-// foreground paint of cell segments; emphasized fragments go bold
-function paintSegments(cells: CellSegment[], fg: ChalkInstance): string
+// every printable ascii character is one column wide
+const PRINTABLE_ASCII = /^[ -~]*$/
+const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' })
+
+// text & column length of each unit that must stay whole
+function measureUnits(text: string): { length: number; width: number }[]
 {
-  return cells.map((c) => (c.emph ? fg.bold(c.text) : fg(c.text))).join('')
+  return Array.from(graphemes.segment(text), ({ segment }) => ({
+    length: segment.length,
+    width: visibleWidth(segment),
+  }))
 }
 
-// hard-flow segments into visual lines of <= maxWidth columns (CJK-safe);
-// local to this renderer because wrapLines assumes one shared indent
-function flowCells(cells: CellSegment[], maxWidth: number): CellSegment[][]
+// end offsets of the rows a code line needs: after a space where one falls in
+// the later half of the row, else wherever the row is full. nothing is dropped
+function rowEnds(text: string, first: number, rest: number): number[]
 {
-  const lines: CellSegment[][] = [[]]
-  let width = 0
-  for (const seg of cells)
+  const units = PRINTABLE_ASCII.test(text) ? null : measureUnits(text)
+  const ends: number[] = []
+  let unit = 0
+  let start = 0
+  while (start < text.length)
   {
-    for (const ch of Array.from(seg.text))
+    const room = ends.length > 0 ? rest : first
+    let end = start
+    if (units)
     {
-      const w = visibleWidth(ch)
-      if (width > 0 && width + w > maxWidth)
+      let used = 0
+      while (unit < units.length)
       {
-        lines.push([])
-        width = 0
+        const { length, width } = units[unit]!
+        if (end > start && used + width > room) break
+        used += width
+        end += length
+        unit += 1
       }
-      const line = lines[lines.length - 1]!
-      const last = line[line.length - 1]
-      if (last && last.emph === seg.emph) last.text += ch
-      else line.push({ text: ch, emph: seg.emph })
-      width += w
     }
+    else end = Math.min(start + room, text.length)
+
+    const space = end < text.length ? text.lastIndexOf(' ', end - 1) + 1 : 0
+    if (space > start + (end - start) / 2)
+    {
+      if (!units) end = space
+      // whole units go back, so the cursor & the text stay in step
+      while (units && end > space)
+      {
+        const { length } = units[unit - 1]!
+        if (end - length <= start) break
+        end -= length
+        unit -= 1
+      }
+    }
+    ends.push(end)
+    start = end
   }
-  return lines
+  return ends
 }
 
-// foreground role for a row body
-function bodyFg(kind: RowKind): ChalkInstance
+// cut cells at the given text offsets
+function sliceCells(cells: CellSegment[], ends: number[]): CellSegment[][]
 {
-  if (kind === 'add') return style('success')
-  if (kind === 'del') return style('error')
-  return chalk.dim
-}
-
-// background tint for a row body; context stays untinted
-function bodyBg(kind: RowKind): ChalkInstance | null
-{
-  const roles = getTheme().roles
-  const foreground = kind === 'add' ? roles.success : roles.error
-  const background = kind === 'add' ? roles.diffAddBg : roles.diffRemoveBg
-  // inherited ANSI palettes cannot distinguish identical foreground/background
-  if (
-    'ansi' in foreground &&
-    'ansi' in background &&
-    foreground.ansi === background.ansi
-  )
+  let index = 0
+  let used = 0
+  let start = 0
+  return ends.map((end) =>
   {
-    return null
-  }
-  if (kind === 'add') return bgStyle('diffAddBg')
-  if (kind === 'del') return bgStyle('diffRemoveBg')
-  return null
+    const row: CellSegment[] = []
+    while (start < end)
+    {
+      const cell = cells[index]!
+      const text = cell.text.slice(used, used + end - start)
+      if (text) row.push({ text, emph: cell.emph })
+      start += text.length
+      used += text.length
+      if (used < cell.text.length) continue
+      index += 1
+      used = 0
+    }
+    return row
+  })
 }
 
-// one unified-mode row; paired rows stay stacked like classic diffs
+// wrap a row body to width; later rows hang under the line's own indent
+function wrapCells(cells: CellSegment[], width: number): CellSegment[][]
+{
+  const text = cells.map((cell) => cell.text).join('')
+  if (visibleWidth(text) <= width) return [cells]
+  const lead = text.search(/\S|$/)
+  // deep indents still leave half the row for code
+  const hang = Math.min(lead + HANG, Math.floor(width / 2))
+  const rows = sliceCells(cells, rowEnds(text, width, width - hang))
+  const indent = { text: ' '.repeat(hang), emph: false }
+  return rows.map((row, i) => (i > 0 ? [indent, ...row] : row))
+}
+
+const CHANGED = {
+  add: { fill: 'add', word: 'addWord', text: 'addText', sign: 'success' },
+  del: {
+    fill: 'remove',
+    word: 'removeWord',
+    text: 'removeText',
+    sign: 'error',
+  },
+} as const
+
+// sign column & wrapped code of one row; changed rows fill the whole width
+function codeLines(
+  row: DiffRow,
+  cells: CellSegment[] | undefined,
+  width: number
+): string[]
+{
+  const body = cells ?? [{ text: row.text.slice(1), emph: false }]
+  const rows = wrapCells(body, Math.max(width - 1, 1))
+  if (row.kind === 'ctx')
+  {
+    const ink = style('output')
+    return rows.map((line) => ` ${line.map((c) => ink(c.text)).join('')}`)
+  }
+
+  const look = CHANGED[row.kind]
+  const ink = style(look.text)
+  const word = fillStyle(look.word) ?? ((text: string) => text)
+  const sign = style(look.sign).bold(row.text.slice(0, 1))
+  return rows.map((line, i) =>
+  {
+    const code = line
+      .map((c) => (c.emph ? word(ink.bold(c.text)) : ink(c.text)))
+      .join('')
+    return band(look.fill, `${i > 0 ? ' ' : sign}${code}`, width)
+  })
+}
+
+interface RowGeometry
+{
+  // code columns of a row, or of one pane
+  width: number
+  // styled line numbers & separator, blank on wrapped rows
+  gutter: (oldNum?: number, newNum?: number) => string
+}
+
+// paired rows stay stacked like classic diffs
 function renderUnifiedRow(
   row: DiffRow,
   cells: CellSegment[] | undefined,
-  contentWidth: number,
-  num: (n: number | undefined) => string
-): string
+  { width, gutter }: RowGeometry
+): string[]
 {
-  const fg = bodyFg(row.kind)
-  let body: string
-  let cut = false
-  if (cells && visibleWidth(row.text) <= contentWidth)
-  {
-    // cells hold the sign-stripped body; unified rows keep the +/- sign
-    body = row.text.slice(0, 1) + paintSegments(cells, fg)
-  }
-  else
-  {
-    // truncation semantics preserved: over-long rows cut w/ an ellipsis
-    const fit = fitContent(row.text, contentWidth)
-    body = fg(fit.text)
-    cut = fit.cut
-  }
-
-  const padded = cut ? body : padEnd(body, contentWidth)
-  const bg = bodyBg(row.kind)
-  const bodyCol = bg ? bg(padded) : padded
-  const gutter = bgStyle('gutter')(
-    chalk.dim(`${num(row.oldNum)} ${num(row.newNum)}`)
+  return codeLines(row, cells, width).map(
+    (line, i) => (i > 0 ? gutter() : gutter(row.oldNum, row.newNum)) + line
   )
-  return `${gutter} ${bodyCol}${cut ? chalk.dim('…') : ''}`
 }
 
-// side-by-side rows for one pair group; both panes wrap independently inside
-// a shared budget and continuation rows keep their side's tint
+// both panes wrap independently & keep their own signs, so each side reads w/o
+// color; the shorter side ends in blanks
 function renderSideBySideGroup(
   group: PairGroup,
-  paneWidth: number,
-  num: (n: number | undefined) => string
+  { width, gutter }: RowGeometry
 ): string[]
 {
   const { left, right, leftCells, rightCells } = paneSides(group)
+  const leftLines = left ? codeLines(left, leftCells, width) : []
+  const rightLines = right ? codeLines(right, rightCells, width) : []
+  return Array.from(
+    { length: Math.max(leftLines.length, rightLines.length) },
+    (_, i) =>
+      `${i > 0 ? gutter() : gutter(left?.oldNum, right?.newNum)}${padEnd(leftLines[i] ?? '', width)} ${rightLines[i] ?? ''}`
+  )
+}
 
-  const cellLines = (
-    row: DiffRow | null,
-    cells: CellSegment[] | undefined
-  ): CellSegment[][] =>
-  {
-    const source = cells ?? [{ text: row?.text ?? '', emph: false }]
-    return flowCells(source, paneWidth)
+// hunk headers, file headers & other git output outside a hunk
+function renderLiteral(raw: string): string
+{
+  const hunk = HUNK_HEADER.exec(raw)?.[0]
+  if (hunk) return style('muted')(hunk) + style('code')(raw.slice(hunk.length))
+  return isFileHeader(raw) ? chalk.bold(raw) : style('muted')(raw)
+}
+
+function rowGeometry(rawLines: string[], width: number): RowGeometry
+{
+  const numWidth = gutterWidth(rawLines)
+  // two numbers & the space after each
+  const wanted = numWidth * 2 + 2
+  const shown = width - wanted >= MIN_CODE_WIDTH
+  const room = width - (shown ? wanted : 0)
+  const num = (n?: number): string => String(n ?? '').padStart(numWidth)
+  return {
+    // panes share the gutter & are one space apart
+    width: width > SIDE_BY_SIDE_MIN_WIDTH ? Math.floor((room - 1) / 2) : room,
+    gutter: (oldNum, newNum) =>
+      shown ? style('muted')(`${num(oldNum)} ${num(newNum)} `) : '',
   }
-
-  const leftLines = cellLines(left, leftCells)
-  const rightLines = cellLines(right, rightCells)
-  const height = Math.max(leftLines.length, rightLines.length, 1)
-
-  const gutterText = `${num(left?.oldNum)} ${num(right?.newNum)}`
-  const out: string[] = []
-  for (let k = 0; k < height; k++)
-  {
-    const panes = [
-      { row: left, lines: leftLines },
-      { row: right, lines: rightLines },
-    ].map(({ row, lines }) =>
-    {
-      const fg = row ? bodyFg(row.kind) : chalk.dim
-      const painted = paintSegments(lines[k] ?? [], fg)
-      const bg = row ? bodyBg(row.kind) : null
-      return bg ? bg(padEnd(painted, paneWidth)) : padEnd(painted, paneWidth)
-    })
-    out.push(
-      `${bgStyle('gutter')(chalk.dim(gutterText))} ${panes[0]} ${panes[1]}`
-    )
-  }
-  return out
 }
 
 // render unified diff text (single-file tool diffs or full git output) into
-// styled lines: tinted two-column gutter, +/- sign colors, add/remove row
-// backgrounds, word-level emphasis on adjacent -/+ pairs, and a two-pane
-// layout when the viewport is wide enough
+// styled rows of at most width columns: line numbers, filled +/- rows w/ the
+// changed words picked out, and two panes when the viewport is wide enough
 export function renderUnifiedDiff(unified: string, width: number): string[]
 {
   const wordDiffDeadline = Date.now() + WORD_DIFF_BUDGET_MS
   // controls show escaped so an OSC run can never hide whole diff lines
-  const rawLines = revealUntrustedText(unified).split('\n')
-  const numWidth = gutterWidth(rawLines)
-  const gutterCols = numWidth * 2 + 1
-  const sideBySide = width > SIDE_BY_SIDE_MIN_WIDTH
-  // panes sit either side of two separator spaces w/ the shared gutter
-  const contentWidth = sideBySide
-    ? Math.max(Math.floor((width - gutterCols - 2) / 2), 8)
-    : Math.max(width - gutterCols - 1, 8)
-  // pad a line number into the gutter column
-  const num = (n: number | undefined) =>
-    n === undefined ? ' '.repeat(numWidth) : String(n).padStart(numWidth)
+  const rawLines = revealUntrustedText(unified).replace(/\n$/, '').split('\n')
+  const geometry = rowGeometry(rawLines, width)
 
-  const result: string[] = []
-  for (const item of parseItems(rawLines))
+  return parseItems(rawLines).flatMap((item) =>
   {
     if (item.type === 'literal')
-    {
-      if (HUNK_HEADER.test(item.raw))
-      {
-        result.push(style('code')(item.raw))
-      }
-      else if (isFileHeader(item.raw))
-      {
-        result.push(chalk.bold(item.raw))
-      }
-      else
-      {
-        result.push(chalk.dim(item.raw))
-      }
-      continue
-    }
+      return physicalLines([renderLiteral(item.raw)], width)
 
     const groups = groupRows(item.rows, wordDiffDeadline)
-    if (sideBySide)
+    if (width > SIDE_BY_SIDE_MIN_WIDTH)
     {
-      for (const group of groups)
-      {
-        result.push(...renderSideBySideGroup(group, contentWidth, num))
-      }
+      return groups.flatMap((group) => renderSideBySideGroup(group, geometry))
     }
-    else
+    // preserve unified row order even when word emphasis pairs distant rows
+    const segments = new Map<DiffRow, CellSegment[] | undefined>()
+    for (const group of groups)
     {
-      // preserve unified row order even when word emphasis pairs distant rows
-      const segments = new Map<DiffRow, CellSegment[] | undefined>()
-      for (const group of groups)
-      {
-        if (group.left) segments.set(group.left, group.leftCells)
-        if (group.right) segments.set(group.right, group.rightCells)
-      }
-      for (const row of item.rows)
-      {
-        result.push(renderUnifiedRow(row, segments.get(row), contentWidth, num))
-      }
+      if (group.left) segments.set(group.left, group.leftCells)
+      if (group.right) segments.set(group.right, group.rightCells)
     }
-  }
-
-  return result
+    return item.rows.flatMap((row) =>
+      renderUnifiedRow(row, segments.get(row), geometry)
+    )
+  })
 }

@@ -1,12 +1,12 @@
 // src/tui/transcript/todo-panel.ts
-// render the active task list into bordered status lines
+// hang the active task list from the status row
 
 import chalk from 'chalk'
 import type { TodoItem, TodoStatus } from '../../types/todo.js'
-import { ellipsize } from '../../utils/ellipsize.js'
 import { sanitizeUntrustedText } from '../../utils/untrusted-text.js'
-import { boxFrame } from '../run/status-line.js'
-import { padEnd } from '../wrap.js'
+import { fork, TREE_INDENT, trunk } from '../paint.js'
+import { style } from '../theme.js'
+import { padEnd, truncateLine, visibleWidth } from '../wrap.js'
 
 // cap rendered rows so a long list can't swallow the transcript viewport
 const MAX_ROWS = 8
@@ -14,16 +14,20 @@ const MAX_ROWS = 8
 // TUI task glyphs
 const TODO_MARK: Record<TodoStatus, string> = {
   pending: '○',
-  in_progress: '◐',
-  completed: '●',
+  in_progress: '●',
+  completed: '✓',
 }
 
 // task text comes from the model (or a session file): strip terminal
 // controls & collapse newlines so one todo stays one row
+function todoText(todo: TodoItem): string
+{
+  return sanitizeUntrustedText(todo.content).replace(/\s+/gu, ' ')
+}
+
 export function todoRowText(todo: TodoItem): string
 {
-  const content = sanitizeUntrustedText(todo.content).replace(/\s+/gu, ' ')
-  return `${TODO_MARK[todo.status]} ${content}`
+  return `${TODO_MARK[todo.status]} ${todoText(todo)}`
 }
 
 export function strikeIfDone(todo: TodoItem, text: string): string
@@ -31,31 +35,40 @@ export function strikeIfDone(todo: TodoItem, text: string): string
   return todo.status === 'completed' ? chalk.strikethrough(text) : text
 }
 
+function buildTodoRow(todo: TodoItem, width: number): string
+{
+  const mark = TODO_MARK[todo.status]
+  const text = truncateLine(todoText(todo), Math.max(width - 2, 0))
+  if (todo.status === 'in_progress') return `${style('mark')(mark)} ${text}`
+  if (todo.status === 'pending') return style('muted')(`${mark} ${text}`)
+  return `${style('success')(mark)} ${strikeIfDone(todo, style('muted')(text))}`
+}
+
+const countDone = (todos: TodoItem[]): string =>
+  `${todos.filter((todo) => todo.status === 'completed').length}/${todos.length}`
+
+// one row for screens too short for the whole list
+export function buildTodoSummary(todos: TodoItem[], width: number): string
+{
+  const text = `tasks ${countDone(todos)} · /todo`
+  return fork(true) + style('muted')(truncateLine(text, width - TREE_INDENT))
+}
+
 // returns [] when the list is empty so callers can skip the panel entirely
 export function buildTodoPanel(todos: TodoItem[], width: number): string[]
 {
   if (todos.length === 0) return []
 
-  const done = todos.filter((t) => t.status === 'completed').length
-  const frame = boxFrame(width, `tasks ${done}/${todos.length}`)
-  const lines: string[] = [frame.top]
+  const room = Math.max(width - TREE_INDENT, 1)
+  const rows = todos.slice(0, MAX_ROWS).map((todo) => buildTodoRow(todo, room))
+  const hidden = todos.length - rows.length
+  if (hidden > 0) rows.push(style('muted')(`…+${hidden} more`))
+  const lines = rows.map((row, index) => fork(index === rows.length - 1) + row)
 
-  const shown = todos.slice(0, MAX_ROWS)
-  for (const todo of shown)
-  {
-    // ellipsize -> pad on plain text, then strike only the visible cell
-    const row = ellipsize(todoRowText(todo), frame.innerWidth)
-    const padded = padEnd(row, frame.innerWidth)
-    const cell = strikeIfDone(todo, padded)
-    lines.push(frame.row(cell))
-  }
-
-  const hidden = todos.length - shown.length
-  if (hidden > 0)
-  {
-    lines.push(frame.row(ellipsize(`…+${hidden} more`, frame.innerWidth)))
-  }
-
-  lines.push(frame.bottom)
+  const count = `${style('muted')('tasks')} ${chalk.bold(countDone(todos))}`
+  const countAt = width - visibleWidth(count)
+  // a long first task keeps its text & pushes the count to a row of its own
+  if (visibleWidth(lines[0]!) + 2 > countAt) lines.unshift(trunk())
+  lines[0] = truncateLine(padEnd(lines[0]!, countAt) + count, width)
   return lines
 }

@@ -1,23 +1,25 @@
 // tests/tui/diff.test.ts
-// renderer coverage: role tints, word pairing, side-by-side budget, truncation
+// renderer coverage: row fills, word pairing, side-by-side budget, wrapping
 
 import { strict as assert } from 'node:assert'
 import { test } from 'node:test'
 import chalk from 'chalk'
 import stripAnsi from 'strip-ansi'
+import { getTheme, type RGB } from '../../src/tui/theme.js'
 import { renderUnifiedDiff } from '../../src/tui/transcript/diff.js'
 import { visibleWidth, wrapLines } from '../../src/tui/wrap.js'
 import { computeDiff } from '../../src/utils/diff.js'
 
-// force truecolor so coral-reef role styles emit deterministic ANSI here
+// force truecolor so the default theme paints its fills here
 chalk.level = 3
 
-const ADD_BG = '\x1b[48;2;29;42;32m'
-const REMOVE_BG = '\x1b[48;2;47;31;34m'
-const GUTTER_BG = '\x1b[48;2;35;38;44m'
-const SUCCESS_FG = '\x1b[38;2;95;200;120m'
-const ERROR_FG = '\x1b[38;2;235;90;80m'
-const BOLD = '\x1b[1m'
+const bg = ({ r, g, b }: RGB): string => `\x1b[48;2;${r};${g};${b}m`
+const { fills } = getTheme()
+assert.ok(fills, 'the default theme has fills')
+const ADD_BG = bg(fills.add)
+const REMOVE_BG = bg(fills.remove)
+const ADD_WORD_BG = bg(fills.addWord)
+const REMOVE_WORD_BG = bg(fills.removeWord)
 
 const SAMPLE = [
   '--- a/foo.ts',
@@ -37,25 +39,18 @@ const findRow = (lines: string[], needle: string): string =>
   return row
 }
 
-test('added/removed rows get foreground + background tints and gutters', () =>
+test('added/removed rows are filled, signed and numbered', () =>
 {
   const lines = renderUnifiedDiff(SAMPLE, 80)
 
   const addRow = findRow(lines, '+added beta')
   assert.ok(addRow.includes(ADD_BG))
-  assert.ok(addRow.includes(SUCCESS_FG))
 
   const delRow = findRow(lines, '-removed alpha')
   assert.ok(delRow.includes(REMOVE_BG))
-  assert.ok(delRow.includes(ERROR_FG))
 
-  // every content row carries the gutter tint on its line-number column
   const contentRows = lines.filter((l) => /^\s*\d/.test(stripAnsi(l)))
-  assert.ok(contentRows.length >= 5)
-  for (const row of contentRows)
-  {
-    assert.ok(row.includes(GUTTER_BG))
-  }
+  assert.equal(contentRows.length, 5)
 })
 
 test('paired -/+ rows get word-level emphasis, unpaired ones stay plain', () =>
@@ -84,15 +79,15 @@ test('paired -/+ rows get word-level emphasis, unpaired ones stay plain', () =>
 
   const pDel = findRow(paired, 'OLD')
   const pAdd = findRow(paired, 'NEW')
-  assert.ok(pDel.includes(BOLD), 'paired removal lacks word emphasis')
-  assert.ok(pAdd.includes(BOLD), 'paired addition lacks word emphasis')
+  assert.ok(pDel.includes(REMOVE_WORD_BG), 'paired removal lacks word emphasis')
+  assert.ok(pAdd.includes(ADD_WORD_BG), 'paired addition lacks word emphasis')
   assert.ok(stripAnsi(pDel).includes('keep this'))
 
   // adjacency is what enables pairing: separated rows render without emphasis
   const sDel = findRow(split, 'OLD')
   const sAdd = findRow(split, 'NEW')
-  assert.ok(!sDel.includes(BOLD))
-  assert.ok(!sAdd.includes(BOLD))
+  assert.ok(!sDel.includes(REMOVE_WORD_BG))
+  assert.ok(!sAdd.includes(ADD_WORD_BG))
 
   // same logical lines, different ANSI between plain and paired renders
   assert.notEqual(pDel, sDel)
@@ -210,7 +205,7 @@ test('wide CJK rows are sliced by visible width, not string length', () =>
   assert.ok(stripAnsi(lines.join('\n')).includes('日本語'))
 })
 
-test('over-long unified rows truncate w/ an ellipsis inside the width', () =>
+test('over-long unified rows wrap inside the width and lose nothing', () =>
 {
   const lines = renderUnifiedDiff(
     [
@@ -223,8 +218,9 @@ test('over-long unified rows truncate w/ an ellipsis inside the width', () =>
     40
   )
 
-  const cutRow = findRow(lines, '…')
-  assert.ok(stripAnsi(cutRow).includes('…'))
+  const text = stripAnsi(lines.join(''))
+  assert.equal(text.split('x').length - 1, 200)
+  assert.equal(text.split('y').length - 1, 200)
   for (const line of lines)
   {
     assert.ok(visibleWidth(line) <= 40)

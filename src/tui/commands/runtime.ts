@@ -58,14 +58,14 @@ const statusCommand: Command = {
       coralHeader('status'),
       '',
       `  Model:        ${chalk.white(model)}`,
-      `  Permissions:  ${ctx.yolo ? style('warning')(permissions) : chalk.dim(permissions)}`,
-      `  Session:      ${chalk.dim(session)}`,
-      `  Messages:     ${chalk.dim(String(messages))}`,
-      `  Tokens (est): ${chalk.dim(`~${formatTokenCount(tokens)}`)}`,
+      `  Permissions:  ${ctx.yolo ? style('warning')(permissions) : style('muted')(permissions)}`,
+      `  Session:      ${style('muted')(session)}`,
+      `  Messages:     ${style('muted')(String(messages))}`,
+      `  Tokens (est): ${style('muted')(`~${formatTokenCount(tokens)}`)}`,
     ]
     // a measured or capped window names what set it
     const cap = ctx.agent.getContextCap()
-    if (cap) lines.push(`  Context:      ${chalk.dim(describeCap(cap))}`)
+    if (cap) lines.push(`  Context:      ${style('muted')(describeCap(cap))}`)
     lines.push(...sessionCostStatusLines(ctx.agent.getSessionCost()))
 
     // tokens the backend reported for main agent turns; titles & other
@@ -73,22 +73,22 @@ const statusCommand: Command = {
     if (usage.promptTokens > 0 || usage.completionTokens > 0)
     {
       lines.push(
-        `  Prompt toks:  ${chalk.dim(`${formatTokenCount(usage.promptTokens)} (agent turns)`)}`,
-        `  Decode toks:  ${chalk.dim(`${formatTokenCount(usage.completionTokens)} (agent turns)`)}`
+        `  Prompt toks:  ${style('muted')(`${formatTokenCount(usage.promptTokens)} (agent turns)`)}`,
+        `  Decode toks:  ${style('muted')(`${formatTokenCount(usage.completionTokens)} (agent turns)`)}`
       )
     }
     // prompt caching is what keeps resent history cheap
     if (usage.cachedPromptTokens > 0)
     {
       lines.push(
-        `  Cached toks:  ${chalk.dim(formatTokenCount(usage.cachedPromptTokens))}`
+        `  Cached toks:  ${style('muted')(formatTokenCount(usage.cachedPromptTokens))}`
       )
     }
     // replayed reasoning the API discarded after Coral edited earlier turns
     if (usage.droppedThinkingBlocks > 0)
     {
       lines.push(
-        `  Dropped thinking: ${chalk.dim(String(usage.droppedThinkingBlocks))}`
+        `  Dropped thinking: ${style('muted')(String(usage.droppedThinkingBlocks))}`
       )
     }
 
@@ -106,24 +106,26 @@ const statusCommand: Command = {
 
     if (decodeStr)
     {
-      lines.push(`  Decode speed: ${chalk.dim(`${decodeStr} (avg)`)}`)
+      lines.push(`  Decode speed: ${style('muted')(`${decodeStr} (avg)`)}`)
     }
     if (prefillStr)
     {
-      lines.push(`  Prefill speed:${chalk.dim(` ${prefillStr} (avg)`)}`)
+      lines.push(`  Prefill speed:${style('muted')(` ${prefillStr} (avg)`)}`)
     }
 
     // cumulative time Ollama spent generating this session
     const totalModelNs = usage.promptEvalDurationNs + usage.evalDurationNs
     if (totalModelNs > 0)
     {
-      lines.push(`  Model time:   ${chalk.dim(formatDurationNs(totalModelNs))}`)
+      lines.push(
+        `  Model time:   ${style('muted')(formatDurationNs(totalModelNs))}`
+      )
     }
 
     const compactions = ctx.agent.getCompactionCount()
     if (compactions > 0)
     {
-      lines.push(`  Compactions:  ${chalk.dim(String(compactions))}`)
+      lines.push(`  Compactions:  ${style('muted')(String(compactions))}`)
     }
 
     // frozen-prefix coverage — only meaningful once compaction has frozen blocks
@@ -135,7 +137,7 @@ const statusCommand: Command = {
         frozen.contextWindow,
         frozen.summaryBlocks
       )
-      lines.push(`  Frozen prefix:${chalk.dim(` ${coverage}`)}`)
+      lines.push(`  Frozen prefix:${style('muted')(` ${coverage}`)}`)
     }
 
     // reliability-layer counters — only shown once something needed repair
@@ -177,17 +179,17 @@ const statusCommand: Command = {
       {
         parts.push(`${reliability.verifyReprompts} verify-fix`)
       }
-      lines.push(`  Repairs:      ${chalk.dim(parts.join(', '))}`)
+      lines.push(`  Repairs:      ${style('muted')(parts.join(', '))}`)
     }
 
     if (ctx.agent.getVerifyEdits())
     {
       lines.push(
-        `  Self-check:   ${chalk.dim('on (verifies edits, retries on fail)')}`
+        `  Self-check:   ${style('muted')('on (verifies edits, retries on fail)')}`
       )
     }
 
-    lines.push(`  CWD:          ${chalk.dim(cwd)}`)
+    lines.push(`  CWD:          ${style('muted')(cwd)}`)
     for (const notice of ctx.agent.getProjectContextNotices())
     {
       lines.push(`  Notice:       ${style('warning')(notice)}`)
@@ -195,7 +197,7 @@ const statusCommand: Command = {
 
     if (gitBranch)
     {
-      lines.push(`  Git branch:   ${chalk.dim(gitBranch)}`)
+      lines.push(`  Git branch:   ${style('muted')(gitBranch)}`)
     }
 
     ctx.pushOutput(systemBlock(lines.join('\n')))

@@ -19,6 +19,7 @@ import {
   type PagerState,
 } from './pager.js'
 import {
+  blankCutEdge,
   buildCommittedTranscript,
   buildLiveTranscript,
   type TranscriptOptions,
@@ -162,7 +163,9 @@ export default function TranscriptPager({
     body.push(
       matchRows.has(row)
         ? highlightRow(line, state.query, row === state.current)
-        : line
+        : row === top && top > 0
+          ? blankCutEdge(line)
+          : line
     )
   }
   const lines = [

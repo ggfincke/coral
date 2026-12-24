@@ -290,7 +290,7 @@ export function buildSessionPreviewLines(
   const start = Math.max(lines.length - maxRows, 0)
   return lines
     .slice(start)
-    .map((line) => chalk.dim(clipRow(line, Math.max(width - 2, 8))))
+    .map((line) => style('muted')(clipRow(line, Math.max(width - 2, 8))))
 }
 
 // one bounded row; the plain title is truncated before styling so ANSI
@@ -312,7 +312,7 @@ function formatSessionRow(
   const shownTitle = padEnd(truncateLine(titleText, titleWidth), titleWidth)
   const styledTitle = selected ? chalk.bold(shownTitle) : shownTitle
   const row = truncateLine(
-    ` ${selected ? '›' : ' '} ${styledTitle}${selected ? suffix : chalk.dim(suffix)}`,
+    ` ${selected ? '›' : ' '} ${styledTitle}${selected ? suffix : style('muted')(suffix)}`,
     width
   )
   return selected ? selectionStyle()(padEnd(row, width)) : row
@@ -330,7 +330,7 @@ export function buildSessionPickerLines(
   const lines: string[] = []
   if (height >= 2)
     lines.push(
-      `${style('primary').bold('resume')} ${chalk.dim('saved sessions')}`
+      `${style('primary').bold('resume')} ${style('muted')('saved sessions')}`
     )
   if (height >= 3)
     lines.push(
@@ -342,14 +342,14 @@ export function buildSessionPickerLines(
     )
   if (height >= 6)
     lines.push(
-      chalk.dim(
+      style('muted')(
         `Tab: ${opts.currentProject ? 'current project' : 'all projects'} · ${sessions.length ? opts.selectedIndex + 1 : 0}/${sessions.length}`
       )
     )
 
   if (sessions.length === 0)
   {
-    lines.push(chalk.dim('  no saved sessions'))
+    lines.push(style('muted')('  no saved sessions'))
     return lines.slice(0, height).map((line) => truncateLine(line, width))
   }
 
@@ -375,7 +375,9 @@ export function buildSessionPickerLines(
 
   if (sessions.length > listRows && lines.length < height)
   {
-    lines.push(chalk.dim(`Showing ${start + 1}-${end} of ${sessions.length}`))
+    lines.push(
+      style('muted')(`Showing ${start + 1}-${end} of ${sessions.length}`)
+    )
   }
 
   const remaining = height - lines.length
@@ -383,7 +385,9 @@ export function buildSessionPickerLines(
   {
     const selected = sessions[selectedIndex]!
     const context = sanitizeUntrustedLine(`${selected.model} · ${selected.cwd}`)
-    lines.push(`${chalk.bold('Preview')} ${chalk.dim(`· ${context}`)}`)
+    lines.push(
+      `${style('primary').bold('Preview')} ${style('muted')(`· ${context}`)}`
+    )
     lines.push(
       ...buildSessionPreviewLines(opts.previewLines ?? [], previewRows, width)
     )
@@ -549,12 +553,16 @@ export default function SessionPicker({
             selectedIndex: safeIndex,
             width,
             height,
-            previewLines: preview?.id === selectedId ? preview.lines : [],
+            previewLines:
+              preview && preview.id === selectedId ? preview.lines : [],
             themeGeneration,
           })
         : state === 'loading'
-          ? ['Loading saved sessions…']
-          : ['Failed to load saved sessions', sanitizeUntrustedLine(error)],
+          ? [style('muted')('Loading saved sessions…')]
+          : [
+              style('error').bold('Failed to load saved sessions'),
+              style('muted')(sanitizeUntrustedLine(error)),
+            ],
     [
       error,
       currentProject,

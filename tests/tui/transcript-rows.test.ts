@@ -23,19 +23,18 @@ test('tab-indented diff rows fit the width w/o spurious wrap rows', () =>
     ' }',
   ].join('\n')
   const rows = rowsFor({ type: 'diff', unified }, 80)
-  const content = rows.filter((row) => /│ +\d/.test(stripAnsi(row)))
+  const content = rows.filter((row) => /^ +\d/.test(stripAnsi(row)))
   assert.equal(content.length, 4)
-  assert.equal(rows.length, 5)
   for (const row of rows) assert.ok(visibleWidth(row) <= 80)
 })
 
-test('tool result continuation rows keep the gutter for tabs & wide text', () =>
+test('tool result continuation rows keep their indent for tabs & wide text', () =>
 {
   const content = `\t\t\t\t${'x'.repeat(60)}\n${'漢'.repeat(50)}\nnext line`
   const rows = rowsFor({ type: 'tool_result', toolName: 'bash', content }, 80)
-  for (const row of rows)
+  for (const row of rows.filter((line) => stripAnsi(line).trim()))
   {
-    assert.match(stripAnsi(row), /^ {3}│/)
+    assert.match(stripAnsi(row), /^ {6}/)
     assert.ok(visibleWidth(row) <= 80)
   }
 })

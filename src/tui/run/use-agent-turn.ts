@@ -594,13 +594,18 @@ export function useAgentTurn(
                   next.push({
                     type: 'tool_result',
                     toolName: name,
+                    callId,
                     content: failedToolResultText(error, result),
                     isError: true,
                   })
                 }
                 else if (diff)
                 {
-                  next.push({ type: 'diff', unified: diff } satisfies DiffBlock)
+                  next.push({
+                    type: 'diff',
+                    callId,
+                    unified: diff,
+                  } satisfies DiffBlock)
                 }
                 else if (result)
                 {
@@ -609,6 +614,7 @@ export function useAgentTurn(
                   next.push({
                     type: 'tool_result',
                     toolName: name,
+                    callId,
                     content: capStoredOutput(result).text,
                   })
                 }

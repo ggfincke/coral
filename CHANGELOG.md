@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Coral Light:** a theme for light terminals. Pick it with
+  `/theme coral-light` or `--theme coral-light`.
+
+### Changed
+
+- **New terminal look:** tool calls branch off the reply that made them, with
+  each result under its own call, and your messages, failures, diffs, and
+  approvals are filled bands. The welcome screen has a new coral logo, stats
+  sit under the message box with a context gauge, and long diff lines wrap
+  instead of being cut. Terminals without truecolor, and the `adaptive` theme,
+  get outlines instead of fills.
+- **Clearer approvals:** each choice sits on its own row and says exactly what
+  it covers when there is room. The keys are the same.
+
+### Fixed
+
+- **`/resume`:** opening the picker with no saved sessions no longer crashes.
+
 ## [0.18.0] - 2026-12-22
 
 ### Added

@@ -10,13 +10,15 @@ slash name starts a semantic Agent turn.
 
 ## Header and status
 
-Header: `coral · {model or 'pick a model'} · ask|YOLO`. `session {id}` appears only once a session is bound. `{n} messages` appears only when the count is greater than 0.
+Header: `coral`, the workspace path, the model (or `pick a model`), and `[ask]` or `[YOLO]`.
 
-While a run is active, the status line uses stages such as `waiting for model`, `thinking`, `responding`, `compacting context`, `running {tool}`, or `ready`, plus a context-occupancy gauge and last-turn tok/s when known. Idle left side: occupancy gauge (or `ready`), last-turn throughput, and `N tok since open`. Idle hints include `ctrl+p commands`, `/help`, `esc twice forks`, and `⚠ yolo` in yolo mode. During a run: `ctrl+c interrupts`. Other strings: `command palette` / `enter runs · esc closes`; picker `loading models from Ollama…` / `press r to retry` / `N models available`; `scrollback`; `switching model…` / `finishing model update…` / `finishing permission update…` / `finishing session update…`; `running command…`; `cleanup in progress`.
+The status row sits right above the message box: `ready`, or the run stage (`waiting for model`, `thinking`, `responding`, `compacting context`, `running {tool}`) with elapsed time. Notices such as `no tokens` and `ctx low — /compact` follow it, and hints such as `ctrl+c interrupts` sit at the right. Scrolling back shows `scrollback`.
+
+Below the message box, the stats row shows the last decode and prefill speed, context use with a gauge, tokens since open, and the session cost when there is one. A dash means no measurement yet. The last row lists the keys that work right now. Small terminals stack the stats and drop blank rows and rules first, never a stat.
 
 Welcome (`welcome to coral`) shows only while the transcript is empty.
 
-The todo panel above the prompt shows the live `todo_write` list (max **8** rows; glyphs `○` pending, `◐` in progress, `●` completed). `/todo` is the command view of the same state.
+The todo panel under the status row shows the live `todo_write` list (max **8** rows; glyphs `○` pending, `●` in progress, `✓` completed). `/todo` is the command view of the same state.
 
 ---
 
@@ -150,13 +152,13 @@ Preferred pin: user [`ollama.defaultModel`](configuration.md#default-model), els
 
 ## Approval boxes
 
-Gated tool calls, MCP launch trust, and doom-loop pauses open a modal. If the body is taller than the terminal, it scrolls: `↑`/`↓` one line, `PgUp`/`PgDn` one page. Title and action keys stay pinned. Every available diff preview line is scrollable.
+Gated tool calls, MCP launch trust, and doom-loop pauses open a modal. If the body is taller than the terminal, it scrolls: `↑`/`↓` one line, `PgUp`/`PgDn` one page. The title and choices stay pinned, and each choice says how far it reaches. Every available diff preview line is scrollable.
 
-| Kind       | Title / actions                                                                                                              | Keys                                                                                                                                                                                                                                                                                                                                                                                         |
-| ---------- | ---------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Tool       | `Allow {tool}?` · `(y) approve  (a) allow always (session)  (p) allow always (workspace)  (n) reject + reason  (esc) reject` | `y` approve; `a` approve and grant for the session in the prompt's scope (inside or outside the workspace); `p` also persist for this workspace (built-ins gated by policy only); protected-path prompts offer neither; `n` opens a reason row (Enter rejects with the reason, Enter on an empty row rejects plainly, Backspace on an empty row returns); Esc reject; `Ctrl+C` abort the run |
-| MCP launch | `Trust & launch MCP server "{alias}"?` · `(y) trust & launch  (n) reject  (esc) cancel`                                      | `y` trust; `n` reject; **Esc and Ctrl+C abort the run** (Esc is not a clean reject)                                                                                                                                                                                                                                                                                                          |
-| Doom loop  | `(y) continue  (n) stop`                                                                                                     | `y` continue; `n` or Esc stop; `Ctrl+C` abort                                                                                                                                                                                                                                                                                                                                                |
+| Kind       | Title / actions                                                                                     | Keys                                                                                                                                                                                                                                                                                                                                                                                         |
+| ---------- | --------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Tool       | `Allow {tool}?` · `y` approve, `a` allow always (session), `p` allow always (workspace), `n` reject | `y` approve; `a` approve and grant for the session in the prompt's scope (inside or outside the workspace); `p` also persist for this workspace (built-ins gated by policy only); protected-path prompts offer neither; `n` opens a reason row (Enter rejects with the reason, Enter on an empty row rejects plainly, Backspace on an empty row returns); Esc reject; `Ctrl+C` abort the run |
+| MCP launch | `Trust & launch MCP server "{alias}"?` · `y` trust & launch, `n` reject                             | `y` trust; `n` reject; **Esc and Ctrl+C abort the run** (Esc is not a clean reject)                                                                                                                                                                                                                                                                                                          |
+| Doom loop  | `y` continue, `n` stop                                                                              | `y` continue; `n` or Esc stop; `Ctrl+C` abort                                                                                                                                                                                                                                                                                                                                                |
 
 Yolo auto-approves `require_approval` **tool** calls (including outside-workspace promotions). Yolo **never** auto-approves MCP launch trust.
 
@@ -175,7 +177,10 @@ Yolo auto-approves `require_approval` **tool** calls (including outside-workspac
 | `sunset-tide` | Sunset Tide | warm coral, pink & amber                        |
 | `kelp-forest` | Kelp Forest | greens, teals & earthy sand                     |
 | `tide-pool`   | Tide Pool   | soft pastel pinks, teals & lavender             |
+| `coral-light` | Coral Light | warm coral & deep teal for light terminals      |
 | `adaptive`    | Adaptive    | inherits your terminal's ANSI palette           |
+
+Coral never paints the whole screen: your terminal's background and text color show through, and only the message box, your messages, failures, diffs, and approvals are filled. Fills need a truecolor terminal. With `adaptive`, or with fewer colors, Coral draws outlines instead. The other themes, apart from `coral-light`, are tuned for dark backgrounds.
 
 CLI `--theme` applies for this process. `/theme` saves `theme` in `CORAL_HOME/prefs.json`.
 
@@ -193,7 +198,7 @@ Idle `Esc` / `Ctrl+C`, `/exit`, `/quit`, SIGINT, and SIGTERM go through the shut
 
 ## Queue and interruption
 
-Submitting a message during generation queues it. Successful completion continues FIFO processing; interruption, abort, or failure pauses it. Sending a separate message keeps paused entries paused. The composer shows count, paused state, and `/queue resume`.
+Submitting a message during generation queues it. Successful completion continues FIFO processing; interruption, abort, or failure pauses it. Sending a separate message keeps paused entries paused. The newest entries show above the message box with their IDs, its title shows the count, and the last rows show the paused state and `/queue resume`.
 
 - `/queue` lists stable IDs and previews.
 - `/queue pause`, `/queue resume`, `/queue remove <id>`, and `/queue clear` work locally during generation.

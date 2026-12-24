@@ -4,8 +4,8 @@
 import chalk, { type ChalkInstance } from 'chalk'
 import { DEFAULT_THEME } from './themes.js'
 
-// semantic roles; codeBg is the inline-code background,
-// the trailing four are diff/gutter/selection backgrounds
+// text & line colors; mark tints the sprig, stem the branches under it, line
+// the rules & dividers, output plain tool output
 export type Role =
   | 'primary'
   | 'accent'
@@ -16,16 +16,23 @@ export type Role =
   | 'warning'
   | 'error'
   | 'thinking'
-  | 'codeBg'
-  | 'diffAddBg'
-  | 'diffRemoveBg'
-  | 'gutter'
-  | 'selection'
+  | 'mark'
+  | 'stem'
+  | 'line'
+  | 'output'
+  | 'addText'
+  | 'removeText'
+
+// backgrounds for the few raised or tinted areas
+export type Fill =
+  'panel' | 'warn' | 'fail' | 'add' | 'addWord' | 'remove' | 'removeWord'
 
 export type RGB = { r: number; g: number; b: number }
 
 // ansi names defer to the user's terminal scheme (adaptive theme)
 export type AnsiColor =
+  // the terminal's own foreground
+  | 'default'
   | 'black'
   | 'red'
   | 'green'
@@ -44,7 +51,15 @@ export type AnsiColor =
   | 'cyanBright'
   | 'whiteBright'
 
-export type RoleColor = RGB | { ansi: AnsiColor }
+export type RoleColor = RGB | { ansi: AnsiColor; dim?: boolean }
+
+// body text on fills & chips needs its own color: the terminal's foreground
+// may not read on a tinted background
+export interface ThemeFills extends Record<Fill, RGB>
+{
+  text: RGB
+  chipText: RGB
+}
 
 export interface Theme
 {
@@ -53,6 +68,10 @@ export interface Theme
   label: string
   description: string
   roles: Record<Role, RoleColor>
+  // null -> nothing is painted & shapes fall back to outlines
+  fills: ThemeFills | null
+  // splash colors: sand base & shaded back stems; null -> ansi roles
+  logo: { sand: RGB; shade: RGB } | null
   // markdown heading roles, h1 -> h4
   headings: [Role, Role, Role, Role]
 }
@@ -80,39 +99,52 @@ export function getThemeGeneration(): number
 // chalk foreground style for a role, resolved at call time
 export function style(role: Role): ChalkInstance
 {
-  const color = active.roles[role]
-  return 'ansi' in color
-    ? chalk[color.ansi]
-    : chalk.rgb(color.r, color.g, color.b)
+  return colorStyle(active.roles[role])
 }
 
-function applyBg(base: ChalkInstance, color: RoleColor): ChalkInstance
+export function colorStyle(color: RoleColor): ChalkInstance
 {
-  if ('ansi' in color)
-  {
-    const key = `bg${color.ansi[0]!.toUpperCase()}${color.ansi.slice(1)}`
-    return (base as unknown as Record<string, ChalkInstance>)[key]!
-  }
-  return base.bgRgb(color.r, color.g, color.b)
+  if (!('ansi' in color)) return chalk.rgb(color.r, color.g, color.b)
+  const base = color.ansi === 'default' ? chalk : chalk[color.ansi]
+  return color.dim ? base.dim : base
 }
 
-// chained fg+bg style for inline code spans
+// 256-color terminals round the dark tints to a mid gray, so fills need truecolor
+export function activeFills(): ThemeFills | null
+{
+  return chalk.level >= 3 ? active.fills : null
+}
+
+// background w/ its own text color, or null when nothing should be painted
+export function fillStyle(fill: Fill): ChalkInstance | null
+{
+  const fills = activeFills()
+  if (!fills) return null
+  const { text } = fills
+  const { r, g, b } = fills[fill]
+  return chalk.rgb(text.r, text.g, text.b).bgRgb(r, g, b)
+}
+
+// inline code spans
 export function codeSpanStyle(): ChalkInstance
 {
-  return applyBg(style('code'), active.roles.codeBg)
+  const fills = activeFills()
+  if (!fills) return style('code')
+  const { r, g, b } = fills.panel
+  return style('code').bgRgb(r, g, b)
 }
 
-// selected text uses a paired accent so light terminal foregrounds stay legible
+// the picked row in lists; inverse always stays legible w/o fills
 export function selectionStyle(): ChalkInstance
 {
-  return applyBg(style('accent'), active.roles.selection)
+  return fillStyle('panel') ?? chalk.inverse
 }
 
 // color value for Ink <Text> props: hex string or ansi name
-export function inkColor(role: Role): string
+export function inkColor(role: Role): string | undefined
 {
   const color = active.roles[role]
-  if ('ansi' in color) return color.ansi
+  if ('ansi' in color) return color.ansi === 'default' ? undefined : color.ansi
   const hex = [color.r, color.g, color.b]
     .map((v) => v.toString(16).padStart(2, '0'))
     .join('')

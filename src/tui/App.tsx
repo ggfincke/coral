@@ -46,13 +46,17 @@ import { useTerminalModes } from './input/use-terminal-modes.js'
 
 // queued-message rows shown above the composer before an overflow summary
 const QUEUE_PREVIEW_ROWS = 3
+// tallest draft
+const MAX_BOX_ROWS = 17
 import CommandPalette from './palette/command-palette.js'
-import { getThemeGeneration, inkColor, style } from './theme.js'
-import { truncateLine } from './wrap.js'
+import { panelBottom, panelRow, panelTop, type Panel } from './paint.js'
+import { getThemeGeneration, inkColor, style, type Role } from './theme.js'
+import { visibleWidth } from './wrap.js'
 import {
-  buildActivityLines,
-  buildComposerRule,
+  buildFrame,
   buildHeaderLine,
+  buildQueueRow,
+  type Hint,
 } from './shell/layout.js'
 import { toErrorMessage } from '../utils/errors.js'
 import {
@@ -81,7 +85,6 @@ import {
 } from './session/use-interactive-session.js'
 import { resolveStartupSession } from './session/agent-session.js'
 import { getCwd } from '../cwd.js'
-import { buildMetricLines } from './shell/metrics.js'
 import {
   buildApprovalContent,
   buildConfirmContent,
@@ -92,13 +95,9 @@ import {
   renderPromptBox,
   resolveApprovalKey,
 } from './run/approval-box.js'
-import {
-  buildRule,
-  buildStatusLine,
-  describeRunStageWithElapsed,
-} from './run/status-line.js'
+import { buildStatusLine, describeRunStage } from './run/status-line.js'
 import { LineList } from './components/line-list.js'
-import { buildTodoPanel } from './transcript/todo-panel.js'
+import { buildTodoPanel, buildTodoSummary } from './transcript/todo-panel.js'
 import BacktrackSelector from './transcript/backtrack-selector.js'
 import TranscriptPager from './transcript/transcript-pager.js'
 import {
@@ -516,7 +515,7 @@ export default function App({
   {
     if (activePrompt?.kind === 'mcp')
     {
-      return buildMcpApprovalContent(activePrompt.request, transcriptWidth)
+      return buildMcpApprovalContent(activePrompt.request)
     }
     if (activePrompt?.kind === 'tool')
     {
@@ -536,17 +535,15 @@ export default function App({
     }
     if (activePrompt?.kind === 'doom')
     {
-      return buildConfirmContent(
-        activePrompt.message,
-        transcriptWidth,
-        'doom loop'
-      )
+      return buildConfirmContent(activePrompt.message, 'doom loop')
     }
     return null
   }, [activePrompt, transcriptWidth])
   const todoPanelLines = useMemo(
     () => buildTodoPanel(todos, transcriptWidth),
-    [todos, transcriptWidth]
+    // styled rows, so a theme switch has to rebuild them
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [todos, transcriptWidth, themeGeneration]
   )
   const promptActive = Boolean(activePromptContent)
   const reasonDraft =
@@ -562,43 +559,31 @@ export default function App({
   const pagerVisible =
     pagerOpen && Boolean(agent) && !promptActive && !pickerVisible && !rawMode
   const showComposer = Boolean(agent) && !pickerOverlay && !promptActive
-  const metricLines = agent
-    ? buildMetricLines(
-        {
-          decodeTps: tokenUsage.lastDecodeTps,
-          prefillTps: tokenUsage.lastPrefillTps,
-          contextTokens: tokenUsage.context,
-          contextEstimated: tokenUsage.contextEstimated,
-          contextWindow,
-          sessionTokens: tokenUsage.prompt + tokenUsage.completion,
-          sessionCost,
-        },
-        transcriptWidth
-      )
-    : []
   const ctxLow =
     contextWindow > 0 && tokenUsage.context >= contextWindow * CTX_LOW_RATIO
+  // what the status row says, plus a hint beside it or on the last row
   let activity = 'ready'
+  let elapsed: string | null = null
   let activityHint = ''
+  let keyHint = ''
   if (jobsOpen)
   {
     activity = 'durable coding tasks'
-    activityHint = 'background execution continues after closing the viewer'
+    keyHint = 'background execution continues after closing the viewer'
   }
   else if (paletteVisible)
   {
-    activity = 'command palette'
-    activityHint = 'enter runs · esc closes'
+    keyHint = 'enter runs · esc closes'
   }
   else if (backtrackOpen)
   {
     activity = 'backtrack'
-    activityHint = 'enter forks · esc cancels'
+    keyHint = 'enter forks · esc cancels'
   }
   else if (sessionPickerVisible)
   {
     activity = 'resume session'
-    activityHint = 'enter resumes · esc cancels'
+    keyHint = 'enter resumes · esc cancels'
   }
   else if (pickerVisible)
   {
@@ -608,37 +593,34 @@ export default function App({
         : pickerState === 'error'
           ? 'model unavailable'
           : `${models.length} models available`
-    activityHint =
+    keyHint =
       pickerState === 'error'
         ? `r retries · esc/ctrl+c ${agent ? 'returns' : 'quits'}`
         : `enter selects · esc/ctrl+c ${agent ? 'returns' : 'quits'}`
   }
   else if (promptActive)
   {
-    if (reasonDraft !== null)
-      activityHint =
-        'enter rejects with reason · esc rejects · backspace on empty returns'
-    if (lockedPromptId === activePrompt?.id)
-      activityHint = 'Permission mode is locked during approval.'
-    activity = style('warning')(
-      `waiting for your approval${runElapsed ? ` · ${runElapsed}` : ''}`
-    )
+    keyHint =
+      reasonDraft !== null
+        ? 'enter rejects with reason · esc rejects · backspace on empty returns'
+        : (activePromptContent?.hint ?? '')
+    activity = 'waiting for your approval'
+    elapsed = runElapsed
   }
   else if (scrollOffset > 0)
   {
     activity = isRunning
-      ? describeRunStageWithElapsed(runStage, runElapsed, {
-          prefix: 'scrollback',
-          elapsedFallback: '0.0s',
-        })
+      ? `scrollback · ${describeRunStage(runStage)}`
       : `scrollback · ${scrollOffset} lines above`
+    if (isRunning) elapsed = runElapsed ?? '0.0s'
     activityHint = isRunning
       ? 'ctrl+c interrupts · pgdn returns'
       : 'pgdn returns'
   }
   else if (isRunning)
   {
-    activity = describeRunStageWithElapsed(runStage, runElapsed)
+    activity = describeRunStage(runStage)
+    elapsed = runElapsed
     activityHint = 'ctrl+c interrupts'
   }
   else if (sessionTransition)
@@ -668,23 +650,12 @@ export default function App({
   {
     activityHint = 'esc again -> fork from an earlier prompt'
   }
-  if (stalled && isRunning)
-  {
-    activity += ` · ${style('warning')('no tokens')}`
-  }
-  if (ctxLow)
-  {
-    activity += ` · ${style('warning')('ctx low — /compact')}`
-  }
-  const hasExpandableOutput = !rawMode && output.some(isExpandableBlock)
-  const activityLines = buildActivityLines(activity, transcriptWidth)
-  if (activityHint || hasExpandableOutput) activityLines.push('')
-  const headerHeight = 2
-  const statusHeight = activityLines.length + metricLines.length
-  const availableHeight = Math.max(
-    terminalSize.rows - headerHeight - statusHeight,
-    0
-  )
+  const notices = [
+    ...(stalled && isRunning ? ['no tokens'] : []),
+    ...(ctxLow ? ['ctx low — /compact'] : []),
+  ]
+  const busy = isRunning || commandRunning || transitioningSession
+  const activityMark: Role = promptActive ? 'warning' : busy ? 'mark' : 'stem'
   const approvalPinnedRows = activePromptContent
     ? promptBoxMinRows(activePromptContent, transcriptWidth)
     : 0
@@ -692,50 +663,126 @@ export default function App({
   {
     if (promptActive) setPagerOpen(false)
   }, [promptActive])
+  // the ctrl+o target depends on the viewport, whose height depends on this
+  // frame, so its hint reserves the widest text any result could need
+  const expandColumns = useMemo(() =>
+  {
+    const names = rawMode
+      ? []
+      : output
+          .filter(isExpandableBlock)
+          .map((block) => (block.type === 'tool_result' ? block.toolName : ''))
+    return names.length
+      ? visibleWidth(`ctrl+o collapses  #${output.length}`) +
+          Math.max(...names.map(visibleWidth))
+      : 0
+  }, [output, rawMode])
+  const needRows = promptActive ? approvalPinnedRows : jobsOpen ? 10 : 4
+  // air & rules go before a prompt or a draft loses rows it could fill
+  const promptBoxRows = useMemo(
+    () =>
+      activePromptContent
+        ? renderPromptBox(
+            activePromptContent,
+            transcriptWidth,
+            terminalSize.rows,
+            0
+          ).lines.length
+        : 0,
+    [activePromptContent, transcriptWidth, terminalSize.rows]
+  )
+  const comfortRows = (showQueue: boolean) =>
+  {
+    if (promptActive) return Math.max(approvalPinnedRows + 3, promptBoxRows + 5)
+    if (!showComposer) return needRows + 6
+    // the editor reports a height already cut to its budget, so a full budget
+    // counts as wanting one row more
+    const draftRows = Math.min(promptHeight + 1, MAX_BOX_ROWS)
+    const queueRows = showQueue
+      ? Math.min(queued.entries.length, QUEUE_PREVIEW_ROWS)
+      : 0
+    return Math.max(needRows + 6, draftRows + queueRows + 2 + 6)
+  }
+  const drawFrame = (expandHint: string, showQueue: boolean) =>
+  {
+    const hints: Hint[] = []
+    if (showComposer && expandColumns > 0)
+      hints.push({ text: expandHint, columns: expandColumns })
+    if (activityHint)
+      hints.push({ text: activityHint, columns: visibleWidth(activityHint) })
+    const locked = promptActive && lockedPromptId === activePrompt?.id
+    const composerKeys = isRunning
+      ? `${viMode ? ':wq' : 'enter'} queues · ${
+          queued.entries.length > 0 && !showQueue
+            ? 'meta+backspace edits queued'
+            : 'ctrl+g editor'
+        }`
+      : `${viMode ? ':wq' : 'enter'} sends · ctrl+g editor · ctrl+p commands · ctrl+c quit`
+    const queueKeys = queued.paused
+      ? `${queued.entries.length} queued · paused · /queue resume`
+      : 'meta+backspace edits newest · /queue controls'
+    return buildFrame({
+      width: transcriptWidth,
+      rows: terminalSize.rows,
+      header: buildHeaderLine({
+        cwd: currentCwd,
+        model: activeModel,
+        yolo,
+        width: transcriptWidth,
+      }),
+      // the palette titles its own filter box
+      status: paletteVisible
+        ? null
+        : { mark: activityMark, text: activity, elapsed, notices },
+      hints,
+      keys: [
+        ...(locked ? ['Permission mode is locked during approval.'] : []),
+        ...(keyHint ? [keyHint] : []),
+        ...(showComposer ? [composerKeys] : []),
+        ...(showQueue ? [queueKeys] : []),
+        ...(paletteVisible ? notices : []),
+      ],
+      stats: agent
+        ? {
+            decodeTps: tokenUsage.lastDecodeTps,
+            prefillTps: tokenUsage.lastPrefillTps,
+            contextTokens: tokenUsage.context,
+            contextEstimated: tokenUsage.contextEstimated,
+            contextWindow,
+            sessionTokens: tokenUsage.prompt + tokenUsage.completion,
+            sessionCost,
+          }
+        : null,
+      need: needRows,
+      comfort: comfortRows(showQueue),
+    })
+  }
+  // queue controls & previews need one row more than the bare composer
+  const queueVisible =
+    showComposer &&
+    queued.entries.length > 0 &&
+    drawFrame('', true).room > needRows
+  const availableHeight = drawFrame('', queueVisible).room
   const terminalTooSmall = pagerVisible
     ? terminalSize.columns < 24 || terminalSize.rows < 4
-    : terminalSize.columns < 24 ||
-      availableHeight <
-        (promptActive
-          ? approvalPinnedRows
-          : jobsOpen
-            ? 10
-            : pickerOverlay
-              ? 4
-              : 5)
+    : terminalSize.columns < 24 || availableHeight < needRows
+  // top & bottom edge of the message box
+  const composerChromeHeight = 2
   // the editor budget does not depend on its reported height, avoiding a
   // render-measure feedback loop while hints and suggestions appear
-  const queueCapacity = showComposer
-    ? Math.max(availableHeight - 5 - 8 - 6, availableHeight >= 6 ? 1 : 0)
-    : 0
-  const queuePreviewCount = Math.min(
-    queued.entries.length,
-    QUEUE_PREVIEW_ROWS,
-    Math.max(queueCapacity - 1, 0)
-  )
-  const queueLines =
-    showComposer && queued.entries.length > 0 && queueCapacity > 0
-      ? [
-          style('muted')(
-            truncateLine(
-              `${queued.entries.length} queued · ${queued.paused ? 'paused · /queue resume' : '/queue controls · meta+backspace edits newest'}`,
-              transcriptWidth
-            )
-          ),
-          ...(queuePreviewCount > 0
-            ? queued.entries.slice(-queuePreviewCount)
-            : []
-          ).map((entry) =>
-            style('muted')(
-              truncateLine(formatQueueLines([entry])[0] ?? '', transcriptWidth)
-            )
-          ),
-        ]
-      : []
-  const composerChromeHeight = 3
+  const queueLines = queueVisible
+    ? queued.entries
+        .slice(
+          -Math.min(
+            QUEUE_PREVIEW_ROWS,
+            Math.max(availableHeight - composerChromeHeight - 5 - 6, 1)
+          )
+        )
+        .map((entry) => buildQueueRow(entry, transcriptWidth))
+    : []
   const promptMaxHeight = Math.max(
     Math.min(
-      17,
+      MAX_BOX_ROWS,
       availableHeight - composerChromeHeight - queueLines.length - 6
     ),
     Math.min(
@@ -755,7 +802,7 @@ export default function App({
   const maxPromptRows = Math.max(
     Math.min(
       availableHeight,
-      Math.max(approvalPinnedRows, availableHeight - 6)
+      Math.max(approvalPinnedRows, availableHeight - 5)
     ),
     0
   )
@@ -792,14 +839,7 @@ export default function App({
     todoPanelLines.length <= todoBudget
       ? todoPanelLines
       : todoPanelLines.length > 0 && todoBudget > 0
-        ? [
-            style('muted')(
-              truncateLine(
-                `tasks ${todos.filter((todo) => todo.status === 'completed').length}/${todos.length} · /todo`,
-                transcriptWidth
-              )
-            ),
-          ]
+        ? [buildTodoSummary(todos, transcriptWidth)]
         : []
   const todoHeight = showComposer ? visibleTodoLines.length : 0
   const chatViewportHeight = Math.max(
@@ -808,24 +848,6 @@ export default function App({
   )
   const pickerViewportHeight = availableHeight
   const paletteViewportHeight = pickerViewportHeight
-  const headerLine = buildHeaderLine({
-    cwd: currentCwd,
-    model: activeModel,
-    yolo,
-    width: transcriptWidth,
-  })
-  const headerSep = style('muted')(buildRule(transcriptWidth))
-  const composerHint = truncateLine(
-    isRunning
-      ? `${viMode ? ':wq' : 'enter'} queues · ${
-          queued.entries.length > 0 && queueLines.length === 0
-            ? 'meta+backspace edits queued'
-            : 'ctrl+g editor'
-        }`
-      : `${viMode ? ':wq' : 'enter'} sends · ctrl+g editor · ctrl+p commands · ctrl+c quit`,
-    transcriptWidth
-  )
-
   // expansion lives in a module-level WeakMap, so a tick forces the memoized
   // transcript to re-read it
   const [expansionTick, setExpansionTick] = useState(0)
@@ -907,15 +929,19 @@ export default function App({
               : best,
           undefined
         ))
-  if (activityHint || hasExpandableOutput)
-  {
-    const hint =
-      resultTarget && !promptActive && !pickerOverlay
-        ? `ctrl+o ${toolResultExpansionKey(resultTarget.block) ? 'collapses' : 'expands'} ${resultTarget.block.type === 'tool_result' ? resultTarget.block.toolName : 'result'} #${transcriptLayout.results.indexOf(resultTarget) + 1}${activityHint ? ` · ${activityHint}` : ''}`
-        : activityHint
-    activityLines[activityLines.length - 1] = style('muted')(
-      truncateLine(hint, transcriptWidth)
-    )
+  const expandHint = resultTarget
+    ? `ctrl+o ${toolResultExpansionKey(resultTarget.block) ? 'collapses' : 'expands'} ${resultTarget.block.type === 'tool_result' ? resultTarget.block.toolName : 'result'} #${transcriptLayout.results.indexOf(resultTarget) + 1}`
+    : ''
+  const frame = drawFrame(expandHint, queueVisible)
+  const composerPanel: Panel = {
+    fill: 'panel',
+    width: transcriptWidth,
+    tab: style('user')(
+      isRunning
+        ? `Queue follow-up${queued.entries.length ? ` · ${queued.entries.length} queued` : ''}`
+        : 'Message'
+    ),
+    outline: 'muted',
   }
   const onToggleToolOutput = useCallback(() =>
   {
@@ -972,7 +998,15 @@ export default function App({
         model: activeModel,
         cwd: currentCwd,
       }),
-    [transcriptWidth, chatViewportHeight, activeModel, currentCwd]
+    // styled rows, so a theme switch has to rebuild them
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [
+      transcriptWidth,
+      chatViewportHeight,
+      activeModel,
+      currentCwd,
+      themeGeneration,
+    ]
   )
   const paddedWelcome = centerLinesVertical(
     welcomeLines.slice(0, chatViewportHeight),
@@ -2315,7 +2349,7 @@ export default function App({
         flexDirection="column"
         display={terminalTooSmall || pagerVisible ? 'none' : 'flex'}
       >
-        <LineList lines={[headerLine, headerSep]} />
+        <LineList lines={frame.head} />
         <Box
           flexDirection="column"
           height={
@@ -2380,12 +2414,13 @@ export default function App({
               // selection behaves like ordinary output; no inline viewport math
               <Box flexDirection="column">
                 <Text>{rawDump}</Text>
-                <Text dimColor>
-                  {' '}
-                  {buildStatusLine(
-                    'raw mode',
-                    '/raw off returns to styled view',
-                    transcriptWidth
+                <Text>
+                  {style('muted')(
+                    buildStatusLine(
+                      'raw mode',
+                      '/raw off returns to styled view',
+                      transcriptWidth
+                    )
                   )}
                 </Text>
               </Box>
@@ -2396,6 +2431,7 @@ export default function App({
             )
           ) : null}
         </Box>
+        <LineList lines={frame.status} />
         {showComposer && visibleTodoLines.length > 0 && (
           <LineList lines={visibleTodoLines} />
         )}
@@ -2406,38 +2442,20 @@ export default function App({
           agent &&
           promptActive && <LineList lines={promptBoxLines} />}
 
-        <LineList lines={activityLines} />
-        <LineList lines={metricLines} />
         <Box flexDirection="column" display={showComposer ? 'flex' : 'none'}>
-          <LineList lines={queueLines} />
-          <LineList
-            lines={[
-              buildComposerRule(
-                transcriptWidth,
-                isRunning
-                  ? `Queue follow-up${queued.entries.length ? ` · ${queued.entries.length} queued` : ''}`
-                  : 'Message'
-              ),
-            ]}
-          />
+          <LineList lines={[...queueLines, panelTop(composerPanel)]} />
           <Box height={allocatedPromptHeight} flexShrink={0} overflowY="hidden">
-            <Box width={4} flexShrink={0}>
-              <LineList
-                lines={Array.from(
-                  {
-                    length: allocatedPromptHeight,
-                  },
-                  (_, index) =>
-                    style('muted')('│ ') +
-                    (index === 0 ? style('user')('› ') : '  ')
-                )}
-              />
-            </Box>
             <PromptInput
               width={Math.max(transcriptWidth - 6, 1)}
               maxHeight={promptMaxHeight}
               allocatedHeight={allocatedPromptHeight}
               onHeightChange={setPromptHeight}
+              frameRow={(row, index) =>
+                panelRow(
+                  composerPanel,
+                  (index === 0 ? style('user')('› ') : '  ') + row
+                )
+              }
               value={input}
               reset={promptReset}
               focus={showComposer && !pagerVisible && !terminalTooSmall}
@@ -2473,25 +2491,11 @@ export default function App({
                 isRunning ? 'queue a follow-up' : 'ask coral anything'
               }
             />
-            <Box width={2} flexShrink={0}>
-              <LineList
-                lines={Array.from(
-                  {
-                    length: allocatedPromptHeight,
-                  },
-                  () => style('muted')(' │')
-                )}
-              />
-            </Box>
           </Box>
-          <LineList
-            lines={[
-              style('muted')(
-                `╰${buildRule(Math.max(transcriptWidth - 2, 0))}╯`
-              ),
-              style('muted')(composerHint),
-            ]}
-          />
+          <LineList lines={[panelBottom(composerPanel)]} />
+        </Box>
+        <Box width={transcriptWidth + 1} flexShrink={0}>
+          <LineList lines={frame.foot} />
         </Box>
       </Box>
     </Box>
