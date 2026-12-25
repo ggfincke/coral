@@ -5,6 +5,7 @@ import { resolve } from 'node:path'
 import type { CliOptions, SkillsCliAction } from './args.js'
 import {
   discoverSkills,
+  formatSkippedSkill,
   PERSONAL_SKILLS_HINT,
   skillDisplayFields,
 } from '../skills/discover.js'
@@ -30,12 +31,11 @@ function formatRecord(record: SkillRecord): string[]
 
 export function formatSkillsList(index: SkillIndex): string
 {
+  const lines: string[] = []
   if (index.size === 0)
   {
-    return `No skills installed. ${PERSONAL_SKILLS_HINT}\n`
+    lines.push(`No skills installed. ${PERSONAL_SKILLS_HINT}`)
   }
-
-  const lines: string[] = []
   const collisions = new Map(
     index.collisions.map((collision) => [collision.canonicalName, collision])
   )
@@ -49,6 +49,7 @@ export function formatSkillsList(index: SkillIndex): string
       lines.push(`  rejected collision: ${name}  ${source}  ${root}`)
     }
   }
+  lines.push(...index.skipped.map(formatSkippedSkill))
   return `${lines.join('\n')}\n`
 }
 

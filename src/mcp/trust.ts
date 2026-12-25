@@ -35,7 +35,15 @@ interface McpTrustSidecar extends McpTrustEntry
   alias: string
 }
 
-function trustSidecarPath(alias: string): string
+// one record per approved launch, so approving a server under one PATH does not
+// revoke the approval it has under another
+function trustSidecarPath(alias: string, fingerprint: string): string
+{
+  return join(coralHomePath('mcp-trust.d'), `${alias}.${fingerprint}.json`)
+}
+
+// single record per alias, as written up to v0.18
+function legacySidecarPath(alias: string): string
 {
   return join(coralHomePath('mcp-trust.d'), `${alias}.json`)
 }
@@ -63,13 +71,15 @@ function isTrustSidecar(
   )
 }
 
-function loadTrustEntry(alias: string): McpTrustEntry | undefined
+// a missing, unreadable, or invalid sidecar leaves the launch untrusted
+function sidecarApproves(
+  path: string,
+  alias: string,
+  fingerprint: string
+): boolean
 {
-  if (!SERVER_ALIAS_PATTERN.test(alias)) return undefined
-
-  // a missing, unreadable, or invalid sidecar leaves the launch untrusted
-  const value = readJsonObjectFile(trustSidecarPath(alias))
-  return isTrustSidecar(value, alias) ? value : undefined
+  const value = readJsonObjectFile(path)
+  return isTrustSidecar(value, alias) && value.fingerprint === fingerprint
 }
 
 export function fingerprintMcpLaunch(descriptor: McpLaunchDescriptor): string
@@ -92,8 +102,12 @@ export function fingerprintMcpLaunch(descriptor: McpLaunchDescriptor): string
 
 export function isMcpLaunchTrusted(descriptor: McpLaunchDescriptor): boolean
 {
-  const entry = loadTrustEntry(descriptor.alias)
-  return entry?.fingerprint === fingerprintMcpLaunch(descriptor)
+  const { alias } = descriptor
+  if (!SERVER_ALIAS_PATTERN.test(alias)) return false
+  const fingerprint = fingerprintMcpLaunch(descriptor)
+  return [trustSidecarPath(alias, fingerprint), legacySidecarPath(alias)].some(
+    (path) => sidecarApproves(path, alias, fingerprint)
+  )
 }
 
 export function trustMcpLaunch(descriptor: McpLaunchDescriptor): void
@@ -102,11 +116,12 @@ export function trustMcpLaunch(descriptor: McpLaunchDescriptor): void
   {
     throw new Error('Invalid MCP server alias')
   }
+  const fingerprint = fingerprintMcpLaunch(descriptor)
   const sidecar: McpTrustSidecar = {
     version: TRUST_FILE_VERSION,
     alias: descriptor.alias,
-    fingerprint: fingerprintMcpLaunch(descriptor),
+    fingerprint,
     approvedAt: new Date().toISOString(),
   }
-  writeJsonFile(trustSidecarPath(descriptor.alias), sidecar)
+  writeJsonFile(trustSidecarPath(descriptor.alias, fingerprint), sidecar)
 }

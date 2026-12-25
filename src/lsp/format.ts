@@ -1,16 +1,20 @@
 // src/lsp/format.ts
 // compact TypeScript LSP response formatting
 
-import { basename } from 'node:path'
+import { relative, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { formatProjectPath } from '../shared/project-tree.js'
-import { isPathInsideProject } from '../utils/path-containment.js'
 import { isPlainObject } from '../utils/guards.js'
 import { truncateToLineBoundary } from '../utils/truncate-output.js'
 
 const MAX_LOCATIONS = 100
 const MAX_DIAGNOSTICS = 100
 const MAX_HOVER_CHARS = 8_000
+const REFERENCES_NOTE =
+  'Note: this covers only the projects the language server has loaded. Use grep for a workspace-wide check.'
+const INFERRED_PROJECT_NOTE =
+  'Note: no tsconfig.json or jsconfig.json in this workspace includes this file, so it was checked with default options. Module and type errors below may be false.'
+const LINE_NOTE =
+  'Note: this file has line breaks (a lone CR, U+2028 or U+2029) that count as new lines here but not in read_file or grep, so line numbers after them are higher here.'
 
 interface Position
 {
@@ -67,13 +71,25 @@ function location(value: unknown): Location | null
   return { uri, start }
 }
 
+// a path outside the workspace keeps its folders, as in ../shared/index.ts
+function displayPath(cwd: string, path: string): string
+{
+  return relative(cwd, path).split(sep).join('/') || '.'
+}
+
+// say so when read_file & grep number the lines of this text differently
+export function withLineNote(output: string, content: string): string
+{
+  return /\r(?!\n)|[\u2028\u2029]/.test(content)
+    ? `${output}\n${LINE_NOTE}`
+    : output
+}
+
 function locationPath(cwd: string, uri: string): string
 {
   try
   {
-    const path = fileURLToPath(uri)
-    if (isPathInsideProject(cwd, path)) return formatProjectPath(cwd, path)
-    return `[external]/${basename(path)}`
+    return displayPath(cwd, fileURLToPath(uri))
   }
   catch
   {
@@ -105,7 +121,7 @@ export function formatLocationResult(
   {
     return label === 'definition'
       ? 'No definition found for that position.'
-      : 'No references found for that position.'
+      : `No references found for that position.\n${REFERENCES_NOTE}`
   }
 
   const shown = locations.slice(0, MAX_LOCATIONS)
@@ -114,6 +130,7 @@ export function formatLocationResult(
   {
     lines.push(`... ${locations.length - shown.length} more omitted`)
   }
+  if (label === 'references') lines.push(REFERENCES_NOTE)
   return lines.join('\n')
 }
 
@@ -164,14 +181,13 @@ function diagnosticSuffix(item: LspDiagnostic): string
 export function formatDiagnostics(
   diagnostics: LspDiagnostic[],
   cwd: string,
-  path: string
+  path: string,
+  inferredProject: boolean
 ): string
 {
   if (diagnostics.length === 0) return 'No diagnostics reported for this file.'
 
-  const displayPath = isPathInsideProject(cwd, path)
-    ? formatProjectPath(cwd, path)
-    : `[external]/${basename(path)}`
+  const shownPath = displayPath(cwd, path)
   const shown = diagnostics.slice(0, MAX_DIAGNOSTICS)
   const lines = shown.map((item) =>
   {
@@ -186,7 +202,7 @@ export function formatDiagnostics(
       .replace(/\s+/g, ' ')
       .trim()
     return (
-      `${diagnosticSeverity(item.severity)} ${displayPath}:${line}:${character}` +
+      `${diagnosticSeverity(item.severity)} ${shownPath}:${line}:${character}` +
       `${diagnosticSuffix(item)} ${message}`
     )
   })
@@ -195,5 +211,6 @@ export function formatDiagnostics(
   {
     lines.push(`... ${diagnostics.length - shown.length} more omitted`)
   }
+  if (inferredProject) lines.unshift(INFERRED_PROJECT_NOTE)
   return lines.join('\n')
 }

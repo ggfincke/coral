@@ -2,7 +2,7 @@
 // bounded observations and request-only notices for changed workspace files
 
 import { createHash } from 'node:crypto'
-import type { Stats } from 'node:fs'
+import { realpathSync, type Stats } from 'node:fs'
 import { resolve } from 'node:path'
 import { formatProjectPath } from '../../shared/project-tree.js'
 import { isPathInsideProject } from '../../utils/path-containment.js'
@@ -24,6 +24,8 @@ type FileStatus = 'changed' | 'deleted' | 'unreadable'
 interface ObservedFile
 {
   hash: string
+  // where the path led when observed, so links to one file can be matched
+  realPath?: string
   signature?: string
   dirty: number
   checked: number
@@ -33,6 +35,18 @@ interface ObservedFile
 function contentHash(content: string): string
 {
   return createHash('sha256').update(content, 'utf8').digest('hex')
+}
+
+function realPathOf(path: string): string | undefined
+{
+  try
+  {
+    return realpathSync(path)
+  }
+  catch
+  {
+    return undefined
+  }
 }
 
 function metadataSignature(info: Stats): string
@@ -64,12 +78,26 @@ export class FileChangeContext
     }
     if (!refresh && this.files.has(absolute)) return
 
-    this.files.delete(absolute)
-    this.files.set(absolute, {
+    const observed = {
       hash: contentHash(content),
+      realPath: realPathOf(absolute),
       dirty: 1,
       checked: 0,
-    })
+    }
+    // the model now knows this file's text under every name it used; an
+    // attachment that may still be dropped (refresh off) proves nothing yet
+    if (refresh && observed.realPath !== undefined)
+    {
+      for (const [path, known] of this.files)
+      {
+        if (known.realPath === observed.realPath)
+        {
+          this.files.set(path, { ...observed })
+        }
+      }
+    }
+    this.files.delete(absolute)
+    this.files.set(absolute, observed)
     if (this.files.size > MAX_OBSERVED_FILES)
     {
       this.files.delete(this.files.keys().next().value!)

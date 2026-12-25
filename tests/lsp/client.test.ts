@@ -128,10 +128,16 @@ test('LSP transactions refresh retained dependencies and join cancellation', asy
         }
         const document = notification.textDocument
         events.push(`${generation}:${method}`)
-        if (method === 'textDocument/didChange')
+        if (
+          method === 'textDocument/didChange' ||
+          method === 'textDocument/didClose'
+        )
         {
           changeEntered?.release()
           if (changeGate) await changeGate.promise
+        }
+        if (method === 'textDocument/didChange')
+        {
           if (rejectChange) throw new Error('notification failed')
           overlays.set(document!.uri, notification.contentChanges![0]!.text)
         }
@@ -244,10 +250,13 @@ test('LSP transactions refresh retained dependencies and join cancellation', asy
   internal.handleUnexpectedClose(retired)
   assert.equal(internal.connection, current)
 
-  // cancelled writes keep the server and resend full text on the next sync
-  for (const value of [5, 6, 7])
+  // cancelled writes keep the server and resend full text on the next sync;
+  // the last one interrupts a close, so the server no longer has the document
+  for (const value of [5, 6, 7, 8])
   {
-    files.set(dependency, `export const value = ${value}\n`)
+    const closes = value === 8
+    if (closes) files.delete(dependency)
+    else files.set(dependency, `export const value = ${value}\n`)
     changeGate = gate()
     changeEntered = gate()
     const controller = new AbortController()
@@ -258,11 +267,13 @@ test('LSP transactions refresh retained dependencies and join cancellation', asy
     await cancelled
     await internal.queryTail
     assert.equal(internal.connection, current)
+    assert.equal(internal.documents.has(dependency), !closes)
     assert.equal(internal.documents.get(dependency)?.content, undefined)
     assert.equal(internal.startAttempts, 0)
     changeGate.release()
     changeGate = undefined
     changeEntered = undefined
+    files.set(dependency, `export const value = ${value}\n`)
     assert.match(await hover('dependency.ts'), new RegExp(`value = ${value}`))
     assert.equal(
       internal.documents.get(dependency)?.content,

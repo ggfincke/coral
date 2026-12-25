@@ -151,13 +151,15 @@ const ajvOptions: AjvOptions = {
 
 type SchemaDialect = 'draft-07' | '2019-09' | '2020-12'
 
-const createAjv: Record<SchemaDialect, () => Ajv> = {
-  'draft-07': () => addFormats(new Ajv(ajvOptions)),
-  '2019-09': () => addFormats(new Ajv2019(ajvOptions)),
-  '2020-12': () => addFormats(new Ajv2020(ajvOptions)),
+const createAjv: Record<SchemaDialect, (options?: AjvOptions) => Ajv> = {
+  'draft-07': (options) => addFormats(new Ajv({ ...ajvOptions, ...options })),
+  '2019-09': (options) =>
+    addFormats(new Ajv2019({ ...ajvOptions, ...options })),
+  '2020-12': (options) =>
+    addFormats(new Ajv2020({ ...ajvOptions, ...options })),
 }
 
-// anonymous schemas share one compiler per dialect
+// anonymous input schemas share one compiler per dialect
 const sharedAjv: Record<SchemaDialect, Ajv> = {
   'draft-07': createAjv['draft-07'](),
   '2019-09': createAjv['2019-09'](),
@@ -175,16 +177,24 @@ function schemaDialect(schema: JsonSchema): SchemaDialect
   return '2020-12'
 }
 
-// keep schema IDs local to each contract while honoring its declared dialect
-function schemaValidator<T>(schema: JsonSchema): JsonSchemaValidator<T>
+// keep schema IDs local to each contract while honoring its declared dialect.
+// the model gets every argument error at once, but a server result stops at the
+// first: a large array of bad items would block Coral for seconds
+function schemaValidator<T>(
+  schema: JsonSchema,
+  source: 'arguments' | 'result'
+): JsonSchemaValidator<T>
 {
   const dialect = schemaDialect(schema)
   // any $id gets a private registry so reused IDs never collide across tools
   const identified = JSON.stringify(schema).includes('"$id"')
-  const ajv = identified ? createAjv[dialect]() : sharedAjv[dialect]
+  const shared = source === 'arguments' && !identified
+  const ajv = shared
+    ? sharedAjv[dialect]
+    : createAjv[dialect]({ allErrors: source === 'arguments' })
   const validate = ajv.compile(schema as Record<string, unknown>)
   // drop the shared cache entry so retired tool contracts can be collected
-  if (!identified) ajv.removeSchema(schema as Record<string, unknown>)
+  if (shared) ajv.removeSchema(schema as Record<string, unknown>)
   return (input) =>
     validate(input)
       ? { valid: true, data: input as T, errorMessage: undefined }
@@ -201,7 +211,7 @@ function inputValidator(
   secretValues: readonly string[]
 ): (args: Record<string, unknown>) => ToolArgumentValidation
 {
-  const validate = schemaValidator<Record<string, unknown>>(schema)
+  const validate = schemaValidator<Record<string, unknown>>(schema, 'arguments')
 
   return (args) =>
   {
@@ -233,7 +243,7 @@ export function createMcpTool(options: CreateMcpToolOptions): Tool
     options.secretValues
   )
   const validateOutput: McpOutputValidator | undefined = options.outputSchema
-    ? schemaValidator<Record<string, unknown>>(options.outputSchema)
+    ? schemaValidator<Record<string, unknown>>(options.outputSchema, 'result')
     : undefined
   const bridgeResult: McpResultBridge = (result) =>
     formatToolResult(result, validateOutput, options.secretValues)

@@ -125,14 +125,58 @@ function redactShortValue(text: string, value: string): string
   return result
 }
 
-type AnsiScanState = 'text' | 'escape' | 'csi' | 'string' | 'string_escape'
+const ESC = 0x1b
+const C1_CSI = 0x9b
+const C1_ST = 0x9c
+// DCS, SOS, OSC, PM & APC, which run until a terminator
+const ESC_STRING_INTRODUCERS = 'PX]^_'
+const C1_STRING_INTRODUCERS = [0x90, 0x98, 0x9d, 0x9e, 0x9f]
+
+// false past the end of the text, where the code is NaN
+function isCodeInRange(code: number, low: number, high: number): boolean
+{
+  return code >= low && code <= high
+}
+
+function isStringSequence(text: string, start: number): boolean
+{
+  const code = text.charCodeAt(start)
+  if (code !== ESC) return C1_STRING_INTRODUCERS.includes(code)
+  const next = text[start + 1]
+  return next !== undefined && ESC_STRING_INTRODUCERS.includes(next)
+}
+
+// end (exclusive) of a string sequence body, or -1 when nothing closes it
+function stringSequenceEnd(text: string, from: number): number
+{
+  for (let index = from; index < text.length; index++)
+  {
+    const code = text.charCodeAt(index)
+    if (code === 0x07 || code === C1_ST) return index + 1
+    if (code === ESC && text[index + 1] === '\\') return index + 2
+  }
+  return -1
+}
+
+// end (exclusive) of a CSI or two-character escape, or -1 when it is incomplete
+function shortSequenceEnd(text: string, start: number): number
+{
+  const isEscape = text.charCodeAt(start) === ESC
+  if (!isEscape && text.charCodeAt(start) !== C1_CSI) return -1
+  let index = isEscape ? start + 2 : start + 1
+  if (isEscape && text[start + 1] !== '[')
+  {
+    return isCodeInRange(text.charCodeAt(start + 1), 0x20, 0x7e) ? index : -1
+  }
+  while (isCodeInRange(text.charCodeAt(index), 0x20, 0x3f)) index++
+  return isCodeInRange(text.charCodeAt(index), 0x40, 0x7e) ? index + 1 : -1
+}
 
 // bound model output while scanning for ANSI controls and forwarded secrets
 class McpOutputAccumulator
 {
   private readonly secrets: string[]
   private readonly redactionLookbehind: number
-  private ansiState: AnsiScanState = 'text'
   private redactionTail = ''
   private previousSourceCharacter: string | undefined
   private outputParts: string[] = []
@@ -153,11 +197,11 @@ class McpOutputAccumulator
   addPart(...segments: string[]): void
   {
     if (segments.every((segment) => segment.length === 0)) return
-    if (this.started) this.writeRaw('\n\n')
+    if (this.started) this.writeSegment('\n\n')
     this.started = true
     for (const segment of segments)
     {
-      this.writeRaw(segment)
+      this.writeSegment(segment)
     }
   }
 
@@ -178,105 +222,50 @@ class McpOutputAccumulator
     return `${head}\n\n${truncationFooter(omitted, this.totalOutputLength)}`
   }
 
-  private writeRaw(text: string): void
+  // drop complete ANSI sequences & replace other controls. a segment is scanned
+  // whole, so one that is never closed stays visible instead of hiding the rest
+  private writeSegment(text: string): void
   {
-    for (
-      let offset = 0;
-      offset < text.length;
-      offset += MCP_OUTPUT_SCAN_CHARS
-    )
+    let plain = ''
+    let start = 0
+    let index = 0
+    let hasTerminator = true
+    while (index < text.length)
     {
-      const sanitized = this.sanitizeRawChunk(
-        text.slice(offset, offset + MCP_OUTPUT_SCAN_CHARS)
-      )
-      if (sanitized) this.redactSanitized(sanitized, false)
-    }
-  }
+      if (plain.length + index - start >= MCP_OUTPUT_SCAN_CHARS)
+      {
+        this.redactSanitized(plain + text.slice(start, index), false)
+        plain = ''
+        start = index
+        if (this.outputHeadLength >= MAX_TOOL_OUTPUT_CHARS)
+        {
+          // nothing past the cap is shown, so only its length still counts
+          this.totalOutputLength += text.length - index
+          return
+        }
+      }
 
-  private sanitizeRawChunk(text: string): string
-  {
-    const parts: string[] = []
-    let plainStart = this.ansiState === 'text' ? 0 : -1
-
-    for (let index = 0; index < text.length; index++)
-    {
-      const character = text[index]!
       const code = text.charCodeAt(index)
-      if (this.ansiState !== 'text')
+      if (!isUnsafeTerminalControl(code) || code === 0x0d)
       {
-        if (this.ansiState === 'escape')
-        {
-          if (character === '[') this.ansiState = 'csi'
-          else if (character === ']' || 'PX^_'.includes(character))
-          {
-            this.ansiState = 'string'
-          }
-          else this.ansiState = 'text'
-        }
-        else if (this.ansiState === 'csi')
-        {
-          if (code >= 0x40 && code <= 0x7e) this.ansiState = 'text'
-          else if (code === 0x1b) this.ansiState = 'escape'
-        }
-        else if (this.ansiState === 'string')
-        {
-          if (code === 0x07 || code === 0x9c) this.ansiState = 'text'
-          else if (code === 0x1b) this.ansiState = 'string_escape'
-        }
-        else if (character === '\\') this.ansiState = 'text'
-        else if (code !== 0x1b) this.ansiState = 'string'
-
-        if (this.ansiState === 'text') plainStart = index + 1
+        index++
         continue
       }
 
-      const replacesControl =
-        code !== 0x1b &&
-        (code <= 8 ||
-          code === 11 ||
-          code === 12 ||
-          code === 127 ||
-          (code >= 14 && code <= 31))
-      const beginsAnsi =
-        code === 0x1b ||
-        code === 0x9b ||
-        [0x90, 0x98, 0x9d, 0x9e, 0x9f].includes(code)
-      if (!replacesControl && !beginsAnsi) continue
-
-      if (plainStart >= 0 && plainStart < index)
+      plain += text.slice(start, index)
+      let end = -1
+      if (isStringSequence(text, index))
       {
-        parts.push(text.slice(plainStart, index))
+        // one failed search holds for the rest of the segment
+        if (hasTerminator) end = stringSequenceEnd(text, index + 1)
+        hasTerminator = end !== -1
       }
-      if (replacesControl)
-      {
-        parts.push('�')
-        plainStart = index + 1
-        continue
-      }
-      if (code === 0x1b)
-      {
-        this.ansiState = 'escape'
-      }
-      else if (code === 0x9b)
-      {
-        this.ansiState = 'csi'
-      }
-      else
-      {
-        this.ansiState = 'string'
-      }
-      plainStart = -1
+      else end = shortSequenceEnd(text, index)
+      if (end === -1) plain += '\ufffd'
+      index = end === -1 ? index + 1 : end
+      start = index
     }
-
-    if (
-      this.ansiState === 'text' &&
-      plainStart >= 0 &&
-      plainStart < text.length
-    )
-    {
-      parts.push(text.slice(plainStart))
-    }
-    return parts.join('')
+    this.redactSanitized(plain + text.slice(start), false)
   }
 
   private redactSanitized(text: string, final: boolean): void
@@ -286,10 +275,17 @@ class McpOutputAccumulator
       ? combined.length
       : Math.max(combined.length - this.redactionLookbehind, 0)
     let cursor = 0
+    // next position of each secret, searched again only once the cursor passes it
+    const positions = this.secrets.map(() => -1)
 
     while (cursor < processBefore)
     {
-      const match = this.nextSecretMatch(combined, cursor, processBefore)
+      const match = this.nextSecretMatch(
+        combined,
+        cursor,
+        processBefore,
+        positions
+      )
       if (!match) break
       this.appendOutput(combined.slice(cursor, match.index))
       this.appendOutput('[redacted]')
@@ -308,30 +304,44 @@ class McpOutputAccumulator
   private nextSecretMatch(
     text: string,
     start: number,
-    processBefore: number
+    processBefore: number,
+    positions: number[]
   ): { index: number; secret: string } | undefined
   {
     let best: { index: number; secret: string } | undefined
-    for (const secret of this.secrets)
+    for (const [order, secret] of this.secrets.entries())
     {
-      let index = text.indexOf(secret, start)
-      while (index >= 0 && index < processBefore)
+      if (positions[order]! < start)
       {
-        const before =
-          index > 0 ? text[index - 1] : this.previousSourceCharacter
-        const after = text[index + secret.length]
-        if (
-          secret.length >= 4 ||
-          (!isTokenCharacter(before) && !isTokenCharacter(after))
-        )
-        {
-          if (!best || index < best.index) best = { index, secret }
-          break
-        }
-        index = text.indexOf(secret, index + 1)
+        positions[order] = this.findSecret(text, secret, start)
+      }
+      const index = positions[order]!
+      if (index < processBefore && (!best || index < best.index))
+      {
+        best = { index, secret }
       }
     }
     return best
+  }
+
+  // position of the next occurrence that counts as the secret, or Infinity
+  private findSecret(text: string, secret: string, start: number): number
+  {
+    let index = text.indexOf(secret, start)
+    while (index >= 0)
+    {
+      const before = index > 0 ? text[index - 1] : this.previousSourceCharacter
+      const after = text[index + secret.length]
+      if (
+        secret.length >= MIN_SUBSTRING_SECRET_CHARS ||
+        (!isTokenCharacter(before) && !isTokenCharacter(after))
+      )
+      {
+        return index
+      }
+      index = text.indexOf(secret, index + 1)
+    }
+    return Number.POSITIVE_INFINITY
   }
 
   private appendOutput(text: string): void

@@ -44,7 +44,10 @@ export interface CapturedAttachment
   readonly status: 'captured'
   readonly path: string
   readonly resolvedPath: string
+  // the file's own text, w/o the notice, so change checks can compare it to disk
   readonly content: string
+  // rendered ahead of the content
+  readonly notice?: string
 }
 
 export interface SkippedAttachment
@@ -323,10 +326,8 @@ export async function captureAttachments(
       continue
     }
     // the notice counts toward the shared budget but not the per-file limit
-    const content = result.lossy
-      ? formatNotUtf8Notice(path) + result.content
-      : result.content
-    const capturedBytes = Buffer.byteLength(content, 'utf-8')
+    const notice = result.lossy ? formatNotUtf8Notice(path) : ''
+    const capturedBytes = Buffer.byteLength(notice + result.content, 'utf-8')
     if (retainedBytes + capturedBytes > retainedByteLimit)
     {
       entries.push(
@@ -345,7 +346,8 @@ export async function captureAttachments(
         status: 'captured',
         path,
         resolvedPath: canonical.path,
-        content,
+        content: result.content,
+        ...(notice ? { notice } : {}),
       })
     )
   }
@@ -375,6 +377,11 @@ function overBudgetSkip(path: string): AttachmentSkip
   })
 }
 
+function renderedBody(entry: CapturedAttachment): string
+{
+  return (entry.notice ?? '') + entry.content
+}
+
 function blockPrefix(hasBlocks: boolean): string
 {
   return hasBlocks ? '\n\n' : `${ATTACHMENT_CONTEXT_HEADING}\n\n`
@@ -401,7 +408,8 @@ export function materializeAttachments(
     }
 
     const prefix = blockPrefix(blocks.length > 0)
-    const fullBlock = formatAttachedFileBlock(entry.path, entry.content)
+    const content = renderedBody(entry)
+    const fullBlock = formatAttachedFileBlock(entry.path, content)
     if (usedChars + prefix.length + fullBlock.length <= budget)
     {
       blocks.push(fullBlock)
@@ -421,7 +429,7 @@ export function materializeAttachments(
       continue
     }
 
-    const truncation = truncateToLineBoundary(entry.content, bodyBudget)
+    const truncation = truncateToLineBoundary(content, bodyBudget)
     if (
       !truncation.truncated ||
       truncation.head.length < MIN_TRUNCATED_ATTACHMENT_BODY_CHARS
@@ -521,7 +529,8 @@ export function materializeAttachmentsToFit(
       continue
     }
 
-    const fullBlock = formatAttachedFileBlock(entry.path, entry.content)
+    const content = renderedBody(entry)
+    const fullBlock = formatAttachedFileBlock(entry.path, content)
     const fullContext = renderAttachmentContext([...blocks, fullBlock])
     if (
       fullContext !== null &&
@@ -535,13 +544,13 @@ export function materializeAttachmentsToFit(
     }
 
     let low = MIN_TRUNCATED_ATTACHMENT_BODY_CHARS
-    let high = Math.min(entry.content.length - 1, budget)
+    let high = Math.min(content.length - 1, budget)
     let bestBlock: string | null = null
 
     while (low <= high)
     {
       const bodyAllowance = Math.floor((low + high) / 2)
-      const body = truncatedBody(entry.content, bodyAllowance)
+      const body = truncatedBody(content, bodyAllowance)
       if (body === null)
       {
         low = bodyAllowance + 1

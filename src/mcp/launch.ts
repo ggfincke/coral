@@ -2,7 +2,7 @@
 // resolve MCP launch inputs & sanitize launch diagnostics
 
 import { constants } from 'node:fs'
-import { access, realpath } from 'node:fs/promises'
+import { access, realpath, stat } from 'node:fs/promises'
 import { delimiter, extname, isAbsolute, join } from 'node:path'
 import process from 'node:process'
 import { getDefaultEnvironment } from '@modelcontextprotocol/sdk/client/stdio.js'
@@ -64,6 +64,8 @@ export async function resolveMcpExecutable(
         process.platform === 'win32' ? constants.F_OK : constants.X_OK
       )
       const resolved = await realpath(candidate)
+      // folders carry the execute bit too
+      if (!(await stat(resolved)).isFile()) continue
       if (
         process.platform === 'win32' &&
         !['.exe', '.com'].includes(extname(resolved).toLowerCase())
