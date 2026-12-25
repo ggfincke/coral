@@ -6,13 +6,29 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from coral_dev_tools.swe_bench.checks import check_issue
-from coral_dev_tools.swe_bench.dataset import load_issues, prepare, read_issue_list
+from coral_dev_tools.swe_bench.containers import (
+    Stopped,
+    load_json,
+    read_output_text,
+    stop_on_signal,
+)
+from coral_dev_tools.swe_bench.dataset import (
+    Issue,
+    load_issues,
+    prepare,
+    read_issue_list,
+)
 from coral_dev_tools.swe_bench.rollout import make_settings, run_pilot
 from coral_dev_tools.swe_bench.toolbox import install_ripgrep
+
+
+# the same repo at the same commit runs about the same tests every time
+MIN_TESTS_SHARE = 0.9
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -53,21 +69,27 @@ def wilson(passes: int, total: int) -> tuple[float, float]:
 
 
 def render_report(root: Path) -> str:
-    settings = json.loads((root / "settings.json").read_text())
+    raw_settings = read_output_text(root / "settings.json", errors="strict")
+    if raw_settings is None:
+        raise FileNotFoundError(root / "settings.json")
+    settings = json.loads(raw_settings)
     outcomes = {
-        path.parent.name: json.loads(path.read_text())
+        path.parent.name: outcome
         for path in root.glob("*/outcome.json")
+        if (outcome := load_json(path))
     }
     lines = [f"# {settings['model']}, {settings['window']:,} token window", ""]
     lines += ["| Issue | Opened | Result | Rounds | Minutes | Detail |"]
     lines += ["| --- | --- | --- | ---: | ---: | --- |"]
     groups: dict[str, list[str]] = {}
+    shown: list[str] = []
     pending = 0
     for entry in read_issue_list()["issues"]:
         outcome = outcomes.get(entry["id"])
         if not outcome:
             pending += 1
             continue
+        shown.append(entry["id"])
         verdict = outcome["verdict"]
         if verdict != "ungraded":
             groups.setdefault(entry["language"], []).append(verdict)
@@ -89,7 +111,39 @@ def render_report(root: Path) -> str:
     ungraded = len(outcomes) - len(verdicts)
     if pending or ungraded:
         lines.append(f"- INCOMPLETE: {pending} not run, {ungraded} ungraded")
+    lines += _few_tests(root, shown)
     return "\n".join(lines)
+
+
+# warn about gradings that saw far fewer tests than the real fix did, since a
+# verdict counts only the listed tests
+def _few_tests(root: Path, ids: list[str]) -> list[str]:
+    resolved = root.resolve()
+    if len(resolved.parents) < 2:
+        return []
+    checks_root = resolved.parents[1] / "checks"
+    warnings = []
+    unknown = 0
+    for name in ids:
+        seen = load_json(resolved / name / "grade" / "status.json")
+        # beside runs/, written by the check command
+        checked = checks_root / name / "fix-1" / "status.json"
+        expected = load_json(checked)
+        if seen is None:
+            continue
+        if not expected:
+            unknown += 1
+            continue
+        if len(seen) < MIN_TESTS_SHARE * len(expected):
+            warnings.append(
+                f"- WARNING: {name} was graded on {len(seen):,} tests, "
+                f"but the real fix ran {len(expected):,}"
+            )
+    if unknown:
+        warnings.append(
+            f"- NOTE: {unknown} graded without a saved test count to compare with"
+        )
+    return warnings
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -104,17 +158,30 @@ def main(argv: list[str] | None = None) -> int:
         print(render_report(work / "runs" / args.name))
         return 0
     issues = [i for i in load_issues(work) if not args.ids or i.id in args.ids]
-    if args.command == "run":
-        root = run_pilot(
-            issues, work, args.name, make_settings(args.model, args.window)
-        )
-        print(render_report(root))
-        return 0
-    with ThreadPoolExecutor(max_workers=args.workers) as pool:
-        results = pool.map(lambda issue: check_issue(issue, work), issues)
+    try:
+        if args.command == "run":
+            settings = make_settings(args.model, args.window)
+            with stop_on_signal():
+                root = run_pilot(issues, work, args.name, settings)
+            print(render_report(root))
+            return 0
+        with stop_on_signal():
+            return _check(issues, work, args.workers)
+    except Stopped as stop:
+        print("Stopped. The same command goes on from here.", file=sys.stderr)
+        return 128 + stop.args[0]
+
+
+def _check(issues: list[Issue], work: Path, workers: int) -> int:
+    pool = ThreadPoolExecutor(max_workers=workers)
+    try:
+        futures = [pool.submit(check_issue, issue, work) for issue in issues]
         broken = 0
-        for result in results:
+        for future in futures:
+            result = future.result()
             broken += bool(result["problems"])
             verdict = "; ".join(result["problems"]) or "ok"
             print(f"{result['id']}: {verdict}", flush=True)
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)
     return 1 if broken else 0

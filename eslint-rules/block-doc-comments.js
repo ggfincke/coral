@@ -1,7 +1,11 @@
 // eslint-rules/block-doc-comments.js
 // validate sentence-style block docs on classes, interfaces, & enums
 
-import { getFilename, getSourceCode } from './ruleContext.js'
+import {
+  getFilename,
+  getSourceCode,
+  resolveRelativePath,
+} from './ruleContext.js'
 
 const LARGE_UNIT_TYPES = new Set([
   'ClassDeclaration',
@@ -30,13 +34,6 @@ const documentedDeclaration = (node) =>
     return node.declaration ?? undefined
   }
   return node
-}
-
-const isJsxComment = (comment, sourceCode) =>
-{
-  const before = sourceCode.text.slice(0, comment.range[0]).trimEnd()
-  const after = sourceCode.text.slice(comment.range[1]).trimStart()
-  return before.endsWith('{') && after.startsWith('}')
 }
 
 const summaryParagraph = (comment) =>
@@ -100,14 +97,29 @@ const rule = {
   create(context)
   {
     const sourceCode = getSourceCode(context)
-    const filename = getFilename(context).replace(/\\/g, '/')
+    const filename = resolveRelativePath(getFilename(context))
+    const jsxCommentRanges = []
 
     return {
-      Program()
+      JSXEmptyExpression(node)
       {
+        const range =
+          node.parent?.type === 'JSXExpressionContainer'
+            ? node.parent.range
+            : node.range
+        jsxCommentRanges.push(range)
+      },
+      'Program:exit'()
+      {
+        const isJsxComment = (comment) =>
+          jsxCommentRanges.some(
+            ([start, end]) =>
+              comment.range[0] >= start && comment.range[1] <= end
+          )
+
         for (const comment of sourceCode.getAllComments())
         {
-          if (comment.type !== 'Block' || isJsxComment(comment, sourceCode))
+          if (comment.type !== 'Block' || isJsxComment(comment))
           {
             continue
           }

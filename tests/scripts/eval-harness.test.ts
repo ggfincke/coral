@@ -107,11 +107,13 @@ function evalReport(
     metadata: {
       coral: { revision: 'a'.repeat(40), diff: null },
       ollamaVersion: '0.40.25',
+      nodeVersion: process.version,
       server: 'local',
       hardware: { cpu: 'cpu', gpus: [], memoryGiB: 64 },
       set: 'hard',
       taskSet: 'tasks',
       tasks: ['t'],
+      tools: ['read_file'],
       reps: 1,
       think: true,
       sampling: 'pinned',

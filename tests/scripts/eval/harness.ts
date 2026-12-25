@@ -1,9 +1,10 @@
 // tests/scripts/eval/harness.ts
 // headless Agent driver, per-rep metric capture, & cross-rep/model aggregation
 
-import { mkdtemp, rm } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
+import { appendFile, mkdir, mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import {
   Agent,
   type AgentEvents,
@@ -11,7 +12,9 @@ import {
 } from '../../../src/agent/agent.js'
 import type { AgentRunOutcome } from '../../../src/agent/contracts.js'
 import { defaultToolPermissions } from '../../../src/config/permissions.js'
+import { createInferenceClient } from '../../../src/providers/router.js'
 import { allTools } from '../../../src/tools/registry.js'
+import type { Tool } from '../../../src/tools/tool.js'
 import {
   DEFAULT_OLLAMA_HOST,
   normalizeOllamaHost,
@@ -21,6 +24,7 @@ import {
   type OllamaMessage,
   type ReliabilityStats,
 } from '../../../src/types/inference.js'
+import { coralHomePath } from '../../../src/utils/coral-home.js'
 import { toErrorMessage } from '../../../src/utils/errors.js'
 import { collectMetadata, redact } from './metadata.js'
 import {
@@ -44,6 +48,8 @@ import type {
 } from './types.js'
 
 const DEFAULT_MAX_ITERATIONS = 15
+// a dead server fails at once; a healthy one may have to load a large model
+const SERVER_PROBE_TIMEOUT_MS = 120_000
 
 // a ranking needs reps that differ, which temperature 0 does not give
 const SET_DEFAULTS = {
@@ -75,15 +81,30 @@ interface RunRepDependencies
   createAgent?: () => EvalAgent
 }
 
+interface StopResult
+{
+  reason: string
+  // true for runtime/server errors; false for timeouts, caps, & doom loops
+  failed: boolean
+}
+
 // what driving the agent produced, before any grading
 interface AgentRun
 {
   // why the run ended early; null when every turn completed
   stop: string | null
+  failed: boolean
   messages: OllamaMessage[]
   contextWindow: number | null
   metrics: RunMetrics
   rounds: RoundSample[]
+}
+
+function evalToolsForSet(set: TaskSet): readonly Tool[]
+{
+  return set === 'hard'
+    ? allTools.filter((tool) => HARD_TOOLS.has(tool.name))
+    : allTools
 }
 
 function evalSettings(opts: EvalOptions, set: TaskSet): EvalSettings
@@ -148,25 +169,28 @@ function extractFinalText(
 
 // map a settled turn's status to why it stopped; null only for completed.
 // a status added later fails typecheck here & stops the rep at runtime
-function stopForOutcome(outcome: AgentRunOutcome): string | null
+function stopForOutcome(outcome: AgentRunOutcome): StopResult | null
 {
   switch (outcome.status)
   {
     case 'completed':
       return null
     case 'iteration_limit':
-      return 'iteration limit reached'
+      return { reason: 'iteration limit reached', failed: false }
     case 'doom_loop_stopped':
-      return 'doom loop stopped'
+      return { reason: 'doom loop stopped', failed: false }
     case 'stopped':
     case 'cancelled':
-      return 'aborted'
+      return { reason: 'aborted', failed: false }
     case 'failed':
-      return `run failed: ${outcome.error.message}`
+      return { reason: `run failed: ${outcome.error.message}`, failed: true }
     default:
     {
       const unknown: never = outcome
-      return `unknown run status ${String((unknown as { status?: unknown }).status)}`
+      return {
+        reason: `unknown run status ${String((unknown as { status?: unknown }).status)}`,
+        failed: false,
+      }
     }
   }
 }
@@ -226,13 +250,13 @@ async function runTurns(
   task: EvalTask,
   timeoutMs: number,
   tally: RunTally
-): Promise<string | null>
+): Promise<StopResult | null>
 {
   const events = evalEvents(tally, task.set)
   // turn a timeout into the cancellation signal received by Agent.run
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), timeoutMs)
-  let stop: string | null = null
+  let stop: StopResult | null = null
   try
   {
     for (const prompt of [task.prompt, ...(task.followUps ?? [])])
@@ -244,16 +268,21 @@ async function runTurns(
   }
   catch (err)
   {
-    stop = `run failed: ${toErrorMessage(err)}`
+    stop = { reason: `run failed: ${toErrorMessage(err)}`, failed: true }
   }
   finally
   {
     clearTimeout(timer)
   }
   // the timeout explains whatever status or error the abort surfaced as
-  return stop && controller.signal.aborted
-    ? `time limit reached (${timeoutMs / 1000}s)`
-    : stop
+  if (stop && controller.signal.aborted)
+  {
+    return {
+      reason: `time limit reached (${timeoutMs / 1000}s)`,
+      failed: false,
+    }
+  }
+  return stop
 }
 
 // run the task's turns & read everything needed from the agent before disposal
@@ -271,7 +300,8 @@ async function driveAgent(
   const reliability = agent.getReliabilityStats()
   const { toolCalls, toolErrors, rounds, lastUsage } = tally
   return {
-    stop,
+    stop: stop?.reason ?? null,
+    failed: stop?.failed ?? false,
     messages: agent.getMessages(),
     contextWindow: agent.getLastRequestBudget()?.contextWindow ?? null,
     rounds,
@@ -297,6 +327,7 @@ function emptyRun(): AgentRun
 {
   return {
     stop: null,
+    failed: false,
     messages: [],
     contextWindow: null,
     rounds: [],
@@ -314,6 +345,53 @@ function emptyRun(): AgentRun
   }
 }
 
+// send one tiny chat request after an error to tell a dead runner apart from a
+// model-caused failure. another num_ctx or shift value would reload the model
+async function probeChatServer(
+  model: string,
+  settings: EvalSettings,
+  contextWindow: number | null
+): Promise<boolean>
+{
+  const client = createInferenceClient(settings.host)
+  const signal = AbortSignal.timeout(
+    Math.min(settings.timeoutMs, SERVER_PROBE_TIMEOUT_MS)
+  )
+  try
+  {
+    for await (const chunk of client.chatStream(
+      {
+        model,
+        messages: [{ role: 'user', content: 'ping' }],
+        num_predict: 1,
+        strictContext: true,
+        ...(contextWindow ? { num_ctx: contextWindow } : {}),
+      },
+      signal
+    ))
+    {
+      if (chunk.done) return true
+    }
+    return false
+  }
+  catch
+  {
+    return false
+  }
+}
+
+async function removeScratchDir(dir: string): Promise<void>
+{
+  try
+  {
+    await rm(dir, { recursive: true, force: true })
+  }
+  catch (err)
+  {
+    console.error(`warning: could not remove ${dir}: ${toErrorMessage(err)}`)
+  }
+}
+
 function createEvalAgent(
   model: string,
   dir: string,
@@ -323,10 +401,7 @@ function createEvalAgent(
 ): EvalAgent
 {
   return new Agent(model, settings.host, dir, {
-    tools:
-      set === 'hard'
-        ? allTools.filter((tool) => HARD_TOOLS.has(tool.name))
-        : undefined,
+    tools: set === 'hard' ? evalToolsForSet(set) : undefined,
     maxIterations: settings.maxIterations,
     think: settings.think,
     // pinned reps should differ from an earlier run only by what changed
@@ -377,7 +452,17 @@ export async function runRep(
       // grading starts only once the agent can no longer touch the workspace
       await agent.dispose()
     }
-    if (run.stop) return settle('stopped', run.stop)
+    if (run.stop)
+    {
+      // an injected agent has no server behind it to ask
+      const serverDied =
+        run.failed &&
+        !dependencies.createAgent &&
+        !(await probeChatServer(model, settings, run.contextWindow))
+      return serverDied
+        ? settle('ungraded', `server unusable after ${run.stop}`)
+        : settle('stopped', run.stop)
+    }
 
     const { messages } = run
     const finalText = extractFinalText(messages)
@@ -391,7 +476,7 @@ export async function runRep(
   }
   finally
   {
-    await rm(dir, { recursive: true, force: true })
+    await removeScratchDir(dir)
   }
 }
 
@@ -535,16 +620,103 @@ export function aggregateModel(
   }
 }
 
-// run one set's tasks in sequence so a local Ollama runner keeps the model warm
+// keep partial logs under CORAL_HOME so a machine freeze does not wipe /tmp
+export function defaultPartialPath(): string
+{
+  const stamp = new Date().toISOString().replaceAll(':', '-')
+  return coralHomePath(
+    'eval-runs',
+    `${stamp}-${randomUUID().slice(0, 8)}.jsonl`
+  )
+}
+
+// start a JSONL log & return its append; the first failed write warns & ends it
+async function openPartialLog(
+  path: string,
+  header: Record<string, unknown>
+): Promise<(entry: Record<string, unknown>) => Promise<void>>
+{
+  let usable = true
+  const append = async (entry: Record<string, unknown>): Promise<void> =>
+  {
+    if (!usable) return
+    try
+    {
+      await appendFile(path, `${JSON.stringify(entry)}\n`, { mode: 0o600 })
+    }
+    catch (err)
+    {
+      usable = false
+      console.error(
+        `warning: could not write partial results to ${path}: ${toErrorMessage(err)}`
+      )
+    }
+  }
+  // a missing folder shows up as the first append's error
+  await mkdir(dirname(path), { recursive: true, mode: 0o700 }).catch(
+    () => undefined
+  )
+  await append(header)
+  if (usable) console.error(`partial results: ${path}`)
+  return append
+}
+
+function formatRepProgress(
+  done: number,
+  total: number,
+  label: string,
+  run: RunOutcome
+): string
+{
+  const elapsed = `${(run.wallMs / 1000).toFixed(1)}s`
+  const detail = run.detail ? ` - ${run.detail}` : ''
+  return `[${done}/${total}] ${label}: ${run.outcome} (${elapsed})${detail}`
+}
+
+function saveModelTelemetry(model: string, runs: RunOutcome[]): void
+{
+  try
+  {
+    recordReliability(
+      model,
+      sumReliability(runs),
+      new Date().toISOString(),
+      evalTelemetryPath()
+    )
+  }
+  catch (err)
+  {
+    console.error(
+      `warning: could not save eval telemetry for ${model}: ${toErrorMessage(err)}`
+    )
+  }
+}
+
+// run one set's tasks in sequence so a local Ollama runner keeps the model warm.
+// the caller removes the partial log once the report is out
 export async function runEval(
   models: string[],
   tasks: EvalTask[],
-  opts: EvalOptions
+  opts: EvalOptions,
+  partialPath: string = defaultPartialPath()
 ): Promise<EvalReport>
 {
-  const settings = evalSettings(opts, tasks[0]!.set)
-  const { metadata, digests } = await collectMetadata(models, tasks, settings)
+  const set = tasks[0]!.set
+  const settings = evalSettings(opts, set)
+  const { metadata, digests } = await collectMetadata(
+    models,
+    tasks,
+    settings,
+    evalToolsForSet(set)
+  )
+  const appendPartial = await openPartialLog(partialPath, {
+    type: 'start',
+    metadata,
+    digests,
+  })
 
+  const total = models.length * tasks.length * settings.reps
+  let done = 0
   const modelReports: ModelReport[] = []
 
   for (const [index, model] of models.entries())
@@ -557,7 +729,18 @@ export async function runEval(
       const runs: RunOutcome[] = []
       for (let rep = 0; rep < settings.reps; rep++)
       {
-        runs.push(await runRep(model, task, opts, {}, rep))
+        const outcome = await runRep(model, task, opts, {}, rep)
+        runs.push(outcome)
+        done++
+        await appendPartial({
+          type: 'rep',
+          model,
+          taskId: task.id,
+          rep,
+          outcome,
+        })
+        const label = `${model} ${task.id} rep ${rep + 1}/${settings.reps}`
+        console.error(formatRepProgress(done, total, label, outcome))
       }
       modelRuns.push(...runs)
       taskResults.push(aggregateTask(task.id, runs))
@@ -566,15 +749,7 @@ export async function runEval(
     modelReports.push(aggregateModel(model, digests[index]!, taskResults))
 
     // persist one model-level entry outside interactive telemetry
-    if (opts.saveTelemetry)
-    {
-      recordReliability(
-        model,
-        sumReliability(modelRuns),
-        new Date().toISOString(),
-        evalTelemetryPath()
-      )
-    }
+    if (opts.saveTelemetry) saveModelTelemetry(model, modelRuns)
 
     // leave model eviction to Ollama's keep_alive policy
   }

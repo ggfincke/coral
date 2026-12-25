@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import json
 import re
 import shutil
 from dataclasses import dataclass
@@ -12,9 +11,14 @@ from typing import Literal
 
 from coral_dev_tools.swe_bench.containers import (
     PYTHON_IMAGE,
+    BadOutput,
     Job,
     interactive,
+    load_json,
+    read_output,
+    read_output_text,
     run_job,
+    save_json,
 )
 from coral_dev_tools.swe_bench.dataset import Issue, patch_paths, without_paths
 
@@ -39,12 +43,14 @@ class Grade:
     detail: str
 
 
-# run an issue's hidden tests against a patch in a fresh container
+# run an issue's hidden tests against a patch in a fresh container. out/in and
+# out/out are its /w and /out, and only the host writes to out itself
 def grade(issue: Issue, patch: str, out: Path) -> Grade:
     if out.exists():
         shutil.rmtree(out)
     inputs = out / "in"
     inputs.mkdir(parents=True)
+    (out / "out").mkdir()
     # the hidden tests own their files, so a change to one of them is dropped
     kept = without_paths(patch, patch_paths(issue.row["test_patch"]))
     (inputs / "model.patch").write_text(kept, errors="surrogateescape")
@@ -55,14 +61,14 @@ def grade(issue: Issue, patch: str, out: Path) -> Grade:
         Job(
             issue.image,
             interactive("grade.sh"),
-            out,
+            out / "out",
             mounts={inputs: "/w"},
             network="bridge",
             timeout_s=TEST_LIMIT_S,
         )
     )
     result = _judge(issue, out, timed_out=code is None)
-    (out / "grade.json").write_text(json.dumps(result.__dict__, indent=2))
+    save_json(out / "grade.json", result.__dict__)
     return result
 
 
@@ -83,11 +89,11 @@ def _write_commands(issue: Issue, inputs: Path) -> None:
 def _judge(issue: Issue, out: Path, *, timed_out: bool) -> Grade:
     if timed_out:
         return Grade("failed", "the tests ran past 30 minutes")
-    if _exit_code(out / "test-patch.code") != 0:
-        return Grade("ungraded", "the hidden tests did not apply")
-    if _exit_code(out / "model-patch.code") not in (0, None):
-        return Grade("failed", "the change did not apply")
     try:
+        if _exit_code(out / "out" / "test-patch.code") != 0:
+            return Grade("ungraded", "the hidden tests did not apply")
+        if _exit_code(out / "out" / "model-patch.code") not in (0, None):
+            return Grade("failed", "the change did not apply")
         statuses = _statuses(issue, out)
     except (OSError, ValueError, RuntimeError) as error:
         return Grade("ungraded", f"the test log could not be read: {error}")
@@ -106,18 +112,35 @@ def _judge(issue: Issue, out: Path, *, timed_out: bool) -> Grade:
 
 
 def _exit_code(path: Path) -> int | None:
-    return int(path.read_text()) if path.exists() else None
+    text = read_output_text(path, errors="strict")
+    return None if text is None else int(text)
 
 
 def _statuses(issue: Issue, out: Path) -> dict[str, str]:
+    log_file = out / "out" / "log.txt"
     if issue.row["log_parser"].strip().lower() == "pytest":
-        log = (out / "log.txt").read_text(errors="ignore")
-        return parse_pytest(ANSI_RE.sub("", log).replace("\r", ""))
+        log = read_output_text(log_file)
+        if log is None:
+            raise BadOutput("there is no log.txt")
+        statuses = parse_pytest(ANSI_RE.sub("", log))
+    else:
+        statuses = _parse_in_container(out, log_file)
+    # kept outside the containers' folders, so a report can count the tests
+    save_json(out / "status.json", statuses)
+    return statuses
+
+
+def _parse_in_container(out: Path, log_file: Path) -> dict[str, str]:
+    log = read_output(log_file)
+    if log is None:
+        raise BadOutput("there is no log.txt")
+    # the test container is gone, so nothing can change what the parser reads
+    (out / "in" / "log.txt").write_bytes(log)
     code = run_job(
         Job(
             PYTHON_IMAGE,
             ["python", "-I", "/opt/coral/assets/parse.py"],
-            out,
+            out / "parsed",
             mounts={out / "in": "/w"},
             timeout_s=300,
             tty=False,
@@ -126,7 +149,10 @@ def _statuses(issue: Issue, out: Path) -> dict[str, str]:
     )
     if code != 0:
         raise RuntimeError(f"the dataset's parser exited with {code}")
-    return json.loads((out / "status.json").read_text())
+    statuses = load_json(out / "parsed" / "status.json")
+    if statuses is None or not all(isinstance(s, str) for s in statuses.values()):
+        raise BadOutput("the dataset's parser left no usable status.json")
+    return statuses
 
 
 # read the status of each test from a pytest -rA summary

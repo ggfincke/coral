@@ -27,6 +27,7 @@ TAG_PREFIX_RE = re.compile(r"^#\s*([*!?])")
 VALID_TAG_RE = re.compile(r"^# [*!?] \S")
 LEGACY_TAG_RE = re.compile(r"^#\s*(?:FOOTGUN|HACK|NOTE|WARN(?:ING)?|FIXME|XXX):\s*", re.IGNORECASE)
 PLAIN_COMMENT_RE = re.compile(r"^#\s+([A-Z][^\s]*)")
+KNOWN_PATH_EXT_RE = re.compile(r"\.(?:py|[cm]?[jt]sx?|sh)$", re.IGNORECASE)
 SKIP_PARTS = {".venv", "__pycache__", "migrations", "node_modules"}
 # product names keep canonical casing; twin of PROPER_NAMES in eslint-rules/plain-comment-case.js
 PROPER_NAMES = {
@@ -86,6 +87,25 @@ def python_prelude_len(lines: list[str]) -> int:
 		if candidate.lstrip().startswith("#") and PYTHON_ENCODING_RE.search(candidate):
 			count += 1
 	return count
+
+
+def is_encoding_comment(token: tokenize.TokenInfo) -> bool:
+	# PEP 263 recognizes an encoding cookie only on a comment-only line 1 or 2
+	return (
+		token.start[0] <= 2
+		and not token.line[: token.start[1]].strip()
+		and bool(PYTHON_ENCODING_RE.search(token.string))
+	)
+
+
+def looks_like_path(value: str) -> bool:
+	return (
+		bool(value)
+		and not any(char.isspace() for char in value)
+		and not value.startswith("/")
+		and "://" not in value
+		and ("/" in value or bool(KNOWN_PATH_EXT_RE.search(value)))
+	)
 
 
 def is_test_path(path: Path) -> bool:
@@ -209,7 +229,7 @@ def comment_violations(path: Path, text: str, header_lines: set[int]) -> list[Vi
 			violations.append(
 				Violation(path, token.start[0], "use ASCII ->, not the Unicode arrow")
 			)
-		if comment.startswith("#!") or PYTHON_ENCODING_RE.search(comment):
+		if (token.start == (1, 0) and comment.startswith("#!")) or is_encoding_comment(token):
 			continue
 		if prefix.strip() and not TOOLING_COMMENT_RE.match(comment):
 			violations.append(
@@ -260,7 +280,7 @@ def comment_violations(path: Path, text: str, header_lines: set[int]) -> list[Vi
 # === file validation ===
 def check_python_file(path: Path) -> list[Violation]:
 	text = path.read_text()
-	lines = text.splitlines(keepends=True)
+	lines = io.StringIO(text).readlines()
 	header_index = python_prelude_len(lines)
 	violations = header_violations(path, lines)
 	try:
@@ -275,7 +295,8 @@ def check_python_file(path: Path) -> list[Violation]:
 # === optional fixes and CLI discovery ===
 def fix_python_file(path: Path) -> bool:
 	text = path.read_text()
-	lines = text.splitlines(keepends=True)
+	# match tokenize's newline-only line counting; splitlines breaks on \x0c and U+2028
+	lines = io.StringIO(text).readlines()
 	header_index = python_prelude_len(lines)
 	expected = f"# {path.relative_to(ROOT).as_posix()}"
 	changed = False
@@ -284,6 +305,7 @@ def fix_python_file(path: Path) -> bool:
 		and lines[header_index].lstrip().startswith("# ")
 		and lines[header_index + 1].lstrip().startswith("# ")
 		and lines[header_index].rstrip("\r\n") != expected
+		and looks_like_path(lines[header_index].lstrip()[2:].strip())
 	):
 		ending = "\r\n" if lines[header_index].endswith("\r\n") else "\n"
 		lines[header_index] = f"{expected}{ending}"
@@ -303,6 +325,7 @@ def fix_python_file(path: Path) -> bool:
 		match = PLAIN_COMMENT_RE.match(replacement)
 		if (
 			token.start[0] not in {header_index + 1, header_index + 2}
+			and not is_encoding_comment(token)
 			and not TOOLING_COMMENT_RE.match(replacement)
 			and not TODO_PREFIX_RE.match(replacement)
 			and not TAG_PREFIX_RE.match(replacement)
@@ -316,9 +339,13 @@ def fix_python_file(path: Path) -> bool:
 		if replacement == token.string:
 			continue
 		line_index = token.start[0] - 1
+		if not (0 <= line_index < len(lines)):
+			continue
 		line = lines[line_index]
 		start = token.start[1]
 		end = start + len(token.string)
+		if line[start:end] != token.string:
+			continue
 		lines[line_index] = f"{line[:start]}{replacement}{line[end:]}"
 		changed = True
 

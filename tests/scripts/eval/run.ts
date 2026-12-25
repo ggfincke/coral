@@ -1,8 +1,8 @@
 // tests/scripts/eval/run.ts
 // drive live Ollama model evals through the CLI
 
-import { readFile } from 'node:fs/promises'
-import { runEval } from './harness.js'
+import { readFile, rm } from 'node:fs/promises'
+import { defaultPartialPath, runEval } from './harness.js'
 import { TASKS, taskById } from './tasks.js'
 import { formatReport, reportToJson } from './report.js'
 import { comparisonProblems, formatComparison } from './compare.js'
@@ -319,6 +319,25 @@ function parseRunArgs(argv: string[]): RunArgs
   return { models, set, taskFilter, opts, asJson, preflightOnly }
 }
 
+// drop the per-rep log only once the report is out: console.log hides a failed
+// write, & a full disk can cut one silently, which the newline's own write shows
+async function printReport(text: string, partialPath: string): Promise<void>
+{
+  const error = await new Promise<Error | null | undefined>((settle) =>
+  {
+    process.stdout.on('error', settle)
+    process.stdout.write(text)
+    process.stdout.write('\n', settle)
+  })
+  if (error)
+  {
+    fail(
+      `cannot print the report: ${toErrorMessage(error)}. Finished reps are in ${partialPath}`
+    )
+  }
+  await rm(partialPath, { force: true }).catch(() => undefined)
+}
+
 async function main(): Promise<void>
 {
   const argv = process.argv.slice(2)
@@ -351,18 +370,31 @@ async function main(): Promise<void>
   const tasks = resolveTasks(args)
   // stderr keeps --json stdout machine-parseable
   await requirePreflight(tasks, console.error)
-  const report = await runEval(models, tasks, opts).catch((err: unknown) =>
-    fail(toErrorMessage(err))
+  const partialPath = defaultPartialPath()
+  const report = await runEval(models, tasks, opts, partialPath).catch(
+    (err: unknown) => fail(toErrorMessage(err))
   )
 
-  console.log(asJson ? reportToJson(report) : formatReport(report))
+  await printReport(
+    asJson ? reportToJson(report) : formatReport(report),
+    partialPath
+  )
 
   // echo the cumulative lifetime eval store after a --save-telemetry run.
-  // human-readable only — JSON mode keeps stdout machine-parseable
+  // human-readable only - JSON mode keeps stdout machine-parseable
   if (opts.saveTelemetry && !asJson)
   {
-    const lines = formatTelemetry(loadTelemetry(evalTelemetryPath()))
-    console.log(['', 'Eval telemetry (lifetime):', ...lines].join('\n'))
+    try
+    {
+      const lines = formatTelemetry(loadTelemetry(evalTelemetryPath()))
+      console.log(['', 'Eval telemetry (lifetime):', ...lines].join('\n'))
+    }
+    catch (err)
+    {
+      console.error(
+        `warning: could not read eval telemetry: ${toErrorMessage(err)}`
+      )
+    }
   }
 }
 

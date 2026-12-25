@@ -9,6 +9,6 @@ ANSI = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
 
 namespace: dict = {}
 exec(Path("/w/parser.py").read_text(), namespace)
-log = Path("/out/log.txt").read_text(errors="ignore")
+log = Path("/w/log.txt").read_text(errors="ignore")
 statuses = namespace["parser"](ANSI.sub("", log).replace("\r", ""))
 Path("/out/status.json").write_text(json.dumps(statuses or {}))

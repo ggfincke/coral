@@ -77,10 +77,10 @@ uv run python scripts/swe-bench-live.py report --name muse
 - `run` handles one issue at a time and skips finished ones, so the same command
   resumes a stopped run. Changed settings need a new `--name`.
 
-Coral runs inside the issue's container with no network. A socket reaches Ollama
-on the host and nothing else. The agent sees the issue text, never the hints or
-the hidden tests. Hidden tests run afterwards in a fresh container that does have
-a network, because most repos reinstall packages first.
+Coral runs inside the issue's container with no network. A socket reaches the
+tested model in Ollama on the host and nothing else. The agent sees the issue
+text, never the hints or the hidden tests. Hidden tests run afterwards in a fresh
+container that does have a network, because most repos reinstall packages first.
 
 The official harness is not used. It prunes unused images across the whole
 machine, runs dataset code on the host, and in practice never times out a hung
