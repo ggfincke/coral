@@ -17,7 +17,11 @@ import {
   MALFORMED_TOOL_ARGUMENTS_KEY,
   PromptOverflowError,
 } from '../types/inference.js'
-import { DEFAULT_OLLAMA_HOST, normalizeOllamaHost } from './host.js'
+import {
+  DEFAULT_OLLAMA_HOST,
+  isLoopbackOllamaHost,
+  normalizeOllamaHost,
+} from './host.js'
 import { OllamaApiError, OllamaModelIdentityError } from './errors.js'
 import {
   parseOllamaCapabilities,
@@ -30,11 +34,35 @@ import {
 import { modelLookupKey, normalizedArtifactDigest } from './model-name.js'
 import { ellipsize } from '../utils/ellipsize.js'
 import { toErrorMessage } from '../utils/errors.js'
-import { isPlainObject } from '../utils/guards.js'
+import { isPlainObject, positiveInteger } from '../utils/guards.js'
+import { raceAbort } from '../utils/abort.js'
+import {
+  htmlErrorSummary,
+  htmlTitle,
+  isHtmlBody,
+  isTlsErrorCode,
+  transportCause,
+} from '../utils/transport-errors.js'
+import { sanitizeUntrustedLine } from '../utils/untrusted-text.js'
 
 const DEFAULT_KEEP_ALIVE = '10m'
 const JSON_HEADERS = { 'Content-Type': 'application/json' } as const
 const THINK_FALLBACK_STATUS = new Set([400, 404, 422])
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308])
+const INTERRUPTED_TOOL_RESULT = 'Error: Tool call interrupted'
+// pre-connect errors prove the request never reached the model runner
+const PRE_CONNECT_ERROR_CODES = new Set([
+  'EADDRNOTAVAIL',
+  'EAI_AGAIN',
+  'ECONNREFUSED',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'ENOTFOUND',
+  'UND_ERR_CONNECT_TIMEOUT',
+])
+const MAX_LOCATION_CHARS = 256
+const ERROR_BODY_TIMEOUT_MS = 1_500
+const DONE_DRAIN_TIMEOUT_MS = 100
 
 // the per-layer lookup table loads into system RAM on these architectures.
 // add one only after Ollama's load log shows it outside the GPU buffer
@@ -70,6 +98,7 @@ interface JsonRequestOptions
 {
   body?: unknown
   signal?: AbortSignal
+  untimed?: boolean
 }
 
 // a misbehaving host must not push megabytes of error text into messages
@@ -80,9 +109,9 @@ const MAX_STREAM_LINE_CHARS = 16 * 1024 * 1024
 
 const STREAM_ENDED_EARLY = 'Ollama chat stream ended before completion'
 
-// both wordings Ollama's runners use for a prompt larger than the window
+// the wordings Ollama's runners use for a prompt larger than the window
 const PROMPT_OVERFLOW =
-  /(?:request|input length) \((\d+) tokens\) exceeds the (?:available context size|context length) \((\d+)/
+  /(?:request|input length) \((\d+) tokens\) exceeds the (?:available context size|(?:model's maximum )?context length) \((\d+)/
 
 // Ollama's own refusal under shift: false, which names no sizes
 const UNCOUNTED_PROMPT_OVERFLOW = /the prompt is longer than the context length/
@@ -90,7 +119,15 @@ const UNCOUNTED_PROMPT_OVERFLOW = /the prompt is longer than the context length/
 function throwIfPromptOverflow(message: string): void
 {
   const match = PROMPT_OVERFLOW.exec(message)
-  if (match) throw new PromptOverflowError(Number(match[1]), Number(match[2]))
+  if (match)
+  {
+    const promptTokens = positiveInteger(Number(match[1]))
+    const contextTokens = positiveInteger(Number(match[2]))
+    if (promptTokens !== undefined && contextTokens !== undefined)
+    {
+      throw new PromptOverflowError(promptTokens, contextTokens)
+    }
+  }
   if (UNCOUNTED_PROMPT_OVERFLOW.test(message)) throw new PromptOverflowError()
 }
 
@@ -105,10 +142,165 @@ export function isMissingShowRoute(error: unknown): boolean
   )
 }
 
-function throwApiError(status: number, body: string): never
+function throwApiError(
+  status: number,
+  body: string,
+  contentType?: string | null
+): never
 {
   throwIfPromptOverflow(body)
+  if (isHtmlBody(body, contentType))
+    throw new OllamaApiError(status, htmlErrorSummary(body, status))
   throw new OllamaApiError(status, ellipsize(body, MAX_ERROR_BODY_CHARS, '...'))
+}
+
+async function throwIfRedirect(baseUrl: string, res: Response): Promise<void>
+{
+  if (!REDIRECT_STATUSES.has(res.status)) return
+  await res.body?.cancel().catch(() =>
+  {})
+  const rawLocation = res.headers.get('location')
+  const location = rawLocation
+    ? ellipsize(sanitizeUntrustedLine(rawLocation), MAX_LOCATION_CHARS, '...')
+    : ''
+  // a host is the part before the API path
+  const host =
+    rawLocation && URL.canParse(rawLocation, baseUrl)
+      ? /^(.+?)\/api\//.exec(new URL(rawLocation, baseUrl).href)?.[1]
+      : undefined
+  const advice = host ? `set --host to ${host}` : 'check --host'
+  const detail = location
+    ? `redirected (${res.status}) to ${location}; ${advice}`
+    : `redirected (${res.status}) without a Location header; ${advice}`
+  throw new InferenceConnectionError(`Ollama at ${baseUrl} ${detail}`)
+}
+
+// read error bodies with size and time bounds so a stalled or huge error
+// response cannot hang or exhaust memory
+async function readErrorBody(
+  res: Response,
+  signal?: AbortSignal
+): Promise<string>
+{
+  if (!res.body) return ''
+  const reader = res.body.getReader()
+  const decoder = new TextDecoder()
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), ERROR_BODY_TIMEOUT_MS)
+  const stop = signal
+    ? AbortSignal.any([signal, controller.signal])
+    : controller.signal
+  const chunks: string[] = []
+  let chars = 0
+  let truncated = false
+
+  try
+  {
+    while (chars <= MAX_ERROR_BODY_CHARS)
+    {
+      if (stop.aborted) break
+      const read = reader.read()
+      read.catch(() => undefined)
+      const { done, value } = await raceAbort(read, stop)
+      if (done) break
+      const maxBytes = (MAX_ERROR_BODY_CHARS + 1 - chars) * 4
+      const slice =
+        value.byteLength > maxBytes ? value.subarray(0, maxBytes) : value
+      const piece = decoder.decode(slice, { stream: true })
+      if (chars + piece.length > MAX_ERROR_BODY_CHARS)
+      {
+        chunks.push(piece.slice(0, MAX_ERROR_BODY_CHARS + 1 - chars))
+        chars = MAX_ERROR_BODY_CHARS + 1
+        truncated = true
+        break
+      }
+      chunks.push(piece)
+      chars += piece.length
+    }
+    if (signal?.aborted)
+    {
+      throw signal.reason ?? new DOMException('Aborted', 'AbortError')
+    }
+    if (!truncated && !stop.aborted)
+    {
+      const tail = decoder.decode()
+      if (tail) chunks.push(tail)
+    }
+  }
+  catch (err)
+  {
+    if (signal?.aborted) throw signal.reason ?? err
+  }
+  finally
+  {
+    clearTimeout(timer)
+    await reader.cancel().catch(() =>
+    {})
+    reader.releaseLock()
+  }
+  return chunks.join('')
+}
+
+function connectionErrorDetail(err: unknown): string
+{
+  const base = toErrorMessage(err)
+  const { detail } = transportCause(err)
+  if (!detail || base.includes(detail)) return base
+  return `${base} (${detail})`
+}
+
+function isPreConnectFailure(err: unknown): boolean
+{
+  const { code, detail } = transportCause(err)
+  if (code && (PRE_CONNECT_ERROR_CODES.has(code) || isTlsErrorCode(code)))
+    return true
+  return detail === 'bad port'
+}
+
+// let a finished HTTP stream reach EOF briefly so undici reuses the socket
+async function drainStreamEnd(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  signal?: AbortSignal
+): Promise<boolean>
+{
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), DONE_DRAIN_TIMEOUT_MS)
+  const stop = signal
+    ? AbortSignal.any([signal, controller.signal])
+    : controller.signal
+  try
+  {
+    const read = reader.read()
+    read.catch(() => undefined)
+    const { done } = await raceAbort(read, stop)
+    return done
+  }
+  catch
+  {
+    return false
+  }
+  finally
+  {
+    clearTimeout(timer)
+  }
+}
+
+// tell a chat that its model is not pulled. embedding callers add a hint of
+// their own, & a pull run here does not reach a remote host
+function withModelHint(error: unknown, model: string, host: string): unknown
+{
+  if (
+    !(error instanceof OllamaApiError) ||
+    error.status !== 404 ||
+    isMissingShowRoute(error) ||
+    !isLoopbackOllamaHost(host)
+  )
+    return error
+  return new OllamaApiError(
+    error.status,
+    error.body,
+    `Pull the model with: ollama pull ${model}`
+  )
 }
 
 function throwLineTooLong(): never
@@ -171,9 +363,17 @@ function wireMessage(message: ChatMessage): ModelRequestMessage
   return projected
 }
 
+function orphanToolResultText(
+  toolName: string | undefined,
+  content: string
+): string
+{
+  return `Tool result (${toolName ?? 'unknown'}):\n${content}`
+}
+
 // merge the leading system run to satisfy Ollama's leading-message contract;
-// later system text (undo warnings) stays in place as user text so it never
-// rewrites the cached prompt prefix
+// later system text waits until pending tool results land, interrupted rounds
+// close cleanly, and orphan tool results travel as user text
 function wireMessages(messages: ChatMessage[]): ModelRequestMessage[]
 {
   const wired = messages.map(wireMessage)
@@ -181,17 +381,72 @@ function wireMessages(messages: ChatMessage[]): ModelRequestMessage[]
   const leading = leadingCount < 0 ? wired : wired.slice(0, leadingCount)
   const rest = leadingCount < 0 ? [] : wired.slice(leadingCount)
 
-  const later = rest.flatMap((message): ModelRequestMessage[] =>
-  {
-    if (message.role !== 'system') return [message]
-    return message.content.trim()
-      ? [{ role: 'user', content: message.content }]
+  const out: ModelRequestMessage[] =
+    leading.length > 0
+      ? [
+          {
+            role: 'system',
+            content: leading.map((message) => message.content).join('\n\n'),
+          },
+        ]
       : []
-  })
-  if (leading.length === 0) return later
 
-  const systemContent = leading.map((message) => message.content).join('\n\n')
-  return [{ role: 'system', content: systemContent }, ...later]
+  let pendingTools: string[] = []
+  const deferredSystems: string[] = []
+  const flushDeferred = () =>
+  {
+    for (const content of deferredSystems) out.push({ role: 'user', content })
+    deferredSystems.length = 0
+  }
+  const closePending = () =>
+  {
+    for (const toolName of pendingTools)
+    {
+      out.push({
+        role: 'tool',
+        tool_name: toolName,
+        content: INTERRUPTED_TOOL_RESULT,
+      })
+    }
+    pendingTools = []
+    flushDeferred()
+  }
+
+  for (const message of rest)
+  {
+    if (message.role === 'system')
+    {
+      if (!message.content.trim()) continue
+      if (pendingTools.length > 0) deferredSystems.push(message.content)
+      else out.push({ role: 'user', content: message.content })
+      continue
+    }
+    if (message.role === 'tool')
+    {
+      if (pendingTools.shift() === undefined)
+      {
+        out.push({
+          role: 'user',
+          content: orphanToolResultText(
+            message.tool_name,
+            message.content || '(no output)'
+          ),
+        })
+        continue
+      }
+      out.push(message)
+      if (pendingTools.length === 0) flushDeferred()
+      continue
+    }
+    closePending()
+    out.push(message)
+    if (message.role === 'assistant' && message.tool_calls?.length)
+    {
+      pendingTools = message.tool_calls.map((call) => call.function.name)
+    }
+  }
+  closePending()
+  return out
 }
 
 function wireTool(tool: OllamaTool): OllamaTool
@@ -247,7 +502,7 @@ function streamToolCall(value: unknown): OllamaToolCall
 }
 
 // reject protocol failures before Agent consumes partial text or tool calls
-function streamResponse(line: string): ChatResponse
+function streamResponse(line: string, baseUrl: string): ChatResponse
 {
   let value: unknown
   try
@@ -256,7 +511,18 @@ function streamResponse(line: string): ChatResponse
   }
   catch (cause)
   {
-    throw new Error('Invalid Ollama chat stream JSON', { cause })
+    if (isHtmlBody(line))
+    {
+      const title = htmlTitle(line)
+      const label = title ? `HTML (${title})` : 'HTML'
+      throw new Error(
+        `Ollama at ${baseUrl} returned ${label} instead of a chat stream; check --host`,
+        { cause }
+      )
+    }
+    throw new Error(`Invalid Ollama chat stream JSON from ${baseUrl}`, {
+      cause,
+    })
   }
   if (!isPlainObject(value))
   {
@@ -269,7 +535,13 @@ function streamResponse(line: string): ChatResponse
       throw new Error('Invalid Ollama chat stream error response')
     }
     throwIfPromptOverflow(value.error)
-    throw new Error(`Ollama stream error: ${value.error || 'unknown error'}`)
+    throw new Error(
+      `Ollama stream error: ${
+        value.error
+          ? ellipsize(value.error, MAX_ERROR_BODY_CHARS, '...')
+          : 'unknown error'
+      }`
+    )
   }
   if (typeof value.done !== 'boolean')
   {
@@ -333,11 +605,13 @@ function streamResponse(line: string): ChatResponse
   return response
 }
 
-// read an exact numeric key from an Ollama model_info map
-function numAt(info: Record<string, unknown>, key: string): number | undefined
+// read a positive integer count from an Ollama model_info map
+function positiveAt(
+  info: Record<string, unknown>,
+  key: string
+): number | undefined
 {
-  const val = info[key]
-  return typeof val === 'number' ? val : undefined
+  return positiveInteger(info[key])
 }
 
 // sum non-negative per-layer counts when a GGUF array has at least one active layer
@@ -352,7 +626,12 @@ function sumPositiveArray(
   let sum = 0
   for (const entry of val)
   {
-    if (typeof entry !== 'number' || !Number.isFinite(entry) || entry < 0)
+    if (
+      typeof entry !== 'number' ||
+      !Number.isFinite(entry) ||
+      !Number.isInteger(entry) ||
+      entry < 0
+    )
     {
       return undefined
     }
@@ -367,22 +646,38 @@ function firstPositiveAt(
   key: string
 ): number | undefined
 {
-  const scalar = numAt(info, key)
-  if (scalar !== undefined)
-  {
-    return Number.isFinite(scalar) && scalar > 0 ? scalar : undefined
-  }
+  const val = info[key]
+  return Array.isArray(val)
+    ? val.map(positiveInteger).find((entry) => entry !== undefined)
+    : positiveInteger(val)
+}
+
+// read a positive scalar or the max positive entry of a per-layer GGUF array
+function maxPositiveAt(
+  info: Record<string, unknown>,
+  key: string
+): number | undefined
+{
+  const scalar = positiveAt(info, key)
+  if (scalar !== undefined) return scalar
 
   const val = info[key]
-  if (!Array.isArray(val)) return undefined
+  if (!Array.isArray(val) || val.length === 0) return undefined
+  let max = 0
   for (const entry of val)
   {
-    if (typeof entry === 'number' && Number.isFinite(entry) && entry > 0)
+    if (
+      typeof entry !== 'number' ||
+      !Number.isFinite(entry) ||
+      !Number.isInteger(entry) ||
+      entry < 0
+    )
     {
-      return entry
+      return undefined
     }
+    if (entry > max) max = entry
   }
-  return undefined
+  return max > 0 ? max : undefined
 }
 
 // fall back to a context_length key while skipping training-time caps
@@ -390,13 +685,10 @@ function scanContextLength(info: Record<string, unknown>): number
 {
   for (const [key, val] of Object.entries(info))
   {
-    if (
-      key.endsWith('.context_length') &&
-      !key.includes('original') &&
-      typeof val === 'number'
-    )
+    if (key.endsWith('.context_length') && !key.includes('original'))
     {
-      return val
+      const length = positiveInteger(val)
+      if (length !== undefined) return length
     }
   }
   return 0
@@ -481,13 +773,13 @@ export class OllamaClient
   // read cached think capability for one model
   private getThinkSupport(model: string): ThinkSupport
   {
-    return this.thinkSupportByModel.get(model) ?? 'unknown'
+    return this.thinkSupportByModel.get(modelLookupKey(model)) ?? 'unknown'
   }
 
   // cache think capability for one model
   private setThinkSupport(model: string, support: ThinkSupport): void
   {
-    this.thinkSupportByModel.set(model, support)
+    this.thinkSupportByModel.set(modelLookupKey(model), support)
   }
 
   // post a chat body and translate dropped-socket failures into an actionable error
@@ -497,6 +789,7 @@ export class OllamaClient
   ): Promise<Response>
   {
     const dispatcher = await untimedDispatcher()
+    let res: Response
     try
     {
       const init = {
@@ -504,20 +797,23 @@ export class OllamaClient
         headers: JSON_HEADERS,
         body: JSON.stringify(body),
         signal,
+        redirect: 'manual' as const,
         dispatcher,
       }
-      return await fetch(`${this.baseUrl}/api/chat`, init)
+      res = await fetch(`${this.baseUrl}/api/chat`, init)
     }
     catch (err)
     {
       if (signal?.aborted) throw err
-      const detail = toErrorMessage(err)
-      throw new InferenceConnectionError(
-        `${formatConnectionError(this.baseUrl, detail)} - the server may be down, or ` +
-          `the request may have exceeded the model's context or memory`,
-        { cause: err }
-      )
+      const detail = connectionErrorDetail(err)
+      const message = isPreConnectFailure(err)
+        ? formatConnectionError(this.baseUrl, detail)
+        : `${formatConnectionError(this.baseUrl, detail)} - the server may be down, or ` +
+          `the request may have exceeded the model's context or memory`
+      throw new InferenceConnectionError(message, { cause: err })
     }
+    await throwIfRedirect(this.baseUrl, res)
+    return res
   }
 
   // fetch a non-streaming JSON endpoint with shared error handling
@@ -526,15 +822,20 @@ export class OllamaClient
     options: JsonRequestOptions = {}
   ): Promise<T>
   {
-    const init: RequestInit = {
+    const init: RequestInit & { dispatcher?: Dispatcher } = {
       method: options.body === undefined ? 'GET' : 'POST',
       headers: JSON_HEADERS,
       signal: options.signal,
+      redirect: 'manual',
     }
 
     if (options.body !== undefined)
     {
       init.body = JSON.stringify(options.body)
+    }
+    if (options.untimed)
+    {
+      init.dispatcher = await untimedDispatcher()
     }
 
     let res: Response
@@ -546,13 +847,55 @@ export class OllamaClient
     {
       if (options.signal?.aborted) throw err
       throw new InferenceConnectionError(
-        formatConnectionError(this.baseUrl, toErrorMessage(err)),
+        formatConnectionError(this.baseUrl, connectionErrorDetail(err)),
         { cause: err }
       )
     }
 
-    if (!res.ok) throwApiError(res.status, await res.text())
-    return (await res.json()) as T
+    await throwIfRedirect(this.baseUrl, res)
+    if (!res.ok)
+    {
+      throwApiError(
+        res.status,
+        await readErrorBody(res, options.signal),
+        res.headers.get('content-type')
+      )
+    }
+
+    let text: string
+    try
+    {
+      text = await res.text()
+    }
+    catch (err)
+    {
+      if (options.signal?.aborted) throw err
+      throw new InferenceConnectionError(
+        formatConnectionError(this.baseUrl, connectionErrorDetail(err)),
+        { cause: err }
+      )
+    }
+
+    try
+    {
+      return JSON.parse(text) as T
+    }
+    catch (cause)
+    {
+      if (isHtmlBody(text, res.headers.get('content-type')))
+      {
+        const title = htmlTitle(text)
+        const label = title ? `HTML (${title})` : 'HTML'
+        throw new Error(
+          `Ollama at ${this.baseUrl} returned ${label} instead of JSON for ${path}; check --host`,
+          { cause }
+        )
+      }
+      throw new Error(
+        `Ollama at ${this.baseUrl} returned a non-JSON response for ${path}; check --host`,
+        { cause }
+      )
+    }
   }
 
   // open a chat stream and fall back when think is unsupported
@@ -578,18 +921,15 @@ export class OllamaClient
       return initial
     }
 
-    if (!includeThink)
+    const initialError = await readErrorBody(initial, signal)
+    const initialType = initial.headers.get('content-type')
+    if (
+      !includeThink ||
+      !this.shouldRetryWithoutThink(initial.status, initialError)
+    )
     {
-      throwApiError(initial.status, await initial.text())
+      throwApiError(initial.status, initialError, initialType)
     }
-
-    const initialError = await initial.text()
-    if (!this.shouldRetryWithoutThink(initial.status, initialError))
-    {
-      throwApiError(initial.status, initialError)
-    }
-
-    this.setThinkSupport(request.model, 'unsupported')
 
     const retry = await this.chatFetch(
       this.buildChatBody(request, false),
@@ -598,9 +938,15 @@ export class OllamaClient
 
     if (!retry.ok)
     {
-      throwApiError(retry.status, await retry.text())
+      throwApiError(
+        retry.status,
+        await readErrorBody(retry, signal),
+        retry.headers.get('content-type')
+      )
     }
 
+    // cache unsupported only after the retry without think actually succeeds
+    this.setThinkSupport(request.model, 'unsupported')
     return retry
   }
 
@@ -648,50 +994,51 @@ export class OllamaClient
     signal?: AbortSignal
   ): Promise<OllamaShowMetadata>
   {
-    const data = await this.jsonRequest<{
-      model_info?: Record<string, unknown>
-      parameters?: string
-      details?: { runner?: unknown }
-      renderer?: string
-      capabilities?: unknown
-      thinking?: unknown
-    }>('/api/show', { body: { model }, signal })
+    const data = await this.jsonRequest<unknown>('/api/show', {
+      body: { model },
+      signal,
+    })
+    if (!isPlainObject(data))
+    {
+      throw new Error('Ollama /api/show response was not a JSON object')
+    }
 
-    const info = data.model_info ?? {}
+    const info = isPlainObject(data.model_info) ? data.model_info : {}
     const arch =
       typeof info['general.architecture'] === 'string'
         ? (info['general.architecture'] as string)
         : undefined
 
     // prefer the architecture-specific value so training-time caps are ignored
-    let contextLength = (arch && numAt(info, `${arch}.context_length`)) || 0
+    let contextLength =
+      (arch && positiveAt(info, `${arch}.context_length`)) || 0
     if (contextLength === 0)
     {
       contextLength = scanContextLength(info)
     }
 
     // fall back to the parameters string when metadata omits the value
-    if (contextLength === 0 && data.parameters)
+    if (contextLength === 0 && typeof data.parameters === 'string')
     {
       const match = data.parameters.match(/num_ctx\s+(\d+)/)
       if (match)
       {
-        contextLength = parseInt(match[1]!, 10)
+        contextLength = positiveInteger(Number(match[1])) ?? 0
       }
     }
 
     const kvHeadCount = arch
-      ? numAt(info, `${arch}.attention.head_count_kv`)
+      ? positiveAt(info, `${arch}.attention.head_count_kv`)
       : undefined
     const totalKvHeads =
       arch && kvHeadCount === undefined
         ? sumPositiveArray(info, `${arch}.attention.head_count_kv`)
         : undefined
     const rawInterval = arch
-      ? numAt(info, `${arch}.full_attention_interval`)
+      ? info[`${arch}.full_attention_interval`]
       : undefined
     const fullAttentionInterval =
-      rawInterval !== undefined &&
+      typeof rawInterval === 'number' &&
       Number.isInteger(rawInterval) &&
       rawInterval > 1
         ? rawInterval
@@ -700,46 +1047,51 @@ export class OllamaClient
     // derive head dimension from embedding_length / head_count when key/value
     // lengths are omitted in GGUF metadata
     const embeddingLength = arch
-      ? numAt(info, `${arch}.embedding_length`)
+      ? positiveAt(info, `${arch}.embedding_length`)
       : undefined
     const headCount = arch
       ? firstPositiveAt(info, `${arch}.attention.head_count`)
       : undefined
     const fallbackHeadDim =
       embeddingLength !== undefined &&
-      Number.isFinite(embeddingLength) &&
       headCount !== undefined &&
       embeddingLength >= headCount
         ? Math.floor(embeddingLength / headCount)
         : undefined
     const keyLength =
       (arch
-        ? firstPositiveAt(info, `${arch}.attention.key_length`)
+        ? maxPositiveAt(info, `${arch}.attention.key_length`)
         : undefined) ?? fallbackHeadDim
     const valueLength =
       (arch
-        ? firstPositiveAt(info, `${arch}.attention.value_length`)
+        ? maxPositiveAt(info, `${arch}.attention.value_length`)
         : undefined) ?? fallbackHeadDim
 
     const capabilities = parseOllamaCapabilities(data.capabilities)
     const thinking = parseOllamaThinkingMetadata(data.thinking)
+    const runner =
+      isPlainObject(data.details) &&
+      typeof data.details.runner === 'string' &&
+      data.details.runner
+        ? data.details.runner
+        : undefined
 
     return {
       info: {
         contextLength,
         architecture: arch,
-        renderer: data.renderer,
-        blockCount: arch ? numAt(info, `${arch}.block_count`) : undefined,
+        renderer:
+          typeof data.renderer === 'string' && data.renderer
+            ? data.renderer
+            : undefined,
+        blockCount: arch ? positiveAt(info, `${arch}.block_count`) : undefined,
         fullAttentionInterval,
         kvHeadCount,
         totalKvHeads,
         keyLength,
         valueLength,
         cpuWeightBytes: await this.cpuTableBytes(model, arch, info, signal),
-        runner:
-          typeof data.details?.runner === 'string' && data.details.runner
-            ? data.details.runner
-            : undefined,
+        runner,
       },
       ...(capabilities ? { capabilities } : {}),
       ...(thinking ? { thinking } : {}),
@@ -749,7 +1101,13 @@ export class OllamaClient
   // fetch model details such as context window and KV dimensions
   async showModel(model: string, signal?: AbortSignal): Promise<ModelInfo>
   {
-    const { info, thinking } = await this.showModelMetadata(model, signal)
+    const { info, thinking } = await this.showModelMetadata(
+      model,
+      signal
+    ).catch((error: unknown) =>
+    {
+      throw withModelHint(error, model, this.baseUrl)
+    })
     return thinking ? { ...info, thinkingValues: thinking.values } : info
   }
 
@@ -763,18 +1121,41 @@ export class OllamaClient
   ): Promise<number | undefined>
   {
     if (!arch || !CPU_TABLE_ARCHS.has(arch)) return undefined
-    if (!numAt(info, `${arch}.embedding_length_per_layer_input`))
+    if (!positiveAt(info, `${arch}.embedding_length_per_layer_input`))
       return undefined
     try
     {
-      const { tensors } = await this.jsonRequest<{
-        tensors?: { name?: string; type?: string; shape?: number[] }[]
-      }>('/api/show', { body: { model, verbose: true }, signal })
-      const table = tensors?.find((tensor) => tensor.name === CPU_TABLE_TENSOR)
-      const elementBytes = TENSOR_ELEMENT_BYTES.get(table?.type ?? '')
-      if (!table?.shape?.length || elementBytes === undefined) return undefined
+      const data = await this.jsonRequest<unknown>('/api/show', {
+        body: { model, verbose: true },
+        signal,
+      })
+      const tensors =
+        isPlainObject(data) && Array.isArray(data.tensors)
+          ? data.tensors
+          : undefined
+      const table = tensors?.find(
+        (tensor): tensor is Record<string, unknown> =>
+          isPlainObject(tensor) && tensor.name === CPU_TABLE_TENSOR
+      )
+      const elementBytes =
+        typeof table?.type === 'string'
+          ? TENSOR_ELEMENT_BYTES.get(table.type)
+          : undefined
+      const shape = Array.isArray(table?.shape) ? table.shape : undefined
+      if (
+        !shape?.length ||
+        elementBytes === undefined ||
+        shape.some(
+          (size) =>
+            typeof size !== 'number' || !Number.isFinite(size) || size <= 0
+        )
+      )
+      {
+        return undefined
+      }
       const bytes =
-        table.shape.reduce((total, size) => total * size, 1) * elementBytes
+        (shape as number[]).reduce((total, size) => total * size, 1) *
+        elementBytes
       return Number.isFinite(bytes) && bytes > 0 ? bytes : undefined
     }
     catch (err)
@@ -788,24 +1169,41 @@ export class OllamaClient
   // fetch available models from the Ollama instance
   async listModels(signal?: AbortSignal): Promise<Model[]>
   {
-    const data = await this.jsonRequest<{ models: Model[] }>('/api/tags', {
+    const data = await this.jsonRequest<unknown>('/api/tags', {
       signal,
     })
-    if (!data || !Array.isArray(data.models))
+    if (!isPlainObject(data) || !Array.isArray(data.models))
     {
       throw new OllamaModelIdentityError(
         'invalid_response',
         'Ollama /api/tags response did not include a models array'
       )
     }
-    for (const model of data.models)
+    const models: Model[] = []
+    for (const entry of data.models)
     {
-      if (!model.digest) continue
-      if (this.thinkingDigests.get(model.name) !== model.digest)
-        this.thinkSupportByModel.delete(model.name)
-      this.thinkingDigests.set(model.name, model.digest)
+      if (!isPlainObject(entry)) continue
+      const name =
+        typeof entry.name === 'string' && entry.name.length > 0
+          ? entry.name
+          : typeof entry.model === 'string' && entry.model.length > 0
+            ? entry.model
+            : ''
+      if (!name) continue
+      const model =
+        entry.name === name
+          ? (entry as unknown as Model)
+          : ({ ...entry, name } as unknown as Model)
+      if (typeof model.digest === 'string' && model.digest.length > 0)
+      {
+        const key = modelLookupKey(name)
+        if (this.thinkingDigests.get(key) !== model.digest)
+          this.thinkSupportByModel.delete(key)
+        this.thinkingDigests.set(key, model.digest)
+      }
+      models.push(model)
     }
-    return data.models
+    return models
   }
 
   // list what the server has loaded right now
@@ -883,28 +1281,30 @@ export class OllamaClient
   {
     if (input.length === 0) return []
 
-    const data = await this.jsonRequest<EmbedResponse>('/api/embed', {
+    const data = await this.jsonRequest<unknown>('/api/embed', {
       body: {
         model,
         input,
         keep_alive: DEFAULT_KEEP_ALIVE,
       },
       signal,
+      untimed: true,
     })
 
-    if (!Array.isArray(data.embeddings))
+    if (!isPlainObject(data) || !Array.isArray(data.embeddings))
     {
       throw new Error('Ollama embed response did not include embeddings')
     }
 
-    if (data.embeddings.length !== input.length)
+    const embeddings = data.embeddings as EmbedResponse['embeddings']
+    if (embeddings.length !== input.length)
     {
       throw new Error(
-        `Ollama embed response count mismatch: expected ${input.length}, got ${data.embeddings.length}`
+        `Ollama embed response count mismatch: expected ${input.length}, got ${embeddings.length}`
       )
     }
 
-    for (const embedding of data.embeddings)
+    for (const embedding of embeddings)
     {
       if (
         !Array.isArray(embedding) ||
@@ -918,7 +1318,7 @@ export class OllamaClient
       }
     }
 
-    return data.embeddings
+    return embeddings
   }
 
   // stream chat completions via NDJSON
@@ -927,7 +1327,10 @@ export class OllamaClient
     signal?: AbortSignal
   ): AsyncGenerator<ChatResponse>
   {
-    const res = await this.postChat(request, signal)
+    const res = await this.postChat(request, signal).catch((error: unknown) =>
+    {
+      throw withModelHint(error, request.model, this.baseUrl)
+    })
     const omitted =
       request.think !== undefined &&
       this.getThinkSupport(request.model) === 'unsupported'
@@ -938,6 +1341,9 @@ export class OllamaClient
     // pieces of the unfinished line, joined once when its newline arrives
     const pending: string[] = []
     let pendingChars = 0
+    let eof = false
+    let completed = false
+    let hasTrailing = false
 
     try
     {
@@ -951,12 +1357,23 @@ export class OllamaClient
         const { done, value } = await reader.read().catch((err: unknown) =>
         {
           if (signal?.aborted) throw err
+          const { detail } = transportCause(err)
+          const base = toErrorMessage(err)
+          const cause =
+            base === 'terminated' && detail
+              ? detail
+              : connectionErrorDetail(err)
           throw new InferenceConnectionError(
-            `${STREAM_ENDED_EARLY}: ${toErrorMessage(err)}`,
+            `${formatConnectionError(this.baseUrl, `connection closed mid-stream (${cause})`)} - the server may be down, or ` +
+              `the request may have exceeded the model's context or memory`,
             { cause: err }
           )
         })
-        if (done) break
+        if (done)
+        {
+          eof = true
+          break
+        }
 
         const lines = decoder.decode(value, { stream: true }).split('\n')
         const tail = lines.pop() ?? ''
@@ -976,12 +1393,20 @@ export class OllamaClient
           pendingChars += tail.length
         }
 
-        for (const line of lines)
+        for (let index = 0; index < lines.length; index++)
         {
           if (signal?.aborted) return
+          const line = lines[index]!
           if (line.trim())
           {
-            const chunk = streamResponse(line)
+            const chunk = streamResponse(line, this.baseUrl)
+            if (chunk.done)
+            {
+              completed = true
+              hasTrailing =
+                tail.length > 0 ||
+                lines.slice(index + 1).some((rest) => rest.length > 0)
+            }
             yield omitted && chunk.done
               ? { ...chunk, thinkingOmitted: true }
               : chunk
@@ -997,7 +1422,8 @@ export class OllamaClient
         const final = pending.join('') + decoder.decode()
         if (final.trim())
         {
-          const chunk = streamResponse(final)
+          const chunk = streamResponse(final, this.baseUrl)
+          if (chunk.done) completed = true
           yield omitted && chunk.done
             ? { ...chunk, thinkingOmitted: true }
             : chunk
@@ -1011,9 +1437,17 @@ export class OllamaClient
     }
     finally
     {
+      let drained = eof
+      if (!drained && completed && !hasTrailing && !signal?.aborted)
+      {
+        drained = await drainStreamEnd(reader, signal)
+      }
       // cleanup must not replace the stream's diagnostic or cancellation outcome
-      await reader.cancel().catch(() =>
-      {})
+      if (!drained)
+      {
+        await reader.cancel().catch(() =>
+        {})
+      }
       reader.releaseLock()
     }
   }

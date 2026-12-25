@@ -10,8 +10,13 @@ import {
   type Model,
   type ModelInfo,
 } from '../../types/inference.js'
+import { isPlainObject } from '../../utils/guards.js'
 import { assertValidApiKey, type HostedProviderSettings } from '../config.js'
 import {
+  formatHostedApiErrorMessage,
+  formatPermissionDeniedError,
+  hostedConnectionDetail,
+  hostedStreamConnectionError,
   isBillingRejectedStatus,
   RejectedKeyError,
   SDK_LOGGER,
@@ -119,8 +124,15 @@ function describeError(err: unknown, keySource: string, model?: string): Error
   }
   if (err instanceof OpenAI.PermissionDeniedError)
   {
-    return new Error(
-      'OpenAI denied access (403); check the key has API credits'
+    const rawReason =
+      isPlainObject(err.error) && typeof err.error.message === 'string'
+        ? err.error.message
+        : undefined
+    return formatPermissionDeniedError(
+      'OpenAI',
+      rawReason,
+      err.message,
+      err.status
     )
   }
   if (err instanceof OpenAI.NotFoundError)
@@ -140,13 +152,18 @@ function describeError(err: unknown, keySource: string, model?: string): Error
   if (err instanceof OpenAI.APIConnectionError)
   {
     return new InferenceConnectionError(
-      `Cannot reach the OpenAI API: ${err.message}`
+      `Cannot reach the OpenAI API: ${hostedConnectionDetail(err)}`,
+      { cause: err }
     )
   }
   if (err instanceof OpenAI.APIError)
   {
-    return new Error(`OpenAI API error: ${err.message}`)
+    return new Error(
+      `OpenAI API error: ${formatHostedApiErrorMessage(err.message, err.status)}`
+    )
   }
+  const connectionError = hostedStreamConnectionError('OpenAI', err)
+  if (connectionError) return connectionError
   return err instanceof Error ? err : new Error(String(err))
 }
 

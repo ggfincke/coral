@@ -27,6 +27,10 @@ import {
   resolveMachineIdentity,
   type MemoryBudget,
 } from '../config/memory-budget.js'
+import {
+  isEmbeddingOnlyCapabilities,
+  isEmbeddingOnlyModel,
+} from '../config/model-controls.js'
 import type { OllamaClient, RunningModel } from '../ollama/client.js'
 import { OllamaApiError } from '../ollama/errors.js'
 import { isLoopbackOllamaHost, normalizeOllamaHost } from '../ollama/host.js'
@@ -38,6 +42,7 @@ import { readOllamaVersion } from '../ollama/server-version.js'
 import {
   PromptOverflowError,
   type Model,
+  type ModelInfo,
   type ModelRequestMessage,
 } from '../types/inference.js'
 import { toErrorMessage } from '../utils/errors.js'
@@ -122,7 +127,8 @@ const EXIT_POLLS = 10
 export type CalibrationClient = Pick<
   OllamaClient,
   'chatStream' | 'evictModel' | 'listModels' | 'listRunning' | 'showModel'
->
+> &
+  Partial<Pick<OllamaClient, 'showModelMetadata'>>
 
 export interface CalibrationDeps
 {
@@ -205,6 +211,10 @@ interface LoadedWindow
   size: DocumentSize
   // a confirm accepted the document as filling the window
   filled: boolean
+  // free memory right before this load, for updating a confirm trial
+  baseline?: Baseline
+  // the recorded confirm trial for this load, once filled
+  trial?: CalibrationTrial
   // reply that read the document into the cache, & its question
   first?: { question: Question; reply: Reply }
 }
@@ -256,7 +266,7 @@ export async function prepareCalibration(
       `Ollama already has ${describe(running)} loaded. Run ollama stop on it, then try again.`
     )
 
-  const info = await client.showModel(installed.name, signal)
+  const info = await inspectCalibrationModel(client, installed.name, signal)
   const resolved = await resolvePinnedContextWindow(
     {
       model: installed.name,
@@ -508,6 +518,7 @@ export class CalibrationRun
       if (problem) throw new CalibrationStop(problem)
     }
     this.loaded!.filled = kind === 'confirm' && trial.ok
+    this.loaded!.trial = this.loaded!.filled ? trial : undefined
     this.trials.push(trial)
     this.onProgress({ type: 'trial finished', trial })
     return trial
@@ -549,22 +560,22 @@ export class CalibrationRun
       document: '',
       size: 'short',
       filled: false,
+      baseline,
     }
     const { value, error, lowestFree } =
       kind === 'confirm' ? await this.fillWindow() : await this.readShort(0)
     const { runner } = this.loaded
-    // rounded, since a Mac reports whole percents & 0.95 - 0.6 is not 0.35
-    const share = (baseline.freeBytes - lowestFree) / memoryBytes
     const trial: CalibrationTrial = {
       window,
       kind,
       promptTokens: value?.promptTokens ?? 0,
       lowestFreeBytes: lowestFree,
-      modelShare: Math.min(Math.max(Math.round(share * 1e4) / 1e4, 0), 1),
-      fullyOnGpu:
-        runner !== undefined &&
-        runner.sizeBytes > 0 &&
-        runner.gpuBytes >= runner.sizeBytes,
+      modelShare: computeModelShare(
+        baseline.freeBytes,
+        lowestFree,
+        memoryBytes
+      ),
+      fullyOnGpu: isFullyOnGpu(runner),
       ok: !error,
       ...(error && { failure: error.message }),
       seconds: Math.round((performance.now() - started) / 100) / 10,
@@ -716,6 +727,7 @@ export class CalibrationRun
     const loaded = this.loaded!
     loaded.document = document
     loaded.filled = false
+    loaded.trial = undefined
     loaded.first = undefined
     const watched = await this.ask(question)
     if (watched.value) loaded.first = { question, reply: watched.value }
@@ -813,8 +825,9 @@ export class CalibrationRun
     return verdict
   }
 
-  // the largest smaller window that keeps its answers. a window is never called
-  // good w/o asking, so the run stops when none can be shown to be
+  // step down through already-confirmed smaller windows first, measuring
+  // smaller grid steps only once none is left. a window is never called good
+  // w/o asking, so the run stops when none can be shown to be
   private async stepDown(from: number): Promise<number>
   {
     let window = await this.confirmedBelow(from)
@@ -852,7 +865,8 @@ export class CalibrationRun
     return true
   }
 
-  // next smaller window that fits, measured now when none is confirmed yet
+  // largest already-confirmed window below limit, or measure a smaller grid
+  // step when none is left
   private async confirmedBelow(limit: number): Promise<number | undefined>
   {
     const { plan } = this.setup
@@ -918,7 +932,8 @@ export class CalibrationRun
     round: number
   ): Promise<{ answers: boolean[]; cut: boolean[] } | 'missed' | 'unknown'>
   {
-    const { filled, first } = this.loaded!
+    const loaded = this.loaded!
+    const { filled, first, trial, baseline } = loaded
     const answers: boolean[] = []
     const cut: boolean[] = []
     let reused = true
@@ -927,8 +942,21 @@ export class CalibrationRun
       let reply = first!.question === question ? first!.reply : undefined
       if (!reply)
       {
-        const { value, error } = await this.ask(question)
+        const { value, error, lowestFree } = await this.ask(question)
+        if (filled && trial && baseline)
+        {
+          trial.lowestFreeBytes = Math.min(trial.lowestFreeBytes, lowestFree)
+          trial.modelShare = computeModelShare(
+            baseline.freeBytes,
+            trial.lowestFreeBytes,
+            this.setup.plan.memoryBytes
+          )
+          if (value || loaded.runner)
+            trial.fullyOnGpu &&= isFullyOnGpu(loaded.runner)
+        }
         if (!value) return this.dropWindow(toErrorMessage(error))
+        if (filled && trial && !this.fits(trial))
+          return this.dropWindow(this.missReason(trial))
         reply = value
         reused &&= isReused(value, first!.reply)
       }
@@ -945,6 +973,17 @@ export class CalibrationRun
     // a later short round looks reread on MLX, which would undo readSample
     if (!filled && round === 0) this.reusesPrompt = reused
     return { answers, cut }
+  }
+
+  private missReason(trial: CalibrationTrial): string
+  {
+    if (this.setup.plan.memoryKind === 'discrete')
+    {
+      return trial.fullyOnGpu
+        ? 'free VRAM fell below the aggressive limit'
+        : 'part of the model moved to the CPU'
+    }
+    return 'memory use rose above the aggressive limit'
   }
 
   private skipAccuracy(reason: string): 'unknown'
@@ -1147,10 +1186,10 @@ export class CalibrationRun
     if (this.owns(running))
     {
       await client.evictModel(this.setup.model)
-      const deadline = Date.now() + UNLOAD_TIMEOUT_MS
+      const deadline = performance.now() + UNLOAD_TIMEOUT_MS
       while (this.owns((running = await client.listRunning(signal))))
       {
-        if (Date.now() > deadline)
+        if (performance.now() > deadline)
           throw new CalibrationStop('Ollama did not unload the model.')
         await wait(UNLOAD_POLL_MS, undefined, { signal })
       }
@@ -1158,6 +1197,51 @@ export class CalibrationRun
     if (running.length > 0) throw otherRunner(running)
     this.loaded = undefined
   }
+}
+
+// inspect model metadata & refuse models that cannot serve chat turns
+async function inspectCalibrationModel(
+  client: CalibrationClient,
+  name: string,
+  signal: AbortSignal
+): Promise<ModelInfo>
+{
+  const metadata = client.showModelMetadata
+    ? await client.showModelMetadata(name, signal)
+    : undefined
+  if (
+    isEmbeddingOnlyCapabilities(metadata?.capabilities) ||
+    (!metadata?.capabilities && isEmbeddingOnlyModel(name))
+  )
+  {
+    throw new CalibrationStop(
+      `${name} is an embedding model and cannot be calibrated for chat.`
+    )
+  }
+  if (!metadata) return client.showModel(name, signal)
+  return metadata.thinking
+    ? { ...metadata.info, thinkingValues: metadata.thinking.values }
+    : metadata.info
+}
+
+// rounded, since a Mac reports whole percents & 0.95 - 0.6 is not 0.35
+function computeModelShare(
+  baselineFree: number,
+  lowestFree: number,
+  memoryBytes: number
+): number
+{
+  const share = (baselineFree - lowestFree) / memoryBytes
+  return Math.min(Math.max(Math.round(share * 1e4) / 1e4, 0), 1)
+}
+
+function isFullyOnGpu(runner: RunningModel | undefined): boolean
+{
+  return (
+    runner !== undefined &&
+    runner.sizeBytes > 0 &&
+    runner.gpuBytes >= runner.sizeBytes
+  )
 }
 
 function describe(running: readonly RunningModel[]): string

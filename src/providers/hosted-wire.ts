@@ -2,9 +2,19 @@
 // sdk-free request and result policy shared by both hosted adapters
 
 import {
+  InferenceConnectionError,
   MALFORMED_TOOL_ARGUMENTS_KEY,
   type ChatRequest,
 } from '../types/inference.js'
+import { ellipsize } from '../utils/ellipsize.js'
+import { toErrorMessage } from '../utils/errors.js'
+import {
+  htmlErrorSummary,
+  isHtmlBody,
+  isTlsErrorCode,
+  transportCause,
+} from '../utils/transport-errors.js'
+import { sanitizeUntrustedLine } from '../utils/untrusted-text.js'
 
 const DEFAULT_MAX_OUTPUT_TOKENS = 16_000
 // reasoning cannot be fully disabled and its tokens count against the output
@@ -12,6 +22,16 @@ const DEFAULT_MAX_OUTPUT_TOKENS = 16_000
 // with room left to reason before the visible answer
 const SHORT_REQUEST_TOKENS = 1_024
 const MIN_MAX_OUTPUT_TOKENS = 2_048
+const MAX_HOSTED_ERROR_CHARS = 512
+const STREAM_ERROR_CODES = new Set([
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'ENOTFOUND',
+  'EPIPE',
+  'ETIMEDOUT',
+])
 
 // covers every attempt of one model list or lookup, so a short retry still fits
 export const HOSTED_LOOKUP_TIMEOUT_MS = 5_000
@@ -86,6 +106,96 @@ export function malformedArguments(
   return {
     [MALFORMED_TOOL_ARGUMENTS_KEY]: `${provider} sent malformed arguments for ${toolName}; the call was not run`,
   }
+}
+
+// clean and bound raw API error messages, replacing HTML proxy pages with title
+export function formatHostedApiErrorMessage(
+  message: string,
+  status?: number
+): string
+{
+  const prefix = status !== undefined ? `${status} ` : ''
+  const body =
+    prefix && message.startsWith(prefix)
+      ? message.slice(prefix.length)
+      : message
+  if (isHtmlBody(body)) return `${prefix}${htmlErrorSummary(body, status)}`
+  return ellipsize(
+    sanitizeUntrustedLine(message),
+    MAX_HOSTED_ERROR_CHARS,
+    '...'
+  )
+}
+
+// preserve the provider's 403 reason cleaned and cut instead of guessing credits
+export function formatPermissionDeniedError(
+  provider: string,
+  rawReason: string | null | undefined,
+  fallbackMessage: string,
+  status?: number
+): Error
+{
+  const prefix = status !== undefined ? `${status} ` : '403 '
+  const stripped = fallbackMessage.startsWith(prefix)
+    ? fallbackMessage.slice(prefix.length)
+    : fallbackMessage
+  const candidate =
+    typeof rawReason === 'string' && rawReason.trim()
+      ? rawReason
+      : stripped.startsWith('status code (no body)')
+        ? ''
+        : stripped
+  if (!candidate.trim())
+  {
+    return new Error(
+      `${provider} denied access (403); check API credits and model access`
+    )
+  }
+  const reason = isHtmlBody(candidate)
+    ? htmlErrorSummary(candidate, status ?? 403)
+    : ellipsize(sanitizeUntrustedLine(candidate), MAX_HOSTED_ERROR_CHARS, '...')
+  return new Error(`${provider} denied access (403): ${reason}`)
+}
+
+export function hostedConnectionDetail(err: unknown): string
+{
+  const base = sanitizeUntrustedLine(toErrorMessage(err))
+  const { detail } = transportCause(err)
+  if (!detail || base.includes(detail))
+  {
+    return ellipsize(base, MAX_HOSTED_ERROR_CHARS, '...')
+  }
+  return ellipsize(`${base} (${detail})`, MAX_HOSTED_ERROR_CHARS, '...')
+}
+
+// wrap raw mid-stream socket drops that bypass SDK APIConnectionError
+export function hostedStreamConnectionError(
+  provider: string,
+  err: unknown
+): InferenceConnectionError | undefined
+{
+  const { code, detail } = transportCause(err)
+  const isTerminated = err instanceof TypeError && err.message === 'terminated'
+  const isFetchFailed =
+    err instanceof TypeError && err.message === 'fetch failed'
+  const hasNetCode =
+    code !== undefined &&
+    (code.startsWith('UND_ERR_') ||
+      isTlsErrorCode(code) ||
+      STREAM_ERROR_CODES.has(code))
+  if (!isTerminated && !isFetchFailed && !hasNetCode) return undefined
+  if (isTerminated)
+  {
+    const suffix = detail ? ` (${detail})` : ''
+    return new InferenceConnectionError(
+      `Cannot reach the ${provider} API: connection closed mid-stream${suffix}`,
+      { cause: err }
+    )
+  }
+  return new InferenceConnectionError(
+    `Cannot reach the ${provider} API: ${hostedConnectionDetail(err)}`,
+    { cause: err }
+  )
 }
 
 /**

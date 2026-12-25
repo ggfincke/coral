@@ -71,6 +71,8 @@ export interface ListedModelsByBackend
 {
   models: Model[]
   backends: BackendAvailability
+  // why Ollama listed nothing when another backend answered
+  ollamaError?: unknown
   // why a hosted provider with a key listed nothing
   hostedErrors?: Partial<Record<HostedProvider, unknown>>
 }
@@ -193,6 +195,7 @@ export class RoutingInferenceClient implements AgentInferenceClient
     }
     const models: Model[] = []
     const errors: unknown[] = []
+    let ollamaError: unknown
     const hostedErrors: Partial<Record<HostedProvider, unknown>> = {}
     results.forEach((result, index) =>
     {
@@ -200,7 +203,8 @@ export class RoutingInferenceClient implements AgentInferenceClient
       if (result.status === 'rejected')
       {
         errors.push(result.reason)
-        if (name !== 'ollama') hostedErrors[name] = result.reason
+        if (name === 'ollama') ollamaError = result.reason
+        else hostedErrors[name] = result.reason
       }
       else if (result.value)
       {
@@ -216,7 +220,12 @@ export class RoutingInferenceClient implements AgentInferenceClient
         ? errors[0]
         : new Error(errors.map(toErrorMessage).join('; '), { cause: errors })
     }
-    return { models, backends, hostedErrors }
+    return {
+      models,
+      backends,
+      ...(ollamaError !== undefined ? { ollamaError } : {}),
+      hostedErrors,
+    }
   }
 
   // the ref prefix decides where a prompt goes, so an Ollama model that is

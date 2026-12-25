@@ -41,6 +41,8 @@ export interface MemoryMeter
   // free bytes on all GPUs, or in system RAM on a Mac. in a trial, on the
   // fullest GPU that holds part of the model
   readFree(inTrial?: boolean): Promise<number>
+  // denominator for baseline drift checks; smallest active GPU on multi-GPU
+  baselineScaleBytes?(totalBytes: number): number | undefined
   // bytes macOS keeps in its memory compressor, 0 where there is none
   readCompressed(): Promise<number>
   // reject when the machine should not run a long load now
@@ -74,18 +76,28 @@ async function readGpuFreeMiB(): Promise<number[]>
     '--query-gpu=memory.free',
     '--format=csv,noheader,nounits',
   ])
-  const free = output.trim().split('\n')
-  if (!free.every((line) => /^\d+$/.test(line.trim())))
+  const free: number[] = []
+  for (const raw of output.split('\n'))
+  {
+    const line = raw.trim()
+    if (!line) continue
+    if (/^\d+$/.test(line)) free.push(Number(line))
+    // skip [N/A] / [Not Supported] rows from integrated or MIG devices
+    else if (!/^\[.+\]$/.test(line))
+      throw new Error('nvidia-smi did not report free memory')
+  }
+  if (free.length === 0)
     throw new Error('nvidia-smi did not report free memory')
-  return free.map(Number)
+  return free
 }
 
 // Ollama can leave a small display card alone, & its low reading says nothing
 // about the model. during a trial only GPUs that lost memory since the last
 // reading w/o a model count
-function nvidiaMeter(): MemoryMeter
+function nvidiaMeter(gpuBytes?: readonly number[]): MemoryMeter
 {
   let rest: number[] = []
+  let active: number[] = []
   return {
     intervalMs: SAMPLE_INTERVAL_MS,
     async readFree(inTrial = false)
@@ -96,11 +108,31 @@ function nvidiaMeter(): MemoryMeter
         rest = free
         return free.reduce((sum, amount) => sum + amount, 0) * MiB
       }
-      const used = free.filter(
-        (amount, gpu) => (rest[gpu] ?? 0) - amount >= GPU_IN_USE_MIB
-      )
+      const usedIndices: number[] = []
+      const used: number[] = []
+      for (let gpu = 0; gpu < free.length; gpu++)
+      {
+        const amount = free[gpu]!
+        if ((rest[gpu] ?? 0) - amount >= GPU_IN_USE_MIB)
+        {
+          usedIndices.push(gpu)
+          used.push(amount)
+        }
+      }
+      if (usedIndices.length > 0) active = usedIndices
       // before the load no card counts yet, so report the one w/ the most room
       return (used.length > 0 ? Math.min(...used) : Math.max(...free)) * MiB
+    },
+    baselineScaleBytes(totalBytes: number)
+    {
+      const pool =
+        gpuBytes && gpuBytes.length === rest.length
+          ? active.length > 0
+            ? active.map((gpu) => gpuBytes[gpu]!)
+            : gpuBytes
+          : undefined
+      if (pool && pool.length > 0) return Math.min(...pool)
+      return rest.length > 1 ? totalBytes / rest.length : totalBytes
     },
     readCompressed: async () => 0,
     async checkPower()
@@ -137,9 +169,9 @@ const macMeter: MemoryMeter = {
   },
 }
 
-export function systemMemoryMeter(): MemoryMeter
+export function systemMemoryMeter(gpuBytes?: readonly number[]): MemoryMeter
 {
-  return process.platform === 'darwin' ? macMeter : nvidiaMeter()
+  return process.platform === 'darwin' ? macMeter : nvidiaMeter(gpuBytes)
 }
 
 // why a run has to stop now. a slow pmset is not proof of a battery
@@ -218,8 +250,10 @@ export async function settledBaseline(
 {
   const recent: number[] = []
   let missing = 0
-  const points = (bytes: number) =>
-    Math.round((bytes / totalBytes) * BASIS_POINTS)
+  const points = (bytes: number, scale = totalBytes) =>
+    Math.round((bytes / scale) * BASIS_POINTS)
+  // scale discrete multi-GPU drift by the smallest active GPU, not summed VRAM
+  const driftScale = () => meter.baselineScaleBytes?.(totalBytes) ?? totalBytes
   const steady = () =>
     recent.length === SETTLED_READINGS &&
     points(Math.max(...recent) - Math.min(...recent)) <= SETTLED_POINTS
@@ -239,7 +273,7 @@ export async function settledBaseline(
     // wait longer for a drop that may still recover, then accept a small one
     const limit =
       reading === MAX_SETTLE_READINGS - 1 ? MAX_DRIFT_POINTS : RECOVERED_POINTS
-    if (points(missing) <= limit) return baseline
+    if (points(missing, driftScale()) <= limit) return baseline
   }
   throw new CalibrationStop(
     steady()

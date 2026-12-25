@@ -84,8 +84,8 @@ export interface CalibrationAccuracy
   // ACCURACY_WORKLOAD_VERSION of the questions behind these scores
   workloadVersion: number
   scores: CalibrationScore[]
-  // largest window that kept its accuracy, set only when aggressive had to
-  // step down; no profile picks a window above it
+  // highest checked window that kept its accuracy, set only when aggressive had
+  // to step down; no profile picks a window above it
   capWindow?: number
 }
 

@@ -187,7 +187,7 @@ export async function readOllamaRunningModels(
 {
   const baseUrl = normalizeOllamaHost(host)
   const ttlMs = options.ttlMs ?? DEFAULT_PS_TTL_MS
-  const now = Date.now()
+  const now = performance.now()
   if (ttlMs > 0)
   {
     const cached = runningCache.get(baseUrl)
@@ -205,7 +205,10 @@ export async function readOllamaRunningModels(
     const models = parseRunningModels(await res.json())
     if (ttlMs > 0)
     {
-      runningCache.set(baseUrl, { expiresAt: Date.now() + ttlMs, models })
+      runningCache.set(baseUrl, {
+        expiresAt: performance.now() + ttlMs,
+        models,
+      })
     }
     return models
   }

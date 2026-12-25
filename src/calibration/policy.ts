@@ -155,6 +155,22 @@ export function nextConfirm(
     const target = Math.min(plan.firstConfirm, missed / 2)
     return open.findLast((window) => window <= target) ?? open[0]
   }
+  // a confirm miss w/o a usable reading (OOM, floor hit, or GPU spill) is
+  // invisible to fitLine; if the line still predicts it fits, bisect instead
+  // of walking down one grid step at a time
+  const blindMiss = trials.some(
+    (trial) =>
+      trial.kind === 'confirm' &&
+      trial.window === missed &&
+      !meets(trial) &&
+      (!trial.ok ||
+        trial.promptTokens === 0 ||
+        (plan.memoryKind === 'discrete' && !trial.fullyOnGpu))
+  )
+  if (blindMiss && meets(expect(missed)) && meets(expect(open.at(-1)!)))
+  {
+    return open[Math.floor(open.length / 2)]
+  }
   const known = new Set(
     plan.allocatesAtLoad ? searched.filter(meets).map((t) => t.window) : []
   )

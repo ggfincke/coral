@@ -22,6 +22,7 @@ import type {
   ProviderState,
 } from '../../types/inference.js'
 import type { BillingUsage } from '../../types/session-cost.js'
+import { parseStoredToolResult } from '../../types/tool-result.js'
 import { isPlainObject } from '../../utils/guards.js'
 import { tryParseJson } from '../../utils/json.js'
 import {
@@ -142,6 +143,7 @@ export function toAnthropicMessages(
   const systemParts: string[] = []
   const turns: BetaMessageParam[] = []
   let pendingToolIds: string[] = []
+  const deferredSystems: string[] = []
 
   const userBlocks = (): UserBlock[] =>
   {
@@ -155,21 +157,36 @@ export function toAnthropicMessages(
     return content
   }
 
+  // hold later system notes until the round's tool_result blocks are in
+  const flushDeferredSystems = () =>
+  {
+    if (deferredSystems.length === 0) return
+    const blocks = userBlocks()
+    for (const text of deferredSystems)
+    {
+      blocks.push({ type: 'text', text })
+    }
+    deferredSystems.length = 0
+  }
+
   // every tool_use needs a result before the next assistant turn
   const closePendingTools = () =>
   {
-    if (pendingToolIds.length === 0) return
-    const blocks = userBlocks()
-    for (const id of pendingToolIds)
+    if (pendingToolIds.length > 0)
     {
-      blocks.push({
-        type: 'tool_result',
-        tool_use_id: id,
-        content: INTERRUPTED_TOOL_RESULT,
-        is_error: true,
-      })
+      const blocks = userBlocks()
+      for (const id of pendingToolIds)
+      {
+        blocks.push({
+          type: 'tool_result',
+          tool_use_id: id,
+          content: INTERRUPTED_TOOL_RESULT,
+          is_error: true,
+        })
+      }
+      pendingToolIds = []
     }
-    pendingToolIds = []
+    flushDeferredSystems()
   }
 
   messages.forEach((message, index) =>
@@ -179,7 +196,8 @@ export function toAnthropicMessages(
       if (turns.length === 0) systemParts.push(message.content)
       else if (message.content.trim())
       {
-        userBlocks().push({ type: 'text', text: message.content })
+        if (pendingToolIds.length > 0) deferredSystems.push(message.content)
+        else userBlocks().push({ type: 'text', text: message.content })
       }
       return
     }
@@ -201,8 +219,9 @@ export function toAnthropicMessages(
         tool_use_id: id,
         content,
       }
-      if (content.startsWith('Error:')) result.is_error = true
+      if (parseStoredToolResult(content).isError) result.is_error = true
       userBlocks().push(result)
+      if (pendingToolIds.length === 0) flushDeferredSystems()
       return
     }
 
