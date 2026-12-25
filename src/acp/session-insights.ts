@@ -170,12 +170,19 @@ export class SessionInsights
 
   record(kind: ChangeKind, result?: CompactionResult, manual = false): void
   {
+    // clients validate the cause list & drop the whole update on a new value
+    const trimReason =
+      result?.trimReason === 'summary_too_large'
+        ? 'summary_failed'
+        : result?.trimReason
+    // the summary, or the note a drop leaves, is itself one of the messages
+    const leavesNote =
+      result?.type === 'summarized' ||
+      (result?.type === 'trimmed' && trimReason !== 'message_limit')
     this.changes.push({
       sequence: ++this.changeSequence,
       kind,
-      cause: manual
-        ? 'manual'
-        : (result?.trimReason ?? result?.cause ?? 'automatic'),
+      cause: manual ? 'manual' : (trimReason ?? result?.cause ?? 'automatic'),
       before: result?.beforeTokens,
       after: result?.afterTokens,
       results: result?.removedToolResults ?? result?.prunedResults,
@@ -183,9 +190,7 @@ export class SessionInsights
       removed: result
         ? Math.max(
             0,
-            result.beforeMessages -
-              result.afterMessages +
-              (result.type === 'summarized' ? 1 : 0)
+            result.beforeMessages - result.afterMessages + (leavesNote ? 1 : 0)
           )
         : undefined,
     })

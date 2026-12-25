@@ -25,6 +25,7 @@ import type { ToolCallPresentation } from '../tools/tool.js'
 import type { SessionCostSnapshot } from '../types/session-cost.js'
 import type { TodoItem } from '../types/todo.js'
 import { ellipsize } from '../utils/ellipsize.js'
+import { tryParseJson } from '../utils/json.js'
 import {
   capStoredOutput,
   truncateToLineBoundary,
@@ -142,16 +143,34 @@ function permissionDetails(call: ActiveToolCall): string | undefined
     : title
 }
 
-function toolLocation(
+// only tools that accept a workspace path argument emit ACP locations
+function toolLocations(
+  name: string,
   cwd: string,
   args: Record<string, unknown>
 ): Array<{ path: string }> | undefined
 {
-  const candidate = [args.path, args.file_path].find(
-    (value): value is string => typeof value === 'string' && value.length > 0
-  )
-  if (!candidate) return undefined
-  return [{ path: isAbsolute(candidate) ? candidate : resolve(cwd, candidate) }]
+  const rule = getBuiltInToolRegistration(name)?.workspacePath
+  if (!rule) return undefined
+  let value = args[rule.argument]
+  if (rule.argument === 'paths' && typeof value === 'string')
+  {
+    const parsed = tryParseJson(value)
+    if (Array.isArray(parsed)) value = parsed
+  }
+  const entries =
+    rule.argument === 'paths' ? (Array.isArray(value) ? value : []) : [value]
+  const seen = new Set<string>()
+  const locations: Array<{ path: string }> = []
+  for (const entry of entries)
+  {
+    if (typeof entry !== 'string' || entry.length === 0) continue
+    const resolved = isAbsolute(entry) ? entry : resolve(cwd, entry)
+    if (seen.has(resolved)) continue
+    seen.add(resolved)
+    locations.push({ path: resolved })
+  }
+  return locations.length > 0 ? locations : undefined
 }
 
 // room for truncation markers so bounded tool text stays within its cap
@@ -268,10 +287,13 @@ function trimNotice(
 ): ContentBlock[] | undefined
 {
   if (replacement?.type !== 'trimmed') return undefined
+  const reason = replacement.trimReason
   const text =
-    replacement.trimReason === 'message_limit'
+    reason === 'message_limit'
       ? 'Context trimmed to recent history (message limit reached)'
-      : 'Context trimmed to recent history (summarization unavailable)'
+      : reason === 'summary_too_large'
+        ? 'Context trimmed to recent history (summary would not fit)'
+        : 'Context trimmed to recent history (summarization unavailable)'
   return [{ type: 'text', text }]
 }
 
@@ -289,7 +311,7 @@ export class AcpEventProjection
   private promptCachedWriteTokens?: number
   private agentError?: Error
   private openCompactionId?: string
-  // the newest history replacement the current operation reported
+  // latest history replacement in this operation, keeping its initial beforeTokens
   private replacement?: CompactionResult
   private settled = false
 
@@ -365,28 +387,30 @@ export class AcpEventProjection
   // replacement may send it; a trim w/o a summary request has no start to reuse
   private endCompaction(stop: CompactionStop): void
   {
+    const replacement = this.replacement
+    const compactionId = this.openCompactionId
+    this.openCompactionId = undefined
+    this.replacement = undefined
     if (stop.status !== 'completed') this.options.insights?.record(stop.status)
     if (!this.options.supportsCompaction) return
     this.resetMessageSegments()
     const summary =
-      trimNotice(this.replacement) ??
-      (this.options.insights && this.replacement?.type === 'summarized'
+      trimNotice(replacement) ??
+      (this.options.insights && replacement?.type === 'summarized'
         ? [
             {
               type: 'text' as const,
-              text: `History summarized automatically (~${this.replacement.beforeTokens} to ~${this.replacement.afterTokens} tokens)`,
+              text: `History summarized automatically (~${replacement.beforeTokens} to ~${replacement.afterTokens} tokens)`,
             },
           ]
         : undefined)
     this.enqueue({
       sessionUpdate: 'compaction_update',
-      compactionId: this.openCompactionId ?? this.ids.next('compaction'),
+      compactionId: compactionId ?? this.ids.next('compaction'),
       status: stop.status,
       ...(summary ? { summary } : {}),
       ...(stop.status === 'failed' ? { error: stop.error } : {}),
     })
-    this.openCompactionId = undefined
-    this.replacement = undefined
   }
 
   // end a compaction the turn left open
@@ -544,7 +568,7 @@ export class AcpEventProjection
           title: toolTitle(name, presentation),
           kind: toolKind(name),
           status: 'pending',
-          locations: toolLocation(this.options.cwd, args),
+          locations: toolLocations(name, this.options.cwd, args),
           rawInput: boundedToolInput(call),
         })
       },
@@ -563,7 +587,9 @@ export class AcpEventProjection
         this.resetMessageSegments()
         const call = this.tools.get(callId)
         const toolCallId = call?.acpId ?? this.ids.next('tool')
-        const output = boundedToolOutput(error ? `${error}\n${result}` : result)
+        const output = boundedToolOutput(
+          error ? (result ? `${error}\n${result}` : error) : result
+        )
         this.enqueue({
           sessionUpdate: 'tool_call_update',
           toolCallId,
@@ -636,7 +662,12 @@ export class AcpEventProjection
       onCompaction: (result) =>
       {
         this.options.insights?.record(result.type, result)
-        if (result.type !== 'pruned') this.replacement = result
+        if (result.type !== 'pruned')
+        {
+          this.replacement = this.replacement
+            ? { ...result, beforeTokens: this.replacement.beforeTokens }
+            : result
+        }
       },
       onCompactionStop: (stop) => this.endCompaction(stop),
       onDone: () =>
