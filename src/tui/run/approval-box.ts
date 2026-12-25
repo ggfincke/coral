@@ -22,6 +22,7 @@ import {
 import { getThemeGeneration, style } from '../theme.js'
 import { sanitizeUntrustedText } from '../transcript/sanitize.js'
 import {
+  closeDiffLine,
   flattenUntrustedText,
   hasHiddenControls,
   revealUntrustedText,
@@ -183,6 +184,14 @@ function containsHiddenControls(value: unknown): boolean
   return false
 }
 
+// the row above the choices when some of the text is shown escaped
+function hiddenTextWarning(subject: string): string
+{
+  return style('warning')(
+    `Warning: ${subject} contains control or invisible characters, shown escaped as \\xNN or \\u{...}.`
+  )
+}
+
 // why a tool call reached approval; picks the grant text & offered actions
 export interface ApprovalScope
 {
@@ -301,14 +310,10 @@ export function buildApprovalContent(
   if (
     hasHiddenControls(toolName) ||
     containsHiddenControls(args) ||
-    (diff !== undefined && hasHiddenControls(diff))
+    (diff !== undefined && hasHiddenControls(closeDiffLine(diff)))
   )
   {
-    titleLines.push(
-      style('warning')(
-        'Warning: this call contains control or invisible characters, shown escaped as \\xNN or \\u{...}.'
-      )
-    )
+    titleLines.push(hiddenTextWarning('this call'))
   }
 
   const details = summary
@@ -334,15 +339,10 @@ export function buildApprovalContent(
   }
 }
 
-function cleanLaunchValue(value: string): string
-{
-  return sanitizeUntrustedText(value)
-}
-
 function formatLaunchList(values: string[]): string
 {
   if (values.length === 0) return '(none)'
-  return values.map((value) => cleanLaunchValue(value)).join(', ')
+  return values.map(revealUntrustedText).join(', ')
 }
 
 // show the complete launch identity before persisting trust
@@ -353,14 +353,14 @@ export function buildMcpApprovalContent(
   const warn = style('warning')
   const body = [
     '',
-    `Configured command: ${cleanLaunchValue(request.command)}`,
-    `Resolved executable: ${cleanLaunchValue(request.executable)}`,
-    `Arguments: ${cleanLaunchValue(JSON.stringify(request.args))}`,
-    `Working directory: ${cleanLaunchValue(request.launchCwd)}`,
+    `Configured command: ${revealUntrustedText(request.command)}`,
+    `Resolved executable: ${revealUntrustedText(request.executable)}`,
+    `Arguments: ${revealUntrustedText(JSON.stringify(request.args))}`,
+    `Working directory: ${revealUntrustedText(request.launchCwd)}`,
     `Forwarded environment names: ${formatLaunchList(request.passEnv)}`,
     `Enabled tools: ${formatLaunchList(request.enabledTools)}`,
     `Yolo-eligible tools: ${formatLaunchList(request.yoloTools)}`,
-    `Fingerprint: ${cleanLaunchValue(request.fingerprint)}`,
+    `Fingerprint: ${revealUntrustedText(request.fingerprint)}`,
     '',
     warn(
       'This process is not sandboxed & may access the host, filesystem, or network.'
@@ -373,10 +373,15 @@ export function buildMcpApprovalContent(
         ]
       : []),
   ]
-  const title = `Trust & launch MCP server "${cleanLaunchValue(request.alias)}"?`
+  const title = `Trust & launch MCP server "${revealUntrustedText(request.alias)}"?`
   return {
     label: 'MCP launch trust',
-    titleLines: title.split('\n').map((line) => chalk.bold(line)),
+    titleLines: [
+      ...title.split('\n').map((line) => chalk.bold(line)),
+      ...(containsHiddenControls(request)
+        ? [hiddenTextWarning('this server entry')]
+        : []),
+    ],
     bodyLines: body.flatMap((line) => line.split('\n')),
     choices: [
       { key: 'y', label: 'trust & launch' },

@@ -5,6 +5,7 @@ import chalk from 'chalk'
 import type { ToolGrantRecord } from '../../config/tool-grants.js'
 import type { McpServerStatus, McpStatus } from '../../mcp/types.js'
 import {
+  formatSkippedSkill,
   PERSONAL_SKILLS_HINT,
   skillDisplayFields,
 } from '../../skills/discover.js'
@@ -81,6 +82,12 @@ export function formatToolGrantRevoked(
   return revoked
     ? `Revoked the workspace grant for ${chalk.bold(name)}; it prompts again on its next call.`
     : `No workspace grant for ${chalk.bold(name)}. Any session grant for it was dropped.`
+}
+
+export function formatToolGrantUnknown(toolName: string): string
+{
+  const name = sanitizeUntrustedText(toolName)
+  return `No tool is named ${chalk.bold(name)}. Check the spelling: names are case-sensitive.`
 }
 
 export function formatToolGrantsRevoked(count: number): string
@@ -217,9 +224,15 @@ export function formatMcpStatus(status: McpStatus): string
 export function formatSkillsStatus(skills: SkillIndex): string
 {
   const lines = [coralHeader('skills'), '']
+  const skipped = skills.skipped.map((entry) =>
+    style('warning')(`  ${formatSkippedSkill(entry)}`)
+  )
   if (skills.size === 0)
   {
-    lines.push(style('muted')(`  No skills installed. ${PERSONAL_SKILLS_HINT}`))
+    lines.push(
+      style('muted')(`  No skills installed. ${PERSONAL_SKILLS_HINT}`),
+      ...skipped
+    )
     return lines.join('\n')
   }
 
@@ -241,6 +254,7 @@ export function formatSkillsStatus(skills: SkillIndex): string
       lines.push(formatRejectedSkill(rejected))
     }
   }
+  if (skipped.length > 0) lines.push('', ...skipped)
   lines.push(
     '',
     style('muted')(

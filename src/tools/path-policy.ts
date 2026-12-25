@@ -200,6 +200,40 @@ async function aliasSpellings(
   }
 }
 
+// true when path is, sits in, or completes a git dir of any name, such as a
+// bare hub or --separate-git-dir. git accepts a folder holding HEAD plus
+// objects & refs, or HEAD plus commondir
+async function isInsideGitDir(path: string): Promise<boolean>
+{
+  for (let dir = dirname(path); ; dir = dirname(dir))
+  {
+    const written = foldPathCase(relative(dir, path).split(sep)[0]!)
+    const has = async (name: string) =>
+      written === foldPathCase(name) || (await entryExists(join(dir, name)))
+    if (
+      (await has('HEAD')) &&
+      ((await has('commondir')) ||
+        ((await has('objects')) && (await has('refs'))))
+    )
+    {
+      return true
+    }
+    // a checkout's own files stay ordinary even inside a bare repo folder
+    if (dirname(dir) === dir || (await entryExists(join(dir, '.git'))))
+    {
+      return false
+    }
+  }
+}
+
+function entryExists(path: string): Promise<boolean>
+{
+  return lstat(path).then(
+    () => true,
+    () => false
+  )
+}
+
 // lexical and canonical views both count, so a symlink to .git/config is
 // judged by its real target and a root that does not exist yet still matches
 // through a linked or firmlinked ancestor; an unresolvable path fails closed
@@ -215,6 +249,7 @@ async function isProtectedPath(path: string, cwd: string): Promise<boolean>
     Promise.all(roots.map(canonicalPath)),
   ])
   if (target === null || hasGitSegment(target.path)) return true
+  if (await isInsideGitDir(target.path)) return true
 
   const rootPaths = realRoots.map((root, index) => root?.path ?? roots[index]!)
   const cwdPath = realCwd?.path ?? cwd
@@ -224,8 +259,9 @@ async function isProtectedPath(path: string, cwd: string): Promise<boolean>
   )
 }
 
-// true when a file-tool write targets git internals, CORAL_HOME, AGENTS_HOME,
-// or ~/.coral.json; such calls always prompt & no grant or auto mode covers them
+// true when a file-tool write targets a git dir of any name, CORAL_HOME,
+// AGENTS_HOME, or ~/.coral.json; such calls always prompt & no grant or auto
+// mode covers them
 export async function touchesProtectedPath(
   toolName: string,
   args: Record<string, unknown>,

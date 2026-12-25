@@ -2,7 +2,7 @@
 // format semantic-index command progress and failures
 
 import { style } from '../theme.js'
-import type { IndexStats } from '../../retrieval/types.js'
+import { MAX_PROJECT_FILES, type IndexStats } from '../../retrieval/types.js'
 import { withPullHint } from '../../utils/errors.js'
 
 const MAX_SKIPPED_PATHS_SHOWN = 3
@@ -19,7 +19,7 @@ export function formatIndexProgress(processed: number, total: number): string
   return style('muted')(`  embedded ${processed}/${total} files`)
 }
 
-// name a few skipped paths so an unreadable or busy file stays diagnosable
+// name a few skipped paths so a file missing from the index stays diagnosable
 function formatSkippedFiles(paths: string[]): string
 {
   if (paths.length === 0) return ''
@@ -29,12 +29,15 @@ function formatSkippedFiles(paths: string[]): string
       ? `, +${paths.length - MAX_SKIPPED_PATHS_SHOWN} more`
       : ''
   const noun = paths.length === 1 ? 'file' : 'files'
-  return `\nSkipped ${paths.length} unreadable or still-changing ${noun}: ${shown}${more}`
+  return `\nSkipped ${paths.length} ${noun} (unreadable, still changing, over 512 KiB, UTF-16, or refused by the embedding model): ${shown}${more}`
 }
 
 export function formatIndexResult(stats: IndexStats): string
 {
-  const skipped = formatSkippedFiles(stats.skippedFiles)
+  const limit = stats.truncated
+    ? `\nOnly the first ${MAX_PROJECT_FILES} text files in path order are indexed; the rest are left out`
+    : ''
+  const skipped = formatSkippedFiles(stats.skippedFiles) + limit
   if (stats.totalFiles === 0) return `No indexable files found${skipped}`
   if (stats.embeddedFiles === 0)
   {

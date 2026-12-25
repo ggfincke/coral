@@ -5,6 +5,7 @@ import chalk from 'chalk'
 import type { ContextCap } from '../../agent/contracts.js'
 import { loadPrefs, savePrefs } from '../../config/prefs.js'
 import { createInferenceClient } from '../../providers/router.js'
+import { getBuiltInToolRegistration } from '../../tools/catalog.js'
 import { formatTelemetry, loadTelemetry } from '../../telemetry/store.js'
 import { toErrorMessage } from '../../utils/errors.js'
 import { runGitCommand } from '../../utils/git.js'
@@ -17,7 +18,7 @@ import {
 } from '../shell/metrics.js'
 import { getTheme, setTheme, style } from '../theme.js'
 import { findTheme } from '../themes.js'
-import type { Command } from './contracts.js'
+import type { Command, CommandContext } from './contracts.js'
 import { committedSaveWarning, coralHeader, systemBlock } from './output.js'
 import {
   keybindingInfos,
@@ -30,6 +31,7 @@ import {
   formatMcpStatus,
   formatPermissionsHelp,
   formatToolGrantRevoked,
+  formatToolGrantUnknown,
   formatToolGrantRevokeUsage,
   formatToolGrants,
   formatToolGrantsRevoked,
@@ -284,7 +286,7 @@ const modelCommand: Command = {
       }
       availableModels = models.map((m) => m.name)
     }
-    catch
+    catch (err)
     {
       if (ctx.signal?.aborted)
       {
@@ -292,9 +294,7 @@ const modelCommand: Command = {
         return
       }
       ctx.pushOutput(
-        systemBlock(
-          'Failed to fetch models; is Ollama running or an API key set?'
-        )
+        systemBlock(`Failed to fetch models: ${toErrorMessage(err)}`)
       )
       return
     }
@@ -391,6 +391,19 @@ const modelCommand: Command = {
 
 // /permissions command
 
+// mcp tools are matched by config, so a server that is not running counts too
+function isKnownTool(name: string, ctx: CommandContext): boolean
+{
+  return (
+    getBuiltInToolRegistration(name) !== undefined ||
+    ctx.agent
+      .getMcpStatus()
+      .servers.some(({ alias, configuredTools }) =>
+        configuredTools.some((tool) => name === `mcp__${alias}__${tool}`)
+      )
+  )
+}
+
 const permissionsCommand: Command = {
   name: 'permissions',
   aliases: ['perm', 'perms'],
@@ -433,9 +446,13 @@ const permissionsCommand: Command = {
         ctx.pushOutput(systemBlock(formatToolGrantsRevoked(revoked)))
         return
       }
+      // revoke first: a saved grant can outlive the tool it names
+      const revoked = ctx.toolGrants.revoke(target)
       ctx.pushOutput(
         systemBlock(
-          formatToolGrantRevoked(target, ctx.toolGrants.revoke(target))
+          revoked || isKnownTool(target, ctx)
+            ? formatToolGrantRevoked(target, revoked)
+            : formatToolGrantUnknown(target)
         )
       )
       return

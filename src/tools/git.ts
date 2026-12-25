@@ -4,12 +4,20 @@
 import type { Tool, ToolExecutionContext, ToolResult } from './tool.js'
 import { getCwd } from '../cwd.js'
 import { checkWorkspacePath } from '../shared/workspace-path.js'
+import { ellipsize } from '../utils/ellipsize.js'
 import { tryParseJson } from '../utils/json.js'
 import {
-  runGitCommand,
   currentBranchLabel,
+  displayPath,
+  readGitConfig,
+  repoPrefix,
+  runGitCommand,
+  shortStatusRows,
   type GitCommandOptions,
+  type GitCommandResult,
+  type GitConfigEntry,
 } from '../utils/git.js'
+import { flattenUntrustedText } from '../utils/untrusted-text.js'
 
 // reject model-supplied refs that look like options because git could treat
 // '--output=<path>' as an arbitrary file target
@@ -54,68 +62,191 @@ async function isPlainBranchName(
   const check = await runGitCommand(
     ['check-ref-format', '--branch', branch],
     cwd,
-    { signal }
+    { signal, namesOnly: true }
   )
   return !check.error && check.output.trim() === branch
 }
 
-// a push remote must be one already configured, never a URL or local path
-async function isConfiguredRemote(
-  remote: string,
-  cwd: string,
-  signal?: AbortSignal
-): Promise<boolean>
-{
-  const remotes = await runGitCommand(['remote'], cwd, { signal })
-  if (remotes.error) return false
-  return remotes.output.split('\n').some((name) => name.trim() === remote)
-}
-
-// remote names from '-z --get-regexp' entries whose value passes the test
-async function remotesWhere(
-  pattern: string,
-  typeArgs: string[],
-  matches: (value: string) => boolean,
+async function configuredRemotes(
   cwd: string,
   signal?: AbortSignal
 ): Promise<string[]>
 {
-  const config = await runGitCommand(
-    ['config', '-z', ...typeArgs, '--get-regexp', pattern],
-    cwd,
-    { signal }
-  )
-  return config.output
-    .split('\0')
-    .map((entry) => entry.split('\n'))
-    .filter(([, value]) => value !== undefined && matches(value))
-    .map(([key = '']) => key.slice('remote.'.length, key.lastIndexOf('.')))
+  const remotes = await runGitCommand(['remote'], cwd, {
+    signal,
+    namesOnly: true,
+  })
+  return remotes.error
+    ? []
+    : remotes.output.split('\n').map((name) => name.trim())
 }
 
-// remotes whose config forces or deletes on a plain push: mirror = true, or a
-// push refspec led by '+' (force) or ':' (delete)
-async function forcingRemotes(
+// a push refspec led by '+' forces & one led by ':' deletes
+const FORCING_REFSPEC = /^\s*[+:]/
+
+// 'remote.<name>.<variable>' without its ends
+function remoteOf(entry: GitConfigEntry): string
+{
+  return entry.key.slice('remote.'.length, entry.key.lastIndexOf('.'))
+}
+
+interface PushConfig
+{
+  // remotes a plain push would force or delete on, by mirror or refspec
+  forcing: Set<string>
+  // every other setting that picks the pushed branch or its target
+  entries: GitConfigEntry[]
+}
+
+const PUSH_CONFIG =
+  '^(push\\.default|remote\\.pushdefault|remote\\..*\\.push|branch\\..*\\.(remote|pushremote|merge))$'
+
+// read directly, since the read-only wrapper refuses some harmless repos; a
+// push whose settings cannot be read must not run
+async function readPushConfig(
   cwd: string,
   signal?: AbortSignal
-): Promise<Set<string>>
+): Promise<PushConfig | { error: string }>
 {
-  const [mirrors, refspecs] = await Promise.all([
-    remotesWhere(
-      '^remote\\..*\\.mirror$',
-      ['--type=bool'],
-      (value) => value === 'true',
-      cwd,
-      signal
-    ),
-    remotesWhere(
-      '^remote\\..*\\.push$',
-      [],
-      (value) => /^\s*[+:]/.test(value),
-      cwd,
-      signal
-    ),
+  const [mirrors, settings] = await Promise.all([
+    readGitConfig('^remote\\..*\\.mirror$', cwd, {
+      typeArgs: ['--type=bool'],
+      signal,
+    }),
+    readGitConfig(PUSH_CONFIG, cwd, { signal }),
   ])
-  return new Set([...mirrors, ...refspecs])
+  signal?.throwIfAborted()
+  if ('error' in mirrors) return mirrors
+  if ('error' in settings) return settings
+  const forcing = [
+    ...mirrors.entries.filter(({ value }) => value === 'true'),
+    ...settings.entries.filter(
+      ({ key, value }) =>
+        /^remote\..*\.push$/.test(key) && FORCING_REFSPEC.test(value)
+    ),
+  ]
+  return {
+    forcing: new Set(forcing.map(remoteOf)),
+    entries: settings.entries,
+  }
+}
+
+// remotes that make a push refuse; w/o a remote git picks the default one, so
+// any forcing remote counts
+function forcingRemotes({ forcing }: PushConfig, remote: unknown): string[]
+{
+  return [...forcing].filter((name) => !remote || name === remote)
+}
+
+// git uses the last value of a setting that holds one
+function lastValue(
+  entries: readonly GitConfigEntry[],
+  key: string
+): string | undefined
+{
+  return entries.findLast((entry) => entry.key === key)?.value
+}
+
+// 'matching' would push every branch both sides have, not the current one
+function oneBranchPush(entries: readonly GitConfigEntry[]): string[]
+{
+  return lastValue(entries, 'push.default') === 'matching'
+    ? ['push.default=simple']
+    : []
+}
+
+// the full ref a push names on both sides, so push.default & remote.*.push
+// cannot send it to another branch; a branch wins over a tag of the same name
+async function pushRef(
+  branch: string,
+  cwd: string,
+  signal?: AbortSignal
+): Promise<string | undefined>
+{
+  const lookups =
+    branch === 'HEAD'
+      ? [['symbolic-ref', '-q', 'HEAD']]
+      : [`refs/heads/${branch}`, `refs/tags/${branch}`, branch].map((name) => [
+          'rev-parse',
+          '--verify',
+          '-q',
+          '--symbolic-full-name',
+          name,
+        ])
+  for (const args of lookups)
+  {
+    const result = await runGitCommand(args, cwd, { signal, namesOnly: true })
+    const ref = result.error ? '' : result.output.trim()
+    if (/^refs\/(heads|tags)\//.test(ref)) return ref
+  }
+  return undefined
+}
+
+// the remote git picks for a push: the branch's push remote, the default push
+// remote, the upstream's remote, the only remote there is, then 'origin'
+async function pushRemotes(
+  entries: readonly GitConfigEntry[],
+  branch: string,
+  cwd: string
+): Promise<{ push: string; upstream: string }>
+{
+  let upstream = lastValue(entries, `branch.${branch}.remote`)
+  if (!upstream)
+  {
+    const names = await configuredRemotes(cwd)
+    upstream = names.length === 1 && names[0] ? names[0] : 'origin'
+  }
+  const push =
+    lastValue(entries, `branch.${branch}.pushremote`) ??
+    lastValue(entries, 'remote.pushdefault') ??
+    upstream
+  return { push, upstream }
+}
+
+// where a push lands, for the approval prompt; undefined when the arguments
+// already say it. git itself still picks the target or refuses, so this
+// follows its rules: refspecs first, then push.default
+export async function describePush(
+  args: Record<string, unknown>,
+  cwd: string
+): Promise<string | undefined>
+{
+  if (args.branch && args.branch !== 'HEAD') return undefined
+  const config = await readPushConfig(cwd)
+  if ('error' in config)
+  {
+    return `The push settings cannot be read, so this push will be refused: ${flattenUntrustedText(config.error)}`
+  }
+  const { entries } = config
+  if (forcingRemotes(config, args.remote).length > 0)
+  {
+    return 'A push remote is set to mirror, force, or delete, so this push will be refused'
+  }
+  const ref = await pushRef('HEAD', cwd)
+  const current = ref?.replace('refs/heads/', '') ?? ''
+  const remotes = await pushRemotes(entries, current, cwd)
+  const remote = args.remote ? String(args.remote) : remotes.push
+
+  const refspecs = entries
+    .filter(({ key }) => key === `remote.${remote}.push`)
+    .map(({ value }) => value)
+  if (!args.branch && refspecs.length > 0)
+  {
+    return flattenUntrustedText(
+      `Pushes to ${remote} what its push setting selects (source:target): ${refspecs.join(', ')}`
+    )
+  }
+  if (!current) return 'No branch is checked out, so this push will be refused'
+
+  const mode = args.branch ? undefined : lastValue(entries, 'push.default')
+  const upstream = lastValue(entries, `branch.${current}.merge`)
+  const target =
+    (mode === 'upstream' || mode === 'tracking') &&
+    upstream &&
+    remote === remotes.upstream
+      ? upstream.replace('refs/heads/', '')
+      : current
+  return flattenUntrustedText(`Pushes ${current} to ${target} on ${remote}`)
 }
 
 // approved mutations run hooks (lint-staged, tsc, test suites) that can take
@@ -133,6 +264,20 @@ async function runGit(
   const result = await runGitCommand(args, cwd, options)
   if (result.error) return result
   return { output: result.output || placeholder }
+}
+
+// short status w/ names git_add accepts as they are
+async function shortStatus(
+  cwd: string,
+  signal?: AbortSignal
+): Promise<GitCommandResult>
+{
+  const [status, prefix] = await Promise.all([
+    runGitCommand(['status', '--short', '-z'], cwd, { signal }),
+    repoPrefix(cwd, signal),
+  ])
+  if (status.error) return status
+  return { output: shortStatusRows(status.output, prefix).join('\n') }
 }
 
 export const gitStatusTool: Tool = {
@@ -154,10 +299,12 @@ export const gitStatusTool: Tool = {
   async execute(args, context?: ToolExecutionContext): Promise<ToolResult>
   {
     const short = (args.short as boolean) ?? true
-    const flags = short ? ['status', '--short'] : ['status']
-    return runGit(flags, context?.cwd ?? getCwd(), '(no output)', {
-      signal: context?.signal,
-    })
+    const cwd = context?.cwd ?? getCwd()
+    const signal = context?.signal
+    if (!short) return runGit(['status'], cwd, '(no output)', { signal })
+    const status = await shortStatus(cwd, signal)
+    if (status.error) return status
+    return { output: status.output || '(no output)' }
   },
 }
 
@@ -212,6 +359,13 @@ export const gitDiffTool: Tool = {
     const cwd = context?.cwd ?? getCwd()
     const pathError = path ? await checkPathspec(path, cwd, context) : undefined
     if (pathError) return { output: '', error: pathError }
+
+    // w/o a usable repo git diff compares its two arguments as plain files,
+    // which would read any path passed as a ref
+    const repo = await runGitCommand(['rev-parse', '--git-dir'], cwd, {
+      signal: context?.signal,
+    })
+    if (repo.error) return { output: '', error: repo.error }
 
     const flags = ['diff']
     if (stat) flags.push('--stat')
@@ -297,12 +451,105 @@ export const gitLogTool: Tool = {
   },
 }
 
+// rows & warning text kept in a git_add report
+const MAX_STAGED_ROWS = 40
+const MAX_ADD_WARNING_CHARS = 1_000
+
+// every index entry that differs from HEAD, keyed by repo-root path whatever
+// the diff.* settings say; '--raw' works during a conflict & before the first
+// commit, where write-tree fails
+async function stagedEntries(
+  cwd: string
+): Promise<{ entries: Map<string, string> } | { error: string }>
+{
+  const result = await runGitCommand(
+    [
+      'diff',
+      '--cached',
+      '--raw',
+      '--no-abbrev',
+      '--no-renames',
+      '--no-relative',
+      '--ignore-submodules=none',
+      '-z',
+    ],
+    cwd,
+    { maxBuffer: 16 * 1024 * 1024 }
+  )
+  if (result.error) return { error: result.error }
+  const fields = result.output.split('\0')
+  const entries = new Map<string, string>()
+  for (let index = 0; index + 1 < fields.length; index += 2)
+  {
+    entries.set(fields[index + 1]!, fields[index]!)
+  }
+  return { entries }
+}
+
+// what one add changed in the index, a line per path
+function stagedRows(
+  before: Map<string, string>,
+  after: Map<string, string>,
+  prefix: string
+): string[]
+{
+  const staged = [...after]
+    .filter(([path, entry]) => before.get(path) !== entry)
+    .map(
+      ([path, entry]) =>
+        `${entry.slice(entry.lastIndexOf(' ') + 1)} ${displayPath(path, prefix)}`
+    )
+  const reset = [...before.keys()]
+    .filter((path) => !after.has(path))
+    .map((path) => `= ${displayPath(path, prefix)} (matches HEAD again)`)
+  return [...staged, ...reset]
+}
+
+// run one git add & say what it changed, also when git fails after staging
+// part of the request
+async function addAndReport(args: string[], cwd: string): Promise<ToolResult>
+{
+  const [before, prefix] = await Promise.all([
+    stagedEntries(cwd),
+    repoPrefix(cwd),
+  ])
+  const result = await runGitCommand(['add', ...args], cwd, {
+    literalPaths: true,
+  })
+  const after = await stagedEntries(cwd)
+
+  const lines: string[] = []
+  const unread = 'error' in before ? before : 'error' in after ? after : null
+  if (unread)
+  {
+    if (!result.error) lines.push('git add finished')
+    lines.push(`The staged files could not be listed: ${unread.error}`)
+  }
+  else if (!('error' in before) && !('error' in after))
+  {
+    const rows = stagedRows(before.entries, after.entries, prefix)
+    if (rows.length > 0)
+    {
+      lines.push(`Staged ${rows.length} path(s):`)
+      lines.push(...rows.slice(0, MAX_STAGED_ROWS))
+    }
+    if (rows.length > MAX_STAGED_ROWS)
+      lines.push(`... ${rows.length - MAX_STAGED_ROWS} more`)
+    if (rows.length === 0 && !result.error)
+      lines.push('Nothing new was staged (unchanged, empty, or ignored)')
+  }
+  if (result.warnings)
+    lines.push(ellipsize(result.warnings, MAX_ADD_WARNING_CHARS))
+  const output = lines.join('\n')
+  return result.error ? { output, error: result.error } : { output }
+}
+
 // approval-gated write tool — stages files for the next commit
 export const gitAddTool: Tool = {
   name: 'git_add',
   description:
     'Stage files for commit. Pass specific paths, or all:true to stage every ' +
-    'change (tracked & untracked).',
+    'change in the workspace (tracked & untracked).',
   display: {
     label: 'Git Add',
     // read all & paths the way validateToolArgs coerces them, so a
@@ -322,11 +569,13 @@ export const gitAddTool: Tool = {
       paths: {
         type: 'array',
         items: { type: 'string' },
-        description: 'File or directory paths to stage',
+        description:
+          'File or directory paths to stage; wildcards are not expanded',
       },
       all: {
         type: 'boolean',
-        description: 'Stage all changes instead of specific paths',
+        description:
+          'Stage all changes in the workspace instead of specific paths',
       },
     },
   },
@@ -336,12 +585,8 @@ export const gitAddTool: Tool = {
     const all = args.all as boolean | undefined
     const paths = args.paths as string[] | undefined
 
-    if (all)
-    {
-      const result = await runGitCommand(['add', '-A'], cwd)
-      if (result.error) return result
-      return { output: 'Staged all changes' }
-    }
+    // '.' keeps a workspace inside a larger repo from staging its siblings
+    if (all) return addAndReport(['-A', '--', '.'], cwd)
 
     if (!paths || paths.length === 0)
     {
@@ -360,9 +605,7 @@ export const gitAddTool: Tool = {
       if (pathError) return { output: '', error: pathError }
     }
 
-    const result = await runGitCommand(['add', '--', ...paths], cwd)
-    if (result.error) return result
-    return { output: `Staged ${paths.length} path(s): ${paths.join(', ')}` }
+    return addAndReport(['--', ...paths], cwd)
   },
 }
 
@@ -489,7 +732,7 @@ export const gitSwitchTool: Tool = {
     if (switched.error) return switched
 
     const currentBranch = await currentBranchLabel(cwd)
-    const status = await runGitCommand(['status', '--short'], cwd)
+    const status = await shortStatus(cwd)
     const statusBlock =
       !status.error && status.output.trim()
         ? `Status:\n${status.output}`
@@ -559,7 +802,11 @@ export const gitPushTool: Tool = {
     }
 
     const cwd = context?.cwd ?? getCwd()
-    if (remote && !(await isConfiguredRemote(remote, cwd, context?.signal)))
+    // a push remote must be one already configured, never a URL or local path
+    if (
+      remote &&
+      !(await configuredRemotes(cwd, context?.signal)).includes(remote)
+    )
     {
       return { output: '', error: `Unknown remote: ${remote}` }
     }
@@ -567,25 +814,47 @@ export const gitPushTool: Tool = {
     {
       return { output: '', error: `Invalid branch: ${branch}` }
     }
-    // w/o a remote git picks the default one, so any forcing remote refuses
-    const forcing = await forcingRemotes(cwd, context?.signal)
-    if (remote ? forcing.has(remote) : forcing.size > 0)
+    const config = await readPushConfig(cwd, context?.signal)
+    if ('error' in config)
     {
       return {
         output: '',
-        error: `Refusing to push to a mirror remote or one whose push refspec forces or deletes: ${[...forcing].join(', ')}`,
+        error: `Could not check the push settings, so nothing was pushed: ${config.error}`,
+      }
+    }
+    const forcing = forcingRemotes(config, remote)
+    if (forcing.length > 0)
+    {
+      return {
+        output: '',
+        error: `Refusing to push to a mirror remote or one whose push refspec forces or deletes: ${forcing.join(', ')}`,
       }
     }
 
     // --porcelain writes the push result to stdout; the human-readable summary
-    // goes to stderr, which runGitCommand drops on success
+    // goes to stderr, which runGit drops on success
     const flags = ['push', '--porcelain']
     if (setUpstream) flags.push('-u')
     if (remote) flags.push(remote)
-    if (branch) flags.push(branch)
+    if (branch)
+    {
+      const ref = await pushRef(branch, cwd, context?.signal)
+      if (!ref)
+      {
+        return {
+          output: '',
+          error:
+            branch === 'HEAD'
+              ? 'No branch is checked out; pass a branch name'
+              : `No local branch or tag named ${branch}`,
+        }
+      }
+      flags.push(`${ref}:${ref}`)
+    }
 
     // pushes hit the network & run pre-push hooks
     return runGit(flags, cwd, '(pushed)', {
+      config: branch ? [] : oneBranchPush(config.entries),
       timeout: HOOK_GIT_TIMEOUT_MS,
     })
   },
