@@ -303,7 +303,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Closed terminals and pipes:** `coral exec`, `coral acp`, and
   `coral calibrate` stop their running work and save their results when the
   terminal closes, and `| head -1` no longer prints a crash. `coral exec` exits
-  129 or 141 in those cases.
+  129 or 141 in those cases. The terminal UI saves the turn even if a command was
+  running, and leaves no command or MCP server behind.
 - **`coral exec`:** a second Ctrl+C no longer drops the result file, stopping at
   the round limit prints an error, an unusable `--result-file` fails before the
   model is called, and a named pipe as `--prompt-file` is refused instead of
