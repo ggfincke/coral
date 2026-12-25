@@ -114,6 +114,8 @@ export interface CalibrationRecord extends CalibrationConditions
   measuredAt: string
   trials: CalibrationTrial[]
   accuracy?: CalibrationAccuracy
+  // why the answers at the aggressive window were not checked
+  accuracySkipped?: string
 }
 
 export type CalibrationCheck =
@@ -147,6 +149,28 @@ export function isFilledTrial(trial: CalibrationTrial): boolean
   )
 }
 
+// windows whose every full prompt finished inside a profile's limit. a window
+// can be filled twice, & one miss outweighs an earlier pass
+export function passingWindows(
+  trials: readonly CalibrationTrial[],
+  memoryKind: MemoryKind,
+  profile: ContextProfile
+): number[]
+{
+  const passes = new Map<number, boolean>()
+  for (const trial of trials)
+  {
+    if (trial.kind !== 'confirm') continue
+    const pass =
+      isFilledTrial(trial) && trialMeetsProfile(trial, memoryKind, profile)
+    passes.set(trial.window, pass && (passes.get(trial.window) ?? true))
+  }
+  return [...passes]
+    .filter(([, pass]) => pass)
+    .map(([window]) => window)
+    .sort((left, right) => left - right)
+}
+
 // pick the largest confirmed window inside each profile's limit, or undefined
 // when none passes aggressive. each limit contains the stricter ones, so
 // starting from the smallest passing window keeps safe <= default <= aggressive
@@ -157,14 +181,9 @@ export function selectCalibratedWindows(
 ): CalibratedWindows | undefined
 {
   const passing = (profile: ContextProfile) =>
-    trials
-      .filter(
-        (trial) =>
-          isFilledTrial(trial) &&
-          trial.window <= capWindow &&
-          trialMeetsProfile(trial, memoryKind, profile)
-      )
-      .map((trial) => trial.window)
+    passingWindows(trials, memoryKind, profile).filter(
+      (window) => window <= capWindow
+    )
   const usable = passing('aggressive')
   if (usable.length === 0) return undefined
   const smallest = usable.reduce((low, window) => Math.min(low, window))
@@ -237,6 +256,12 @@ function recordPath(digest: string, server: string): string
   return coralHomePath('calibration.d', `${name}.json`)
 }
 
+// path to the stored record for one model on one host
+export function calibrationRecordPath(digest: string, host: string): string
+{
+  return recordPath(digest, normalizeOllamaHost(host))
+}
+
 // the record for this model on this server; a missing, corrupt, or
 // unknown-version file reads as absent
 export function readCalibrationRecord(
@@ -279,6 +304,7 @@ function parseRecord(value: unknown): CalibrationRecord | undefined
     typeof value.kvCacheType !== 'string' ||
     !isOptionalString(value.ollamaVersion) ||
     !isOptionalString(value.runner) ||
+    !isOptionalString(value.accuracySkipped) ||
     !isMachine(value.machine) ||
     !Array.isArray(value.trials) ||
     !value.trials.every(isTrial)

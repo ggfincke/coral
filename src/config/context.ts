@@ -1,6 +1,7 @@
 // src/config/context.ts
 // memory-aware context-window sizing
 
+import { setTimeout as wait } from 'node:timers/promises'
 import {
   checkCalibration,
   CONTEXT_PROFILES,
@@ -78,6 +79,9 @@ export interface ContextConfig
   maxPromptTokens?: number
 }
 
+// pause before retrying a failed /api/tags lookup
+const LIST_MODELS_RETRY_DELAY_MS = 150
+
 // what decided a local window. an estimate for a remote server still uses this
 // machine's memory, so it says so
 export type LocalContextCapSource =
@@ -86,6 +90,8 @@ export type LocalContextCapSource =
   | 'ollama.minNumCtx'
   | 'memory estimate'
   | 'memory estimate from this machine'
+  | 'memory estimate, model size unknown'
+  | 'memory estimate from this machine, model size unknown'
   | `measured, ${ContextProfile} profile`
 
 export interface ContextProfileOption
@@ -147,7 +153,10 @@ export interface ResolvedContextWindow
 
 function envInteger(name: string): number | undefined
 {
-  return positiveInteger(Number.parseInt(process.env[name] ?? '', 10))
+  const raw = process.env[name]?.trim()
+  if (!raw || !/^\d+$/.test(raw)) return undefined
+  const parsed = Number(raw)
+  return Number.isSafeInteger(parsed) ? positiveInteger(parsed) : undefined
 }
 
 function envNumCtx(): number | undefined
@@ -523,13 +532,17 @@ async function resolveLocalWindow(
     manifest.bytes,
     info.cpuWeightBytes
   )
-  const estimate = computeMemoryCappedContext({
-    totalMemBytes: memory.totalBytes,
-    memoryKind: memory.kind,
-    weightBytes,
-    nativeContext,
-    kvBytesPerToken: estimateKvBytesPerToken(info, resolveKvElementBytes()),
-  })
+  // a cloud model runs on other hardware, so local memory does not bound it
+  const estimate = manifest.remote
+    ? nativeContext
+    : computeMemoryCappedContext({
+        totalMemBytes: memory.totalBytes,
+        memoryKind: memory.kind,
+        weightBytes,
+        nativeContext,
+        kvBytesPerToken: estimateKvBytesPerToken(info, resolveKvElementBytes()),
+      })
+  const sizeKnown = manifest.remote || manifest.bytes > 0
   const memoryCap = measured?.window ?? estimate
   const minNumCtx = userMinNumCtx()
 
@@ -574,8 +587,8 @@ async function resolveLocalWindow(
     ...config,
     capSource: used
       ? `measured, ${used.profile} profile`
-      : contextWindow < nativeContext
-        ? localCapSource(budget, raised, memoryCap, host)
+      : contextWindow < nativeContext || (!sizeKnown && budget === memoryCap)
+        ? localCapSource(budget, raised, memoryCap, host, sizeKnown)
         : undefined,
     // a ceiling can sit between the estimate & the measurement, so the pin
     // still rests on the measurement when the estimate alone would differ
@@ -596,15 +609,17 @@ function localCapSource(
   budget: number,
   raised: number,
   memoryCap: number,
-  host: string
+  host: string,
+  sizeKnown: boolean
 ): LocalContextCapSource
 {
   if (budget < raised)
     return envNumCtx() !== undefined ? 'CORAL_NUM_CTX' : 'context.maxNumCtx'
   if (raised > memoryCap) return 'ollama.minNumCtx'
-  return isLoopbackOllamaHost(host)
+  const base = isLoopbackOllamaHost(host)
     ? 'memory estimate'
     : 'memory estimate from this machine'
+  return sizeKnown ? base : `${base}, model size unknown`
 }
 
 // round down to the context granularity without rounding small values to zero
@@ -614,49 +629,60 @@ function roundDownToGranularity(value: number): number
   return Math.floor(value / NUM_CTX_GRANULARITY) * NUM_CTX_GRANULARITY
 }
 
-// look up the active model's weight size and manifest digest, treating an
-// unknown size as zero
+// retry once when /api/tags fails after /api/show worked, so a brief blip does
+// not drop weights and digest for the whole session
+async function listModelsWithRetry(
+  listModels: (signal?: AbortSignal) => Promise<Model[]>,
+  signal?: AbortSignal
+): Promise<Model[] | undefined>
+{
+  for (let attempt = 0; attempt < 2; attempt++)
+  {
+    if (attempt > 0)
+      await wait(LIST_MODELS_RETRY_DELAY_MS, undefined, { signal })
+    try
+    {
+      return await listModels(signal)
+    }
+    catch (err)
+    {
+      if (signal?.aborted) throw err
+    }
+  }
+  return undefined
+}
+
+// look up the active model's weight size, manifest digest, and whether Ollama
+// runs it in the cloud, treating an unknown size as zero
 async function resolveModelManifest(
   model: string,
   listModels: (signal?: AbortSignal) => Promise<Model[]>,
   signal?: AbortSignal
-): Promise<{ bytes: number; digest?: string }>
+): Promise<{ bytes: number; digest?: string; remote: boolean }>
 {
-  try
-  {
-    const models = await listModels(signal)
-    const exact = models.find((candidate) => candidate.name === model)
-    if (exact)
-    {
-      return {
-        bytes: exact.size ?? 0,
-        digest: normalizedArtifactDigest(exact.digest) ?? undefined,
-      }
-    }
-
-    const key = modelLookupKey(model)
-    const matches = models.filter((candidate) =>
-      [candidate.name, candidate.model].some(
-        (name) => typeof name === 'string' && modelLookupKey(name) === key
+  const models = (await listModelsWithRetry(listModels, signal)) ?? []
+  const exact = models.find((candidate) => candidate.name === model)
+  const key = modelLookupKey(model)
+  const matches = exact
+    ? [exact]
+    : models.filter((candidate) =>
+        [candidate.name, candidate.model].some(
+          (name) => typeof name === 'string' && modelLookupKey(name) === key
+        )
       )
-    )
-    // ambiguous aliases use the conservative weight without selecting a model
-    let bytes = 0
-    for (const { size = 0 } of matches)
-    {
-      if (Number.isFinite(size)) bytes = Math.max(bytes, size)
-    }
-    return {
-      bytes,
-      digest:
-        (matches.length === 1 &&
-          normalizedArtifactDigest(matches[0]!.digest)) ||
-        undefined,
-    }
-  }
-  catch (err)
+  // ambiguous aliases use the conservative weight without selecting a model
+  let bytes = 0
+  for (const { size = 0 } of matches)
   {
-    if (signal?.aborted) throw err
-    return { bytes: 0 }
+    if (Number.isFinite(size)) bytes = Math.max(bytes, size)
+  }
+  return {
+    bytes,
+    digest:
+      (matches.length === 1 && normalizedArtifactDigest(matches[0]!.digest)) ||
+      undefined,
+    remote:
+      matches.length > 0 &&
+      matches.every((candidate) => Boolean(candidate.remote_host)),
   }
 }

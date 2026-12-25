@@ -31,6 +31,20 @@ import {
   toModelRequestMessage,
 } from '../request/projection.js'
 
+// stands in for a snapshot dropped for space while an older one stays in history
+const STALE_GIT_CONTEXT =
+  'Automatic Coral note, not a user message: the repository changed since the last Git snapshot in this conversation; call git tools for its current state.'
+
+// shortest notice that files the model read have changed on disk
+const FILE_CHANGE_WARNING: OllamaMessage = {
+  role: 'user',
+  content:
+    'Previously observed workspace files changed on disk. Reread relevant files before relying on earlier contents or editing them.',
+}
+
+// room for a file-change notice that names a few files
+const FIRST_NOTICE_TOKENS = 128
+
 export interface RequestPlanningSnapshot
 {
   contextWindow: number
@@ -129,6 +143,8 @@ export interface ToolResultReservationInput extends RequestPlanningSnapshot
 {
   assistantMessage: OllamaMessage
   minimumResultMessages: readonly OllamaMessage[]
+  // the notice this round's request carried; it stays until the files are reread
+  fileChanges?: OllamaMessage | null
   historyCompactionAvailable: boolean
 }
 
@@ -357,26 +373,36 @@ export class RequestPlanner
     }
     let candidate = measure()
 
-    // degrade volatile repository detail before durable context
-    if (!candidate.budget.fits && gitContext)
+    // degrade volatile repository detail before durable context. an older
+    // snapshot left in history must not read as the current one
+    const droppedGitContext = input.storedMessages
+      .slice(0, input.activeIndex)
+      .some((message) => message.gitContext !== undefined)
+      ? STALE_GIT_CONTEXT
+      : null
+    if (
+      !candidate.budget.fits &&
+      gitContext &&
+      gitContext !== droppedGitContext
+    )
     {
-      gitContext = compactGitContext(gitContext)
+      gitContext = compactGitContext(gitContext) ?? droppedGitContext
       candidate = measure()
     }
-    if (!candidate.budget.fits && gitContext)
+    if (
+      !candidate.budget.fits &&
+      gitContext &&
+      gitContext !== droppedGitContext
+    )
     {
-      gitContext = null
+      gitContext = droppedGitContext
       candidate = measure()
     }
 
     // keep a minimal stale-file warning before shedding durable context
     if (!candidate.budget.fits && fileChanges)
     {
-      fileChanges = {
-        role: 'user',
-        content:
-          'Previously observed workspace files changed on disk. Reread relevant files before relying on earlier contents or editing them.',
-      }
+      fileChanges = FILE_CHANGE_WARNING
       candidate = measure()
     }
 
@@ -388,6 +414,13 @@ export class RequestPlanner
         systemContent,
         fileChanges,
       }
+    }
+
+    // the stale-snapshot line is worth less than the project's instructions
+    if (!candidate.budget.fits && gitContext)
+    {
+      gitContext = null
+      candidate = measure()
     }
 
     // remove optional project text only after history compaction cannot fit
@@ -498,12 +531,12 @@ export class RequestPlanner
       this.thinking,
       this.promptScale
     )
+    const messageCount =
+      baseMessages.length + input.minimumResultMessages.length
     const basePromptTokens =
       estimateModelRequestMessagesTokens(baseMessages) +
       estimateModelRequestToolTokens(input.tools) +
-      estimateRequestFramingTokens(
-        baseMessages.length + input.minimumResultMessages.length
-      )
+      estimateRequestFramingTokens(messageCount)
     const minimumTokens = input.minimumResultMessages.map(
       estimateModelRequestMessageTokens
     )
@@ -519,6 +552,18 @@ export class RequestPlanner
       )
     }
 
+    // the next request adds a file-change notice, & this round can cause one,
+    // so results leave room for it instead of pushing project context out
+    const noticeTokens =
+      Math.max(
+        FIRST_NOTICE_TOKENS,
+        input.fileChanges
+          ? estimateModelRequestMessageTokens(input.fileChanges)
+          : 0
+      ) +
+      estimateRequestFramingTokens(messageCount + 1) -
+      estimateRequestFramingTokens(messageCount)
+
     return {
       kind: 'prepared',
       reservation: {
@@ -526,7 +571,10 @@ export class RequestPlanner
         systemContent,
         allowance: Object.freeze({
           minimumTokens: Object.freeze(minimumTokens),
-          remainingTokens,
+          remainingTokens: Math.max(
+            remainingTokens - noticeTokens,
+            remainingMinimumTokens
+          ),
         }),
       },
     }

@@ -14,6 +14,7 @@ import {
   MAX_FROZEN_SUMMARIES,
   pruneToolResults as buildPrunedMessages,
   pruneToolResultsToTarget as buildPrunedMessagesToTarget,
+  shortenNewestResults,
   splitActiveTurn,
   splitForCompaction,
   type ActiveTurnSplitLimits,
@@ -827,6 +828,22 @@ export class ConversationState
         activeIndex
       )
     )
+  }
+
+  // shorten the results of the newest round after the server refused them;
+  // false changes nothing, since no cut would free enough
+  shortenNewestResults(freeTokens: number): boolean
+  {
+    const shortened = shortenNewestResults(
+      this.messages,
+      freeTokens,
+      this.frozenPrefixLength
+    )
+    if (!shortened) return false
+    this.messages = shortened
+    this.rebuildTokenEstimate()
+    this.touch()
+    return true
   }
 
   // prune one batch down to a stored-token target so the next prune waits for

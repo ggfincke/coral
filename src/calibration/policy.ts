@@ -3,7 +3,7 @@
 
 import { requestBudgetCapacity } from '../agent/request/budget.js'
 import {
-  isFilledTrial,
+  passingWindows,
   trialMeetsProfile,
   type CalibrationTrial,
   type ContextProfile,
@@ -126,9 +126,7 @@ export function nextConfirm(
   // weights that miss the limit almost empty miss it at every window
   if (!plan.allocatesAtLoad && !searched.every(meets)) return undefined
 
-  const confirmed = trials
-    .filter((trial) => isFilledTrial(trial) && meets(trial))
-    .reduce((best, trial) => Math.max(best, trial.window), 0)
+  const confirmed = passingWindows(trials, plan.memoryKind, profile).at(-1) ?? 0
   const missed = trials
     .filter((trial) => trial.kind === 'confirm' || plan.allocatesAtLoad)
     .filter((trial) => !meets(trial))
@@ -216,14 +214,7 @@ export function confirmedWindows(
   trials: readonly CalibrationTrial[]
 ): number[]
 {
-  const windows = trials
-    .filter(
-      (trial) =>
-        isFilledTrial(trial) &&
-        trialMeetsProfile(trial, plan.memoryKind, 'aggressive')
-    )
-    .map((trial) => trial.window)
-  return [...new Set(windows)].sort((left, right) => left - right)
+  return passingWindows(trials, plan.memoryKind, 'aggressive')
 }
 
 // compare answers to the same questions asked w/ a long & a short prompt

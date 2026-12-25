@@ -393,7 +393,7 @@ export async function collectModelDetails(
             models: ollamaModels,
             ollamaMetadata,
           },
-          itemSignal
+          signal
         )
         const entry: ModelInventoryEntry = { name }
         if (controls.digest) entry.digest = controls.digest
@@ -422,14 +422,15 @@ export async function collectModelDetails(
         return entry
       }
 
+      // only the caller's cancel ends the batch; a slow lookup marks its model
       const controls = await resolveModelControls(
         {
           model: name,
           cwd: options.cwd,
           host,
-          showModel: showHosted,
+          showModel: (target) => showHosted(target, itemSignal),
         },
-        itemSignal
+        signal
       )
       if (controls.context) backends[provider] = true
 

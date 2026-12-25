@@ -152,6 +152,18 @@ function missingBytes(now: Baseline, start: Baseline): number
   return start.freeBytes - now.freeBytes - compressed
 }
 
+// free memory rose, so another app gave some back while a model was loaded
+export function gainedMemory(
+  now: Baseline,
+  before: Baseline,
+  totalBytes: number
+): boolean
+{
+  const gained =
+    ((now.freeBytes - before.freeBytes) / totalBytes) * BASIS_POINTS
+  return Math.round(gained) > RECOVERED_POINTS
+}
+
 // memory state once it stops moving. a Mac can report the old value for seconds
 // after an unload, & a baseline read then would hide what the model uses
 export async function settledBaseline(

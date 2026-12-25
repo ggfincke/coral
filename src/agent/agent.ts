@@ -17,13 +17,14 @@ import {
   type ReliabilityStats,
 } from '../types/inference.js'
 import { PromptOverflowError } from '../types/inference.js'
-import { allTools, subagentTools } from '../tools/registry.js'
+import { allTools, builtInCatalog, subagentTools } from '../tools/registry.js'
 import { ToolCatalog } from '../tools/catalog.js'
 import { createSkillTool } from '../tools/skill.js'
-import type { Tool } from '../tools/tool.js'
+import type { Tool, ToolCallPresentation } from '../tools/tool.js'
 import { EMPTY_SKILL_INDEX, type SkillIndex } from '../skills/types.js'
 import { type SubagentResult, type SubagentRunner } from '../tools/subagent.js'
 import { DEFAULT_OLLAMA_HOST } from '../ollama/host.js'
+import { isMissingShowRoute } from '../ollama/client.js'
 import { modelLookupKey } from '../ollama/model-name.js'
 import { resolveRetrievalConfig } from '../retrieval/config.js'
 import {
@@ -96,8 +97,10 @@ import {
 import {
   buildVerifyPrompt,
   buildVerifyReprompt,
+  netFileDiffs,
   parseVerifyVerdict,
   MAX_VERIFY_REPROMPTS,
+  type EditDiff,
   type VerificationResult,
 } from './loop/edit-verification.js'
 import {
@@ -173,6 +176,15 @@ import {
   type ContextCap,
   type SamplingOverrides,
 } from './contracts.js'
+
+// how far past the window a prompt refused w/o a count is taken to be
+const UNCOUNTED_OVERFLOW_MARGIN = 1.1
+
+// a second refusal w/o a count means the first guess was far off
+const REPEATED_REFUSAL_FACTOR = 1.5
+
+// without a count each refusal only raises the guess, so a few are answered
+const MAX_UNCOUNTED_REFUSALS = 3
 
 // cap tool-call rounds for research subagents
 const SUBAGENT_MAX_ITERATIONS = 24
@@ -313,6 +325,8 @@ export class Agent
   private contextCap?: Omit<ContextCap, 'window'>
   // share one in-flight context-window resolution and clear it after settlement
   private contextWindowPromise?: Promise<number>
+  // accepted model choices, so a lookup that began before one cannot undo it
+  private modelChoices = 0
   private contextResolutionAbort?: AbortController
   private totalPromptTokens = 0
   private totalCompletionTokens = 0
@@ -342,6 +356,7 @@ export class Agent
   private readonly compactor: CompactionCoordinator
   // local prompt cap from config, or lifted by a measured window once resolved
   private maxPromptTokens?: number
+  private readonly contextCwd: string
   private requestPlanner: RequestPlanner
   private readonly toolRounds: ToolRoundExecutor
   private acceptedTurn?: ActiveAcceptedTurn
@@ -371,8 +386,10 @@ export class Agent
     this.model = model
     this.baseUrl = baseUrl
     this.cwd = resolve(cwd ?? getCwd())
+    this.contextCwd = resolve(options.contextCwd ?? this.cwd)
     this.maxPromptTokens =
-      options.maxPromptTokens ?? resolveContextConfig(this.cwd).maxPromptTokens
+      options.maxPromptTokens ??
+      resolveContextConfig(this.contextCwd).maxPromptTokens
     this.requestPlanner = new RequestPlanner(
       this.maxPromptTokens,
       options.think !== false
@@ -565,10 +582,13 @@ export class Agent
   // a self-check that errors reports unknown so the user sees it did not run
   private async runEditVerification(
     request: string,
-    diffs: string[],
+    edits: readonly EditDiff[],
     signal?: AbortSignal
   ): Promise<VerificationResult | null>
   {
+    const diffs = await netFileDiffs(edits, this.cwd)
+    // edits that cancel out leave nothing to review
+    if (diffs.length === 0) return null
     // the subagent inherits this window, so size the diffs to its prompt limit
     const subagentPromptLimit = this.promptLimitFor(this.effectiveContextWindow)
     const result = await this.subagentRunner(
@@ -583,10 +603,10 @@ export class Agent
         status: 'unknown',
         errored: true,
         reason: `self-check failed: ${result.error.split('\n')[0]!.slice(0, 200)}`,
-        editCount: diffs.length,
+        editCount: edits.length,
       }
     }
-    return parseVerifyVerdict(result.text, diffs.length)
+    return parseVerifyVerdict(result.text, edits.length)
   }
 
   // a failed round still commits when every call has a result, so history
@@ -662,8 +682,8 @@ export class Agent
     return this.skills
   }
 
-  // instruction files skipped for linking outside the workspace, for the
-  // TUI & /status; the prompt never carries these
+  // instruction files that were not loaded & why, for the TUI & /status; the
+  // prompt never carries these
   getProjectContextNotices(): readonly string[]
   {
     return captureProjectContext(this.cwd, {
@@ -759,6 +779,19 @@ export class Agent
   getRedoStack(): UndoTurn[]
   {
     return this.state.getRedoStack()
+  }
+
+  // label a saved call the way a live one is, for rebuilt transcripts; another
+  // model may have made it w/ a built-in tool this one is not offered
+  presentToolCall(
+    name: string,
+    args: Record<string, unknown>
+  ): ToolCallPresentation | undefined
+  {
+    return (
+      this.toolCatalog.presentationFor(name, args) ??
+      builtInCatalog.presentationFor(name, args)
+    )
   }
 
   // serialize both stacks through one clone boundary
@@ -891,7 +924,9 @@ export class Agent
     this.renderer = undefined
     this.contextCap = undefined
     this.lastAcceptedRequestBudget = undefined
-    this.setMaxPromptTokens(resolveContextConfig(this.cwd).maxPromptTokens)
+    this.setMaxPromptTokens(
+      resolveContextConfig(this.contextCwd).maxPromptTokens
+    )
     this.requestPlanner.setHostedOutputTokens(undefined)
     this.setPromptScale(1)
     this.lowestPromptScale = undefined
@@ -1268,6 +1303,7 @@ export class Agent
   ): Promise<number>
   {
     const original = this.model
+    const choices = this.modelChoices
     const requestedModel = change?.model ?? original
     const changingModel = requestedModel !== original
     const profile = change ? change.contextProfile : this.contextProfile
@@ -1283,7 +1319,7 @@ export class Agent
       {
         model: requestedModel,
         contextProfile: profile,
-        cwd: this.cwd,
+        cwd: this.contextCwd,
         host: this.baseUrl,
         memory: resolveMemoryBudget(),
         showModel: async (model, requestSignal) =>
@@ -1313,9 +1349,13 @@ export class Agent
 
     signal?.throwIfAborted()
     if (this.model !== original) return this.contextWindowSize
+    if (!change && this.modelChoices !== choices) return this.contextWindowSize
+    // only a local lookup that worked but gave no length falls back
     if (
       !resolved &&
-      (change || parseModelRef(requestedModel).provider !== 'ollama')
+      (change ||
+        parseModelRef(requestedModel).provider !== 'ollama' ||
+        (lookupError !== undefined && !isMissingShowRoute(lookupError)))
     )
       throw lookupError instanceof Error
         ? lookupError
@@ -1323,7 +1363,7 @@ export class Agent
 
     const thinkingChoices: readonly string[] = metadata?.thinkingValues ?? []
     const profileChoices: readonly ContextProfile[] = resolved
-      ? effectiveProfiles(this.cwd, resolved, mode !== false).map(
+      ? effectiveProfiles(this.contextCwd, resolved, mode !== false).map(
           (entry) => entry.profile
         )
       : []
@@ -1341,9 +1381,14 @@ export class Agent
       : MIN_NUM_CTX
     const missing =
       listedModels !== undefined && !this.embeddingModelListed(listedModels)
+    // a model switch retires MCP tools; a new listing alone keeps them
     const catalog =
-      changingModel || (!change && this.embeddingModelMissing !== missing)
-        ? this.createToolCatalog([], requestedModel, missing)
+      changingModel || this.embeddingModelMissing !== missing
+        ? this.createToolCatalog(
+            changingModel ? [] : this.dynamicTools(),
+            requestedModel,
+            missing
+          )
         : this.toolCatalog
     const system = this.buildSystemPair(
       requestedModel,
@@ -1368,6 +1413,7 @@ export class Agent
           `Current conversation needs ~${budget.promptTokens} tokens, but only ${budget.promptLimit} fit. Compact now on the current model, then retry.`
         )
       if (changingModel) await this.switchModel(requestedModel, signal)
+      this.modelChoices++
       this.thinkingOverride = change.thinking
       this.contextProfile = profile
       this.lastAcceptedRequestBudget = undefined
@@ -1513,10 +1559,23 @@ export class Agent
   // allowed for it, so a retry would only be refused again
   private calibrateOverflow(
     budget: RequestBudgetBreakdown,
-    error: PromptOverflowError
+    error: PromptOverflowError,
+    refusals: number
   ): boolean
   {
-    const observed = error.promptTokens / Math.max(budget.promptTokens, 1)
+    // a refusal w/o a count still proves the prompt was larger than the window
+    const estimated = Math.max(budget.promptTokens, 1)
+    const observed =
+      error.promptTokens === undefined
+        ? Math.max(
+            (this.effectiveContextWindow * UNCOUNTED_OVERFLOW_MARGIN) /
+              estimated,
+            this.promptScale *
+              (refusals === 0
+                ? UNCOUNTED_OVERFLOW_MARGIN
+                : REPEATED_REFUSAL_FACTOR)
+          )
+        : error.promptTokens / estimated
     if (observed <= this.promptScale) return false
     this.setPromptScale(observed)
     return true
@@ -1544,6 +1603,14 @@ export class Agent
       promptScale: this.promptScale,
       toolDefinitionTokens: this.toolCatalog.definitionTokens,
     }
+  }
+
+  // MCP tools the current catalog carries
+  private dynamicTools(): readonly Tool[]
+  {
+    return this.toolCatalog.tools.filter(
+      (tool) => this.toolCatalog.getProfile(tool.name)?.source === 'dynamic'
+    )
   }
 
   private createToolCatalog(
@@ -1824,6 +1891,7 @@ export class Agent
     minimumMessages: readonly OllamaMessage[],
     anchor: ConversationMessageAnchor,
     cleanContent: string,
+    fileChanges: OllamaMessage | null,
     callbacks: CompactionCallbacks,
     signal?: AbortSignal
   ): Promise<ToolResultRoundAllowance>
@@ -1846,6 +1914,7 @@ export class Agent
         tools: this.toolCatalog.ollamaTools,
         assistantMessage,
         minimumResultMessages: minimumMessages,
+        fileChanges,
         historyCompactionAvailable,
       })
 
@@ -2044,7 +2113,9 @@ export class Agent
     const runAnchor = accepted.anchor
     const userMessage = accepted.handle.input.content
     // collect diffs from edit-producing tools for the self-check
-    const editDiffs: string[] = []
+    const editDiffs: EditDiff[] = []
+    // work since the last self-check; w/o any it would only repeat its answer
+    let uncheckedWork = false
     const fileChanges: UndoFileChange[] = []
     const todoChange: TodoChangeTracker = { before: null, after: null }
     const cutReply = new CutReply()
@@ -2136,6 +2207,15 @@ export class Agent
         {
           return finish()
         }
+        // the model never saw a prompt that cannot fit, & keeping it would make
+        // the next message compact the real conversation away
+        if (
+          err instanceof RequestBudgetError &&
+          err.code === 'fixed_cost_overflow'
+        )
+        {
+          this.state.discardActiveUserMessage(runAnchor)
+        }
         return fail(toError(err))
       }
 
@@ -2171,6 +2251,8 @@ export class Agent
       let answerOnlyRound = false
       // a refused or window-cut request is replanned once before it fails
       let overflowRetried = false
+      // refusals since the last request the server accepted
+      let refusals = 0
       let verifyReprompts = 0
       let attachmentsCommitted = false
       while (true)
@@ -2196,6 +2278,7 @@ export class Agent
         let doneReason: string | undefined
         let toolCalls: OllamaToolCall[] = []
         let providerState: ProviderState | undefined
+        let fileChangeContext: OllamaMessage | null = null
         // the window, not the output cap, ended this reply
         let windowCut = false
         // a window cut that replanning w/ the measured prompt size can fix
@@ -2205,8 +2288,7 @@ export class Agent
 
         try
         {
-          let fileChangeContext =
-            await this.turnContext.gatherFileChanges(signal)
+          fileChangeContext = await this.turnContext.gatherFileChanges(signal)
           signal.throwIfAborted()
           const activeMessage = this.state.getMessage(runAnchor)
           if (!activeMessage)
@@ -2302,7 +2384,18 @@ export class Agent
 
             if (plan.kind === 'prepared')
             {
-              if (!plan.request.budget.fits && this.relaxPromptScale()) continue
+              const { fits, overflowTokens } = plan.request.budget
+              // a refusal proved the scale, so the results the model has not
+              // read give way instead; otherwise a dense count may be eased
+              if (
+                !fits &&
+                (refusals > 0
+                  ? this.state.shortenNewestResults(overflowTokens)
+                  : this.relaxPromptScale())
+              )
+              {
+                continue
+              }
               preparedRequest = plan.request
               break
             }
@@ -2536,11 +2629,18 @@ export class Agent
             err instanceof PromptOverflowError &&
             !fullContent &&
             !overflowRetried &&
+            refusals < MAX_UNCOUNTED_REFUSALS &&
             this.lastAcceptedRequestBudget &&
-            this.calibrateOverflow(this.lastAcceptedRequestBudget, err)
+            this.calibrateOverflow(
+              this.lastAcceptedRequestBudget,
+              err,
+              refusals
+            )
           )
           {
-            overflowRetried = true
+            refusals++
+            // a counted size is exact, so it is worth one retry only
+            overflowRetried = err.promptTokens !== undefined
             continue
           }
 
@@ -2572,6 +2672,7 @@ export class Agent
           return finish()
         }
 
+        refusals = 0
         answerOnlyRound = false
         if (doneReason === 'length')
         {
@@ -2701,6 +2802,7 @@ export class Agent
               preparedToolRound.minimumResultMessages,
               runAnchor,
               userMessage,
+              fileChangeContext,
               compactionCallbacks,
               signal
             )
@@ -2762,10 +2864,12 @@ export class Agent
           // optionally self-check edits before clean completion
           if (
             this.verifyEditsActive() &&
+            uncheckedWork &&
             editDiffs.length > 0 &&
             !signal?.aborted
           )
           {
+            uncheckedWork = false
             const verdict = await this.runEditVerification(
               userMessage,
               editDiffs,
@@ -2817,6 +2921,10 @@ export class Agent
 
         // fold all completed mutations before honoring an executor failure
         editDiffs.push(...outcome.effects.editDiffs)
+        // a command can repair a flagged file w/o an edit of its own
+        uncheckedWork ||=
+          outcome.effects.editDiffs.length > 0 ||
+          preparedToolRound.calls.some((call) => call.function.name === 'bash')
         fileChanges.push(
           ...outcome.effects.fileChanges.map((change) => ({ ...change }))
         )

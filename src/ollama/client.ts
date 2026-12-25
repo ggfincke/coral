@@ -13,6 +13,7 @@ import type {
   OllamaToolCall,
 } from '../types/inference.js'
 import {
+  InferenceConnectionError,
   MALFORMED_TOOL_ARGUMENTS_KEY,
   PromptOverflowError,
 } from '../types/inference.js'
@@ -27,6 +28,7 @@ import {
   type RunningModel,
 } from './metadata.js'
 import { modelLookupKey, normalizedArtifactDigest } from './model-name.js'
+import { ellipsize } from '../utils/ellipsize.js'
 import { toErrorMessage } from '../utils/errors.js'
 import { isPlainObject } from '../utils/guards.js'
 
@@ -76,25 +78,37 @@ const MAX_ERROR_BODY_CHARS = 4_096
 // one NDJSON record past this size means the host is not speaking Ollama's stream
 const MAX_STREAM_LINE_CHARS = 16 * 1024 * 1024
 
+const STREAM_ENDED_EARLY = 'Ollama chat stream ended before completion'
+
 // both wordings Ollama's runners use for a prompt larger than the window
 const PROMPT_OVERFLOW =
   /(?:request|input length) \((\d+) tokens\) exceeds the (?:available context size|context length) \((\d+)/
+
+// Ollama's own refusal under shift: false, which names no sizes
+const UNCOUNTED_PROMPT_OVERFLOW = /the prompt is longer than the context length/
 
 function throwIfPromptOverflow(message: string): void
 {
   const match = PROMPT_OVERFLOW.exec(message)
   if (match) throw new PromptOverflowError(Number(match[1]), Number(match[2]))
+  if (UNCOUNTED_PROMPT_OVERFLOW.test(message)) throw new PromptOverflowError()
+}
+
+// a server w/o /api/show can still chat. any other failed lookup, incl. a 404
+// naming the model, says nothing about the window, so none may be guessed
+export function isMissingShowRoute(error: unknown): boolean
+{
+  return (
+    error instanceof OllamaApiError &&
+    error.status === 404 &&
+    !/model/i.test(error.body)
+  )
 }
 
 function throwApiError(status: number, body: string): never
 {
   throwIfPromptOverflow(body)
-  throw new OllamaApiError(
-    status,
-    body.length > MAX_ERROR_BODY_CHARS
-      ? `${body.slice(0, MAX_ERROR_BODY_CHARS)}...`
-      : body
-  )
+  throw new OllamaApiError(status, ellipsize(body, MAX_ERROR_BODY_CHARS, '...'))
 }
 
 function throwLineTooLong(): never
@@ -498,7 +512,7 @@ export class OllamaClient
     {
       if (signal?.aborted) throw err
       const detail = toErrorMessage(err)
-      throw new Error(
+      throw new InferenceConnectionError(
         `${formatConnectionError(this.baseUrl, detail)} - the server may be down, or ` +
           `the request may have exceeded the model's context or memory`,
         { cause: err }
@@ -531,7 +545,7 @@ export class OllamaClient
     catch (err)
     {
       if (options.signal?.aborted) throw err
-      throw new Error(
+      throw new InferenceConnectionError(
         formatConnectionError(this.baseUrl, toErrorMessage(err)),
         { cause: err }
       )
@@ -934,7 +948,14 @@ export class OllamaClient
           break
         }
 
-        const { done, value } = await reader.read()
+        const { done, value } = await reader.read().catch((err: unknown) =>
+        {
+          if (signal?.aborted) throw err
+          throw new InferenceConnectionError(
+            `${STREAM_ENDED_EARLY}: ${toErrorMessage(err)}`,
+            { cause: err }
+          )
+        })
         if (done) break
 
         const lines = decoder.decode(value, { stream: true }).split('\n')
@@ -984,7 +1005,7 @@ export class OllamaClient
         }
         if (!signal?.aborted)
         {
-          throw new Error('Ollama chat stream ended before completion')
+          throw new InferenceConnectionError(STREAM_ENDED_EARLY)
         }
       }
     }

@@ -339,10 +339,13 @@ test('ToolRoundExecutor preserves catalog, batching, effects, and callback-failu
   assert.deepEqual(results, ['search_code', 'search_code', 'bash'])
   assert.equal(calls[2]?.presentation, approvalPresentation)
   assert.equal(execution.outcome.toolResults.length, 3)
-  assert.deepEqual(execution.outcome.effects.editDiffs, [
-    'first diff',
-    'approved diff',
-  ])
+  assert.deepEqual(
+    execution.outcome.effects.editDiffs.map(({ path, diff }) => [path, diff]),
+    [
+      ['first.ts', 'first diff'],
+      ['second.ts', 'approved diff'],
+    ]
+  )
   assert.deepEqual(
     execution.outcome.effects.fileChanges.map((change) => change.path),
     ['first.ts', 'second.ts']
@@ -453,10 +456,13 @@ test('ToolRoundExecutor stages every parallel mutation before result callbacks',
   assert.deepEqual(callIds, [0, 1])
   assert.deepEqual(resultIds, [0])
   assert.equal(execution.outcome.toolResults.length, 2)
-  assert.deepEqual(execution.outcome.effects.editDiffs, [
-    'first diff',
-    'second diff',
-  ])
+  assert.deepEqual(
+    execution.outcome.effects.editDiffs.map(({ path, diff }) => [path, diff]),
+    [
+      ['first.ts', 'first diff'],
+      ['second.ts', 'second diff'],
+    ]
+  )
   assert.deepEqual(
     execution.outcome.effects.fileChanges.map((change) => change.path),
     ['first.ts', 'second.ts']
@@ -542,7 +548,10 @@ test('ToolRoundExecutor isolates validator failures and records a final-call abo
   assert.equal(execution.outcome.toolResults.length, 2)
   assert.match(execution.outcome.toolResults[0]!.content, /validator exploded/)
   assert.equal(execution.outcome.toolResults[1]!.content, 'successful sibling')
-  assert.deepEqual(execution.outcome.effects.editDiffs, ['successful diff'])
+  assert.deepEqual(
+    execution.outcome.effects.editDiffs.map(({ path, diff }) => [path, diff]),
+    [['success.ts', 'successful diff']]
+  )
   assert.deepEqual(execution.outcome.effects.fileChanges, [
     { path: 'success.ts', before: 'old', after: 'new' },
   ])

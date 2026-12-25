@@ -177,6 +177,9 @@ export interface AgentOptions
   tools?: readonly Tool[]
   // cap tool-call rounds; undefined means unlimited
   maxIterations?: number
+  // read context limits from this folder instead of cwd; a task's worktree lacks
+  // the source checkout's Git-ignored & subfolder config
+  contextCwd?: string
   // inherit the parent's num_ctx so subagents preserve the Ollama KV cache
   numCtx?: number
   // inherit the parent's local prompt cap, which a measured window can lift;
