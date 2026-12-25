@@ -83,7 +83,7 @@
     "typescript-language-server": "^6.1.0",
     "undici": "7.30.5",
     "vscode-jsonrpc": "^10.0.2",
-    "wrap-ansi": "^10.0.2"
+    "wrap-ansi": "^11.0.0"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
