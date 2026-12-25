@@ -216,17 +216,26 @@ test('invalid permission values are stripped, valid siblings kept', async () =>
   assert.equal(perms.write_file, 'always_deny')
 })
 
-test('corrupt .coral.json is handled gracefully', async () =>
+test('corrupt .coral.json throws instead of dropping deny rules', async () =>
 {
   const dir = await tempDir('coral-config-')
 
   await writeFile(join(dir, '.coral.json'), 'this is not json{{{', 'utf-8')
+  assert.throws(
+    () => resolvePermissions(dir),
+    /\.coral\.json could not be read as JSON/
+  )
 
-  const perms = resolvePermissions(dir)
+  // an empty file stays allowed, and a leading UTF-8 BOM is accepted
+  await writeFile(join(dir, '.coral.json'), '  \n', 'utf-8')
+  assert.equal(resolvePermissions(dir).bash, 'require_approval')
 
-  // falls back to defaults
-  assert.equal(perms.read_file, 'always_allow')
-  assert.equal(perms.bash, 'require_approval')
+  await writeFile(
+    join(dir, '.coral.json'),
+    '\uFEFF{"permissions":{"bash":"always_deny"}}',
+    'utf-8'
+  )
+  assert.equal(resolvePermissions(dir).bash, 'always_deny')
 })
 
 test('loadProjectConfig preserves raw project config sections', async () =>

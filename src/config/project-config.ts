@@ -1,11 +1,13 @@
 // src/config/project-config.ts
 // user and project Coral config loading
 
-import { statSync } from 'node:fs'
+import { type BigIntStats, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join, resolve } from 'node:path'
-import { readJsonObjectFile } from '../utils/json.js'
-import { isPlainObject } from '../utils/guards.js'
+import { resolve } from 'node:path'
+import { toErrorMessage } from '../utils/errors.js'
+import { isPlainObject, positiveInteger } from '../utils/guards.js'
+
+const HOSTED_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max'])
 
 interface SharedCoralConfig
 {
@@ -34,37 +36,218 @@ export interface ProjectCoralConfig extends SharedCoralConfig
 
 interface CachedConfig
 {
-  mtimeMs: number
+  mtimeNs: bigint
+  ctimeNs: bigint
+  size: bigint
+  ino: bigint
   config: Record<string, unknown>
+  // why an existing file could not be used
+  problem?: string
+}
+
+interface LoadedConfigFile
+{
+  config: Record<string, unknown>
+  problem?: string
 }
 
 const configCache = new Map<string, CachedConfig>()
 
-// load one JSON object without interpreting its section values
-function loadCoralConfigFile(path: string): Record<string, unknown>
+function userConfigPath(): string
 {
-  let mtimeMs: number
+  return resolve(homedir(), '.coral.json')
+}
+
+function projectConfigPath(cwd: string): string
+{
+  return resolve(cwd, '.coral.json')
+}
+
+export function isSameCoralConfigFile(cwd: string): boolean
+{
+  return userConfigPath() === projectConfigPath(cwd)
+}
+
+function parseCoralConfig(path: string): LoadedConfigFile
+{
   try
   {
-    mtimeMs = statSync(path).mtimeMs
+    // editors on Windows can save a byte order mark, which JSON.parse refuses
+    const text = readFileSync(path, 'utf-8').replace(/^\uFEFF/, '')
+    // an empty file holds no rule that could be lost
+    if (!text.trim()) return { config: {} }
+    const parsed: unknown = JSON.parse(text)
+    if (isPlainObject(parsed)) return { config: parsed }
+    return { config: {}, problem: `${path} must hold one JSON object` }
   }
-  catch
+  catch (error)
   {
-    return {}
+    return {
+      config: {},
+      problem: `${path} could not be read as JSON: ${toErrorMessage(error)}`,
+    }
+  }
+}
+
+// load one JSON object without interpreting its section values; an absent file
+// is empty, a file that cannot be used is empty w/ a problem
+function readCoralConfigFile(path: string): LoadedConfigFile
+{
+  let stats: BigIntStats
+  try
+  {
+    stats = statSync(path, { bigint: true })
+  }
+  catch (error)
+  {
+    const code = (error as NodeJS.ErrnoException).code
+    if (code === 'ENOENT' || code === 'ENOTDIR')
+    {
+      configCache.delete(path)
+      return { config: {} }
+    }
+    return { config: {}, problem: `${path}: ${toErrorMessage(error)}` }
   }
 
   const cached = configCache.get(path)
-  if (cached && cached.mtimeMs === mtimeMs) return cached.config
+  if (
+    cached &&
+    cached.mtimeNs === stats.mtimeNs &&
+    cached.ctimeNs === stats.ctimeNs &&
+    cached.size === stats.size &&
+    cached.ino === stats.ino
+  )
+  {
+    return cached
+  }
 
-  const config = readJsonObjectFile(path) ?? {}
-  configCache.set(path, { mtimeMs, config })
-  return config
+  const entry: CachedConfig = {
+    mtimeNs: stats.mtimeNs,
+    ctimeNs: stats.ctimeNs,
+    size: stats.size,
+    ino: stats.ino,
+    ...parseCoralConfig(path),
+  }
+  configCache.set(path, entry)
+  return entry
+}
+
+function loadCoralConfigFile(path: string): Record<string, unknown>
+{
+  return readCoralConfigFile(path).config
+}
+
+// the user or project file exists but cannot be used, so any rule in it is
+// unknown; callers that grant tools must stop instead of using the defaults
+export function assertCoralConfigReadable(cwd: string): void
+{
+  const userPath = userConfigPath()
+  const projectPath = projectConfigPath(cwd)
+  const paths = userPath === projectPath ? [userPath] : [userPath, projectPath]
+  for (const path of paths)
+  {
+    const { problem } = readCoralConfigFile(path)
+    if (problem) throw new Error(`${problem}. Fix or remove it, then retry.`)
+  }
+}
+
+function contextFieldIssues(file: string, raw: unknown): string[]
+{
+  if (raw === undefined) return []
+  if (!isPlainObject(raw)) return [`${file}: context must be an object`]
+  const issues: string[] = []
+  for (const key of ['maxNumCtx', 'maxPromptTokens'] as const)
+  {
+    if (raw[key] !== undefined && positiveInteger(raw[key]) === undefined)
+    {
+      issues.push(
+        `${file}: context.${key} is ignored, expected a positive integer`
+      )
+    }
+  }
+  return issues
+}
+
+function providerFieldIssues(raw: unknown): string[]
+{
+  if (raw === undefined) return []
+  if (!isPlainObject(raw)) return ['~/.coral.json: providers must be an object']
+  const issues: string[] = []
+  for (const name of ['anthropic', 'openai'] as const)
+  {
+    const section = raw[name]
+    if (section === undefined) continue
+    if (!isPlainObject(section))
+    {
+      issues.push(`~/.coral.json: providers.${name} must be an object`)
+      continue
+    }
+    if (
+      section.maxContextTokens !== undefined &&
+      positiveInteger(section.maxContextTokens) === undefined
+    )
+    {
+      issues.push(
+        `~/.coral.json: providers.${name}.maxContextTokens is ignored, expected a positive integer`
+      )
+    }
+    if (
+      section.effort !== undefined &&
+      (typeof section.effort !== 'string' ||
+        !HOSTED_EFFORTS.has(section.effort.trim().toLowerCase()))
+    )
+    {
+      issues.push(
+        `~/.coral.json: providers.${name}.effort is ignored, use low, medium, high, xhigh or max`
+      )
+    }
+  }
+  return issues
+}
+
+// report wrong-typed section fields that config resolvers drop
+export function scalarConfigIssues(cwd: string): string[]
+{
+  const user = loadUserConfig()
+  const project = loadProjectConfig(cwd)
+  const issues = [
+    ...contextFieldIssues('~/.coral.json', user.context),
+    ...providerFieldIssues(user.providers),
+  ]
+  if (!isSameCoralConfigFile(cwd))
+  {
+    issues.push(...contextFieldIssues('.coral.json', project.context))
+  }
+  if (project.verify !== undefined)
+  {
+    if (!isPlainObject(project.verify))
+      issues.push('.coral.json: verify must be an object')
+    else if (
+      project.verify.enabled !== undefined &&
+      typeof project.verify.enabled !== 'boolean'
+    )
+      issues.push('.coral.json: verify.enabled is ignored, expected a boolean')
+  }
+  if (project.retrieval !== undefined)
+  {
+    if (!isPlainObject(project.retrieval))
+      issues.push('.coral.json: retrieval must be an object')
+    else if (
+      project.retrieval.embeddingModel !== undefined &&
+      (typeof project.retrieval.embeddingModel !== 'string' ||
+        !project.retrieval.embeddingModel.trim())
+    )
+      issues.push(
+        '.coral.json: retrieval.embeddingModel is ignored, expected a nonempty string'
+      )
+  }
+  return issues
 }
 
 // load the user-level ~/.coral.json file
 export function loadUserConfig(): UserCoralConfig
 {
-  const config = loadCoralConfigFile(join(homedir(), '.coral.json'))
+  const config = loadCoralConfigFile(userConfigPath())
   const result: UserCoralConfig = {}
   if (config.permissions !== undefined) result.permissions = config.permissions
   if (config.tools !== undefined) result.tools = config.tools
@@ -86,7 +269,7 @@ export function loadUserConfig(): UserCoralConfig
 // load the project-level .coral.json file
 export function loadProjectConfig(cwd: string): ProjectCoralConfig
 {
-  const config = loadCoralConfigFile(resolve(cwd, '.coral.json'))
+  const config = loadCoralConfigFile(projectConfigPath(cwd))
   const result: ProjectCoralConfig = {}
   if (config.permissions !== undefined) result.permissions = config.permissions
   if (config.tools !== undefined) result.tools = config.tools

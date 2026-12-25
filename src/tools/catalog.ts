@@ -47,7 +47,9 @@ export interface ToolCapabilityProfile
 export const UNKNOWN_TOOL_DEFAULT_POLICY: DefaultToolPolicy = 'require_approval'
 const MAX_PRESENTATION_LABEL_CHARS = 256
 const MAX_PRESENTATION_SUMMARY_CHARS = 8_000
-const PRESENTATION_SUMMARY_TRUNCATION = '… [tool argument summary truncated]'
+// approvals look for this mark & show the whole argument instead
+export const PRESENTATION_SUMMARY_TRUNCATION =
+  '… [tool argument summary truncated]'
 
 // host-owned security metadata; dynamic tools never extend this registration
 const REGISTRATIONS: BuiltInToolRegistration[] = [

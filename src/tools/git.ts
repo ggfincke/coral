@@ -1,6 +1,8 @@
 // src/tools/git.ts
 // git status, diff, and log tools plus approval-gated add, commit, switch, and push
 
+import { access, constants, stat } from 'node:fs/promises'
+import { isAbsolute, join, relative, resolve } from 'node:path'
 import type { Tool, ToolExecutionContext, ToolResult } from './tool.js'
 import { getCwd } from '../cwd.js'
 import { checkWorkspacePath } from '../shared/workspace-path.js'
@@ -17,6 +19,7 @@ import {
   type GitCommandResult,
   type GitConfigEntry,
 } from '../utils/git.js'
+import { isPathInsideProject } from '../utils/path-containment.js'
 import { flattenUntrustedText } from '../utils/untrusted-text.js'
 
 // reject model-supplied refs that look like options because git could treat
@@ -203,16 +206,168 @@ async function pushRemotes(
   return { push, upstream }
 }
 
-// where a push lands, for the approval prompt; undefined when the arguments
-// already say it. git itself still picks the target or refuses, so this
-// follows its rules: refspecs first, then push.default
+const COMMIT_HOOK_EVENTS = [
+  'pre-commit',
+  'prepare-commit-msg',
+  'commit-msg',
+  'post-commit',
+  'post-index-change',
+  'reference-transaction',
+] as const
+const PUSH_HOOK_EVENTS = ['pre-push', 'reference-transaction'] as const
+
+function isGitFalse(value: string): boolean
+{
+  const normalized = value.trim().toLowerCase()
+  return (
+    normalized === 'false' ||
+    normalized === '0' ||
+    normalized === 'no' ||
+    normalized === 'off'
+  )
+}
+
+async function isRunnableHookFile(path: string): Promise<boolean>
+{
+  const info = await stat(path).catch(() => null)
+  if (!info?.isFile()) return false
+  if (process.platform === 'win32') return true
+  return access(path, constants.X_OK).then(
+    () => true,
+    () => false
+  )
+}
+
+function formatHookPath(
+  hookPath: string,
+  cwd: string,
+  toplevel: string
+): string
+{
+  if (isPathInsideProject(cwd, hookPath)) return relative(cwd, hookPath)
+  if (toplevel && isPathInsideProject(toplevel, hookPath))
+    return relative(toplevel, hookPath)
+  return hookPath
+}
+
+// config-defined hooks (git 2.56+ hook.<name>.event & hook.<name>.command)
+// that match one of the target events and are not disabled
+function configuredHookNames(
+  entries: readonly GitConfigEntry[],
+  events: ReadonlySet<string>
+): string[]
+{
+  const disabled = new Set<string>()
+  const commands = new Map<string, string>()
+  const hookEvents = new Map<string, Set<string>>()
+  for (const { key, value } of entries)
+  {
+    const last = key.lastIndexOf('.')
+    if (!key.startsWith('hook.') || last <= 'hook.'.length) continue
+    const name = key.slice('hook.'.length, last)
+    const variable = key.slice(last + 1)
+    if (variable === 'enabled')
+    {
+      if (isGitFalse(value)) disabled.add(name)
+      else disabled.delete(name)
+    }
+    else if (variable === 'command') commands.set(name, value.trim())
+    else if (variable === 'event')
+    {
+      const eventName = value.trim()
+      if (!eventName) hookEvents.set(name, new Set())
+      else
+      {
+        const list = hookEvents.get(name) ?? new Set<string>()
+        list.add(eventName)
+        hookEvents.set(name, list)
+      }
+    }
+  }
+  const active: string[] = []
+  for (const [name, command] of commands)
+  {
+    if (!command || disabled.has(name)) continue
+    const matched = [...(hookEvents.get(name) ?? [])].filter(
+      (event) => events.has(event) && !disabled.has(event)
+    )
+    if (matched.length > 0) active.push(`hook.${name} (${matched.join(', ')})`)
+  }
+  return active
+}
+
+// short approval note naming any repo or config hook git will run for these
+// events; undefined when no hook will run so plain repos keep today's prompt
+async function describeGitHooks(
+  cwd: string,
+  events: readonly string[]
+): Promise<string | undefined>
+{
+  const [hooksPathConfig, hookConfig, top] = await Promise.all([
+    readGitConfig('^core\\.hookspath$', cwd, { typeArgs: ['--type=path'] }),
+    readGitConfig('^hook\\.', cwd),
+    runGitCommand(['rev-parse', '--show-toplevel'], cwd, { namesOnly: true }),
+  ])
+  const toplevel = top.error ? '' : top.output.trim()
+  let hooksDir: string | undefined
+  if (!('error' in hooksPathConfig) && hooksPathConfig.entries.length > 0)
+  {
+    const configured = hooksPathConfig.entries.at(-1)!.value.trim()
+    if (configured && configured !== '/dev/null')
+    {
+      hooksDir = isAbsolute(configured)
+        ? configured
+        : resolve(toplevel || cwd, configured)
+    }
+  }
+  else
+  {
+    const gitHooks = await runGitCommand(
+      ['rev-parse', '--git-path', 'hooks'],
+      cwd,
+      { namesOnly: true }
+    )
+    if (!gitHooks.error && gitHooks.output.trim())
+      hooksDir = resolve(cwd, gitHooks.output.trim())
+  }
+
+  const hooks: string[] = []
+  if (hooksDir)
+  {
+    const found = await Promise.all(
+      events.map(async (event) =>
+      {
+        const candidate = join(hooksDir!, event)
+        return (await isRunnableHookFile(candidate))
+          ? formatHookPath(candidate, cwd, toplevel)
+          : null
+      })
+    )
+    for (const item of found) if (item) hooks.push(item)
+  }
+  if (!('error' in hookConfig))
+  {
+    hooks.push(...configuredHookNames(hookConfig.entries, new Set(events)))
+  }
+  if (hooks.length === 0) return undefined
+  return `Runs ${hooks.map(flattenUntrustedText).join(', ')}`
+}
+
+// where a push lands & any pre-push hook that will run, for the approval
+// prompt; undefined when the arguments already say it and no hook will run
 export async function describePush(
   args: Record<string, unknown>,
   cwd: string
 ): Promise<string | undefined>
 {
-  if (args.branch && args.branch !== 'HEAD') return undefined
-  const config = await readPushConfig(cwd)
+  if (args.branch && args.branch !== 'HEAD')
+  {
+    return describeGitHooks(cwd, PUSH_HOOK_EVENTS)
+  }
+  const [config, hooks] = await Promise.all([
+    readPushConfig(cwd),
+    describeGitHooks(cwd, PUSH_HOOK_EVENTS),
+  ])
   if ('error' in config)
   {
     return `The push settings cannot be read, so this push will be refused: ${flattenUntrustedText(config.error)}`
@@ -227,13 +382,18 @@ export async function describePush(
   const remotes = await pushRemotes(entries, current, cwd)
   const remote = args.remote ? String(args.remote) : remotes.push
 
+  const withHooks = (summary: string): string =>
+    hooks ? `${summary}\n${hooks}` : summary
+
   const refspecs = entries
     .filter(({ key }) => key === `remote.${remote}.push`)
     .map(({ value }) => value)
   if (!args.branch && refspecs.length > 0)
   {
-    return flattenUntrustedText(
-      `Pushes to ${remote} what its push setting selects (source:target): ${refspecs.join(', ')}`
+    return withHooks(
+      flattenUntrustedText(
+        `Pushes to ${remote} what its push setting selects (source:target): ${refspecs.join(', ')}`
+      )
     )
   }
   if (!current) return 'No branch is checked out, so this push will be refused'
@@ -246,12 +406,24 @@ export async function describePush(
     remote === remotes.upstream
       ? upstream.replace('refs/heads/', '')
       : current
-  return flattenUntrustedText(`Pushes ${current} to ${target} on ${remote}`)
+  return withHooks(
+    flattenUntrustedText(`Pushes ${current} to ${target} on ${remote}`)
+  )
 }
 
 // approved mutations run hooks (lint-staged, tsc, test suites) that can take
 // minutes; they cannot be cancelled once started, so this is their only limit
 const HOOK_GIT_TIMEOUT_MS = 5 * 60_000
+
+// stderr kept below stdout on successful mutating git calls (hook & server notes)
+const MAX_GIT_WARNING_CHARS = 2_000
+
+function appendWarnings(output: string, warnings: string | undefined): string
+{
+  if (!warnings) return output
+  const capped = ellipsize(warnings, MAX_GIT_WARNING_CHARS)
+  return output ? `${output}\n${capped}` : capped
+}
 
 // run a git command, applying a display placeholder when output is empty
 async function runGit(
@@ -451,9 +623,8 @@ export const gitLogTool: Tool = {
   },
 }
 
-// rows & warning text kept in a git_add report
+// rows kept in a git_add report
 const MAX_STAGED_ROWS = 40
-const MAX_ADD_WARNING_CHARS = 1_000
 
 // every index entry that differs from HEAD, keyed by repo-root path whatever
 // the diff.* settings say; '--raw' works during a conflict & before the first
@@ -515,6 +686,7 @@ async function addAndReport(args: string[], cwd: string): Promise<ToolResult>
   ])
   const result = await runGitCommand(['add', ...args], cwd, {
     literalPaths: true,
+    timeout: HOOK_GIT_TIMEOUT_MS,
   })
   const after = await stagedEntries(cwd)
 
@@ -539,7 +711,7 @@ async function addAndReport(args: string[], cwd: string): Promise<ToolResult>
       lines.push('Nothing new was staged (unchanged, empty, or ignored)')
   }
   if (result.warnings)
-    lines.push(ellipsize(result.warnings, MAX_ADD_WARNING_CHARS))
+    lines.push(ellipsize(result.warnings, MAX_GIT_WARNING_CHARS))
   const output = lines.join('\n')
   return result.error ? { output, error: result.error } : { output }
 }
@@ -609,6 +781,84 @@ export const gitAddTool: Tool = {
   },
 }
 
+// files listed after a commit
+const MAX_COMMITTED_ROWS = 40
+
+// what a commit would take right now & any commit hooks that will run
+export async function describeCommit(cwd: string): Promise<string>
+{
+  const [staged, hooks] = await Promise.all([
+    runGitCommand(
+      ['diff', '--cached', '--stat=120', '--stat-count=40', '--no-renames'],
+      cwd
+    ),
+    describeGitHooks(cwd, COMMIT_HOOK_EVENTS),
+  ])
+  const summary = staged.error
+    ? `Could not list the staged files: ${staged.error}`
+    : staged.output
+      ? `Staged now:\n${staged.output}`
+      : 'Nothing is staged.'
+  return hooks ? `${summary}\n${hooks}` : summary
+}
+
+// current HEAD commit hash, or null when HEAD is unborn or unreadable
+async function readHeadSha(cwd: string): Promise<string | null>
+{
+  const result = await runGitCommand(
+    ['rev-parse', '--verify', '-q', 'HEAD'],
+    cwd,
+    { namesOnly: true }
+  )
+  return result.error ? null : result.output.trim() || null
+}
+
+async function readShortHeadSha(cwd: string, fullSha: string): Promise<string>
+{
+  const result = await runGitCommand(['rev-parse', '--short', 'HEAD'], cwd, {
+    namesOnly: true,
+  })
+  return !result.error && result.output.trim()
+    ? result.output.trim()
+    : fullSha.slice(0, 7)
+}
+
+// the files the newest commit changed; a merge is compared w/ its first parent
+async function committedFiles(cwd: string): Promise<string>
+{
+  const listed = await runGitCommand(
+    [
+      'log',
+      '-1',
+      '-m',
+      '--first-parent',
+      '--root',
+      '--name-status',
+      '--no-renames',
+      '--format=',
+      '-z',
+    ],
+    cwd,
+    { config: ['diff.relative=false'], namesOnly: true }
+  )
+  if (listed.error) return ''
+  const fields = listed.output.split('\0')
+  const rows: string[] = []
+  for (let index = 0; index + 1 < fields.length; index += 2)
+  {
+    const status = fields[index]!.trim()
+    if (!status) continue
+    rows.push(`${status}\t${displayPath(fields[index + 1]!)}`)
+  }
+  if (rows.length === 0) return ''
+  const more = rows.length - MAX_COMMITTED_ROWS
+  return [
+    '\nFiles in this commit:',
+    ...rows.slice(0, MAX_COMMITTED_ROWS),
+    ...(more > 0 ? [`... ${more} more`] : []),
+  ].join('\n')
+}
+
 // approval-gated write tool — commits staged changes
 export const gitCommitTool: Tool = {
   name: 'git_commit',
@@ -637,12 +887,27 @@ export const gitCommitTool: Tool = {
       return { output: '', error: 'git_commit requires a non-empty message' }
     }
 
-    return runGit(
-      ['commit', '-m', message],
-      context?.cwd ?? getCwd(),
-      '(commit created)',
-      { timeout: HOOK_GIT_TIMEOUT_MS }
-    )
+    const cwd = context?.cwd ?? getCwd()
+    const beforeHead = await readHeadSha(cwd)
+    const result = await runGitCommand(['commit', '-m', message], cwd, {
+      timeout: HOOK_GIT_TIMEOUT_MS,
+    })
+    if (result.error)
+    {
+      const afterHead = await readHeadSha(cwd)
+      if (afterHead && afterHead !== beforeHead)
+      {
+        const shortSha = await readShortHeadSha(cwd, afterHead)
+        return {
+          output: '',
+          error: `${result.error}\nthe commit was created (${shortSha})`,
+        }
+      }
+      return { output: '', error: result.error }
+    }
+    const base =
+      (result.output || '(commit created)') + (await committedFiles(cwd))
+    return { output: appendWarnings(base, result.warnings) }
   },
 }
 
@@ -739,7 +1004,10 @@ export const gitSwitchTool: Tool = {
         : 'Status: clean'
 
     return {
-      output: [`Current branch: ${currentBranch}`, statusBlock].join('\n'),
+      output: appendWarnings(
+        [`Current branch: ${currentBranch}`, statusBlock].join('\n'),
+        switched.warnings
+      ),
     }
   },
 }
@@ -825,14 +1093,17 @@ export const gitPushTool: Tool = {
     const forcing = forcingRemotes(config, remote)
     if (forcing.length > 0)
     {
+      const hint = remote
+        ? ''
+        : ". Pass remote to push to another one, for example the branch's upstream."
       return {
         output: '',
-        error: `Refusing to push to a mirror remote or one whose push refspec forces or deletes: ${forcing.join(', ')}`,
+        error: `Refusing to push to a mirror remote or one whose push refspec forces or deletes: ${forcing.join(', ')}${hint}`,
       }
     }
 
-    // --porcelain writes the push result to stdout; the human-readable summary
-    // goes to stderr, which runGit drops on success
+    // --porcelain writes the push result to stdout; stderr carries server &
+    // hook notices, which we keep below stdout
     const flags = ['push', '--porcelain']
     if (setUpstream) flags.push('-u')
     if (remote) flags.push(remote)
@@ -853,9 +1124,13 @@ export const gitPushTool: Tool = {
     }
 
     // pushes hit the network & run pre-push hooks
-    return runGit(flags, cwd, '(pushed)', {
+    const pushed = await runGitCommand(flags, cwd, {
       config: branch ? [] : oneBranchPush(config.entries),
       timeout: HOOK_GIT_TIMEOUT_MS,
     })
+    if (pushed.error) return pushed
+    return {
+      output: appendWarnings(pushed.output || '(pushed)', pushed.warnings),
+    }
   },
 }

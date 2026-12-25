@@ -8,12 +8,15 @@ import {
   readRequiredTextFile,
   readOptionalPreviousTextFile,
 } from '../utils/file-read.js'
+import { pluralize } from '../utils/pluralize.js'
 import { applyEdit } from './edit-operation.js'
-import { describePush } from './git.js'
+import { describeCommit, describePush } from './git.js'
 import { checkWorkspacePath } from '../shared/workspace-path.js'
 
 export type ToolDiffPreview =
-  { kind: 'diff'; diff: string } | { kind: 'message'; message: string }
+  | { kind: 'diff'; diff: string }
+  // omitted: the call can go through although the user cannot read its content
+  | { kind: 'message'; message: string; omitted?: boolean }
 
 export interface ToolDiffPreviewOptions
 {
@@ -25,13 +28,14 @@ export interface ToolDiffPreviewOptions
 function diffPreview(before: string, after: string): ToolDiffPreview | null
 {
   if (before === after) return null
-  const diff = computeDiff(before, after)
-  return diff
-    ? { kind: 'diff', diff }
-    : {
-        kind: 'message',
-        message: 'Preview omitted: change is binary or too large to diff',
-      }
+  const diff = computeDiff(before, after, { full: true })
+  if (diff) return { kind: 'diff', diff }
+  const lines = pluralize(after.split('\n').length, 'line')
+  return {
+    kind: 'message',
+    message: `Change not shown, it is too large to diff: the new file has ${lines}, ${pluralize(after.length, 'character')}.`,
+    omitted: true,
+  }
 }
 
 // the tool will refuse this file, so say that instead of showing a lossy diff
@@ -57,6 +61,10 @@ export async function previewToolDiff(
     {
       const message = await describePush(args, cwd)
       return message ? { kind: 'message', message } : null
+    }
+    if (toolName === 'git_commit')
+    {
+      return { kind: 'message', message: await describeCommit(cwd) }
     }
     if (toolName === 'write_file')
     {

@@ -2,15 +2,20 @@
 // classify tool arguments that require workspace-path approval or touch protected paths
 
 import type { BigIntStats } from 'node:fs'
-import { lstat, realpath, stat } from 'node:fs/promises'
+import { lstat, readlink, realpath, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { basename, dirname, join, relative, sep } from 'node:path'
+import { basename, dirname, join, relative, resolve, sep } from 'node:path'
 import { resolveWorkspacePath } from '../shared/workspace-path.js'
 import { agentsHomePath } from '../utils/agents-home.js'
 import { coralHomePath } from '../utils/coral-home.js'
 import { tryParseJson } from '../utils/json.js'
 import { isPathInsideProject } from '../utils/path-containment.js'
 import { getBuiltInToolRegistration } from './catalog.js'
+
+const POLICY_FILE = '.coral.json'
+
+// more links in a row than any system follows
+const MAX_LINK_HOPS = 40
 
 // file tools whose writes can turn edit authority into standing shell
 // authority when aimed at git internals or Coral's own control files
@@ -75,11 +80,17 @@ function foldWin32Segment(segment: string): string
   return trimmed === '' ? segment : trimmed
 }
 
-function hasGitSegment(path: string): boolean
+// git internals, or a policy file in any folder, since a task can start in a
+// subfolder & read the one there
+function hasProtectedSegment(path: string): boolean
 {
   return path
     .split(sep)
-    .some((segment) => foldWin32Segment(segment).toLowerCase() === '.git')
+    .some(
+      (segment) =>
+        foldWin32Segment(segment).toLowerCase() === '.git' ||
+        foldPathCase(segment) === POLICY_FILE
+    )
 }
 
 // darwin and win32 volumes match names case-insensitively by default, so a
@@ -234,33 +245,62 @@ function entryExists(path: string): Promise<boolean>
   )
 }
 
+// if .coral.json is a dangling link, follow it to its target so creating that
+// target directly cannot silently activate a new policy
+async function canonicalPolicyTarget(
+  policy: string
+): Promise<CanonicalPath | null>
+{
+  let path = policy
+  for (let hop = 0; hop < MAX_LINK_HOPS; hop++)
+  {
+    const target = await canonicalPath(path)
+    if (target) return target
+    const [dir, link] = await Promise.all([
+      realpath(dirname(path)).catch(() => null),
+      readlink(path).catch(() => null),
+    ])
+    if (dir === null || link === null) return null
+    path = resolve(dir, link)
+  }
+  return null
+}
+
 // lexical and canonical views both count, so a symlink to .git/config is
 // judged by its real target and a root that does not exist yet still matches
 // through a linked or firmlinked ancestor; an unresolvable path fails closed
 async function isProtectedPath(path: string, cwd: string): Promise<boolean>
 {
   const roots = protectedRoots()
-  if (hasGitSegment(path) || isInsideProtectedRoot(path, cwd, roots))
+  if (hasProtectedSegment(path) || isInsideProtectedRoot(path, cwd, roots))
     return true
 
-  const [target, realCwd, realRoots] = await Promise.all([
+  const [target, realCwd, realPolicy, realRoots] = await Promise.all([
     canonicalPath(path),
     canonicalPath(cwd),
+    canonicalPolicyTarget(join(cwd, POLICY_FILE)),
     Promise.all(roots.map(canonicalPath)),
   ])
-  if (target === null || hasGitSegment(target.path)) return true
+  if (target === null || hasProtectedSegment(target.path)) return true
   if (await isInsideGitDir(target.path)) return true
 
   const rootPaths = realRoots.map((root, index) => root?.path ?? roots[index]!)
   const cwdPath = realCwd?.path ?? cwd
-  const spellings = [target.path, ...(await aliasSpellings(target, realRoots))]
-  return spellings.some((spelling) =>
-    isInsideProtectedRoot(spelling, cwdPath, rootPaths)
+  // include the workspace & policy anchors so macOS firmlinks match them too
+  const spellings = [
+    target.path,
+    ...(await aliasSpellings(target, [...realRoots, realCwd, realPolicy])),
+  ]
+  return spellings.some(
+    (spelling) =>
+      (realPolicy !== null &&
+        foldPathCase(spelling) === foldPathCase(realPolicy.path)) ||
+      isInsideProtectedRoot(spelling, cwdPath, rootPaths)
   )
 }
 
 // true when a file-tool write targets a git dir of any name, CORAL_HOME,
-// AGENTS_HOME, or ~/.coral.json; such calls always prompt & no grant or auto
+// AGENTS_HOME, or a .coral.json; such calls always prompt & no grant or auto
 // mode covers them
 export async function touchesProtectedPath(
   toolName: string,
