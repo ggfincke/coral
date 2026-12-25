@@ -8,7 +8,7 @@ Coral is a local-first coding agent in your terminal. It talks to **your** Ollam
 - **Node.js 24** or newer (`package.json` `engines.node` is `>=24`)
 - A running [Ollama](https://ollama.com/) server
 - At least one model already pulled into Ollama
-- [ripgrep](https://github.com/BurntSushi/ripgrep) (`rg`) for the `grep` and `glob` tools
+- [ripgrep](https://github.com/BurntSushi/ripgrep) (`rg`) for the `grep` and `glob` tools, and to list files for `@` and `search_code` outside a git repository
 - Optional: whatever executable or container runtime your MCP servers need
 - Optional: `nomic-embed-text` (or another embedding model you configure) for semantic `search_code`
 
@@ -50,7 +50,7 @@ npm run dev -- --host http://localhost:11434
 3. If you did not pass `--model`, Coral opens a **model picker** of tags already installed in Ollama.
    - User [`ollama.defaultModel`](configuration.md#default-model), or `orcarouter/Qwen4-35B-A3B-abliterated:latest` when unset, is pinned to the top and pre-selected **when that tag is installed**.
    - If it is not installed, the first row is the newest model by `modified_at`.
-   - Exactly one installed model, or a resumed session whose stored model is still installed, skips the picker.
+   - Exactly one listed model skips the picker for a new session. A resumed session skips it only when its own model is listed.
 4. Type a normal prompt and press Enter. `/` autocompletes slash commands. `@` picks a project file.
 5. `/help` lists built-in commands, discovered skill names, and keybindings.
    Built-ins stay local; choosing a skill name starts an Agent turn.
@@ -65,7 +65,7 @@ Streamed reasoning requests are **on** unless you pass `--no-think`. `Ctrl+T` on
 
 Permission mode starts as **ask** (prompt before gated calls) unless you pass `--yolo`. See [Permissions](permissions.md).
 
-`--resume` loads the newest usable session by `updatedAt`, skipping unavailable directories. Add `-C /path/to/project` to restrict selection. Explicit `--session` targets never substitute another session. Details: [CLI](cli.md), [Sessions](sessions.md).
+`--resume` loads the newest usable session by `updatedAt`, skipping unavailable directories, empty sessions, and sessions in use. Add `-C /path/to/project` to restrict selection. Explicit `--session` targets never substitute another session. Details: [CLI](cli.md), [Sessions](sessions.md).
 
 ## Hosted models (optional)
 

@@ -40,6 +40,10 @@ implementation plan, setup commands, and check commands. It runs nothing. The
 starting point defaults to `HEAD`. If the checkout has uncommitted or untracked
 files, pass `--ref HEAD` (or another commit) to confirm that only committed code
 is used; uncommitted and ignored files are never copied into the task worktree.
+If `.coral.json`, `.coral.md`, `AGENTS.md`, or `CLAUDE.md` exists in your
+checkout but not in that commit, the draft names it. Planning does not offer
+`read_file` or `list_files` if your config denies or disables them. Commands
+that contain raw control characters are refused; write them as escapes.
 
 `coral jobs show <id>` prints the draft file path and the specification digest.
 You can edit the draft's `spec` (objective, plan, setup, checks, limits) until
@@ -71,16 +75,20 @@ A worker:
    the repair or time budget runs out.
 
 The **active-time budget** (`--time-limit`, default 120 minutes) counts setup,
-inference, shell commands, and checks, but not time in the queue. Consumed time
-and repair attempts carry over to continuations.
+inference, shell commands, and checks, but not time in the queue or while the
+computer sleeps. Consumed time and repair attempts carry over to continuations.
 
-Workers get file, search, `code_intel`, `bash`, read-only Git, `todo_write`,
-and `skill` tools, all pre-approved unless user or project config sets one to
-`always_deny`. Like other surfaces, they load `AGENTS_HOME/AGENTS.md` and the
-personal and project skills for the worktree. MCP and nested subagents are not available.
-Agent shell commands use the `bash` tool's 30-second default timeout unless the
-model asks for another, capped at the task's active-time limit; setup and check
-commands are bounded only by the task budget.
+Workers get file, search, `code_intel`, `bash`, read-only Git, `todo_write`, and
+`skill` tools, all pre-approved unless user or project config sets one to
+`always_deny`. Project config is read from the worktree and from your checkout,
+at the root and in the folder you planned from; a tool that any of them denies
+or disables stays off. Context limits come from your checkout. Like other
+surfaces, workers load `AGENTS_HOME/AGENTS.md` and the personal and project
+skills for the worktree, plus the committed instruction file of the folder you
+planned from. MCP and nested subagents are not available. Agent shell commands
+use the `bash` tool's 30-second default timeout unless the model asks for
+another, capped at the task's active-time limit; setup and check commands are
+bounded only by the task budget.
 
 ### Environment
 
@@ -121,8 +129,7 @@ queued, interrupted, or `needs_input` task is cancelled immediately.
 `resume` works on `interrupted`, `needs_input`, `failed`, `cancelled`, and
 `ready_for_review` tasks while active time remains. It starts with a read-only
 reconciliation turn that inspects the actual files and diff, then continues
-with a writable implementation turn and the full check suite. Your instructions are added for that continuation; they are not
-part of the approved specification.
+with a writable implementation turn and the full check suite. Your instructions are added for that continuation; they are not part of the approved specification. They are kept until the writable turn finishes, so a plain `resume` after an interruption still uses them, and new instructions replace them.
 
 Coral never silently repeats a command whose outcome is unknown:
 
@@ -136,10 +143,11 @@ Coral never silently repeats a command whose outcome is unknown:
 
 - **Crash or restart.** A running task becomes `interrupted` with its worktree,
   events, and last checkpoint kept. Nothing restarts automatically; resume it.
-- **One bad task does not stop the queue.** An unreadable task record is
-  skipped and reported. A missing source checkout, a worker that cannot start,
-  or a worktree that fails its final check moves only that task to
-  `needs_input`, and the queue continues.
+- **One bad task does not stop the queue.** An unreadable task record or event
+  log, or a deleted task folder, is skipped; unreadable records are reported. A
+  missing source checkout, a worker that cannot start, or a worktree that fails
+  its final check moves only that task to `needs_input`, and the queue
+  continues.
 - **Unproven process ownership.** If the supervisor cannot prove that a
   worker's processes stopped, it takes no new work and exits. The next task
   command starts a fresh supervisor, which re-checks the previous worker before
@@ -148,21 +156,25 @@ Coral never silently repeats a command whose outcome is unknown:
   If creation was interrupted, the next run discards the partial worktree and
   builds it again, reusing the task branch only while it still points at the
   approved commit. A verified worktree that later goes missing is reported
-  instead of rebuilt, because it held the task's changes.
+  instead of rebuilt, because it held the task's changes. - **Shared
+  `CORAL_HOME`.** Only one supervisor runs per `CORAL_HOME`, even across
+  containers that share it. A second one refuses to start and names the process
+  that holds the lock.
 
 See [Troubleshooting](troubleshooting.md#durable-tasks) for specific messages.
 
 ## Where data lives
 
-| Path                                        | Contents                                                            |
-| ------------------------------------------- | ------------------------------------------------------------------- |
-| `CORAL_HOME/jobs/<id>/job.json`             | Task record: specification, approval, status, command results       |
-| `CORAL_HOME/jobs/<id>/events.json`          | Bounded event log (2 MiB, 2,048 events)                             |
-| `CORAL_HOME/jobs/<id>/snapshot-<uuid>.json` | Conversation checkpoints, one per settled Agent turn                |
-| `CORAL_HOME/jobs/<id>/output-<uuid>.log`    | Full output of setup and check runs longer than 8 KiB               |
-| `CORAL_HOME/jobs/<id>/processes/`           | Ownership journals for running commands                             |
-| `CORAL_HOME/jobs/<id>/worktree/`            | The task worktree, locked in the source repository                  |
-| `/tmp/coral-jobs-<uid>-<hash>/`             | Supervisor lock, control socket, active-worker journal, launch logs |
+| Path                                        | Contents                                                                |
+| ------------------------------------------- | ----------------------------------------------------------------------- |
+| `CORAL_HOME/jobs/<id>/job.json`             | Task record: specification, approval, status, command results           |
+| `CORAL_HOME/jobs/<id>/events.json`          | Bounded event log (2 MiB, 2,048 events)                                 |
+| `CORAL_HOME/jobs/<id>/snapshot-<uuid>.json` | Conversation checkpoints, one per settled Agent turn                    |
+| `CORAL_HOME/jobs/<id>/output-<uuid>.log`    | Full output of setup and check runs longer than 8 KiB                   |
+| `CORAL_HOME/jobs/<id>/processes/`           | Ownership journals for running commands                                 |
+| `CORAL_HOME/jobs/<id>/worktree/`            | The task worktree, locked in the source repository                      |
+| `CORAL_HOME/jobs/control/`                  | Supervisor and worker locks, supervisor identity, active-worker journal |
+| `/tmp/coral-jobs-<uid>-<hash>/`             | Control socket and launch logs                                          |
 
 Task directories are private (`0o700`). Worktrees, `coral/job-<id>` branches,
 checkpoints, and logs are kept after a task settles; Coral does not delete them.

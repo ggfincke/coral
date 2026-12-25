@@ -33,7 +33,7 @@ Package version at the time of this writing is `0.15.0`. Node.js `>=24` is requi
 - Not a remote-hosted service. Processes on your machine own the TUI, the Agent, tools, and local files. Durable tasks add a local background supervisor and worker process; nothing runs elsewhere.
 - Not a hostile-process sandbox. `bash` and MCP servers run as ordinary host processes. Headless permission profiles are **deterministic tool catalogs**, not isolation.
 - Not an IDE. TypeScript/JavaScript code intelligence is a bundled language-server tool (`code_intel`), not an editor.
-- Not a session sync or collaboration product. Sessions are whole-file JSON on disk; concurrent saves of the same ID are last-writer-wins, not merged.
+- Not a session sync or collaboration product. Sessions are whole-file JSON on disk; concurrent conversations on the same ID are split, not merged.
 - Not a plugin/extension host. Built-in tools are a static registry; the only dynamic tools are MCP tools you allowlist.
 
 ---
@@ -195,13 +195,13 @@ Codec owns “is this JSON a session?”. Store owns “where does it live and h
 
 `coral jobs` and the `/jobs` panel are clients. Approved tasks run in separate local processes that outlive them:
 
-| Process / module                      | Owns                                                                                                   |
-| ------------------------------------- | ------------------------------------------------------------------------------------------------------ |
-| Client (`src/jobs/client.ts`)         | Demand-starting the supervisor; sending authenticated control requests with the requesting environment |
-| Supervisor (`src/jobs/supervisor.ts`) | One per `CORAL_HOME`: lock, control socket, FIFO queue, queue/settle transitions, crash recovery       |
-| Worker (`src/jobs/worker.ts`)         | One active task: worktree, setup, Agent turns, checks, repairs, checkpoints, heartbeats                |
-| `src/jobs/store.ts`                   | Task records, bounded events, checkpoints, command output files under `CORAL_HOME/jobs/<id>/`          |
-| `src/jobs/process.ts`, `git.ts`       | Process-group ownership journals and joined termination; worktree creation and identity checks         |
+| Process / module                      | Owns                                                                                                                       |
+| ------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| Client (`src/jobs/client.ts`)         | Demand-starting the supervisor; sending authenticated control requests with the requesting environment                     |
+| Supervisor (`src/jobs/supervisor.ts`) | One per `CORAL_HOME`: SQLite lock in `jobs/control/`, control socket, FIFO queue, queue/settle transitions, crash recovery |
+| Worker (`src/jobs/worker.ts`)         | One active task: worktree, setup, Agent turns, checks, repairs, checkpoints, heartbeats                                    |
+| `src/jobs/store.ts`                   | Task records, bounded events, checkpoints, command output files under `CORAL_HOME/jobs/<id>/`                              |
+| `src/jobs/process.ts`, `git.ts`       | Process-group ownership journals and joined termination; worktree creation and identity checks                             |
 
 The supervisor writes queue and settle transitions; a running worker writes its own record. A worker receives its start signal only after its process group is journaled, each task command is journaled before it runs, and cancellation waits for those groups to exit. When a worker's ownership cannot be proved, the supervisor stops taking work and exits so the next client's supervisor re-runs recovery. Problems confined to one task (an unreadable record, a missing checkout, a failed spawn) park only that task. `src/jobs` is imported only by `src/cli` and `src/tui`, and uses the Agent's public interface. See [Durable coding tasks](jobs.md).
 
@@ -296,7 +296,7 @@ The loop continues.
 - Tool-shaped invalid text: **1** reprompt — _That looked like a tool call, but it wasn't valid…_
 - If `RequestPlanner` still cannot fit after compacting and dropping Git context, it returns `needs_history_compaction` before touching project context. The Agent then runs **hard-fit** compaction, which prunes tool results, summarizes history before the active turn, then older rounds of the active turn (or drops them when no summary can be generated), and retries the plan. A budget that still does not fit is retried once with the lowest prompt scale seen, then becomes `RequestBudgetError`.
 - `finalizeActiveTurn` records an undo turn (messages, file changes, todo change), caps at 10, and **clears redo**.
-- `InteractiveSessionRuntime.completeTurn` always attempts an atomic session write for that turn (`persistence`: `saved` / `error` / `not_attempted`). The React adapter's `persistCurrent` (slash commands) skips when there are zero non-system messages **and** no bound session id (`status: 'empty'`). `stale` means the Agent is already closing.
+- `InteractiveSessionRuntime.completeTurn` saves the session after that turn unless nothing changed (`persistence`: `saved` / `error` / `not_attempted`). The React adapter's `persistCurrent` (slash commands) skips when there are zero non-system messages **and** no bound session id (`status: 'empty'`). `stale` means the Agent is already closing.
 
 Headless `coral exec` runs the same Agent loop once, never creates a Coral session, and rejects every interactive approval. `--ephemeral` is a compatibility marker; exec never persists either way.
 
@@ -410,13 +410,13 @@ Each interactive Agent constructs one `TypeScriptCodeIntel` (`src/lsp/client.ts`
 - Files: `.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, `.cjs`.
 - Read-only: `workspace/applyEdit` is rejected (`Coral code intelligence is read-only`).
 - Subagents **borrow** the same client (`ownsCodeIntel === false`) so dispose of a child does not kill the server.
-- Primary `dispose()` stops the server when the Agent owns it.
+- Primary `dispose()` stops the server when the Agent owns it. It also stops after 5 idle minutes, and the next query starts it again.
 
 No other languages, no rename/refactor, no workspace-wide diagnostic sweep.
 
-Each query serializes a disk refresh of previously opened documents plus its requested file before asking the same connection for semantic results. Retained documents are read in parallel, then synchronized in order. Changed documents receive `didChange`; missing or unreadable retained documents receive `didClose` and fall back to the server's own disk reads, while only an unreadable requested file fails the query. Cancellation prevents queued work from starting. Disposal aborts and joins active work before releasing the owned server.
+Each query serializes a disk refresh of previously opened documents plus its requested file before asking the same connection for semantic results. Retained documents are read in parallel, then synchronized in order. Changed documents receive `didChange`, or `didClose` and `didOpen` when the old text is uncertain or contains U+2028 or U+2029; missing or unreadable retained documents receive `didClose` and fall back to the server's own disk reads, while only an unreadable requested file fails the query. Cancellation prevents queued work from starting. Disposal aborts and joins active work before releasing the owned server.
 
-Timeouts: 30s startup, 15s requests, 5s diagnostics, 2s shutdown, 500ms process-exit wait. The restart budget allows **2** start attempts; intentional cancellation during startup refunds that attempt. Cancellation during a document notification keeps the server and marks that overlay uncertain, so the next query resends its full text (or close). Genuine startup/connection failures remain charged and retire the server. Diagnostics synchronize the document and request complete syntax, semantic, and suggestion results through the bundled server's `typescript.tsserverRequest` command, sharing one 5s deadline. Partial push notifications cannot settle the result. A timeout reports an error; the project typecheck remains a manual fallback.
+Timeouts: 30s startup, 15s requests, 5s diagnostics (15s for the first answer after a start and for a project reload), 2s shutdown, 500ms process-exit wait. Two timeouts in a row retire the server, and the next query starts a new one. The restart budget allows **2** start attempts; intentional cancellation during startup refunds that attempt. Cancellation during a document notification keeps the server and marks that overlay uncertain, so the next query closes and reopens it with its full text. Genuine startup/connection failures remain charged and retire the server. Diagnostics synchronize the document and request complete syntax, semantic, and suggestion results through the bundled server's `typescript.tsserverRequest` command, sharing one deadline. If an import is reported missing, Coral reloads the projects once and asks again. Partial push notifications cannot settle the result. A timeout reports an error; the project typecheck remains a manual fallback.
 
 ---
 
@@ -497,7 +497,7 @@ Coral pins one `num_ctx` per Agent+model so Ollama does not reload the runner be
 Formula (`src/config/context.ts`):
 
 1. Read native context length from Ollama `showModel`.
-2. Estimate weights from `/api/tags` `size` (missing → 0).
+2. Estimate weights from `/api/tags` `size` (asked once more when the listing fails; still missing → 0, and the reason says the model size is unknown).
 3. Memory cap: `0.75 × total RAM − weights − 6 GiB` for KV on unified memory, or `total VRAM − weights − 4 GiB` when `nvidia-smi` reports a discrete GPU (`src/config/memory-budget.ts`). On a discrete GPU, weights at most 1.1× VRAM and a known KV estimate never get less than a 256 MiB KV budget, so a model that barely fits is never sized below one that overflows. The weight figure there leaves out the `qwen4exp` per-layer table, which stays in system RAM, when at least 3 GiB of VRAM remains. Sliding-window architectures (`gemma`, `gemma2`, `gemma3`, `gemma4`) and unknown KV dims are treated as KV-light and pin **native** after the weight check. Full-attention models divide remaining bytes by estimated f16 KV bytes/token (attention layers × KV heads × (key + value length), counting only every Nth layer when `<arch>.full_attention_interval` is set and summing a per-layer `head_count_kv` array) and round down to 1024.
    A [calibration record](configuration.md#measured-windows) for this model, server, and machine replaces the estimate (`src/config/calibration.ts`). `coral calibrate` writes it: `src/calibration/policy.ts` picks the next window from the trials so far, and `run.ts` loads the model and measures it.
 4. Raise the memory cap to `ollama.minNumCtx` from `~/.coral.json` (positive integer, user file only, local models) when it is larger.
@@ -514,14 +514,14 @@ The pin is what Ollama allocates for KV. **Request budgeting is a separate, tigh
 - Summary calls use a smaller response reserve (cap **8,192**).
 - Attachments may use up to half of the remaining flexible budget (1 MiB text per file, 64 files, **4 MiB** aggregate capture).
 
-Degrade order when the request does not fit: compact Git → drop Git → hard-fit history compaction if allowed → strip project files from the system prompt → fit attachments. Overflow of protected history or fixed cost becomes `RequestBudgetError`:
+Degrade order when the request does not fit: compact Git → drop Git (one line says the repository changed if an older snapshot is still in history) → hard-fit history compaction if allowed → strip project files from the system prompt → fit attachments. Overflow of protected history or fixed cost becomes `RequestBudgetError`:
 
 | `code`                | Advice in the message                                                    |
 | --------------------- | ------------------------------------------------------------------------ |
 | `fixed_cost_overflow` | shorten the turn, disable optional MCP tools, or raise the context limit |
 | `history_overflow`    | start a new session, compact earlier, or raise the context limit         |
 
-If `showModel` fails or native length is `<= 0`, Coral falls back to **8192**. Compaction uses **32,768** as a conservative window when the live pin is still unknown.
+If `showModel` fails, the turn fails with that error, history is kept, and the next turn looks again. Coral falls back to **8192** only when the lookup works but reports no length, or when the server has no `/api/show`. Compaction uses **32,768** as a conservative window when the live pin is still unknown.
 
 See [Context](context.md) for prune/summarize/`/compact`/`/undo` thresholds.
 

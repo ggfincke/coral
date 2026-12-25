@@ -8,7 +8,7 @@ Coral saves conversations as JSON under `CORAL_HOME/sessions/` (default `~/.cora
 
 - 8 lowercase hex characters (`[0-9a-f]{8}`), from 4 random bytes
 - Filename `{id}.json` must match `meta.id`
-- No uniqueness check before write (collision would overwrite)
+- A new ID that is already saved or in use is drawn again
 
 Title is derived from the first user message (ellipsized to 80 characters), or `(empty session)`.
 
@@ -23,7 +23,7 @@ Title is derived from the first user message (ellipsized to 80 characters), or `
 - **todos:** `{ content, status }` with `pending` \| `in_progress` \| `completed`
 - **undo / redo:** up to **10** live-tail turns; persisted JSON byte cap **8 MiB**. File `before`/`after` snapshots can duplicate secrets. Aligned undo may omit redundant `messages` and rehydrate from history; redo always stores messages
 
-Invalid files are skipped on list/load.
+Invalid files are skipped in lists. Opening one by its full ID says that it is damaged or from a newer Coral and names the file.
 
 ### Not stored in the session file
 
@@ -40,8 +40,9 @@ Successful compaction count and timestamp survive first save, TUI/ACP resume, an
 - After every completed Agent **turn**
 - After `/compact`, `/undo`, `/redo`, `/todo clear`, `/new` (save then unbind), `/resume` (save current first), `/model` (persist current)
 - Skipped if there are zero non-system messages **and** no bound session id (`empty`)
+- Skipped if nothing changed since the session was loaded or last saved, so opening and quitting leaves the file alone
 
-Writes: unique same-dir temp + rename, file mode `0o600`. Concurrent saves of the same ID are whole-file last-writer-wins (no merge).
+Writes: unique same-dir temp, flushed to disk, then renamed, file mode `0o600`. If another process saved the session since this one loaded or saved it, the file is kept and this conversation continues under a new ID. Nothing is merged. Temps left by a killed process are removed after a day.
 
 Discovery lists `sessions/*.json`. A legacy `sessions/index.json` is not read or written.
 
@@ -53,10 +54,10 @@ Discovery lists `sessions/*.json`. A legacy `sessions/index.json` is not read or
 | ----------------------- | ---------- | --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `coral --sessions`      | n/a        | n/a             | All sessions, newest `updatedAt` first, then exit. Hint: `coral --session <id>`                                                                           |
 | `/sessions [n]` (`/ls`) | n/a        | n/a             | Default **10**. Hint: `/resume <id>`                                                                                                                      |
-| `coral --resume`        | n/a        | **yes**         | Newest usable session; skips unavailable directories; `-C` filters workspace                                                                              |
+| `coral --resume`        | n/a        | **yes**         | Newest usable session; skips unavailable directories, sessions without messages, and sessions another process holds; `-C` filters workspace               |
 | `coral --session <id>`  | **yes**    | **yes**         | Wins over `--resume`                                                                                                                                      |
 | `/resume [id]`          | **yes**    | **yes**         | No args: searchable global picker; Tab filters the current project. Saves current first; save error cancels resume                                        |
-| `/rename <title>`       | n/a        | n/a             | Needs a bound session                                                                                                                                     |
+| `/rename <title>`       | n/a        | n/a             | Needs a bound session; refused if another process changed it since                                                                                        |
 | `/new`                  | n/a        | n/a             | Save first; on save error/stale **abort** (`Current session could not be saved; the new conversation was not started.`). Success: `clearHistory` + unbind |
 | `/clear` (`/reset`)     | n/a        | n/a             | Clear history/todos/undo/metrics, unbind. Does not rewrite or delete the old file                                                                         |
 
@@ -70,7 +71,7 @@ If an explicitly selected stored cwd is unavailable: CLI prints `Cannot resume s
 
 ## Multi-process
 
-Several Coral processes may share `CORAL_HOME`. Session files are complete snapshots. Do not expect merged histories if two processes write the same id.
+Several Coral processes may share `CORAL_HOME`. Session files are complete snapshots. Histories are never merged: if two processes work on the same ID, the second one to save continues under a new ID. A session that an ACP client holds cannot be opened until it is closed there.
 
 ---
 

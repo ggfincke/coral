@@ -22,17 +22,17 @@ An initial positional prompt is submitted exactly once after model/session start
 | `-C, --cwd <path>`    | Existing workspace directory; filters `--resume` and `--sessions` when supplied                        |
 | `-V, --version`       | Print version and exit                                                                                 |
 | `--yolo`              | Auto-approve gated calls; denied tools stay blocked; MCP still requires exact pre-trusted tools        |
-| `--resume`            | Newest usable saved session, skipping unavailable directories                                          |
+| `--resume`            | Newest usable saved session, skipping unavailable directories, empty sessions, and sessions in use     |
 | `--session <id>`      | Exact ID or unique prefix; never substitutes another session; conflicting explicit `--cwd` is an error |
 | `--sessions`          | List saved sessions and exit                                                                           |
 | `--theme <name>`      | Theme ID or label; overrides saved preferences                                                         |
 | `-h, --help`          | Show help and exit                                                                                     |
 
-Interactive conversations require terminal stdin **and** stdout. Otherwise Coral writes an actionable message to stderr and exits 1. Help, version, and session listing work without a TTY. An explicitly requested unavailable or ambiguous session fails; it does not start a new conversation.
+Interactive conversations require terminal stdin **and** stdout, and a terminal other than `TERM=dumb`. Otherwise Coral writes an actionable message to stderr and exits 1. Help, version, and session listing work without a TTY. An explicitly requested unavailable or ambiguous session fails; it does not start a new conversation.
 
 ## Headless: `coral exec [options] [prompt]`
 
-Shared model, host, thinking, workspace, and version options work before or after `exec`. A nonempty model is required. Exec always runs one ephemeral turn without saving a conversation, prompt history, or interactive telemetry.
+Shared model, host, thinking, workspace, and version options work before or after `exec`. Options that only make sense in the TUI (`--yolo`, `--resume`, `--session`, `--sessions`, `--theme`) are syntax errors. A nonempty model is required. Exec always runs one ephemeral turn without saving a conversation, prompt history, or interactive telemetry.
 
 ```bash
 coral exec -m gemma4:31b-mlx -C /path/to/worktree --no-think \
@@ -41,15 +41,15 @@ coral exec -m gemma4:31b-mlx -C /path/to/worktree --no-think \
 cat prompt.md | coral exec -m gemma4:31b-mlx --prompt-file - --output-format stream-json
 ```
 
-| Option                           | Behavior                                                                                                     |
-| -------------------------------- | ------------------------------------------------------------------------------------------------------------ |
-| `[prompt]`                       | Quoted prompt text, mutually exclusive with `--prompt-file`                                                  |
-| `--prompt-file <path>`           | UTF-8 file; `-` explicitly reads piped stdin; nonempty, at most 1 MiB, bounded while reading and cancellable |
-| `--permission-profile <profile>` | `none`, `read-only` (default), or `workspace-write`                                                          |
-| `--output-format <format>`       | `text` (default), `json`, or `stream-json` (NDJSON)                                                          |
-| `--result-file <path>`           | Atomically write the version-1 result, including parsed input failures                                       |
-| `--ephemeral`                    | Compatibility marker; exec is always ephemeral                                                               |
-| `--mcp`, `--no-mcp`              | Opt into pre-trusted, always-allowed MCP tools, or explicitly disable them (default)                         |
+| Option                           | Behavior                                                                                                                  |
+| -------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| `[prompt]`                       | Quoted prompt text, mutually exclusive with `--prompt-file`                                                               |
+| `--prompt-file <path>`           | Regular UTF-8 file, or `-` to read piped stdin; nonempty, at most 1 MiB, bounded while reading and cancellable            |
+| `--permission-profile <profile>` | `none`, `read-only` (default), or `workspace-write`                                                                       |
+| `--output-format <format>`       | `text` (default), `json`, or `stream-json` (NDJSON)                                                                       |
+| `--result-file <path>`           | Atomically write the version-1 result, including parsed input failures; an unusable path fails before the model is called |
+| `--ephemeral`                    | Compatibility marker; exec is always ephemeral                                                                            |
+| `--mcp`, `--no-mcp`              | Opt into pre-trusted, always-allowed MCP tools, or explicitly disable them (default)                                      |
 
 Relative prompt-file and result-file paths resolve from the invoking shell directory. Input is never implicitly read from stdin.
 
@@ -60,7 +60,9 @@ Relative prompt-file and result-file paths resolve from the invoking shell direc
 | Completed, help, version                                                                        | 0    |
 | Syntax errors (stderr), runtime errors, iteration limits, doom-loop stops, result-file failures | 1    |
 | Validly parsed input failures: model, cwd, host, prompt                                         | 2    |
+| SIGHUP cancellation, such as a closed terminal                                                  | 129  |
 | SIGINT cancellation, including stdin reads                                                      | 130  |
+| Reader of stdout closed early, after cleanup and the result file                                | 141  |
 | SIGTERM cancellation, including stdin reads                                                     | 143  |
 
 Parsed input failures produce the requested JSON/NDJSON result with empty response and zero usage, plus a stderr explanation. Syntax errors produce stderr only. The version-1 result shape below is unchanged.
@@ -98,7 +100,7 @@ Result object:
 
 - `version`: `1`
 - `run_id`: UUID
-- `status`: `completed` \| `failed` \| `cancelled` \| `iteration_limited` \| `doom_loop_stopped` (the doom-loop guard ended the run; `error` names the repeated call)
+- `status`: `completed` \| `failed` \| `cancelled` \| `iteration_limited` (`error` names the round limit) \| `doom_loop_stopped` (the doom-loop guard ended the run; `error` names the repeated call)
 - `model`, `response`
 - `usage`: `prompt_tokens`, `completion_tokens`, `prompt_eval_duration_ns`, `eval_duration_ns`
 - optional `error`
@@ -140,8 +142,11 @@ coral calibrate qwen3.8:27b
    gap is then 6 or more of 24, Coral checks the next smaller window, and no
    profile goes above the first one that keeps its accuracy. If none does,
    nothing is saved. A window that runs out of memory during its questions is
-   dropped too. Coral skips this step when Ollama does not reuse the cached
-   prompt, since every question would then read the whole prompt again.
+   dropped too. So is one that no longer fits when it is loaded again. A reply
+   cut at the token limit counts as wrong, but Coral skips the check when cut
+   replies alone decide it. Coral skips this step when Ollama does not reuse the
+   cached prompt, since every question would then read the whole prompt again.
+   The result says when the answers were not checked, and why.
 4. **Save.** The record is written once at the end. A stopped or failed run
    leaves the old one in place.
 
@@ -154,9 +159,10 @@ Ctrl+C stops the run and saves nothing.
 It refuses hosted models, a server on another machine, a server that already has
 a model loaded, a Mac on battery, and memory it cannot read. It needs an NVIDIA
 GPU with `nvidia-smi`, or a Mac. A trial that leaves a Mac less than 15% free
-memory is stopped and counts as a miss. A run also stops when free memory does
-not come back after a window is unloaded, so close large apps before you start
-and do not open more.
+memory is stopped and counts as a miss. On a Mac, a window is measured again
+when another app freed memory meanwhile, at most three times in a run. A run
+also stops when free memory does not come back after a window is unloaded, so
+close large apps before you start and do not open more.
 
 A run has no time limit. A small GPU takes minutes. On a Mac with a lot of
 memory, one full prompt can take more than 20 minutes. Coral prints a time for a
@@ -164,24 +170,28 @@ prompt only after it has measured another one.
 
 Progress goes to stderr and the result to stdout. The exit status is 0 when a
 record was saved or a dry run passed, 1 when the run was refused, failed, or
-found no window that fits, and 130 after Ctrl+C.
+found no window that fits, 129 after SIGHUP, 130 after Ctrl+C or
+SIGTERM, and 141 when the reader of its output closes.
 
 ---
 
 ## Skills: `coral skills`
 
-`coral skills` (or `coral skills list`) lists winning packages for the workspace and every rejected case-folded collision; `-C` selects the workspace. `coral skills path` prints `AGENTS_HOME/skills`.
+`coral skills` (or `coral skills list`) lists winning packages for the workspace, every rejected case-folded collision, and every skipped package with the reason; `-C` selects the workspace. `coral skills path` prints `AGENTS_HOME/skills`.
 
 ---
 
 ## ACP
 
 `coral acp [--host <url>] [-m, --model <model>]` runs an ACP agent over stdio.
-It does not open the TUI. See [ACP setup and recovery](acp.md).
+It does not open the TUI, and it refuses `-C` and options that only make sense
+there, because the client chooses the folder. SIGHUP, SIGINT, and SIGTERM save
+the session and stop running commands. An incoming message over 32 MiB ends it
+with an error on stderr and exit code 1. See [ACP setup and recovery](acp.md).
 
 ## Durable tasks: `coral jobs`
 
-`coral jobs <command>` prepares, runs, and reviews background coding tasks in dedicated Git worktrees on macOS and Linux. It is dispatched before the shared parser and has its own options: pass `--cwd` to `plan` instead of the global `-C`.
+`coral jobs <command>` prepares, runs, and reviews background coding tasks in dedicated Git worktrees on macOS and Linux. `jobs` must come first, because it has its own options: pass `--cwd` to `plan` instead of the global `-C`.
 
 | Command                     | Purpose                                                                                        |
 | --------------------------- | ---------------------------------------------------------------------------------------------- |
