@@ -43,6 +43,28 @@ export type ParsedCli =
   | { kind: 'skills'; action: SkillsCliAction; options: CliOptions }
   | { kind: 'exit'; code: number }
 
+// options only an interactive session can honor
+const INTERACTIVE_ONLY_OPTIONS = [
+  'yolo',
+  'resume',
+  'session',
+  'sessions',
+  'theme',
+]
+
+// root options parse before or after a subcommand, so one that cannot honor an
+// option must refuse it instead of dropping it
+function refuseRootOptions(command: Command, names: readonly string[]): void
+{
+  const given = names.find(
+    (name) => command.parent?.getOptionValueSource(name) === 'cli'
+  )
+  if (given)
+    command.error(
+      `error: option '--${given}' does not apply to coral ${command.name()}`
+    )
+}
+
 export function parseCliArgs(argv: string[]): ParsedCli
 {
   let parsed: ParsedCli | undefined
@@ -113,6 +135,7 @@ export function parseCliArgs(argv: string[]): ParsedCli
     )
     .action((prompt: string | undefined, _opts, command: Command) =>
     {
+      refuseRootOptions(command, INTERACTIVE_ONLY_OPTIONS)
       parsed = {
         kind: 'exec',
         options: { ...command.optsWithGlobals<CliOptions>(), prompt },
@@ -128,6 +151,8 @@ export function parseCliArgs(argv: string[]): ParsedCli
     )
     .action((_opts, command: Command) =>
     {
+      // each ACP session names its own workspace
+      refuseRootOptions(command, ['cwd', ...INTERACTIVE_ONLY_OPTIONS])
       parsed = { kind: 'acp', options: command.optsWithGlobals<CliOptions>() }
     })
   program
@@ -164,6 +189,18 @@ export function parseCliArgs(argv: string[]): ParsedCli
         options: { ...options, model: model ?? options.model },
       }
     })
+  // main.tsx runs jobs when it comes first; this answers every other position
+  program
+    .command('jobs', { hidden: true })
+    .description('Run durable coding tasks in the background')
+    .argument('[args...]')
+    .allowUnknownOption()
+    .addHelpText('after', '\nCommands and options: coral jobs --help')
+    .action((_args, _opts, command: Command) =>
+      command.error(
+        'error: jobs must come first and takes its own options, see coral jobs --help'
+      )
+    )
   const skills = program
     .command('skills')
     .description('List and locate Agent skill packages')

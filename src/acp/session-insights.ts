@@ -65,6 +65,40 @@ export function completeCost(costs?: SessionCostSnapshot)
   }
 }
 
+interface TurnCost
+{
+  usd?: number
+  // some requests had no price or no usage, so usd is only the known part
+  partial: boolean
+}
+
+// what the session spent since a snapshot, subagents & summaries included
+function costSince(
+  before: SessionCostSnapshot | undefined,
+  after: SessionCostSnapshot | undefined
+): TurnCost
+{
+  let usd: number | undefined
+  let unknown = 0
+  for (const entry of after?.entries ?? [])
+  {
+    const old = before?.entries.find(
+      (candidate) =>
+        candidate.model === entry.model &&
+        candidate.serviceTier === entry.serviceTier
+    )
+    const requests = entry.requests - (old?.requests ?? 0)
+    const uncounted =
+      entry.unpricedRequests -
+      (old?.unpricedRequests ?? 0) +
+      entry.missingUsageRequests -
+      (old?.missingUsageRequests ?? 0)
+    unknown += uncounted
+    if (requests > uncounted) usd = (usd ?? 0) + entry.usd - (old?.usd ?? 0)
+  }
+  return { usd, partial: usd !== undefined && unknown > 0 }
+}
+
 function budgetDetails(plan: RequestBudgetBreakdown)
 {
   const {
@@ -120,7 +154,8 @@ export class SessionInsights
   private answerRevision?: number
   private missingInput = false
   private missingOutput = false
-  private requestCostUsd: number | undefined
+  private costAtStart?: SessionCostSnapshot
+  private reportedCost: TurnCost = { partial: false }
   private cachePartial = false
   private inputObserved = false
   private outputObserved = false
@@ -161,7 +196,8 @@ export class SessionInsights
   {
     this.changes.length = 0
     this.candidate = undefined
-    this.requestCostUsd = 0
+    this.costAtStart = this.agent.getSessionCost?.()
+    this.reportedCost = { partial: false }
     this.missingInput = this.missingOutput = this.cachePartial = false
     this.inputObserved = this.outputObserved = false
   }
@@ -192,29 +228,52 @@ export class SessionInsights
     }
   }
 
+  contextTokens(): number | undefined
+  {
+    return this.agent.getEstimatedTokens?.()
+  }
+
   observe(sample: TokenUsage, usage: Usage)
   {
-    const snapshot = this.snapshot()
     this.candidate = replyDetails(sample)
-    this.requestCostUsd =
-      sample.requestCostUsd === undefined || this.requestCostUsd === undefined
-        ? undefined
-        : this.requestCostUsd + sample.requestCostUsd
     this.missingInput ||= !!sample.missingPromptTokens
     this.missingOutput ||= !!sample.missingCompletionTokens
     this.inputObserved ||= !sample.missingPromptTokens
     this.outputObserved ||= !sample.missingCompletionTokens
     this.cachePartial ||= sample.cachedPromptTokens === undefined
+    return this.turnDetails(this.turnCost(), usage)
+  }
+
+  // a request after the last reply (failed, a subagent's or a summary) changes
+  // the turn's cost w/o another reply to carry it
+  finishTurn(usage?: Usage)
+  {
+    const cost = this.turnCost()
+    return cost.usd === this.reportedCost.usd &&
+      cost.partial === this.reportedCost.partial
+      ? undefined
+      : this.turnDetails(cost, usage)
+  }
+
+  private turnCost(): TurnCost
+  {
+    return costSince(this.costAtStart, this.agent.getSessionCost?.())
+  }
+
+  // tokens cover the main agent only; the cost covers every request
+  private turnDetails(cost: TurnCost, usage?: Usage)
+  {
+    this.reportedCost = cost
     return {
       [INSIGHTS_KEY]: {
-        ...snapshot,
+        ...this.snapshot(),
         turn: {
-          inputTokens: this.inputObserved ? usage.inputTokens : undefined,
-          outputTokens: this.outputObserved ? usage.outputTokens : undefined,
-          cachedInputTokens: usage.cachedReadTokens,
-          cacheCreationTokens: usage.cachedWriteTokens,
-          costUsd: this.requestCostUsd,
-          partial: this.missingInput || this.missingOutput,
+          inputTokens: this.inputObserved ? usage?.inputTokens : undefined,
+          outputTokens: this.outputObserved ? usage?.outputTokens : undefined,
+          cachedInputTokens: usage?.cachedReadTokens,
+          cacheCreationTokens: usage?.cachedWriteTokens,
+          costUsd: cost.usd,
+          partial: this.missingInput || this.missingOutput || cost.partial,
           cachePartial: this.cachePartial,
         },
       },
