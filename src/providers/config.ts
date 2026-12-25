@@ -63,12 +63,9 @@ async function resolveApiKey(
     : undefined
 }
 
-export async function hasHostedCredentials(
-  provider: HostedProvider
-): Promise<boolean>
-{
-  return (await resolveApiKey(provider)) !== undefined
-}
+// no key is set up, so a model list skips the provider instead of failing it
+export class MissingKeyError extends Error
+{}
 
 // read ~/.coral.json providers.<name>; a malformed section reads as empty
 function providerSection(provider: HostedProvider): Record<string, unknown>
@@ -95,7 +92,7 @@ export async function resolveHostedSettings(
   const credential = await resolveApiKey(provider)
   if (!credential)
   {
-    throw new Error(
+    throw new MissingKeyError(
       `${API_KEY_ENV[provider]} is not set and no keyring credential was found for ${provider}/ models`
     )
   }

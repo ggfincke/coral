@@ -4,11 +4,7 @@
 import { createRequire } from 'node:module'
 import { StringDecoder } from 'node:string_decoder'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
-import {
-  ErrorCode,
-  McpError,
-  type Tool as McpSdkTool,
-} from '@modelcontextprotocol/sdk/types.js'
+import type { Tool as McpSdkTool } from '@modelcontextprotocol/sdk/types.js'
 import type { McpConfigResolution, McpServerConfig } from '../config/mcp.js'
 import { getToolPolicy, type ToolPermissions } from '../config/permissions.js'
 import type { JsonSchema } from '../types/inference.js'
@@ -19,6 +15,7 @@ import {
 } from '../tools/tool.js'
 import { isAbortError, raceAbort } from '../utils/abort.js'
 import { trimLeadingLowSurrogate } from '../utils/ellipsize.js'
+import { toErrorMessage } from '../utils/errors.js'
 import { normalizeToolName } from '../utils/tool-name.js'
 import {
   formatMcpStatusMessage,
@@ -57,6 +54,8 @@ const MAX_SCHEMA_CHARS = 25_000
 const MAX_TOTAL_SCHEMA_CHARS = 100_000
 const MAX_STDERR_CHARS = 4_000
 const MAX_CONCURRENT_STARTUPS = 2
+// keeps the SDK's own call limit behind the one this manager enforces
+const SDK_TIMEOUT_MARGIN_MS = 60_000
 
 interface McpStderrBuffer
 {
@@ -83,6 +82,7 @@ interface McpManagerOptions
 interface McpSession
 {
   client: Client
+  transport: CoralStdioClientTransport
   status: McpServerStatus
   active: boolean
   secretValues: string[]
@@ -103,6 +103,15 @@ interface LaunchCandidate
   environment: Record<string, string>
   allowedTools: string[]
   secretValues: string[]
+}
+
+interface McpCall
+{
+  name: string
+  args: Record<string, unknown>
+  timeout: number
+  bridgeResult: McpResultBridge
+  signal?: AbortSignal
 }
 
 interface StartupResult
@@ -175,7 +184,8 @@ export class McpManager
   private initializePromise?: Promise<Tool[]>
   private callQueue: Promise<void> = Promise.resolve()
   private readonly lifecycleAbort = new AbortController()
-  private readonly pendingClients = new Set<Client>()
+  // every server launched so far; disposal waits until each one is gone
+  private readonly transports = new Set<CoralStdioClientTransport>()
   private disposePromise?: Promise<void>
   private closing = false
 
@@ -216,7 +226,7 @@ export class McpManager
     const preflight = await this.preflightServers(options)
     if (preflight.aborted || options.signal?.aborted)
     {
-      await this.rollbackInitialization(preflight.candidates)
+      this.rollbackInitialization(preflight.candidates)
       return []
     }
 
@@ -226,7 +236,7 @@ export class McpManager
     )
     if (options.signal?.aborted)
     {
-      await this.rollbackInitialization(preflight.candidates, results)
+      this.rollbackInitialization(preflight.candidates, results)
       return []
     }
 
@@ -257,7 +267,7 @@ export class McpManager
 
       try
       {
-        await this.installConnectedServer(
+        this.installConnectedServer(
           candidate,
           connected,
           occupiedNormalizedNames,
@@ -266,7 +276,7 @@ export class McpManager
       }
       catch (installError)
       {
-        await connected.client.close().catch(() => undefined)
+        void connected.transport.close()
         if (isAbortError(installError) || options.signal?.aborted)
         {
           aborted = true
@@ -282,7 +292,7 @@ export class McpManager
 
     if (aborted || options.signal?.aborted)
     {
-      await this.rollbackInitialization(preflight.candidates, results)
+      this.rollbackInitialization(preflight.candidates, results)
       return []
     }
 
@@ -461,18 +471,28 @@ export class McpManager
     return results
   }
 
-  private async installConnectedServer(
+  private installConnectedServer(
     candidate: LaunchCandidate,
     connected: ConnectedServer,
     occupiedNormalizedNames: Set<string>,
     schemaBudget: { chars: number }
-  ): Promise<void>
+  ): void
   {
     const { server, status, allowedTools, secretValues } = candidate
+    if (connected.transport.pid === null)
+    {
+      status.state = 'failed'
+      status.message = 'MCP server exited during startup'
+      return
+    }
     const discovered = new Map(connected.tools.map((tool) => [tool.name, tool]))
     const serverTools: Tool[] = []
+    // charged to the shared budget only once this server is installed
+    const serverNames = new Set<string>()
+    let serverSchemaChars = 0
     const session: McpSession = {
       client: connected.client,
+      transport: connected.transport,
       status,
       active: true,
       secretValues,
@@ -494,7 +514,10 @@ export class McpManager
 
       const name = canonicalToolName(server.alias, rawName)
       const normalized = normalizeToolName(name)
-      if (occupiedNormalizedNames.has(normalized))
+      if (
+        occupiedNormalizedNames.has(normalized) ||
+        serverNames.has(normalized)
+      )
       {
         status.message = `tool name collides after normalization: ${name}`
         continue
@@ -506,7 +529,7 @@ export class McpManager
         schemaSize(schema) + (outputSchema ? schemaSize(outputSchema) : 0)
       if (
         chars > MAX_SCHEMA_CHARS ||
-        schemaBudget.chars + chars > MAX_TOTAL_SCHEMA_CHARS
+        schemaBudget.chars + serverSchemaChars + chars > MAX_TOTAL_SCHEMA_CHARS
       )
       {
         status.message = `tool schema exceeds the MCP schema budget: ${rawName}`
@@ -524,14 +547,13 @@ export class McpManager
           outputSchema,
           secretValues,
           invoke: (args, signal, bridgeResult) =>
-            this.callTool(
-              session,
-              rawName,
+            this.callTool(session, {
+              name: rawName,
               args,
-              server.toolTimeoutMs,
+              timeout: server.toolTimeoutMs,
               bridgeResult,
-              signal
-            ),
+              signal,
+            }),
         })
       }
       catch (error)
@@ -550,42 +572,34 @@ export class McpManager
         continue
       }
 
-      occupiedNormalizedNames.add(normalized)
-      schemaBudget.chars += chars
+      serverNames.add(normalized)
+      serverSchemaChars += chars
       serverTools.push(tool)
     }
 
     if (serverTools.length === 0)
     {
-      await connected.client.close()
+      void connected.transport.close()
       status.state = 'failed'
       status.message ??= 'server exposed no usable allowlisted tools'
       return
     }
-    if (connected.transport.pid === null)
-    {
-      await connected.client.close().catch(() => undefined)
-      status.state = 'failed'
-      status.message = 'MCP server exited during startup'
-      return
-    }
 
+    for (const name of serverNames) occupiedNormalizedNames.add(name)
+    schemaBudget.chars += serverSchemaChars
     this.sessions.push(session)
     this.tools.push(...serverTools)
     status.state = 'ready'
     status.availableTools = serverTools.map((tool) => tool.name)
   }
 
-  private async rollbackInitialization(
+  // servers exit in the background so an interrupted turn is not held
+  private rollbackInitialization(
     candidates: readonly LaunchCandidate[] = [],
     results: readonly StartupResult[] = []
-  ): Promise<void>
+  ): void
   {
-    const clients = new Set(this.sessions.map((session) => session.client))
-    for (const result of results)
-    {
-      if (result.connected) clients.add(result.connected.client)
-    }
+    for (const result of results) void result.connected?.transport.close()
     for (const candidate of candidates)
     {
       candidate.status.state = 'stopped'
@@ -595,7 +609,6 @@ export class McpManager
     {
       session.active = false
     }
-    await Promise.allSettled([...clients].map((client) => client.close()))
     this.sessions = []
     this.tools = []
   }
@@ -625,23 +638,24 @@ export class McpManager
         jsonSchemaValidator: permissiveSdkValidator,
       }
     )
-    // a runtime error explains a later close better than install-time advisories
-    let runtimeError = false
+    // a server that is already stopped or failed keeps the reason it has
     client.onerror = (error) =>
     {
       if (this.closing) return
+      if (status.state !== 'configured' && status.state !== 'ready') return
       status.message = formatMcpStatusMessage(error, secretValues)
-      if (status.state === 'ready') runtimeError = true
     }
     // startup paths set their own failure status; only a ready server is replaced here
     client.onclose = () =>
     {
       if (this.closing || status.state !== 'ready') return
       status.state = 'failed'
-      if (!runtimeError) status.message = 'MCP server connection closed'
+      status.message = transport.failure
+        ? formatMcpStatusMessage(transport.failure, secretValues)
+        : 'MCP server connection closed'
     }
 
-    this.pendingClients.add(client)
+    this.transports.add(transport)
     const deadline = AbortSignal.timeout(server.startupTimeoutMs)
     const startupSignal = signal
       ? AbortSignal.any([signal, deadline])
@@ -696,14 +710,11 @@ export class McpManager
 
     try
     {
-      const connected = await raceAbort(startup(), startupSignal)
-      this.pendingClients.delete(client)
-      return connected
+      return await raceAbort(startup(), startupSignal)
     }
     catch (error)
     {
-      this.pendingClients.delete(client)
-      await client.close().catch(() => undefined)
+      void transport.close()
       if (deadline.aborted && !signal?.aborted)
       {
         throw new Error(
@@ -725,14 +736,7 @@ export class McpManager
     return result
   }
 
-  private callTool(
-    session: McpSession,
-    name: string,
-    args: Record<string, unknown>,
-    timeout: number,
-    bridgeResult: McpResultBridge,
-    signal?: AbortSignal
-  ): Promise<ToolResult>
+  private callTool(session: McpSession, call: McpCall): Promise<ToolResult>
   {
     return this.enqueueCall(async () =>
     {
@@ -743,68 +747,86 @@ export class McpManager
           error: 'MCP server is unavailable for this session',
         }
       }
-      if (signal?.aborted)
+      if (call.signal?.aborted)
       {
-        await this.stopSession(session, 'tool call interrupted')
+        this.stopSession(session, 'tool call interrupted')
         throw new DOMException('Aborted', 'AbortError')
       }
-
-      const statusBeforeCall = session.status.message
-      try
-      {
-        const result = await session.client.callTool(
-          { name, arguments: args },
-          undefined,
-          {
-            signal,
-            timeout,
-            maxTotalTimeout: timeout,
-          }
-        )
-        return bridgeResult(result)
-      }
-      catch (error)
-      {
-        if (
-          signal?.aborted ||
-          isAbortError(error) ||
-          this.isRequestTimeout(error)
-        )
-        {
-          const message =
-            signal?.aborted || isAbortError(error)
-              ? 'tool call interrupted; server stopped for this session'
-              : 'tool call timed out; server stopped for this session'
-          await this.stopSession(session, message)
-          throw error
-        }
-        const callStatus =
-          session.status.message !== statusBeforeCall
-            ? session.status.message
-            : undefined
-        return {
-          output: '',
-          error: `MCP tool call failed: ${formatMcpStatusMessage(callStatus ?? error, session.secretValues)}`,
-        }
-      }
+      return this.runCall(session, call)
     })
   }
 
-  private isRequestTimeout(error: unknown): boolean
+  // a server can answer w/ the SDK's own timeout code, so only the timer here
+  // and the caller's signal count as a reason to stop it
+  private async runCall(
+    session: McpSession,
+    { name, args, timeout, bridgeResult, signal }: McpCall
+  ): Promise<ToolResult>
   {
-    return error instanceof McpError && error.code === ErrorCode.RequestTimeout
+    const statusBeforeCall = session.status.message
+    const controller = new AbortController()
+    const onAbort = () => controller.abort(signal?.reason)
+    signal?.addEventListener('abort', onAbort, { once: true })
+    const timeoutError = new Error(
+      `MCP tool call timed out after ${timeout} ms`
+    )
+    const timer = setTimeout(() => controller.abort(timeoutError), timeout)
+    try
+    {
+      const result = await session.client.callTool(
+        { name, arguments: args },
+        undefined,
+        {
+          signal: controller.signal,
+          timeout: timeout + SDK_TIMEOUT_MARGIN_MS,
+          maxTotalTimeout: timeout + SDK_TIMEOUT_MARGIN_MS,
+        }
+      )
+      return bridgeResult(result)
+    }
+    catch (error)
+    {
+      if (controller.signal.reason === timeoutError)
+      {
+        this.stopSession(
+          session,
+          'tool call timed out; server stopped for this session'
+        )
+        throw timeoutError
+      }
+      if (controller.signal.aborted)
+      {
+        this.stopSession(
+          session,
+          'tool call interrupted; server stopped for this session'
+        )
+        throw new DOMException('Aborted', 'AbortError')
+      }
+      const statusMessage = session.status.message
+      const detail =
+        statusMessage && statusMessage !== statusBeforeCall
+          ? `${toErrorMessage(error)} (${statusMessage})`
+          : error
+      return {
+        output: '',
+        error: `MCP tool call failed: ${formatMcpStatusMessage(detail, session.secretValues)}`,
+      }
+    }
+    finally
+    {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
+    }
   }
 
-  private async stopSession(
-    session: McpSession,
-    message: string
-  ): Promise<void>
+  // the server exits in the background so the turn is not held; dispose joins it
+  private stopSession(session: McpSession, message: string): void
   {
     if (!session.active) return
     session.active = false
     session.status.state = 'stopped'
     session.status.message = message
-    await session.client.close().catch(() => undefined)
+    void session.transport.close()
   }
 
   async dispose(): Promise<void>
@@ -822,14 +844,11 @@ export class McpManager
       session.active = false
       if (session.status.state === 'ready') session.status.state = 'stopped'
     }
-    await Promise.allSettled(
-      [...this.pendingClients].map((client) => client.close())
-    )
+    // an aborted startup settles at once & launches nothing more
     await this.initializePromise?.catch(() => undefined)
     await Promise.allSettled(
-      this.sessions.map((session) => session.client.close())
+      [...this.transports].map((transport) => transport.close())
     )
     this.sessions = []
-    this.pendingClients.clear()
   }
 }

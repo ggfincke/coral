@@ -18,7 +18,7 @@ Below the message box, the stats row shows the last decode and prefill speed, co
 
 Welcome (`welcome to coral`) shows only while the transcript is empty.
 
-The todo panel under the status row shows the live `todo_write` list (max **8** rows; glyphs `○` pending, `●` in progress, `✓` completed). `/todo` is the command view of the same state.
+The todo panel under the status row shows the live `todo_write` list (max **8** rows, always including the active task; glyphs `○` pending, `●` in progress, `✓` completed). `/todo` is the command view of the same state.
 
 ---
 
@@ -42,7 +42,7 @@ synthetic instruction to load the selected skill.
 | `/compact`     |                   |                          | Summarize older history. TUI needs at least 4 non-system messages. Clears undo. See [Context](context.md)                                                                                                                                      |
 | `/status`      |                   |                          | Model, permission mode, session id, message count, estimated tokens, context cap, Ollama prompt/decode counts and speeds when present, compaction count, frozen-prefix coverage, repair counters, self-check flag, cwd, git branch             |
 | `/mcp`         |                   |                          | Observational MCP status. Never launches a server. See [MCP](mcp.md)                                                                                                                                                                           |
-| `/skills`      |                   |                          | List skill winners plus every rejected source/root collision. Does not load a package                                                                                                                                                          |
+| `/skills`      |                   |                          | List skill winners, every rejected source/root collision, and every skipped package. Does not load a package                                                                                                                                   |
 | `/model`       |                   | none or tag              | No args: reopen picker. Else exact tag, then unique prefix among installed models                                                                                                                                                              |
 | `/permissions` | `/perm`, `/perms` | none, `ask`, `yolo`      | Show or set mode. MCP catalog for the new mode starts on the **next chat turn**                                                                                                                                                                |
 | `/verify`      |                   | none, `on`, `off`        | Post-edit self-check. Off by default. Not written to `.coral.json`                                                                                                                                                                             |
@@ -62,7 +62,7 @@ synthetic instruction to load the selected skill.
 | `/telemetry`   |                   |                          | Lifetime local reliability counters per model                                                                                                                                                                                                  |
 | `/exit`        | `/quit`           |                          | Shutdown                                                                                                                                                                                                                                       |
 
-`Ctrl+Y` while a turn, command, transition, or approval is active: `Permission mode is locked while a turn or command is running.` `/permissions` cannot be submitted in that state (the prompt is ignored). Palette cannot open during a run.
+`Ctrl+Y` while a turn, command, transition, or approval is active: `Permission mode is locked while a turn or command is running.` `/permissions` cannot be submitted in that state (the prompt is ignored). Palette cannot open during a run or while a queued message is about to start. A queued message waits until an open picker closes.
 
 `/model` without Ollama: `Failed to fetch models from Ollama — is it running?`
 
@@ -128,7 +128,7 @@ Completion menu: Up/Down select; Tab/Enter accept; Esc dismisses the **menu** (d
 
 Placeholder when idle: `ask coral anything`.
 
-Input history is `CORAL_HOME/history.jsonl` (default `~/.coral/history.jsonl`), mode `0o600`. Navigation loads the newest **500** valid rows. The file is append-only and is not compacted on read, so it can grow past 500. Slash commands and chat prompts are both recorded. Consecutive identical text is deduped.
+Input history is `CORAL_HOME/history.jsonl` (default `~/.coral/history.jsonl`), mode `0o600`. Navigation loads the newest **500** valid rows. The file is append-only and is not compacted on read, so it can grow past 500. Slash commands and chat prompts are both recorded. If the file cannot be written, Coral says so and still runs them. Consecutive identical text is deduped.
 
 ---
 
@@ -166,7 +166,7 @@ Yolo auto-approves `require_approval` **tool** calls (including outside-workspac
 
 ## Transcript pager
 
-`Ctrl+L` or `/transcript` opens the whole transcript full-screen with every tool output expanded; the header, status lines, and composer hide until it closes and the draft survives. Keys: `j`/`k` or arrows one row, `Space`/`f`/`PgDn` and `b`/`PgUp` one page, `d`/`u` or `Ctrl+D`/`Ctrl+U` half a page, `g`/`Home` and `G`/`End` top and bottom, mouse wheel three rows. `/` types a case-insensitive search; Enter commits it and jumps to the first match at or below the top row, `n`/`N` cycle matches, Esc while typing keeps the previous query. The footer shows the visible row range, the current match count, and how many rows wait below. The pager opens pinned to the newest rows and follows new output only while already at the bottom; a streaming turn keeps the top row in place otherwise. `q` or Esc closes; `Ctrl+C` stops a running turn if there is one, otherwise closes. An approval prompt closes the pager. Search runs over wrapped rows, so a match split across a soft wrap is not found. Rebind the chord through `keybindings` in prefs (`open-transcript`).
+`Ctrl+L` or `/transcript` opens the whole transcript full-screen with every tool call and output expanded; the header, status lines, and composer hide until it closes and the draft survives. Keys: `j`/`k` or arrows one row, `Space`/`f`/`PgDn` and `b`/`PgUp` one page, `d`/`u` or `Ctrl+D`/`Ctrl+U` half a page, `g`/`Home` and `G`/`End` top and bottom, mouse wheel three rows. `/` types a case-insensitive search; Enter commits it and jumps to the first match at or below the top row, `n`/`N` cycle matches, Esc while typing keeps the previous query. The footer shows the visible row range, the current match count, and how many rows wait below. The pager opens pinned to the newest rows and follows new output only while already at the bottom; a streaming turn keeps the top row in place otherwise. `q` or Esc closes; `Ctrl+C` stops a running turn if there is one, otherwise closes. An approval prompt closes the pager. Search runs over wrapped rows, so a match split across a soft wrap is not found. Rebind the chord through `keybindings` in prefs (`open-transcript`).
 
 ## Themes
 
@@ -223,7 +223,7 @@ Context occupancy starts with `~` after resume, fork, undo, redo, or transcript 
 
 ## Approvals and forks
 
-Only unmodified `y/Y`, `n/N`, and the tool prompt's `a` and `p` can answer approvals. `p` is ignored on MCP, outside-workspace, and protected-path prompts, and `a` on protected-path prompts. On tool prompts `n` opens a one-row reason field; MCP and doom prompts keep `n` as an instant reject. The reason is sanitized, flattened to one line, capped at 500 characters, and quoted inside the tool error the model sees. Ctrl/Alt variants do not settle them. Ctrl+Y explains that permission mode is locked; Ctrl+C interrupts. Esc rejects a tool, aborts MCP launch approval, or stops a doom loop. Full available diff previews scroll beneath pinned titles and action keys.
+Only unmodified `y/Y`, `n/N`, and the tool prompt's `a` and `p` can answer approvals, and only after half a second without typing, so a sentence meant for the message box cannot answer a prompt that opens under it. Esc, Ctrl+C, and scrolling work at once. `p` is ignored on MCP, outside-workspace, and protected-path prompts, and `a` on protected-path prompts. On tool prompts `n` opens a one-row reason field; MCP and doom prompts keep `n` as an instant reject. The reason is sanitized, flattened to one line, capped at 500 characters, and quoted inside the tool error the model sees. Ctrl/Alt variants do not settle them. Ctrl+Y explains that permission mode is locked; Ctrl+C interrupts. Esc rejects a tool, aborts MCP launch approval, or stops a doom loop. Full available diff previews scroll beneath pinned titles and action keys.
 
 Large or expensive diffs may omit the preview after reaching a source-size or computation-time limit; the approval prompt then says the preview was omitted. File edits and their undo snapshots remain available when a display diff is omitted.
 

@@ -8,6 +8,7 @@ import {
   ACCURACY_WORKLOAD_VERSION,
   CALIBRATION_RECORD_VERSION,
   isFilledTrial,
+  passingWindows,
   selectCalibratedWindows,
   trialMeetsProfile,
   type CalibratedWindows,
@@ -42,6 +43,7 @@ import {
 import { toErrorMessage } from '../utils/errors.js'
 import {
   CalibrationStop,
+  gainedMemory,
   MemoryFloorError,
   settledBaseline,
   watchMemory,
@@ -79,6 +81,10 @@ const FIRST_FILL_SHARE = 0.98
 // server's token counts that keeps the generated document finite
 const MIN_FILL_SHARE = 0.97
 const MIN_TOKENS_PER_CHAR = 0.05
+// fallback step when Ollama refuses a prompt w/o reporting its token count
+const UNCOUNTED_REFUSAL_SHARE = 0.85
+// cap repeats on a busy Mac where another app keeps freeing memory mid-prompt
+const MAX_REMEASURES = 3
 // a question reused the document when the server says so, or when it read the
 // prompt in a small part of the time the first read took
 const MIN_CACHED_SHARE = 0.5
@@ -150,6 +156,8 @@ export type CalibrationProgress =
   | { type: 'trial finished'; trial: CalibrationTrial }
   // the prompt missed its size, so the window is loaded & filled again
   | { type: 'refilling'; window: number }
+  // another app freed memory during this trial, so it is measured again
+  | { type: 'remeasuring'; window: number }
   | { type: 'questions answered'; score: CalibrationScore }
   | { type: 'accuracy skipped'; reason: string }
   | { type: 'window dropped'; window: number; reason: string }
@@ -174,6 +182,8 @@ interface Reply
   // unset on servers that do not report them
   cachedTokens?: number
   promptNs?: number
+  // hit the token limit, so the text may be empty or cut short
+  cut?: boolean
 }
 
 // what this run last asked the server to load
@@ -297,11 +307,20 @@ export class CalibrationRun
   private readonly scores: CalibrationScore[] = []
   // answers to each round's questions w/ a short prompt
   private readonly control: (boolean[] | undefined)[] = []
+  // settled accuracy verdicts by window, so remeasuring never asks twice
+  private readonly judged = new Map<number, Exclude<Verdict, 'missed'>>()
   // every short question after the first was served from the cache
   private reusesPrompt = false
+  // a document long enough to tell showed whether prompts are reused
+  private reuseProbed = false
+  // why the last window asked about got no verdict
+  private accuracySkipped?: string
   private loaded?: LoadedWindow
   // free memory before the first load
   private firstBaseline?: Baseline
+  // the last full prompt's trial & free memory right before its load
+  private lastConfirm?: { trial: CalibrationTrial; before: Baseline }
+  private remeasures = 0
   private documents = 0
   // from the last full prompt, or the short one until there is one
   private density?: { tokensPerChar: number; full: boolean }
@@ -338,12 +357,22 @@ export class CalibrationRun
         return { status: 'no fit', trials: this.trials }
       // ask now, while the prompt that filled this window is still cached
       verdict = await this.judge(aggressive)
-    } while (verdict === 'missed')
-    await this.confirm('default')
-    await this.confirm('safe')
-    return this.result(
-      verdict === 'lost' ? await this.stepDown(aggressive) : undefined
+      if (verdict === 'missed') continue
+      await this.confirm('default')
+      await this.confirm('safe')
+      await this.checkFinalConfirm()
+      // a trial dropped on the way leaves a gap to measure again
+    } while (
+      verdict === 'missed' ||
+      confirmedWindows(plan, this.trials).at(-1) !== aggressive ||
+      nextConfirm(plan, this.trials, 'default') !== undefined ||
+      nextConfirm(plan, this.trials, 'safe') !== undefined
     )
+    const capWindow =
+      verdict === 'lost' ? await this.stepDown(aggressive) : undefined
+    if (capWindow !== undefined) await this.confirmBelowCap(capWindow)
+    await this.confirmFloorIfNeeded(capWindow)
+    return this.result(capWindow)
   }
 
   // unload what this run loaded, on the way out of a finished or stopped run.
@@ -393,19 +422,42 @@ export class CalibrationRun
         measuredAt: new Date().toISOString(),
         trials: this.trials,
         accuracy,
+        accuracySkipped: this.accuracySkipped,
       },
     }
   }
 
-  private async confirm(profile: ContextProfile): Promise<void>
+  // fill windows for a profile until none larger is expected to fit; true when
+  // it measured any
+  private async confirm(
+    profile: ContextProfile,
+    plan = this.setup.plan
+  ): Promise<boolean>
   {
-    const { plan } = this.setup
     let next = nextConfirm(plan, this.trials, profile)
+    if (next === undefined) return false
     while (next !== undefined)
     {
       await this.measure('confirm', next)
       next = nextConfirm(plan, this.trials, profile)
     }
+    return true
+  }
+
+  // the window kept by a step down was loaded again, & a worse reading may rule
+  // it out for the smaller profiles while a window below it still fits them
+  private async confirmBelowCap(capWindow: number): Promise<void>
+  {
+    const { plan } = this.setup
+    const windows = plan.windows.filter((window) => window <= capWindow)
+    let measured: boolean
+    do
+    {
+      measured = await this.confirm('default', { ...plan, windows })
+      measured = (await this.confirm('safe', { ...plan, windows })) || measured
+      // a trial dropped on the way is measured again in the next pass
+      await this.checkFinalConfirm()
+    } while (measured)
   }
 
   private fits(trial: CalibrationTrial): boolean
@@ -451,6 +503,7 @@ export class CalibrationRun
       this.firstBaseline
     )
     this.firstBaseline ??= baseline
+    this.checkLastConfirm(baseline)
     this.onProgress({
       type: 'trial started',
       kind,
@@ -474,7 +527,7 @@ export class CalibrationRun
     const { runner } = this.loaded
     // rounded, since a Mac reports whole percents & 0.95 - 0.6 is not 0.35
     const share = (baseline.freeBytes - lowestFree) / memoryBytes
-    return {
+    const trial: CalibrationTrial = {
       window,
       kind,
       promptTokens: value?.promptTokens ?? 0,
@@ -489,6 +542,70 @@ export class CalibrationRun
       seconds: Math.round((performance.now() - started) / 100) / 10,
       at: new Date().toISOString(),
     }
+    if (kind === 'confirm') this.lastConfirm = { trial, before: baseline }
+    return trial
+  }
+
+  // another app that closed during a full prompt hides what the model used, so
+  // that window is forgotten & measured again
+  private checkLastConfirm(now: Baseline): boolean
+  {
+    const { memoryKind, memoryBytes } = this.setup.plan
+    const last = this.lastConfirm
+    this.lastConfirm = undefined
+    if (!last || memoryKind !== 'unified') return false
+    if (!gainedMemory(now, last.before, memoryBytes)) return false
+    const at = this.trials.indexOf(last.trial)
+    if (at === -1) return false
+    if (this.remeasures >= MAX_REMEASURES)
+    {
+      throw new CalibrationStop(
+        'Other apps keep freeing memory during full prompts, so the readings are not reliable. Close apps that are busy, then try again.'
+      )
+    }
+    this.remeasures++
+    this.trials.splice(at, 1)
+    this.onProgress({ type: 'remeasuring', window: last.trial.window })
+    return true
+  }
+
+  // the last full prompt has no later load to compare w/, so unload it now
+  private async checkFinalConfirm(): Promise<boolean>
+  {
+    const { meter, signal } = this.deps
+    const { memoryKind, memoryBytes } = this.setup.plan
+    if (!this.lastConfirm || memoryKind !== 'unified') return false
+    await this.unload(signal)
+    return this.checkLastConfirm(
+      await settledBaseline(meter, signal, memoryBytes, this.firstBaseline)
+    )
+  }
+
+  // confirm 16K after step-down when safe or default has no passing window, so
+  // selection falls back to it instead of a larger aggressive window
+  private async confirmFloorIfNeeded(
+    capWindow: number | undefined
+  ): Promise<void>
+  {
+    const { plan } = this.setup
+    const limit = capWindow ?? Number.POSITIVE_INFINITY
+    const meetsLimit = (profile: ContextProfile) =>
+      passingWindows(this.trials, plan.memoryKind, profile).some(
+        (window) => window <= limit
+      )
+    const floor = plan.windows[0]!
+    if (meetsLimit('safe') && meetsLimit('default')) return
+    if (
+      this.trials.some(
+        (trial) => trial.kind === 'confirm' && trial.window === floor
+      )
+    )
+      return
+    do
+    {
+      const trial = await this.measure('confirm', floor)
+      if (!this.fits(trial)) return
+    } while (await this.checkFinalConfirm())
   }
 
   // why the prompt that was just read does not count as a full one
@@ -532,10 +649,14 @@ export class CalibrationRun
     }
     catch (error)
     {
-      // a refusal names the real size, so one correction is enough
+      // a refusal names the real size, or omits counts under shift: false
       const refusal = error instanceof CalibrationStop ? error.cause : undefined
       if (!(refusal instanceof PromptOverflowError)) throw error
-      return fill((chars * limit) / refusal.promptTokens)
+      return fill(
+        refusal.promptTokens === undefined
+          ? chars * UNCOUNTED_REFUSAL_SHARE
+          : (chars * limit) / refusal.promptTokens
+      )
     }
   }
 
@@ -571,10 +692,16 @@ export class CalibrationRun
 
   // === Accuracy ===
 
-  // ask about modules across the whole prompt, & the same about a short one
-  private async judge(window: number): Promise<Verdict>
+  // ask about modules across the whole prompt, & the same about a short one.
+  // below a real loss, answers lost to cut replies count too, since smaller
+  // windows can still be tried & a skipped check would end the run
+  private async judge(window: number, countCuts = false): Promise<Verdict>
   {
-    if (!this.reusesPrompt)
+    const previous = this.judged.get(window)
+    if (previous !== undefined) return previous
+    // when no window was large enough to probe, the second question about the
+    // full prompt settles it
+    if (!this.reusesPrompt && this.reuseProbed)
       return this.skipAccuracy(
         'Ollama reads the whole prompt for each question'
       )
@@ -586,14 +713,20 @@ export class CalibrationRun
     if (this.loaded?.window !== window || !this.loaded.filled)
     {
       const trial = await this.measure('confirm', window)
-      if (!trial.ok) return this.dropWindow(trial.failure!)
+      // it can finish & still miss the limit it met the first time
+      if (!this.fits(trial))
+        return this.dropWindow(
+          trial.failure ?? 'it no longer fit when it was loaded again'
+        )
     }
     const long: boolean[] = []
+    const cut: boolean[] = []
     let verdict: ReturnType<typeof judgeAccuracy> = 'ask more'
     for (let round = 0; verdict === 'ask more'; round++)
     {
-      const answers = await this.askRound(round)
-      if (!Array.isArray(answers)) return answers
+      const asked = await this.askRound(round)
+      if (typeof asked === 'string')
+        return asked === 'unknown' ? this.recordVerdict(window, asked) : asked
       // the control replaces the cached prompt, so it always goes second
       if (!this.control[round])
       {
@@ -601,13 +734,44 @@ export class CalibrationRun
         if (error) return this.dropWindow(error.message)
         if (!(await this.askControl(round))) return 'missed'
       }
-      long.push(...answers)
+      long.push(...asked.answers)
+      cut.push(...asked.cut)
       verdict = judgeAccuracy(
         long,
-        this.control.flatMap((round) => round ?? [])
+        this.control.flatMap((each) => each ?? [])
+      )
+    }
+    if (verdict === 'lost' && !countCuts && this.cutsDecide(long, cut))
+    {
+      return this.recordVerdict(
+        window,
+        this.skipAccuracy(
+          `${cut.filter(Boolean).length} of ${long.length} replies hit the ${MAX_ANSWER_TOKENS} token limit`
+        )
       )
     }
     this.addScore('window', window, long)
+    this.accuracySkipped = undefined
+    return this.recordVerdict(window, verdict)
+  }
+
+  // the loss would be gone had the replies cut at the token limit been right
+  private cutsDecide(
+    long: readonly boolean[],
+    cut: readonly boolean[]
+  ): boolean
+  {
+    const uncut = long.map((right, index) => right || cut[index]!)
+    const control = this.control.flatMap((each) => each ?? [])
+    return judgeAccuracy(uncut, control) !== 'lost'
+  }
+
+  private recordVerdict(
+    window: number,
+    verdict: Exclude<Verdict, 'missed'>
+  ): Exclude<Verdict, 'missed'>
+  {
+    this.judged.set(window, verdict)
     return verdict
   }
 
@@ -618,18 +782,36 @@ export class CalibrationRun
     let window = await this.confirmedBelow(from)
     while (window !== undefined)
     {
-      const verdict = await this.judge(window)
-      if (verdict === 'kept') return window
+      const verdict = await this.judge(window, true)
+      if (verdict === 'kept')
+      {
+        if (await this.verifyStepDownConfirm(window)) return window
+        window = await this.confirmedBelow(window)
+        continue
+      }
       if (verdict === 'unknown')
         throw new CalibrationStop(
           `Answers got worse at ${from} tokens and could not be checked at ${window}.`
         )
-      // worse answers & running out of memory both mean going smaller
+      // worse answers & running out of memory both mean going smaller, so what
+      // this window used no longer matters
+      this.lastConfirm = undefined
       window = await this.confirmedBelow(window)
     }
     throw new CalibrationStop(
       `Answers got worse with a full prompt at every window down to ${this.setup.plan.windows[0]} tokens.`
     )
+  }
+
+  // on a Mac, verify the last prompt of a step-down did not gain free memory
+  private async verifyStepDownConfirm(window: number): Promise<boolean>
+  {
+    while (await this.checkFinalConfirm())
+    {
+      const trial = await this.measure('confirm', window)
+      if (!this.fits(trial)) return false
+    }
+    return true
   }
 
   // next smaller window that fits, measured now when none is confirmed yet
@@ -657,10 +839,10 @@ export class CalibrationRun
   // false when memory ran out
   private async askControl(round: number): Promise<boolean>
   {
-    const answers = await this.askRound(round)
-    if (!Array.isArray(answers)) return false
-    this.control[round] = answers
-    this.addScore('control', this.loaded!.window, answers)
+    const asked = await this.askRound(round)
+    if (typeof asked === 'string') return false
+    this.control[round] = asked.answers
+    this.addScore('control', this.loaded!.window, asked.answers)
     return true
   }
 
@@ -680,17 +862,20 @@ export class CalibrationRun
     )
     if (!read.value) return
     const { value } = await this.ask(second!)
-    this.reusesPrompt = value !== undefined && isReused(value, read.value)
+    if (!value) return
+    this.reuseProbed = true
+    this.reusesPrompt = isReused(value, read.value)
   }
 
   // one round against the loaded document, or why it ended early: memory ran
   // out, or every question would read a full window again
   private async askRound(
     round: number
-  ): Promise<boolean[] | 'missed' | 'unknown'>
+  ): Promise<{ answers: boolean[]; cut: boolean[] } | 'missed' | 'unknown'>
   {
     const { filled, first } = this.loaded!
     const answers: boolean[] = []
+    const cut: boolean[] = []
     let reused = true
     for (const question of questionsFor(round))
     {
@@ -703,16 +888,25 @@ export class CalibrationRun
         reused &&= isReused(value, first!.reply)
       }
       if (filled && !reused)
+      {
+        // no later window needs to find out again
+        this.reuseProbed = true
+        this.reusesPrompt = false
         return this.skipAccuracy('Ollama read the whole prompt again')
+      }
+      if (filled) cut.push(reply.cut === true)
       answers.push(isCorrect(question, reply.text))
     }
-    if (!filled) this.reusesPrompt = reused
-    return answers
+    // a later short round looks reread on MLX, which would undo probeReuse
+    if (!filled && round === 0) this.reusesPrompt = reused
+    return { answers, cut }
   }
 
   private skipAccuracy(reason: string): 'unknown'
   {
-    this.onProgress({ type: 'accuracy skipped', reason })
+    if (this.accuracySkipped !== reason)
+      this.onProgress({ type: 'accuracy skipped', reason })
+    this.accuracySkipped = reason
     return 'unknown'
   }
 
@@ -828,6 +1022,7 @@ export class CalibrationRun
       reply.promptTokens = chunk.prompt_eval_count ?? reply.promptTokens
       reply.cachedTokens = chunk.cached_prompt_count ?? reply.cachedTokens
       reply.promptNs = chunk.prompt_eval_duration ?? reply.promptNs
+      if (chunk.done_reason === 'length') reply.cut = true
     }
     return reply
   }

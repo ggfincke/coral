@@ -1,6 +1,7 @@
 // src/utils/git.ts
 // shared git command execution helpers
 
+import { posix } from 'node:path'
 import { toErrorMessage } from './errors.js'
 import {
   childProcessEnv,
@@ -17,16 +18,25 @@ export interface GitCommandResult
 {
   output: string
   error?: string
+  // what git wrote to stderr on a run that succeeded, such as warnings
+  warnings?: string
 }
 
 export interface GitCommandOptions
 {
+  // extra '-c' settings; args must start w/ the subcommand, so they go here
+  config?: readonly string[]
+  // read pathspecs as plain names, so '[id]' & '*' match only themselves
+  literalPaths?: boolean
+  // for a read of names or settings, which runs no hook or filter: skip the
+  // overrides, so it also works in a repo whose filters cannot be disabled
+  namesOnly?: boolean
   timeout?: number
   maxBuffer?: number
   signal?: AbortSignal
   // treat a non-zero exit with stdout as success because git diff can exit 1 with
-  // valid output; a timeout or buffer overflow still fails so a cut diff is
-  // never returned as complete
+  // valid output; any other exit, a timeout, or a buffer overflow still fails
+  // so a cut diff is never returned as complete
   allowStdoutOnError?: boolean
 }
 
@@ -48,14 +58,62 @@ const READ_HOOK_EVENTS = [
 // call disables it, mutating ones included
 const NO_FSMONITOR = ['-c', 'core.fsmonitor=false']
 
+// a tracked or written folder laid out like a git dir would otherwise be
+// taken for the repo & supply its own config
+const NO_EMBEDDED_REPO = ['-c', 'safe.bareRepository=explicit']
+
+// print names as they are on disk so the model can pass them back
+const PLAIN_PATHS = ['-c', 'core.quotePath=false']
+
+const EVERY_CALL_CONFIG = [...NO_FSMONITOR, ...NO_EMBEDDED_REPO, ...PLAIN_PATHS]
+
 // repo-local config can name commands git runs on read; read-only callers
 // get no fsmonitor & no hooks, while the approved mutating tools keep hooks
 export const READ_ONLY_GIT_CONFIG: readonly string[] = Object.freeze([
-  ...NO_FSMONITOR,
+  ...EVERY_CALL_CONFIG,
   '-c',
   'core.hooksPath=/dev/null',
   ...READ_HOOK_EVENTS.flatMap((event) => ['-c', `hook.${event}.enabled=false`]),
+  // 'diff' runs a child git that reads the submodule's own config, which
+  // --no-ext-diff & --no-textconv never reach
+  '-c',
+  'diff.submodule=short',
 ])
+
+// a promisor remote names a command to fetch missing objects with, so reads
+// never fetch; the protocol list covers git older than GIT_NO_LAZY_FETCH
+const NO_FETCH_ENV = { GIT_NO_LAZY_FETCH: '1', GIT_ALLOW_PROTOCOL: 'none' }
+
+// child env for any git coral runs: git never prompts on the terminal, & an
+// empty GPG_TTY keeps a signing gpg from pointing pinentry at it. only an
+// approved change may fetch
+export function gitEnv(mayFetch = false): NodeJS.ProcessEnv
+{
+  return childProcessEnv({
+    GIT_TERMINAL_PROMPT: '0',
+    GPG_TTY: '',
+    ...(mayFetch ? {} : NO_FETCH_ENV),
+  })
+}
+
+// git's stderr names the limit it hit but not that coral set it; 'git show'
+// calls a file it could not fetch a bad '<commit>:<path>' object
+export function gitLimitHint(stderr: string): string
+{
+  if (
+    /lazy fetching disabled|transport '.*' not allowed|bad object [\da-f]{40,}:/.test(
+      stderr
+    )
+  )
+  {
+    return '\nThis partial clone is missing objects the command needs, and Coral does not download them while reading; fetch them with git in a shell first.'
+  }
+  if (/cannot use bare repository/.test(stderr))
+  {
+    return '\nCoral does not run git in a bare repository; open one of its worktrees instead.'
+  }
+  return ''
+}
 
 // subcommands the approval-gated tools run; they keep hooks & filter drivers
 const MUTATING_SUBCOMMANDS = new Set(['add', 'commit', 'switch', 'push'])
@@ -84,7 +142,7 @@ function configSubsection(
 // each hook event (hook.<event>.enabled=false covers every hook name on it) &
 // every filter driver (clean, smudge, process)
 function disableConfiguredCommands(
-  entries: Array<{ key: string; value: string }>
+  entries: GitConfigEntry[]
 ): { args: string[] } | { error: string }
 {
   const overrides = new Set<string>()
@@ -163,16 +221,18 @@ async function execMutatingGit(
 }
 
 // execFile throws at spawn (E2BIG, a NUL byte in an arg) instead of calling
-// back, so turn that into an ordinary failure the caller can report. git
-// never prompts on the terminal, whatever path runs it; an empty GPG_TTY
-// keeps a signing gpg from pointing pinentry at the user's terminal
+// back, so turn that into an ordinary failure the caller can report
 async function execGit(
   args: string[],
   options: ChildProcessOptions,
-  mutating = false
+  mode: { mutating?: boolean; literalPaths?: boolean } = {}
 ): Promise<ChildProcessResult>
 {
-  const env = childProcessEnv({ GIT_TERMINAL_PROMPT: '0', GPG_TTY: '' })
+  const { mutating = false, literalPaths = false } = mode
+  const env = {
+    ...gitEnv(mutating),
+    ...(literalPaths ? { GIT_LITERAL_PATHSPECS: '1' } : {}),
+  }
   if (mutating) return execMutatingGit(args, { ...options, env })
   try
   {
@@ -191,25 +251,46 @@ async function execGit(
   }
 }
 
-// read hook & filter config without running anything, so a read-only call can
-// switch off every configured command; exit 1 means no matching keys
-async function readOnlyConfigOverrides(
-  cwd: string,
-  options: { timeout: number; maxBuffer: number; signal?: AbortSignal }
-): Promise<{ args: string[] } | { error: string }>
+export interface GitConfigEntry
 {
+  key: string
+  value: string
+}
+
+// config entries whose key matches, in the order git applies them. git config
+// runs no hook or filter, so unlike runGitCommand this needs no overrides &
+// still works where those are refused; exit 1 w/o output means no match
+export async function readGitConfig(
+  pattern: string,
+  cwd: string,
+  options: {
+    typeArgs?: readonly string[]
+    timeout?: number
+    maxBuffer?: number
+    signal?: AbortSignal
+  } = {}
+): Promise<{ entries: GitConfigEntry[] } | { error: string }>
+{
+  const {
+    typeArgs = [],
+    timeout = DEFAULT_GIT_TIMEOUT,
+    maxBuffer = DEFAULT_CHILD_PROCESS_MAX_BUFFER,
+    signal,
+  } = options
   const result = await execGit(
-    ['config', '-z', '--get-regexp', '^(hook|filter)\\.'],
-    { cwd, ...options }
+    [...NO_EMBEDDED_REPO, 'config', '-z', ...typeArgs, '--get-regexp', pattern],
+    { cwd, timeout, maxBuffer, signal }
   )
   if (!result.ok)
   {
     if (result.code === 1 && !result.stdout && !result.signal)
     {
-      return { args: [] }
+      return { entries: [] }
     }
     return {
-      error: formatProcessError(result, { fallback: 'git config failed' }),
+      error:
+        formatProcessError(result, { fallback: 'git config failed' }) +
+        gitLimitHint(result.stderr),
     }
   }
   const entries = result.stdout
@@ -222,7 +303,18 @@ async function readOnlyConfigOverrides(
         ? { key: entry, value: '' }
         : { key: entry.slice(0, newline), value: entry.slice(newline + 1) }
     })
-  return disableConfiguredCommands(entries)
+  return { entries }
+}
+
+// a read-only call switches off every configured hook & filter command
+async function readOnlyConfigOverrides(
+  cwd: string,
+  options: { timeout: number; maxBuffer: number; signal?: AbortSignal }
+): Promise<{ args: string[] } | { error: string }>
+{
+  const config = await readGitConfig('^(hook|filter)\\.', cwd, options)
+  if ('error' in config) return config
+  return disableConfiguredCommands(config.entries)
 }
 
 // per-subcommand flags that stop config-driven diff drivers, signature checks
@@ -251,21 +343,24 @@ function withReadOnlyGitPolicy(args: string[], overrides: string[]): string[]
   }
 }
 
-// mutating subcommands only lose fsmonitor; read-only ones lose every
-// configured hook & filter command as well
+// mutating subcommands keep hooks & filters; read-only ones lose every
+// configured hook & filter command
 async function withGitPolicy(
   args: string[],
   cwd: string,
-  options: { timeout: number; maxBuffer: number; signal?: AbortSignal }
+  options: { timeout: number; maxBuffer: number; signal?: AbortSignal },
+  { config = [], namesOnly }: GitCommandOptions
 ): Promise<{ args: string[] } | { error: string }>
 {
+  const extra = config.flatMap((setting) => ['-c', setting])
   if (MUTATING_SUBCOMMANDS.has(args[0] ?? ''))
   {
-    return { args: [...NO_FSMONITOR, ...args] }
+    return { args: [...EVERY_CALL_CONFIG, ...extra, ...args] }
   }
+  if (namesOnly) return { args: withReadOnlyGitPolicy(args, extra) }
   const overrides = await readOnlyConfigOverrides(cwd, options)
   if ('error' in overrides) return overrides
-  return { args: withReadOnlyGitPolicy(args, overrides.args) }
+  return { args: withReadOnlyGitPolicy(args, [...overrides.args, ...extra]) }
 }
 
 // explain a run git did not finish on its own; undefined for a normal exit
@@ -304,21 +399,27 @@ export async function runGitCommand(
     maxBuffer = DEFAULT_CHILD_PROCESS_MAX_BUFFER,
     signal,
     allowStdoutOnError = false,
+    literalPaths,
   } = options
 
   signal?.throwIfAborted()
-  const policy = await withGitPolicy(args, cwd, { timeout, maxBuffer, signal })
+  const limits = { timeout, maxBuffer, signal }
+  const policy = await withGitPolicy(args, cwd, limits, options)
   signal?.throwIfAborted()
   if ('error' in policy) return { output: '', error: policy.error }
   const result = await execGit(
     policy.args,
-    { cwd, timeout, maxBuffer, signal },
-    MUTATING_SUBCOMMANDS.has(args[0] ?? '')
+    { cwd, ...limits },
+    { mutating: MUTATING_SUBCOMMANDS.has(args[0] ?? ''), literalPaths }
   )
   signal?.throwIfAborted()
   if (result.ok)
   {
-    return { output: result.stdout.trimEnd() }
+    const warnings = result.stderr.trim()
+    return {
+      output: result.stdout.trimEnd(),
+      ...(warnings ? { warnings } : {}),
+    }
   }
 
   // a timeout or maxBuffer kill leaves partial stdout behind, so report the
@@ -326,18 +427,73 @@ export async function runGitCommand(
   const interrupted = interruptedGitError(result, timeout, maxBuffer)
   if (interrupted) return { output: '', error: interrupted }
 
-  if (allowStdoutOnError && result.stdout)
+  if (allowStdoutOnError && result.code === 1 && result.stdout)
   {
     return { output: result.stdout.trimEnd() }
   }
 
   return {
     output: '',
-    error: formatProcessError(result, {
-      includeStdout: true,
-      fallback: 'git command failed',
-    }),
+    error:
+      formatProcessError(result, {
+        includeStdout: true,
+        fallback: 'git command failed',
+      }) + gitLimitHint(result.stderr),
   }
+}
+
+// '-z' status entries as 'XY path' rows. '-z' names start at the repo root, so
+// prefix (rev-parse --show-prefix) makes them relative to the caller's folder,
+// the way git_add reads them
+export function shortStatusRows(output: string, prefix = ''): string[]
+{
+  const rows: string[] = []
+  const entries = output.split('\0')
+  for (let index = 0; index < entries.length; index++)
+  {
+    const entry = entries[index]!
+    if (!entry) continue
+    const code = entry.slice(0, 2)
+    // the status.branch header is no path
+    if (code === '##')
+    {
+      rows.push(entry)
+      continue
+    }
+    const name = displayPath(entry.slice(3), prefix)
+    // a rename or copy puts its old name in the next entry
+    rows.push(
+      /[RC]/.test(code)
+        ? `${code} ${displayPath(entries[++index] ?? '', prefix)} -> ${name}`
+        : `${code} ${name}`
+    )
+  }
+  return rows
+}
+
+// a repo-root path as seen from prefix, spelled as on disk; only a name
+// holding a control character is escaped, so it cannot fake another row
+export function displayPath(path: string, prefix = ''): string
+{
+  let name = path
+  if (prefix)
+  {
+    name = posix.relative(`/${prefix}`, `/${path}`)
+    if (path.endsWith('/')) name += name ? '/' : './'
+  }
+  return /\p{Cc}/u.test(name) ? JSON.stringify(name) : name
+}
+
+// the caller's folder inside its repo, '' at the root & else ending in '/'
+export async function repoPrefix(
+  cwd: string,
+  signal?: AbortSignal
+): Promise<string>
+{
+  const result = await runGitCommand(['rev-parse', '--show-prefix'], cwd, {
+    signal,
+  })
+  return result.error ? '' : result.output
 }
 
 // branch name, or detached@<sha> / unknown when HEAD is detached or unborn

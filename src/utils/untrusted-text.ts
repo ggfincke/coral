@@ -160,6 +160,12 @@ function escapeHiddenChar(code: number): string
     : `\\u{${code.toString(16)}}`
 }
 
+// a diff's last line comes w/o its LF, so a CRLF file leaves a bare CR there
+export function closeDiffLine(diff: string): string
+{
+  return diff.endsWith('\r') ? `${diff}\n` : diff
+}
+
 // a CR right before LF is an ordinary CRLF line ending, not a hidden control
 function isLineEndingCr(text: string, pos: number): boolean
 {

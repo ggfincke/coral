@@ -38,6 +38,8 @@ export class CutReply
   private windowCut = false
   // whitespace the held text ends in that the model may write again
   private repeatable = ''
+  // the part of it written again so far, held back until the rest is clear
+  private repeated = ''
 
   get pending(): boolean
   {
@@ -91,6 +93,7 @@ export class CutReply
   requestMessages(renderer?: string): OllamaMessage[]
   {
     const { content } = this.held
+    this.repeated = ''
     this.repeatable = isOpenEnded(renderer)
       ? content.slice(content.trimEnd().length)
       : ''
@@ -98,13 +101,26 @@ export class CutReply
   }
 
   // an open-ended renderer trims the held text, so the model writes its
-  // trailing whitespace again; drop that before it is shown or stored
+  // trailing whitespace again; drop that before it is shown or stored. a reply
+  // that ends inside it adds nothing, so what is held back then needs no flush
   dropRepeatedSpace(chunk: string): string
   {
+    const expected = this.repeatable
+    if (!expected) return chunk
+    const written = this.repeated + chunk
     let at = 0
-    while (at < chunk.length && chunk[at] === this.repeatable[at]) at++
-    this.repeatable = at === chunk.length ? this.repeatable.slice(at) : ''
-    return chunk.slice(at)
+    while (at < expected.length && written[at] === expected[at]) at++
+    if (at === written.length && at < expected.length)
+    {
+      this.repeated = written
+      return ''
+    }
+    this.repeatable = this.repeated = ''
+    // a partial match of mixed whitespace is a line indented differently, & cutting
+    // it would join the new line to the old indentation
+    return at === expected.length || isOneCharacter(expected)
+      ? written.slice(at)
+      : written
   }
 
   // why the reply is still incomplete; the latest cut speaks for a held one
@@ -124,6 +140,11 @@ export class CutReply
       thinking: this.held.thinking + piece.thinking,
     }
   }
+}
+
+function isOneCharacter(text: string): boolean
+{
+  return text === text[0]!.repeat(text.length)
 }
 
 function isOpenEnded(renderer?: string): boolean

@@ -32,7 +32,6 @@ test('a local-only listing returns while a hosted loader never resolves', async 
   const router = new RoutingInferenceClient(undefined, {
     ollama,
     loaders: { anthropic: stalled, openai: stalled },
-    hasCredentials: () => true,
   })
 
   assert.deepEqual(

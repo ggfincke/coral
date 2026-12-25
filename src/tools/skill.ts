@@ -20,9 +20,16 @@ function formatUnknownSkill(index: SkillIndex): string
   {
     return `Unknown skill. No skills are installed. ${PERSONAL_SKILLS_HINT}`
   }
-  return `Unknown skill. Available:\n${formatSkillCatalog(index, {
-    maxBytes: UNKNOWN_SKILL_CATALOG_MAX_BYTES,
-  })}`
+  // drop descriptions before names, so a long list still names every skill
+  const rows = formatSkillCatalog(index)
+  const list =
+    Buffer.byteLength(rows, 'utf-8') <= UNKNOWN_SKILL_CATALOG_MAX_BYTES
+      ? rows
+      : formatSkillCatalog(index, {
+          descriptionMaxChars: 0,
+          maxBytes: UNKNOWN_SKILL_CATALOG_MAX_BYTES,
+        })
+  return `Unknown skill. Available:\n${list}`
 }
 
 export function createSkillTool(skills: SkillIndex = EMPTY_SKILL_INDEX): Tool

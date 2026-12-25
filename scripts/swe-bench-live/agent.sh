@@ -14,7 +14,18 @@ export PATH="$PATH:/opt/coral/bin"
 
 /opt/coral/node /opt/coral/assets/relay.mjs 127.0.0.1:11434 \
   /run/ollama/ollama.sock > /out/relay.txt 2>&1 &
-sleep 1
+relay=$!
+answers="fetch('http://127.0.0.1:11434/api/tags',
+  { signal: AbortSignal.timeout(5000) })
+  .then((reply) => process.exit(reply.ok ? 0 : 1), () => process.exit(1))"
+ready=
+for _ in {1..60}; do
+  kill -0 "$relay" 2> /dev/null || break
+  /opt/coral/node -e "$answers" && ready=1 && break
+  sleep 0.5
+done
+# w/o a result file the run counts as broken, not as a miss by the model
+[ -n "$ready" ] || { echo 'Ollama does not answer' >> /out/relay.txt; exit 1; }
 
 /opt/coral/node /opt/coral/app/dist/cli/main.js exec \
   --model "$CORAL_PILOT_MODEL" --host http://127.0.0.1:11434 \

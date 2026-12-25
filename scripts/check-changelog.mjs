@@ -8,25 +8,52 @@ const packagePath = 'package.json'
 const packageLockPath = 'package-lock.json'
 const errors = []
 
-function escapeRegExp(value)
-{
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-}
+const HEADING_PATTERN = /^## \[([^\]]+)\](?: - (\d{4}-\d{2}-\d{2}))?$/
 
 function readJson(path)
 {
   return JSON.parse(readFileSync(path, 'utf8'))
 }
 
+function isValidIsoDate(value)
+{
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value)
+  if (!match) return false
+  const year = Number(match[1])
+  const month = Number(match[2])
+  const day = Number(match[3])
+  const date = new Date(Date.UTC(year, month - 1, day))
+  return (
+    date.getUTCFullYear() === year &&
+    date.getUTCMonth() === month - 1 &&
+    date.getUTCDate() === day
+  )
+}
+
 const pkg = readJson(packagePath)
 const changelog = readFileSync(changelogPath, 'utf8')
-const headings = [
-  ...changelog.matchAll(/^## \[([^\]]+)\](?: - (\d{4}-\d{2}-\d{2}))?$/gm),
-].map((match) => ({
-  date: match[2],
-  index: match.index ?? 0,
-  title: match[1],
-}))
+const rawHeadings = [...changelog.matchAll(/^## ([^\r\n]*)$/gm)].map(
+  (match) => ({
+    index: match.index ?? 0,
+    line: match[0],
+  })
+)
+
+const headings = []
+for (const raw of rawHeadings)
+{
+  const match = HEADING_PATTERN.exec(raw.line)
+  if (!match)
+  {
+    errors.push(`Malformed changelog heading: "${raw.line}".`)
+    continue
+  }
+  headings.push({
+    date: match[2],
+    index: raw.index,
+    title: match[1],
+  })
+}
 
 if (!changelog.startsWith('# Changelog\n'))
 {
@@ -38,7 +65,7 @@ if (headings.length === 0)
   errors.push('CHANGELOG.md must contain release headings.')
 }
 
-if (headings[0]?.title !== 'Unreleased')
+if (rawHeadings[0]?.line !== '## [Unreleased]')
 {
   errors.push('CHANGELOG.md must keep "## [Unreleased]" as the first entry.')
 }
@@ -54,20 +81,35 @@ if (duplicateHeadings.length > 0)
 
 for (const heading of headings)
 {
-  if (heading.title !== 'Unreleased' && !heading.date)
+  if (heading.title === 'Unreleased') continue
+  if (!heading.date)
   {
     errors.push(`Changelog entry ${heading.title} must include a date.`)
   }
+  else if (!isValidIsoDate(heading.date))
+  {
+    errors.push(
+      `Changelog entry ${heading.title} has an invalid date: ${heading.date}.`
+    )
+  }
 }
 
-const versionHeadingPattern = new RegExp(
-  `^## \\[${escapeRegExp(pkg.version)}\\] - \\d{4}-\\d{2}-\\d{2}$`,
-  'm'
-)
+const versionHeading = headings.find((heading) => heading.title === pkg.version)
 
-if (!versionHeadingPattern.test(changelog))
+if (!versionHeading || !versionHeading.date)
 {
   errors.push(`Missing changelog entry for package version ${pkg.version}.`)
+}
+
+const firstDatedHeading = headings.find(
+  (heading) => heading.title !== 'Unreleased' && heading.date
+)
+
+if (firstDatedHeading && firstDatedHeading.title !== pkg.version)
+{
+  errors.push(
+    `Changelog entry ${pkg.version} must be the first dated entry (found ${firstDatedHeading.title}).`
+  )
 }
 
 if (/https:\/\/github\.com\/user\/coral\b/.test(changelog))
@@ -77,8 +119,8 @@ if (/https:\/\/github\.com\/user\/coral\b/.test(changelog))
   )
 }
 
-const versionHeading = headings.find((heading) => heading.title === pkg.version)
-const nextHeading = headings.find(
+// stop at any `## ` heading so a malformed next heading cannot hide an empty release
+const nextHeading = rawHeadings.find(
   (heading) =>
     heading.index > (versionHeading?.index ?? Number.MAX_SAFE_INTEGER)
 )
@@ -90,10 +132,17 @@ if (versionHeading)
     nextHeading?.index ?? changelog.length
   )
 
-  if (!/^### /m.test(versionBody))
+  const firstCategory = /^### /m.exec(versionBody)
+  if (!firstCategory)
   {
     errors.push(
       `Changelog entry ${pkg.version} must include category headings.`
+    )
+  }
+  else if (!/^- \S/m.test(versionBody.slice(firstCategory.index)))
+  {
+    errors.push(
+      `Changelog entry ${pkg.version} must include at least one list item.`
     )
   }
 }

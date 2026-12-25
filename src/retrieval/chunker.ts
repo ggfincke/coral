@@ -5,6 +5,8 @@ import { CHUNKER_VERSION, type CodeChunk } from './types.js'
 
 export const MAX_CHUNK_LINES = 80
 const OVERLAP_LINES = 10
+// share of a window that may repeat, so windows of a few long lines still advance
+const MAX_OVERLAP_SHARE = 0.25
 export const MAX_CHUNK_CHARS = 6_000
 
 export function chunkText(content: string): CodeChunk[]
@@ -49,7 +51,11 @@ export function chunkText(content: string): CodeChunk[]
     }
 
     if (end >= lines.length) break
-    start = Math.max(end - OVERLAP_LINES, start + 1)
+    const overlap = Math.min(
+      OVERLAP_LINES,
+      Math.floor((end - start) * MAX_OVERLAP_SHARE)
+    )
+    start = end - overlap
   }
 
   return chunks

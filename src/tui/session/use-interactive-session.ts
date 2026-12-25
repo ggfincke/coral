@@ -14,6 +14,7 @@ import type { SessionData, SessionMeta } from '../../session/types.js'
 import { recordReliability } from '../../telemetry/store.js'
 import type { TodoItem } from '../../types/todo.js'
 import type { SessionCostSnapshot } from '../../types/session-cost.js'
+import { toErrorMessage } from '../../utils/errors.js'
 import {
   createShutdownCoordinator,
   registerSignalHandlers,
@@ -43,7 +44,7 @@ import {
 
 export interface InteractiveSessionView
 {
-  restoreSession: (session: SessionData, estimatedTokens: number) => void
+  restoreSession: (session: SessionData, agent: Agent) => void
   clearSession: () => void
   resetTokenUsage: (estimatedTokens: number) => void
 }
@@ -67,6 +68,11 @@ export interface TurnCompletion extends OperationCompletion
   // the store refused this snapshot as one it would not load back; set once
   // per run of refusals so the transcript names the cause a single time
   saveRefused: boolean
+  // why a failed save failed, in the store's own words
+  saveFailure?: string
+  // the session this conversation left for a new one, since another process
+  // changed its file
+  copiedFrom?: string
 }
 
 export type PermissionTransitionResult =
@@ -145,12 +151,15 @@ export interface InteractiveSession
   shutdown: () => Promise<void>
 }
 
-// persist through the store & remember whether the latest save was refused
-// as a snapshot the codec would not load back; a later success re-arms it
+// persist through the store & remember why the latest save failed, & whether it
+// was refused as a snapshot the codec would not load back; a success re-arms it
 class SaveRefusalTracker
 {
+  failure?: string
   private refused = false
   private claimed = false
+  // new session id -> the one it left, until a turn or the exit says so
+  private readonly moves = new Map<string, string>()
 
   readonly persist = (
     agent: Agent,
@@ -158,14 +167,40 @@ class SaveRefusalTracker
   ): SessionMeta | null =>
   {
     this.refused = false
+    this.failure = undefined
     const saved = persistAgentSession(agent, target, (error) =>
     {
+      this.failure = toErrorMessage(error)
       this.refused =
         error instanceof SessionPersistenceError &&
         error.code === 'invalid_snapshot'
     })
     if (saved) this.claimed = false
+    if (saved && target && saved.id !== target.id)
+    {
+      this.moves.set(saved.id, this.claimMove(target.id) ?? target.id)
+    }
     return saved
+  }
+
+  // the session that `id` was split from, told once
+  claimMove(id: string): string | undefined
+  {
+    const from = this.moves.get(id)
+    this.moves.delete(id)
+    return from
+  }
+
+  // what the user has not been told by the time Coral exits
+  exitNotices(): string[]
+  {
+    const notices = [...this.moves].map(
+      ([to, from]) =>
+        `Another Coral process changed session ${from}, so your conversation was saved as session ${to}.`
+    )
+    return this.failure
+      ? [...notices, `Session save failed on exit: ${this.failure}`]
+      : notices
   }
 
   // true once for the first refused save after a success
@@ -175,6 +210,12 @@ class SaveRefusalTracker
     this.claimed = true
     return true
   }
+}
+
+// stderr shares the screen with the UI, so wait until it has been torn down
+function reportAtExit(message: string): void
+{
+  process.once('exit', () => process.stderr.write(`${message}\n`))
 }
 
 function activeMcpMode(yolo: boolean): ActiveMcpMode
@@ -268,7 +309,11 @@ export function useInteractiveSession(
         isActiveSession: (id) => runtime.getSessionId() === id,
         applyTitle: (id, title) =>
         {
-          const renamed = renameSession(id, title)
+          const renamed = renameSession(
+            id,
+            title,
+            runtime.getSessionMeta()?.updatedAt
+          )
           if (renamed) runtime.updateCurrentSession(renamed)
         },
         // a settlement that lands inside the next turn leaves the save to that
@@ -358,8 +403,7 @@ export function useInteractiveSession(
       setSessionCost(nextAgent.getSessionCost())
       setActiveModel(nextAgent.getModel())
       setContextWindow(0)
-      if (restored)
-        viewRef.current.restoreSession(restored, nextAgent.getEstimatedTokens())
+      if (restored) viewRef.current.restoreSession(restored, nextAgent)
       fetchContextWindow(nextAgent)
       return true
     },
@@ -479,7 +523,7 @@ export function useInteractiveSession(
     {
       const current = runtime.getSessionMeta()
       if (!current) return false
-      const renamed = renameSession(current.id, title)
+      const renamed = renameSession(current.id, title, current.updatedAt)
       if (!renamed) return false
       runtime.updateCurrentSession(renamed)
       return true
@@ -644,13 +688,20 @@ export function useInteractiveSession(
         (finalAgent.getMessageCount() > 0 || runtime.getSessionId())
       )
       {
-        persistAgentSession(finalAgent, runtime.getSessionMeta())
+        saveRefusals.persist(finalAgent, runtime.getSessionMeta())
+        saveRefusals.exitNotices().forEach(reportAtExit)
       }
       const failure = results.find((result) => result.status === 'rejected')
       if (failure?.status === 'rejected') throw failure.reason
     })
     return closeRuntimeRef.current
-  }, [projectFileCatalog, retireProjectWatcher, runtime, titleGenerator])
+  }, [
+    projectFileCatalog,
+    retireProjectWatcher,
+    runtime,
+    saveRefusals,
+    titleGenerator,
+  ])
 
   const shutdownCoordinatorRef = useRef<(() => Promise<void>) | null>(null)
   const shutdown = useCallback(() =>
@@ -800,7 +851,16 @@ export function useInteractiveSession(
       // the context meter until the Agent changes; each turn retries it
       if (completion.accepted && contextWindowRef.current === 0)
         fetchContextWindow(handle.agent)
-      return { ...completion, saveRefused }
+      return {
+        ...completion,
+        saveRefused,
+        saveFailure:
+          completion.persistence === 'error' ? saveRefusals.failure : undefined,
+        copiedFrom:
+          completion.accepted && completion.session
+            ? saveRefusals.claimMove(completion.session.id)
+            : undefined,
+      }
     },
     [fetchContextWindow, runtime, saveRefusals, titleGenerator]
   )

@@ -111,16 +111,13 @@ export interface ModelControlsDependencies
   model: string
   cwd: string
   host?: string
-  // optional per-session profile override
-  contextProfile?: ContextProfile
   // optional pre-resolved memory budget (defaults to resolveMemoryBudget())
   memory?: MemoryBudget | Promise<MemoryBudget>
   // optional pre-fetched /api/tags list to avoid repeated list calls
   models?: readonly Model[]
   // optional pre-fetched /api/show metadata to avoid a second show call
   ollamaMetadata?: OllamaShowMetadata
-  // optional listModels/showModel seams for shared clients or tests
-  listModels?: (signal?: AbortSignal) => Promise<Model[]>
+  // optional showModel seam for hosted models; Ollama models use ollamaMetadata
   showModel?: (model: string, signal?: AbortSignal) => Promise<ModelInfo>
 }
 
@@ -133,12 +130,8 @@ export interface ResolvedModelControls
   reason?: string
   // distinct effective profile choices from a usable local calibration
   contextProfiles: ContextProfileOption[]
-  // active profile matching one of contextProfiles when calibrated
-  activeContextProfile?: ContextProfile
   // Ollama /api/show thinking metadata; undefined when hosted or unknown
   thinking?: OllamaThinkingMetadata
-  // raw Ollama /api/show capabilities when reported
-  capabilities?: string[]
   // normalized 64-hex Ollama manifest digest when available
   digest?: string
   // hosted effort defaults and levels for hosted models only
@@ -325,25 +318,21 @@ export async function resolveModelControls(
       model,
       provider,
       ...(digest ? { digest } : {}),
-      ...(metadata.capabilities ? { capabilities: metadata.capabilities } : {}),
       provenance: 'unavailable',
       reason: 'Embedding models cannot be used for chat',
       contextProfiles: [],
     }
   }
 
-  const listModels =
-    deps.listModels ??
-    (deps.models
-      ? async () => [...deps.models!]
-      : (requestSignal?: AbortSignal) =>
-          new OllamaClient(host).listModels(requestSignal))
+  const listModels = deps.models
+    ? async () => [...deps.models!]
+    : (requestSignal?: AbortSignal) =>
+        new OllamaClient(host).listModels(requestSignal)
   const context = await resolvePinnedContextWindow(
     {
       model,
       cwd: deps.cwd,
       host,
-      contextProfile: deps.contextProfile,
       memory: deps.memory ?? resolveMemoryBudget(),
       showModel: async () => metadata.info,
       listModels,
@@ -356,7 +345,6 @@ export async function resolveModelControls(
       model,
       provider,
       ...(digest ? { digest } : {}),
-      ...(metadata.capabilities ? { capabilities: metadata.capabilities } : {}),
       ...(metadata.thinking ? { thinking: metadata.thinking } : {}),
       provenance: 'unavailable',
       reason: 'Model reported no context window',
@@ -372,11 +360,7 @@ export async function resolveModelControls(
     ...(context.provenance ? { provenance: context.provenance } : {}),
     ...(reason ? { reason } : {}),
     contextProfiles: context.profileOptions ?? [],
-    ...(context.activeProfile
-      ? { activeContextProfile: context.activeProfile }
-      : {}),
     ...(metadata.thinking ? { thinking: metadata.thinking } : {}),
-    ...(metadata.capabilities ? { capabilities: metadata.capabilities } : {}),
     ...(digest ? { digest } : {}),
   }
 }

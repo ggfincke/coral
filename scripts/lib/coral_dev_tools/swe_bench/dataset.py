@@ -59,10 +59,12 @@ def prepare(work: Path) -> None:
 
     listing = read_issue_list()
     wanted = {entry["id"] for entry in listing["issues"]}
-    downloads = work / "downloads"
-    downloads.mkdir(parents=True, exist_ok=True)
     rows = []
     for source in listing["sources"]:
+        # every revision reuses the same file names
+        dataset = source["dataset"].replace("/", "__")
+        downloads = work / "downloads" / dataset / source["revision"]
+        downloads.mkdir(parents=True, exist_ok=True)
         for path in _split_files(source):
             target = downloads / Path(path).name
             if not target.exists():

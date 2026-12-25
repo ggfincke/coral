@@ -43,16 +43,29 @@ export async function serveAcpStdio(
   const abortForSignal = (): void => connection.close()
   process.once('SIGINT', abortForSignal)
   process.once('SIGTERM', abortForSignal)
+  // the client's terminal closed or its ssh session dropped. that sends SIGHUP
+  // twice, so it stays handled until the turn is saved
+  process.on('SIGHUP', abortForSignal)
 
   try
   {
     await connection.closed
+    // a client that left is an ordinary end; an oversized message is not
+    const { reason } = connection.signal
+    if (reason instanceof acp.MessageTooLargeError) throw reason
   }
   finally
   {
     process.off('SIGINT', abortForSignal)
     process.off('SIGTERM', abortForSignal)
-    await controller.shutdown()
+    try
+    {
+      await controller.shutdown()
+    }
+    finally
+    {
+      process.off('SIGHUP', abortForSignal)
+    }
   }
 }
 

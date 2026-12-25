@@ -3,12 +3,20 @@
 
 from __future__ import annotations
 
-import json
 import re
 import shutil
 from pathlib import Path
 
-from coral_dev_tools.swe_bench.containers import Job, interactive, run_job
+from coral_dev_tools.swe_bench.containers import (
+    BadOutput,
+    Job,
+    interactive,
+    load_json,
+    raise_if_stopped,
+    read_output_text,
+    run_job,
+    save_json,
+)
 from coral_dev_tools.swe_bench.dataset import Issue
 from coral_dev_tools.swe_bench.grading import Grade, grade
 from coral_dev_tools.swe_bench.toolbox import tool_mounts
@@ -25,10 +33,11 @@ MAX_LEAKED_SHARE = 0.2
 
 # return why an issue cannot be used, with the evidence for it
 def check_issue(issue: Issue, work: Path) -> dict:
+    raise_if_stopped()
     out = work / "checks" / issue.id
     done = out / "check.json"
-    if done.exists():
-        return json.loads(done.read_text())
+    if saved := load_json(done):
+        return saved
     problems, evidence = _probe(issue, work, out / "probe")
     # the slow part, so each step runs only while the issue still looks usable
     if not problems:
@@ -45,7 +54,7 @@ def check_issue(issue: Issue, work: Path) -> dict:
         if untouched.verdict != "failed":
             problems.append(f"the unchanged repo is {untouched.verdict}")
     result = {"id": issue.id, "problems": problems, "evidence": evidence}
-    done.write_text(json.dumps(result, indent=2))
+    save_json(done, result)
     return result
 
 
@@ -72,9 +81,14 @@ def telling_lines(patch: str) -> list[str]:
 
 # grade a patch, or return the result an interrupted check already has
 def _graded(issue: Issue, patch: str, out: Path) -> Grade:
-    done = out / "grade.json"
-    if done.exists():
-        return Grade(**json.loads(done.read_text()))
+    saved = load_json(out / "grade.json")
+    if (
+        saved
+        and set(saved) == {"verdict", "detail"}
+        and isinstance(saved["verdict"], str)
+        and isinstance(saved["detail"], str)
+    ):
+        return Grade(**saved)
     return grade(issue, patch, out)
 
 
@@ -83,26 +97,33 @@ def _probe(issue: Issue, work: Path, out: Path) -> tuple[list[str], dict]:
         shutil.rmtree(out)
     inputs = out / "in"
     inputs.mkdir(parents=True)
+    (out / "out").mkdir()
     row = issue.row
     commits = re.findall(r"[0-9a-f]{40}", " ".join(issue.lines("commit_urls")))
     lines = telling_lines(row["patch"]) + telling_lines(row["test_patch"])
     (inputs / "fix-commits.txt").write_text("".join(f"{c}\n" for c in commits))
     (inputs / "fix-lines.txt").write_text("".join(f"{line}\n" for line in lines))
     mounts = {inputs: "/w", **tool_mounts(work)}
-    code = run_job(Job(issue.image, interactive("probe.sh"), out, mounts=mounts))
+    code = run_job(
+        Job(issue.image, interactive("probe.sh"), out / "out", mounts=mounts)
+    )
+    problems = []
 
     def saved(name: str) -> str:
-        path = out / name
-        return path.read_text(errors="ignore").strip() if path.exists() else ""
+        try:
+            return (read_output_text(out / "out" / name) or "").strip()
+        except BadOutput as error:
+            problems.append(str(error))
+            return ""
 
-    problems = []
     if code != 0:
         problems.append(f"the probe exited with {code}")
     if not saved("node.txt").startswith("v"):
         problems.append("Node does not run in the image")
     if not saved("rg.txt").startswith("ripgrep"):
         problems.append("ripgrep does not run in the image")
-    if saved("head.txt") != row["base_commit"]:
+    head = saved("head.txt")
+    if head != row["base_commit"]:
         problems.append("the image is not at the issue's base commit")
     if saved("surviving-commits.txt"):
         problems.append("the fix is still in the Git history")
@@ -117,7 +138,7 @@ def _probe(issue: Issue, work: Path, out: Path) -> tuple[list[str], dict]:
         if new and len(found) / len(new) > MAX_LEAKED_SHARE:
             problems.append(f"the image already holds text from the {part}")
     evidence = {
-        "head": saved("head.txt"),
+        "head": head,
         "leaked lines": leaked,
     }
     return problems, evidence

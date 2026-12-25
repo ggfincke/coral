@@ -1,7 +1,7 @@
 // src/tools/write.ts
 // write content to a file, creating directories as needed
 
-import { writeFile, mkdir } from 'node:fs/promises'
+import { mkdir } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import type { Tool, ToolExecutionContext, ToolResult } from './tool.js'
 import { checkWorkspacePath } from '../shared/workspace-path.js'
@@ -11,11 +11,20 @@ import { computeDiff } from '../utils/diff.js'
 import { toErrorMessage } from '../utils/errors.js'
 import { formatNotUtf8Refusal } from './file-utils.js'
 import {
-  EXCLUSIVE_CREATE_FLAGS,
+  createRegularFile,
   overwriteRegularFile,
   readOptionalPreviousTextFile,
   TEXT_FILE_READ_LIMIT_BYTES,
 } from '../utils/file-read.js'
+
+// a new path that starts or ends in whitespace is a slip: it looks like the
+// plain one everywhere & leaves the intended file alone
+function outerWhitespaceError(rawPath: string): string | null
+{
+  return rawPath.trim() === rawPath
+    ? null
+    : `Refusing to create ${JSON.stringify(rawPath)}: the path starts or ends with whitespace. Remove it & call the tool again.`
+}
 
 export const writeTool: Tool = {
   name: 'write_file',
@@ -33,7 +42,8 @@ export const writeTool: Tool = {
   {
     const cwd = context?.cwd ?? getCwd()
     const rawPath = args.path as string
-    const content = args.content as string
+    // half a surrogate pair is written as U+FFFD; keep the text undo will find
+    const content = (args.content as string).toWellFormed()
     const contentBytes = Buffer.byteLength(content, 'utf-8')
     const allowOutside = context?.allowOutsideWorkspace === true
     let path = rawPath
@@ -46,14 +56,32 @@ export const writeTool: Tool = {
       // allow approved outside-workspace writes without undo capture
       if (allowOutside)
       {
-        // keep a non-UTF-8 file's bytes intact even w/o undo capture
+        // leave alone what can't be read back as text, since there is no undo
         const existing = await readOptionalPreviousTextFile(path)
-        if (existing.ok && existing.lossy)
+        if (!existing.ok)
+        {
+          return {
+            output: '',
+            error: `Refusing to write ${path}: ${existing.message}`,
+          }
+        }
+        if (existing.lossy)
         {
           return { output: '', error: formatNotUtf8Refusal('write', path) }
         }
-        await mkdir(dirname(path), { recursive: true })
-        await writeFile(path, content, 'utf-8')
+        if (existing.existed)
+        {
+          await overwriteRegularFile(path, content, {
+            original: existing.content,
+          })
+        }
+        else
+        {
+          const error = outerWhitespaceError(rawPath)
+          if (error) return { output: '', error }
+          await mkdir(dirname(path), { recursive: true })
+          await createRegularFile(path, content)
+        }
         context?.observeFile?.(path, content)
         return {
           output:
@@ -94,15 +122,20 @@ export const writeTool: Tool = {
 
       if (before.existed)
       {
-        await overwriteRegularFile(path, content, { root: allowed.root })
+        await overwriteRegularFile(path, content, {
+          root: allowed.root,
+          original: before.content,
+        })
       }
       else
       {
+        const error = outerWhitespaceError(rawPath)
+        if (error) return { output: '', error }
         await mkdir(dirname(path), { recursive: true })
-        await writeFile(path, content, {
-          encoding: 'utf-8',
-          flag: EXCLUSIVE_CREATE_FLAGS,
-        })
+        // a folder on the way may have become a link since the first check
+        const created = await checkWorkspacePath(cwd, path, false)
+        if (!created.ok) return { output: '', error: created.error }
+        await createRegularFile(path, content)
       }
       context?.observeFile?.(path, content)
       return {

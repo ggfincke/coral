@@ -20,8 +20,15 @@ import { coralHomePath } from '../utils/coral-home.js'
 import { ensurePrivateDir } from '../utils/fs.js'
 import { toErrorMessage } from '../utils/errors.js'
 import { isPlainObject } from '../utils/guards.js'
-import { writeJsonFile } from '../utils/json.js'
-import { sanitizeUntrustedText } from '../utils/untrusted-text.js'
+import {
+  removeStaleTemps,
+  writeJsonFile,
+  writeNewPrivateFile,
+} from '../utils/json.js'
+import {
+  isUnsafeTerminalControl,
+  sanitizeUntrustedText,
+} from '../utils/untrusted-text.js'
 import {
   JOB_PHASES,
   JOB_STATUSES,
@@ -92,6 +99,47 @@ export function isJobCommandList(value: unknown): value is string[]
   )
 }
 
+// a raw control character can hide part of a command from the person approving
+// it, so new commands are refused; stored records w/ one still load
+export function jobCommandControlError(command: string): string | undefined
+{
+  for (const char of command)
+  {
+    const code = char.codePointAt(0)!
+    if (!isUnsafeTerminalControl(code)) continue
+    const name = `U+${code.toString(16).toUpperCase().padStart(4, '0')}`
+    return code === 0x0d
+      ? `contains a carriage return (${name}); use LF-only line endings`
+      : `contains a raw control character (${name}); write it as an escape such as $'\\x1b' instead`
+  }
+  return undefined
+}
+
+export function assertVisibleJobCommands(
+  spec: Pick<JobSpec, 'setup' | 'checks'>
+): void
+{
+  for (const field of ['setup', 'checks'] as const)
+  {
+    for (const [index, command] of spec[field].entries())
+    {
+      const problem = jobCommandControlError(command)
+      if (problem)
+        throw new Error(`Task ${field} command ${index + 1} ${problem}.`)
+    }
+  }
+}
+
+// a path below the source checkout, never one that leaves it
+function isRepositoryFolder(value: unknown): boolean
+{
+  return (
+    nonempty(value, 4096) &&
+    !isAbsolute(value) &&
+    !value.split('/').includes('..')
+  )
+}
+
 // names the first spec field the record would refuse, so callers can report it
 function specProblem(value: unknown): string | undefined
 {
@@ -114,6 +162,10 @@ function specProblem(value: unknown): string | undefined
     [
       'repository.commit',
       typeof repository.commit === 'string' && SHA.test(repository.commit),
+    ],
+    [
+      'repository.folder',
+      repository.folder === undefined || isRepositoryFolder(repository.folder),
     ],
     ['setup', isJobCommandList(value.setup)],
     ['checks', isJobCommandList(value.checks)],
@@ -140,7 +192,9 @@ export function parseJobSpec(value: unknown): JobSpec
     throw new Error(
       `Invalid task specification field ${problem}: it is missing, blank, too long, contains a NUL byte, or is out of range. Keep repository identity, objective, model, plan, command arrays, and positive execution limits intact.`
     )
-  return structuredClone(value as JobSpec)
+  const spec = structuredClone(value as JobSpec)
+  assertVisibleJobCommands(spec)
+  return spec
 }
 
 export function isValidJobRecord(value: unknown): value is JobRecord
@@ -367,6 +421,8 @@ export function jobSpecDigest(spec: JobSpec): string
           source: spec.repository.source,
           commonDir: spec.repository.commonDir,
           commit: spec.repository.commit,
+          // left out when absent, so approvals made before the field still match
+          folder: spec.repository.folder,
         },
         plan: spec.plan,
         setup: spec.setup,
@@ -378,6 +434,22 @@ export function jobSpecDigest(spec: JobSpec): string
     .digest('hex')
 }
 
+// Coral 0.17 named task branches codex/job-<id>. such a record is not
+// supported, but its edits are intact, so the refusal says how to convert it
+function oldBranchProblem(id: string, value: unknown): string | undefined
+{
+  if (!isPlainObject(value) || !isPlainObject(value.worktree)) return undefined
+  const branch = `codex/job-${id}`
+  const next = jobBranchName(id)
+  const converted = {
+    ...value,
+    worktree: { ...value.worktree, branch: next },
+  }
+  if (value.worktree.branch !== branch || !isValidJobRecord(converted))
+    return undefined
+  return `Task ${id} was made by Coral 0.17, which named its branch ${branch}. Its edits are still in ${String(value.worktree.path)}. To use it here, run git branch -m ${branch} ${next} in ${converted.spec.repository.source}, then change the same name in ${jobRecordPath(id)}.`
+}
+
 export function readJob(id: string): JobRecord
 {
   assertStateDirectories(id)
@@ -387,7 +459,8 @@ export function readJob(id: string): JobRecord
   if (!isValidJobRecord(value) || value.id !== id)
   {
     throw new Error(
-      `Invalid task record ${id}; preserve the file and correct the draft or restore its last valid record`
+      oldBranchProblem(id, value) ??
+        `Invalid task record ${id}; preserve the file and correct the draft or restore its last valid record`
     )
   }
   return value
@@ -443,6 +516,8 @@ export function listJobRecords(): JobListing
       continue
     try
     {
+      const directory = jobDirectory(entry.name)
+      removeStaleTemps(directory, readdirSync(directory))
       listing.jobs.push(readJob(entry.name))
     }
     catch (error)
@@ -624,10 +699,8 @@ export function writeJobSnapshot(id: string, session: SessionData): string
   if (Buffer.byteLength(data) > MAX_SNAPSHOT_BYTES)
     throw new Error(`Task ${id} checkpoint is too large`)
   const name = `snapshot-${randomUUID()}.json`
-  writeFileSync(join(prepareDirectory(id), name), data, {
-    flag: 'wx',
-    mode: 0o600,
-  })
+  // the record will name this file, so its bytes have to reach the disk first
+  writeNewPrivateFile(join(prepareDirectory(id), name), data, true)
   return name
 }
 

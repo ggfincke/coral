@@ -1,6 +1,8 @@
 // src/tui/transcript/plain.ts
 // plain-text block lines shared by raw mode, previews, & expanded views
 
+import { ellipsize } from '../../utils/ellipsize.js'
+import { stringifyForDisplay } from '../../utils/untrusted-text.js'
 import type { OutputBlock } from './types.js'
 import { sanitizeUntrustedText } from './sanitize.js'
 
@@ -20,11 +22,7 @@ function blockLines(block: OutputBlock): string[]
       return ['[thinking]', ...block.content.split('\n')]
     case 'tool_call':
     {
-      let args = JSON.stringify(block.args)
-      if (args.length > TOOL_ARGS_BUDGET)
-      {
-        args = `${args.slice(0, TOOL_ARGS_BUDGET - 1)}…`
-      }
+      const args = ellipsize(stringifyForDisplay(block.args), TOOL_ARGS_BUDGET)
       const suffix =
         block.status === 'error'
           ? ' (error)'
@@ -58,7 +56,7 @@ export function formatBlocksPlain(blocks: readonly OutputBlock[]): string[]
   const lines: string[] = []
   for (const block of blocks)
   {
-    lines.push(...formatBlockPlain(block))
+    for (const line of formatBlockPlain(block)) lines.push(line)
   }
   return lines
 }

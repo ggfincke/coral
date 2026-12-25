@@ -2,12 +2,12 @@
 // list directory contents as an indented tree
 
 import { readdir, stat } from 'node:fs/promises'
-import type { Dirent } from 'node:fs'
 import { join } from 'node:path'
 import type { Tool, ToolExecutionContext, ToolResult } from './tool.js'
 import { getCwd } from '../cwd.js'
 import { checkWorkspacePath } from '../shared/workspace-path.js'
 import { clamp } from '../utils/clamp.js'
+import { toErrorMessage } from '../utils/errors.js'
 import { createIgnoredEntrySet } from '../shared/ignored-entries.js'
 import {
   formatProjectDirectoryPath,
@@ -32,70 +32,75 @@ interface Entry
   isSymlink: boolean
 }
 
-// traverse the tree depth-first so children stay attached to their parent
+// visible entries of one directory in name order, w/ one past the cap so the
+// caller can tell a full list from a cut one
+async function readEntries(dir: string, depth: number): Promise<Entry[]>
+{
+  const dirents = (await readdir(dir, { withFileTypes: true }))
+    .filter((d) => shouldIncludeProjectTreeEntry(d.name, IGNORED))
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .slice(0, MAX_ENTRIES + 1)
+  const entries: Entry[] = []
+  for (const dirent of dirents)
+  {
+    const isSymlink = dirent.isSymbolicLink()
+    // a dangling link still shows, as a link that is no directory
+    const isDir = isSymlink
+      ? await stat(join(dir, dirent.name)).then(
+          (info) => info.isDirectory(),
+          () => false
+        )
+      : dirent.isDirectory()
+    entries.push({ name: dirent.name, depth, isDir, isSymlink })
+  }
+  return entries
+}
+
+// the requested directory's own entries come first, so one big child cannot
+// hide its siblings; children then share what is left of the cap, depth-first
+// so they stay attached to their parent. throws when root cannot be read
 async function collectEntries(
   root: string,
   maxDepth: number
 ): Promise<{ entries: Entry[]; truncated: boolean }>
 {
+  const top = await readEntries(root, 0)
+  if (top.length > MAX_ENTRIES)
+  {
+    return { entries: top.slice(0, MAX_ENTRIES), truncated: true }
+  }
+
   const entries: Entry[] = []
+  let room = MAX_ENTRIES - top.length
   let truncated = false
 
-  async function walk(dir: string, depth: number): Promise<void>
+  async function walkChildren(dir: string, entry: Entry): Promise<void>
   {
-    let dirents: Dirent[]
-    try
-    {
-      dirents = await readdir(dir, { withFileTypes: true })
-    }
-    catch
+    const depth = entry.depth + 1
+    if (truncated || !entry.isDir || entry.isSymlink || !(depth < maxDepth))
     {
       return
     }
-
-    const filtered = dirents
-      .filter((d) => shouldIncludeProjectTreeEntry(d.name, IGNORED))
-      .sort((a, b) => a.name.localeCompare(b.name))
-
-    for (const dirent of filtered)
+    const path = join(dir, entry.name)
+    for (const child of await readEntries(path, depth).catch(() => []))
     {
-      const isSymlink = dirent.isSymbolicLink()
-      let isDir = dirent.isDirectory()
-
-      if (isSymlink)
-      {
-        try
-        {
-          const stats = await stat(join(dir, dirent.name))
-          isDir = stats.isDirectory()
-        }
-        catch
-        {
-          continue
-        }
-      }
-
-      entries.push({ name: dirent.name, depth, isDir, isSymlink })
-
-      if (entries.length >= MAX_ENTRIES)
+      if (room === 0)
       {
         truncated = true
         return
       }
-
-      if (isDir && !isSymlink && depth + 1 < maxDepth)
-      {
-        await walk(join(dir, dirent.name), depth + 1)
-
-        if (truncated)
-        {
-          return
-        }
-      }
+      room--
+      entries.push(child)
+      await walkChildren(path, child)
+      if (truncated) return
     }
   }
 
-  await walk(root, 0)
+  for (const entry of top)
+  {
+    entries.push(entry)
+    await walkChildren(root, entry)
+  }
   return { entries, truncated }
 }
 
@@ -174,13 +179,21 @@ export const listFilesTool: Tool = {
       return { output: '', error: `Cannot access ${path}: no such directory` }
     }
 
-    const { entries, truncated } = await collectEntries(path, depth)
-
-    if (entries.length === 0)
+    try
     {
-      return { output: `${formatProjectDirectoryPath(cwd, path)} (empty)` }
+      const { entries, truncated } = await collectEntries(path, depth)
+      if (entries.length === 0)
+      {
+        return { output: `${formatProjectDirectoryPath(cwd, path)} (empty)` }
+      }
+      return { output: formatTree(cwd, path, entries, truncated) }
     }
-
-    return { output: formatTree(cwd, path, entries, truncated) }
+    catch (err)
+    {
+      return {
+        output: '',
+        error: `Cannot read ${path}: ${toErrorMessage(err)}`,
+      }
+    }
   },
 }

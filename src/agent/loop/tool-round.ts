@@ -23,11 +23,7 @@ import { cloneTodoItems, type TodoState } from '../../types/todo.js'
 import { formatStoredToolResult } from '../../types/tool-result.js'
 import type { UndoFileChange, UndoTodoChange } from '../../types/undo.js'
 import { raceAbort } from '../../utils/abort.js'
-import {
-  ellipsize,
-  trimLeadingLowSurrogate,
-  trimTrailingHighSurrogate,
-} from '../../utils/ellipsize.js'
+import { ellipsize, trimTrailingHighSurrogate } from '../../utils/ellipsize.js'
 import { toError, toErrorMessage } from '../../utils/errors.js'
 import { cloneFrozenJson } from '../../utils/json.js'
 import {
@@ -40,10 +36,13 @@ import { normalizeToolName } from '../../utils/tool-name.js'
 import { sanitizeUntrustedText } from '../../utils/untrusted-text.js'
 import type { AgentEvents, ToolApprovalDecision } from '../contracts.js'
 import type { DoomLoopDetector, DoomLoopTrip } from './doom-loop.js'
+import type { EditDiff } from './edit-verification.js'
 import { estimateModelRequestMessageTokens } from '../request/projection.js'
+import { toolTruncationMarker, truncateToolText } from '../state/compaction.js'
 
 // bound echoed arguments without changing the full invocation sent to tools
 const MAX_STORED_TOOL_ARGUMENT_TOKENS = 2_048
+const TOOL_CALL_INTERRUPTED = 'Tool call interrupted'
 const TOOL_RESULT_OMITTED = '[tool result omitted to fit request budget]'
 const TOOL_RESULT_REDACTED_OMITTED =
   '[tool result omitted to fit request budget; redacted content was present]'
@@ -89,7 +88,7 @@ export interface ToolResultRoundAllowance
 
 export interface ToolRoundEffects
 {
-  readonly editDiffs: readonly string[]
+  readonly editDiffs: readonly EditDiff[]
   readonly fileChanges: readonly UndoFileChange[]
   readonly todoChange?: UndoTodoChange
 }
@@ -153,7 +152,7 @@ interface MutableToolRoundOutcome
 {
   toolResults: OllamaMessage[]
   effects: {
-    editDiffs: string[]
+    editDiffs: EditDiff[]
     fileChanges: UndoFileChange[]
     todoChange?: UndoTodoChange
   }
@@ -262,7 +261,7 @@ function padInterruptedResults(
       Object.freeze({
         role: 'tool',
         tool_name: calls[index]!.function.name,
-        content: formatStoredToolResult('', 'Tool call interrupted'),
+        content: formatStoredToolResult('', TOOL_CALL_INTERRUPTED),
       })
     )
   }
@@ -509,6 +508,22 @@ export class ToolRoundExecutor
   }): Promise<void>
   {
     let toolIndex = 0
+    // answer the current call instead of running it when an await was aborted
+    const interrupted = (invocation: ToolInvocation): boolean =>
+    {
+      if (!input.signal?.aborted) return false
+      this.recordToolOutcome({
+        invocation,
+        result: toolError(TOOL_CALL_INTERRUPTED),
+        budget: input.budget,
+        events: input.events,
+        doomLoop: input.doomLoop,
+        outcome: input.outcome,
+        trackDoom: false,
+      })
+      input.outcome.aborted = true
+      return true
+    }
 
     while (toolIndex < input.calls.length)
     {
@@ -662,6 +677,7 @@ export class ToolRoundExecutor
         invocation.args,
         this.cwd
       )
+      if (interrupted(invocation)) break
       const policy = this.resolveInvocationPolicy(
         invocation.name,
         crossesWorkspace || protectedPath
@@ -678,7 +694,7 @@ export class ToolRoundExecutor
           events: input.events,
           doomLoop: input.doomLoop,
           outcome: input.outcome,
-          trackDoom: false,
+          denied: true,
         })
         continue
       }
@@ -702,24 +718,18 @@ export class ToolRoundExecutor
         }
         catch (error)
         {
-          const message = input.signal?.aborted
-            ? 'Tool call interrupted'
-            : `Tool approval failed for ${invocation.name}: ${toErrorMessage(error)}`
+          if (interrupted(invocation)) break
           this.recordToolOutcome({
             invocation,
-            result: toolError(message),
+            result: toolError(
+              `Tool approval failed for ${invocation.name}: ${toErrorMessage(error)}`
+            ),
             budget: input.budget,
             events: input.events,
             doomLoop: input.doomLoop,
             outcome: input.outcome,
             trackDoom: false,
           })
-
-          if (input.signal?.aborted)
-          {
-            input.outcome.aborted = true
-            break
-          }
           continue
         }
 
@@ -733,12 +743,13 @@ export class ToolRoundExecutor
             events: input.events,
             doomLoop: input.doomLoop,
             outcome: input.outcome,
-            trackDoom: false,
+            denied: true,
           })
           continue
         }
       }
 
+      if (interrupted(invocation)) break
       const result = await this.executeTool(
         input.catalog,
         invocation.name,
@@ -767,7 +778,7 @@ export class ToolRoundExecutor
         this.buildToolMessage(
           pending.function.name,
           '',
-          'Tool call interrupted',
+          TOOL_CALL_INTERRUPTED,
           input.budget
         )
       )
@@ -843,6 +854,8 @@ export class ToolRoundExecutor
     signal?: AbortSignal
   ): Promise<ToolResult>
   {
+    // file tools do not watch the signal, so nothing may start after an abort
+    if (signal?.aborted) return toolError(TOOL_CALL_INTERRUPTED)
     try
     {
       const tool = catalog.get(toolName)!
@@ -891,32 +904,16 @@ export class ToolRoundExecutor
     )
     const maxTokens =
       minimumTokens + Math.floor(extraTokens / budget.remainingCalls)
-    const redactionNote = rawContent.includes('[redacted]')
-      ? '\n[redacted] content was present in omitted output'
-      : ''
-    const marker =
-      `\n\n[output truncated from ${rawContent.length} chars to fit request budget` +
-      ` — narrow the scope (e.g. diff a specific path) to see the rest]` +
-      `${redactionNote}\n\n`
+    const marker = toolTruncationMarker(rawContent)
     const maxRetainedChars = Math.max(
       Math.min(rawContent.length - 1, budget.maxOutputChars - marker.length),
       0
     )
-    const messageForRetainedChars = (retainedChars: number): OllamaMessage =>
-    {
-      const headChars = Math.ceil(retainedChars * 0.75)
-      const tailChars = Math.max(retainedChars - headChars, 0)
-      const head = trimTrailingHighSurrogate(rawContent.slice(0, headChars))
-      const tail =
-        tailChars > 0
-          ? trimLeadingLowSurrogate(rawContent.slice(-tailChars))
-          : ''
-      return {
-        role: 'tool',
-        tool_name: toolName,
-        content: `${head}${marker}${tail}`,
-      }
-    }
+    const messageForRetainedChars = (retainedChars: number): OllamaMessage => ({
+      role: 'tool',
+      tool_name: toolName,
+      content: truncateToolText(rawContent, marker, retainedChars),
+    })
     const full: OllamaMessage = {
       role: 'tool',
       tool_name: toolName,
@@ -929,7 +926,7 @@ export class ToolRoundExecutor
 
     if (estimateModelRequestMessageTokens(full) > maxTokens)
     {
-      const notice = redactionNote
+      const notice = rawContent.includes('[redacted]')
         ? TOOL_RESULT_REDACTED_OMITTED
         : TOOL_RESULT_OMITTED
       const fallback: OllamaMessage = {
@@ -977,6 +974,8 @@ export class ToolRoundExecutor
     doomLoop: DoomLoopDetector
     outcome: MutableToolRoundOutcome
     trackDoom?: boolean
+    // the call was refused, by policy or by the user, & never ran
+    denied?: boolean
   }): void
   {
     this.stageToolOutcome(input)
@@ -990,6 +989,8 @@ export class ToolRoundExecutor
     doomLoop: DoomLoopDetector
     outcome: MutableToolRoundOutcome
     trackDoom?: boolean
+    // the call was refused, by policy or by the user, & never ran
+    denied?: boolean
   }): void
   {
     input.outcome.toolResults.push(
@@ -1002,7 +1003,13 @@ export class ToolRoundExecutor
     )
     if (input.result.diff)
     {
-      input.outcome.effects.editDiffs.push(input.result.diff)
+      const { change, diff } = input.result
+      const path = change?.path ?? input.invocation.args.path
+      input.outcome.effects.editDiffs.push({
+        path: typeof path === 'string' ? path : input.invocation.name,
+        diff,
+        change,
+      })
     }
     if (input.result.change)
     {
@@ -1034,6 +1041,7 @@ export class ToolRoundExecutor
             {
               mutated: didMutateWorkspace(input.invocation.name, input.result),
               output: input.result.output,
+              denied: input.denied,
             }
           )
     if (trip && !input.outcome.doomTrip) input.outcome.doomTrip = trip

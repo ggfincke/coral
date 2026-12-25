@@ -6,7 +6,10 @@ import chalk from 'chalk'
 import { band } from '../paint.js'
 import { fillStyle, style } from '../theme.js'
 import { expandTabs, padEnd, physicalLines, visibleWidth } from '../wrap.js'
-import { revealUntrustedText } from '../../utils/untrusted-text.js'
+import {
+  closeDiffLine,
+  revealUntrustedText,
+} from '../../utils/untrusted-text.js'
 
 const HUNK_HEADER = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/
 
@@ -477,7 +480,9 @@ export function renderUnifiedDiff(unified: string, width: number): string[]
 {
   const wordDiffDeadline = Date.now() + WORD_DIFF_BUDGET_MS
   // controls show escaped so an OSC run can never hide whole diff lines
-  const rawLines = revealUntrustedText(unified).replace(/\n$/, '').split('\n')
+  const rawLines = revealUntrustedText(closeDiffLine(unified))
+    .replace(/\n$/, '')
+    .split('\n')
   const geometry = rowGeometry(rawLines, width)
 
   return parseItems(rawLines).flatMap((item) =>

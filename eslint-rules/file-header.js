@@ -1,19 +1,25 @@
 // eslint-rules/file-header.js
 // validate exact two-line repo-relative file headers
 
-import { isAbsolute, relative } from 'node:path'
-
-import { getFilename, getSourceCode, REPO_ROOT } from './ruleContext.js'
-
-const normalizePath = (value) => value.replace(/\\/g, '/')
-
-const resolveRelativePath = (filename) =>
-  normalizePath(isAbsolute(filename) ? relative(REPO_ROOT, filename) : filename)
+import {
+  getFilename,
+  getSourceCode,
+  resolveRelativePath,
+} from './ruleContext.js'
 
 const descriptionText = (comment) => comment.value.trim()
 
 const isTaggedDescription = (description) =>
   /^(?:[*!?](?:\s|$)|todo(?:\([^)]*\))?:?\s)/i.test(description)
+
+const KNOWN_PATH_EXTENSION = /\.(?:[cm]?[jt]sx?|py|sh)$/i
+
+const looksLikePath = (value) =>
+  value.length > 0 &&
+  !/\s/.test(value) &&
+  !value.startsWith('/') &&
+  !value.includes('://') &&
+  (value.includes('/') || KNOWN_PATH_EXTENSION.test(value))
 
 const rule = {
   meta: {
@@ -70,16 +76,19 @@ const rule = {
 
         // keep the header path tied to the repo-relative filename
         const headerPath = headerComment.value.trim()
+        // w/o a path on line 1 these are ordinary comments, so report but never rewrite
+        const hasHeaderPath =
+          headerPath === relativePath || looksLikePath(headerPath)
         if (headerPath !== relativePath)
         {
           context.report({
             node: headerComment,
             messageId: 'invalidPath',
             data: { expected: relativePath },
-            fix(fixer)
-            {
-              return fixer.replaceText(headerComment, `// ${relativePath}`)
-            },
+            fix: hasHeaderPath
+              ? (fixer) =>
+                  fixer.replaceText(headerComment, `// ${relativePath}`)
+              : undefined,
           })
         }
 
@@ -101,13 +110,17 @@ const rule = {
         const description = descriptionText(secondComment)
         if (!/^[a-z0-9]/.test(description))
         {
-          const fix = /^[A-Z]/.test(description)
-            ? (fixer) =>
-                fixer.replaceText(
-                  secondComment,
-                  `// ${description[0].toLowerCase()}${description.slice(1)}`
-                )
-            : undefined
+          const firstWord = description.split(/\s/, 1)[0]
+          const fix =
+            hasHeaderPath &&
+            /^[A-Z]/.test(firstWord) &&
+            !/[A-Z]/.test(firstWord.slice(1))
+              ? (fixer) =>
+                  fixer.replaceText(
+                    secondComment,
+                    `// ${description[0].toLowerCase()}${description.slice(1)}`
+                  )
+              : undefined
           context.report({
             node: secondComment,
             messageId: 'descriptionNotLowercase',
@@ -119,13 +132,13 @@ const rule = {
           context.report({
             node: secondComment,
             messageId: 'descriptionPeriod',
-            fix(fixer)
-            {
-              return fixer.replaceText(
-                secondComment,
-                `// ${description.slice(0, -1)}`
-              )
-            },
+            fix: hasHeaderPath
+              ? (fixer) =>
+                  fixer.replaceText(
+                    secondComment,
+                    `// ${description.slice(0, -1)}`
+                  )
+              : undefined,
           })
         }
         if (isTaggedDescription(description))
@@ -145,10 +158,9 @@ const rule = {
           context.report({
             node: thirdComment,
             messageId: 'thirdHeaderLine',
-            fix(fixer)
-            {
-              return fixer.insertTextBefore(thirdComment, '\n')
-            },
+            fix: hasHeaderPath
+              ? (fixer) => fixer.insertTextBefore(thirdComment, '\n')
+              : undefined,
           })
         }
       },

@@ -1,5 +1,5 @@
 // src/tools/preview.ts
-// workspace-aware write_file and edit_file approval previews
+// workspace-aware write_file and edit_file approval previews, plus push targets
 
 import { getCwd } from '../cwd.js'
 import { computeDiff } from '../utils/diff.js'
@@ -9,6 +9,7 @@ import {
   readOptionalPreviousTextFile,
 } from '../utils/file-read.js'
 import { applyEdit } from './edit-operation.js'
+import { describePush } from './git.js'
 import { checkWorkspacePath } from '../shared/workspace-path.js'
 
 export type ToolDiffPreview =
@@ -52,6 +53,11 @@ export async function previewToolDiff(
   try
   {
     const cwd = options.cwd ?? getCwd()
+    if (toolName === 'git_push')
+    {
+      const message = await describePush(args, cwd)
+      return message ? { kind: 'message', message } : null
+    }
     if (toolName === 'write_file')
     {
       const allowed = await checkWorkspacePath(

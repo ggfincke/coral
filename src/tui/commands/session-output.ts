@@ -83,6 +83,16 @@ function formatResumeMatches(matches: SessionMeta[]): string
     .join('\n')
 }
 
+function formatDamagedSession(
+  resolution: Extract<ResumeSessionResolution, { type: 'damaged' }>
+): string
+{
+  return (
+    `Session ${sanitizeUntrustedText(resolution.requestedId)} cannot be read. Its file is damaged or from a newer Coral, and was left as it is:\n` +
+    sanitizeUntrustedText(resolution.path)
+  )
+}
+
 export function formatTuiResumeResolution(
   resolution: ResumeSessionResolution
 ): string
@@ -98,6 +108,10 @@ export function formatTuiResumeResolution(
         `Session unavailable: ${style('user')(cleanSessionId(resolution.session))}\n` +
         `Working directory no longer exists: ${sanitizeUntrustedText(resolution.session.cwd)}`
       )
+    case 'in_use':
+      return `Session ${style('user')(cleanSessionId(resolution.session))} is in use by another Coral process. Close it there, then try again.`
+    case 'damaged':
+      return formatDamagedSession(resolution)
     case 'empty':
       return 'No other sessions to resume.'
     case 'ambiguous':
@@ -126,6 +140,10 @@ export function formatCliResumeError(
         `Cannot resume session ${cleanSessionId(resolution.session)}.\n` +
         `Working directory no longer exists: ${sanitizeUntrustedText(resolution.session.cwd)}`
       )
+    case 'in_use':
+      return `Session ${cleanSessionId(resolution.session)} is in use by another Coral process. Close it there, then try again.`
+    case 'damaged':
+      return formatDamagedSession(resolution)
     case 'empty':
       return 'No sessions to resume.'
     case 'ambiguous':

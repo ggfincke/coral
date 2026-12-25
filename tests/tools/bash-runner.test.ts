@@ -91,7 +91,7 @@ test('bash gives children no stdin', async () =>
 
   assert.ok(Date.now() - startedAt < 2000)
   assert.equal(result.error, undefined)
-  assert.equal(result.output, '')
+  assert.equal(result.output, '(no output)')
 })
 
 test('bash keeps running past the output cap & keeps head & tail', async () =>

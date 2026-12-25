@@ -20,6 +20,14 @@ export interface SkillCollision
   readonly rejected: readonly SkillRecord[]
 }
 
+/** One package that could not be loaded, by its path in the skill root. */
+export interface SkippedSkill
+{
+  readonly source: SkillSource
+  readonly path: string
+  readonly reason: string
+}
+
 // skill names are ASCII by contract, so identity does not depend on locale
 export function canonicalSkillName(name: string): string
 {
@@ -36,16 +44,18 @@ function freezeRecord(record: SkillRecord): SkillRecord
   return Object.freeze({ ...record })
 }
 
-/** Name-keyed winners plus immutable diagnostics for rejected packages. */
+/** Name-keyed winners plus immutable diagnostics for unused packages. */
 export class SkillIndex
 {
   readonly records: readonly SkillRecord[]
   readonly collisions: readonly SkillCollision[]
+  readonly skipped: readonly SkippedSkill[]
   private readonly byName: ReadonlyMap<string, SkillRecord>
 
   constructor(
     records: readonly SkillRecord[] = [],
-    collisions: readonly SkillCollision[] = []
+    collisions: readonly SkillCollision[] = [],
+    skipped: readonly SkippedSkill[] = []
   )
   {
     this.records = Object.freeze(records.map(freezeRecord))
@@ -65,6 +75,9 @@ export class SkillIndex
           rejected: Object.freeze(collision.rejected.map(freezeRecord)),
         })
       })
+    )
+    this.skipped = Object.freeze(
+      skipped.map((entry) => Object.freeze({ ...entry }))
     )
   }
 

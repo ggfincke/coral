@@ -161,11 +161,15 @@ export function loadHistory(): HistoryEntry[]
 // append one complete JSONL record through a private O_APPEND descriptor
 export function appendHistoryEntry(entry: HistoryEntry): void
 {
+  const row = JSON.stringify(entry)
+  // the loader skips such a row, so it would only grow the file
+  if (Buffer.byteLength(row) > MAX_HISTORY_RECORD_BYTES) return
+
   const path = historyPath()
   ensureParentDir(path)
   // begin every record with a delimiter so a crash-truncated tail cannot absorb
   // the next append into one corrupt JSONL row
-  const record = Buffer.from(`\n${JSON.stringify(entry)}\n`, 'utf-8')
+  const record = Buffer.from(`\n${row}\n`, 'utf-8')
   const fd = openSync(
     path,
     constants.O_APPEND | constants.O_CREAT | constants.O_WRONLY,

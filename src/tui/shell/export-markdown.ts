@@ -4,6 +4,7 @@
 import { lexer } from 'marked'
 import type { OllamaMessage } from '../../types/inference.js'
 import { findUserTurnStarts, type UndoTurn } from '../../types/undo.js'
+import { revealUntrustedText } from '../../utils/untrusted-text.js'
 import { formatMentionNotice } from '../prompt/mentions.js'
 import { findCompactionHandoffs } from '../transcript/restored-blocks.js'
 
@@ -35,24 +36,54 @@ function fence(body: string): string
   return `${delimiter}\n${body}\n${delimiter}`
 }
 
-// a heading that only an unterminated top-level fence can swallow
-const FENCE_PROBE = '\n\n# coral-export-fence-probe'
+// raw terminal controls other than tab, newline, & CRLF, which would run when
+// the export is pasted or printed
+const RAW_CONTROL = /(?!\r\n|[\t\n])\p{Cc}/gu
+
+// show controls as text instead of dropping them, so no line of the
+// conversation goes missing; zero-width & bidi marks are ordinary prose here
+function showControls(text: string): string
+{
+  return text.replace(RAW_CONTROL, (control) => revealUntrustedText(control))
+}
+
+// a heading that only an unterminated top-level block can swallow
+const BLOCK_PROBE = '\n\n# coral-export-block-probe'
 
 // a fenced code block's opening run, after up to 3 spaces of indent
 const FENCE_OPENER = /^ {0,3}(`{3,}|~{3,})/u
 
-// close a code fence a raw body left open (an interrupted answer) so it
-// cannot swallow every later section of the export; marked decides what is
-// open, so fences ended by a quote, list, or indented code are left alone
-function closeOpenFence(body: string): string
+// html blocks that run past blank lines until their own end marker
+const RAW_HTML_TAG = /^<(script|pre|style|textarea)/iu
+const HTML_BLOCK_ENDS: readonly [opener: RegExp, end: string][] = [
+  [/^<!--/u, '-->'],
+  [/^<\?/u, '?>'],
+  [/^<!\[CDATA\[/u, ']]>'],
+  [/^<![a-z]/iu, '>'],
+]
+
+function htmlBlockEnd(raw: string): string | undefined
 {
-  const tokens = lexer(body + FENCE_PROBE).filter(
+  const block = raw.trimStart()
+  const tag = RAW_HTML_TAG.exec(block)
+  if (tag) return `</${tag[1]}>`
+  return HTML_BLOCK_ENDS.find(([opener]) => opener.test(block))?.[1]
+}
+
+// close a code fence or html block a raw body left open (an interrupted
+// answer) so it cannot swallow every later section; marked decides what is
+// open, so blocks ended by a quote, list, or indented code are left alone
+function closeOpenBlock(raw: string): string
+{
+  const body = showControls(raw)
+  const tokens = lexer(body + BLOCK_PROBE).filter(
     (token) => token.type !== 'space'
   )
   const last = tokens[tokens.length - 1]
-  if (last?.type !== 'code') return body
-  const opener = FENCE_OPENER.exec(last.raw)
-  return opener ? `${body}\n${opener[1]}` : body
+  let end: string | undefined
+  if (last?.type === 'code') end = FENCE_OPENER.exec(last.raw)?.[1]
+  else if (last?.type === 'html') end = htmlBlockEnd(last.raw)
+  return end ? `${body}\n${end}` : body
 }
 
 // the handoff header is model-facing framing; keep only the summary itself
@@ -60,6 +91,41 @@ function handoffSummary(content: string): string
 {
   const split = content.indexOf('\n\n')
   return split === -1 ? content : content.slice(split + 2)
+}
+
+// one assistant reply; empty when the options leave nothing of it to show
+function assistantSection(
+  message: OllamaMessage,
+  options: ExportOptions
+): string[]
+{
+  const lines: string[] = []
+  if (options.includeThinking && message.thinking)
+  {
+    lines.push(
+      '<details><summary>thinking</summary>',
+      '',
+      fence(message.thinking),
+      '',
+      '</details>',
+      ''
+    )
+  }
+  if (options.includeTools)
+  {
+    for (const call of message.tool_calls ?? [])
+    {
+      const args = JSON.stringify(call.function?.arguments ?? {})
+      lines.push(
+        `**tool call:** \`${call.function?.name ?? 'unknown'}\``,
+        '',
+        fence(args),
+        ''
+      )
+    }
+  }
+  if (message.content.trim()) lines.push(closeOpenBlock(message.content), '')
+  return lines.length > 0 ? ['## Assistant', '', ...lines] : lines
 }
 
 // markdown document w/ a metadata header and one section per exchange;
@@ -70,7 +136,8 @@ export function buildSessionMarkdown(
 ): string
 {
   const lines: string[] = []
-  const title = source.title?.trim() || 'Coral session'
+  // a line break would end the heading & let a cut code block open below it
+  const title = source.title?.replace(/\s+/g, ' ').trim() || 'Coral session'
 
   lines.push(`# ${title}`, '')
   lines.push('- model: ' + source.model)
@@ -92,7 +159,7 @@ export function buildSessionMarkdown(
         lines.push(
           '## Earlier conversation (summary)',
           '',
-          closeOpenFence(handoffSummary(message.content)),
+          closeOpenBlock(handoffSummary(message.content)),
           ''
         )
         continue
@@ -103,7 +170,7 @@ export function buildSessionMarkdown(
       lines.push(
         '## User',
         '',
-        closeOpenFence(message.displayContent ?? message.content),
+        closeOpenBlock(message.displayContent ?? message.content),
         ''
       )
       const notice = message.attachmentReport
@@ -115,32 +182,7 @@ export function buildSessionMarkdown(
 
     if (message.role === 'assistant')
     {
-      lines.push('## Assistant', '')
-      if (options.includeThinking && message.thinking)
-      {
-        lines.push(
-          '<details><summary>thinking</summary>',
-          '',
-          fence(message.thinking),
-          '',
-          '</details>',
-          ''
-        )
-      }
-      if (options.includeTools && message.tool_calls?.length)
-      {
-        for (const call of message.tool_calls)
-        {
-          const args = JSON.stringify(call.function?.arguments ?? {})
-          lines.push(
-            `**tool call:** \`${call.function?.name ?? 'unknown'}\``,
-            '',
-            fence(args),
-            ''
-          )
-        }
-      }
-      if (message.content) lines.push(closeOpenFence(message.content), '')
+      lines.push(...assistantSection(message, options))
       continue
     }
 
@@ -162,5 +204,5 @@ export function buildSessionMarkdown(
   }
   lines.push('')
 
-  return lines.join('\n')
+  return showControls(lines.join('\n'))
 }

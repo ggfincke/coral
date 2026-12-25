@@ -14,8 +14,9 @@ The host is an existing Ollama endpoint; Coral does not download models. The
 model option sets the new-session default. Without it, a new session uses
 [`ollama.defaultModel`](configuration.md#default-model) or another installed
 local chat model, never an embedding model or a hosted one, and an
-unreachable Ollama is reported as such. `--no-think` turns thinking requests
-off. Exact Ollama names are preserved.
+unreachable Ollama is reported as such. `--no-think` turns thinking requests off
+and hides the `coral.effort` option. A local name without a tag means
+`:latest`, as in Ollama.
 The normal `coral` command still opens the current TUI. ACP dispatch does not
 load that TUI.
 
@@ -33,8 +34,10 @@ load that TUI.
   mid-turn; the next approval uses the new mode.
 - Pick reasoning effort for a hosted model with the `coral.effort` session
   config option (`low`, `medium`, `high`, `xhigh`, `max`), even mid-turn; the
-  next model request uses it. Local models do not get the option. It starts
-  at the provider's `~/.coral.json` value and Coral does not save the choice.
+  next model request uses it. Local models do not get the option. It starts at
+  the provider's `~/.coral.json` value and Coral does not save the choice.
+  Changing the model keeps it, and a change during a model switch or a
+  compaction is refused.
 - Cancel an active turn, then continue the same session. Updates the cancelled
   turn already produced still arrive before its response, and any tool call it
   left open ends as `failed`.
@@ -47,14 +50,15 @@ Runtime modes:
 - `approval-required` (Supervised): every gated call asks. Each new or resumed
   session starts here; Coral does not save the mode.
 - `auto-accept-edits`: `write_file` and `edit_file` inside the workspace run
-  without asking. Shell, git, outside-workspace paths, protected paths (`.git`,
-  `CORAL_HOME`, `AGENTS_HOME`, `~/.coral.json`), and other gated tools still
-  ask.
+  without asking. Shell, git, outside-workspace paths, protected paths (git
+  directories, `CORAL_HOME`, `AGENTS_HOME`, `~/.coral.json`), and other gated
+  tools still ask.
 - `full-access`: every gated call runs without asking, like TUI yolo, including
   outside-workspace paths.
 
 No mode overrides `always_deny`. Always-allow grants live in memory for the
-session binding only and are never written to workspace grants.
+session binding only and are never written to workspace grants. Setting
+`approval-required` clears them.
 
 A turn is capped at 100 model rounds. Coral then sends an agent message saying
 so and ends with `max_turn_requests`; another prompt continues the work.
@@ -110,8 +114,9 @@ requires the requested canonical working directory to match the saved one.
 
 An ACP session holds an exclusive token-owned lease in
 `CORAL_HOME/sessions/leases.sqlite`. Native saves and renames check this lease;
-another process cannot overwrite an active ACP session. Plain reads remain
-available. Close and shutdown join active work before releasing ownership.
+another process cannot overwrite or resume an active ACP session. Lists and
+previews remain available. Close and shutdown join active work before releasing
+ownership.
 
 A settled turn is captured and atomically saved before successful ACP completion.
 If saving fails, the last valid on-disk snapshot remains intact and the captured
@@ -125,13 +130,13 @@ Coral's own request errors use JSON-RPC code `-31000` and name the cause in
 `data.code`, such as `session_busy` or `session_in_use`. ACP's sign-in code
 `-32000` is not used.
 
-- **Session in use:** close the owning app/session and retry. Do not delete lease
-  storage while an owner may still be alive. Same-host leases are automatically
-  recovered only when their process is conclusively gone: the PID is absent, or
-  it now runs a process whose start time differs from the one the lease
-  recorded. Foreign-host leases, leases taken in another PID namespace (such as
-  a container), and leases whose start time cannot be read remain blocked
-  conservatively.
+- **Session in use:** close the owning app/session and retry. Do not delete
+  lease storage while an owner may still be alive. Same-host leases are
+  automatically recovered only when their process is conclusively gone: the PID
+  is absent, its process has exited, or it now runs a process whose start time
+  differs from the one the lease recorded. Foreign-host leases, leases taken in
+  another PID namespace (such as a container), and leases whose start time
+  cannot be read remain blocked conservatively.
 - **Save failure:** repair disk space or permissions while the owning process
   remains alive, then retry. Close/shutdown also tries the captured write. If
   persistence remains impossible or the process is lost, only the last valid

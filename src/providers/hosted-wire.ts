@@ -13,7 +13,27 @@ const DEFAULT_MAX_OUTPUT_TOKENS = 16_000
 const SHORT_REQUEST_TOKENS = 1_024
 const MIN_MAX_OUTPUT_TOKENS = 2_048
 
+// covers every attempt of one model list or lookup, so a short retry still fits
+export const HOSTED_LOOKUP_TIMEOUT_MS = 5_000
+
 export const INTERRUPTED_TOOL_RESULT = 'Error: Tool call interrupted'
+
+// the provider refused the key, so the router must read it again
+export class RejectedKeyError extends Error
+{}
+
+function logToStderr(...args: unknown[]): void
+{
+  console.error(...args)
+}
+
+// stdout carries ACP messages & exec JSON, and SDK debug logs hold prompts
+export const SDK_LOGGER = {
+  error: logToStderr,
+  warn: logToStderr,
+  info: logToStderr,
+  debug: logToStderr,
+}
 
 export interface HostedOutputBudget
 {

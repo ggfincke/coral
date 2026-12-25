@@ -4,7 +4,11 @@
 import { existsSync } from 'node:fs'
 import { basename, isAbsolute, relative, resolve } from 'node:path'
 import type { OllamaMessage } from '../../types/inference.js'
-import { runGitCommand, currentBranchLabel } from '../../utils/git.js'
+import {
+  runGitCommand,
+  currentBranchLabel,
+  shortStatusRows,
+} from '../../utils/git.js'
 import { excerpt } from '../../utils/ellipsize.js'
 
 const MAX_FILES_PER_SECTION = 12
@@ -22,6 +26,7 @@ const COMPACT_GIT_FIELDS = ['root', 'cwd', 'branch', 'operation', 'status']
 
 interface StatusGroups
 {
+  conflicted: string[]
   staged: string[]
   unstaged: string[]
   untracked: string[]
@@ -38,16 +43,18 @@ async function gitOutput(
   return result.output
 }
 
+// both sides of an unmerged path set a letter, so neither column means staged
+const UNMERGED_CODES = new Set(['DD', 'AU', 'UD', 'UA', 'DU', 'AA', 'UU'])
+
 function parseStatus(output: string): StatusGroups
 {
+  const conflicted: string[] = []
   const staged: string[] = []
   const unstaged: string[] = []
   const untracked: string[] = []
 
-  for (const line of output.split('\n'))
+  for (const line of shortStatusRows(output))
   {
-    if (!line) continue
-
     const code = line.slice(0, 2)
     const path = line.slice(3)
 
@@ -57,11 +64,17 @@ function parseStatus(output: string): StatusGroups
       continue
     }
 
+    if (UNMERGED_CODES.has(code))
+    {
+      conflicted.push(path)
+      continue
+    }
+
     if (code[0] !== ' ') staged.push(path)
     if (code[1] !== ' ') unstaged.push(path)
   }
 
-  return { staged, unstaged, untracked }
+  return { conflicted, staged, unstaged, untracked }
 }
 
 function formatLimitedList(label: string, values: string[]): string[]
@@ -198,7 +211,7 @@ export async function buildGitContextMessage(
     unstagedStat,
     recentCommits,
   ] = await Promise.all([
-    runGitCommand(['status', '--porcelain=v1', '-uall'], cwd, { signal }),
+    runGitCommand(['status', '--porcelain=v1', '-uall', '-z'], cwd, { signal }),
     currentBranchLabel(cwd, signal),
     upstreamSummary(cwd, signal),
     operationState(cwd, signal),
@@ -214,18 +227,25 @@ export async function buildGitContextMessage(
 
   const groups = status.error ? null : parseStatus(status.output)
   const dirtyCount = groups
-    ? groups.staged.length + groups.unstaged.length + groups.untracked.length
+    ? groups.conflicted.length +
+      groups.staged.length +
+      groups.unstaged.length +
+      groups.untracked.length
     : 0
   const cwdFromRoot = relative(root, cwd) || '.'
+  const conflicts = groups?.conflicted.length ?? 0
   const statusLine = groups
     ? `- status: ${
         dirtyCount === 0 ? 'clean' : 'dirty'
-      } (${groups.staged.length} staged, ${groups.unstaged.length} unstaged, ${
+      } (${conflicts > 0 ? `${conflicts} conflicted, ` : ''}${groups.staged.length} staged, ${groups.unstaged.length} unstaged, ${
         groups.untracked.length
       } untracked)`
     : `- status: unknown (${summarizeGitError(status.error)})`
   const fileLines = groups
     ? [
+        ...(conflicts > 0
+          ? formatLimitedList('conflicted files', groups.conflicted)
+          : []),
         ...formatLimitedList('staged files', groups.staged),
         ...formatLimitedList('unstaged files', groups.unstaged),
         ...formatLimitedList('untracked files', groups.untracked),

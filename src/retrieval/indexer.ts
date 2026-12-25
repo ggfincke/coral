@@ -16,12 +16,16 @@ import type {
   SourceFile,
 } from './types.js'
 import { CHUNKER_VERSION } from './types.js'
+import { OllamaApiError } from '../ollama/errors.js'
+import { PromptOverflowError } from '../types/inference.js'
 import { clamp } from '../utils/clamp.js'
 
 export const DEFAULT_LIMIT = 5
 const MAX_LIMIT = 20
 const EMBED_BATCH_SIZE = 16
 const MAX_STALE_SOURCE_RETRIES = 2
+// embedded alone to tell a refused file from a server that refuses everything
+const SERVER_CHECK_TEXT = 'ok'
 
 interface RefreshOptions
 {
@@ -41,6 +45,8 @@ interface PendingEmbeddingFile
   source: SourceFile
   chunks: CodeChunk[]
   embeddings: number[][]
+  // set when the server refused this file's text but still embeds others
+  refused?: boolean
 }
 
 type PendingFileAction =
@@ -52,6 +58,23 @@ interface PendingChunk
 {
   file: PendingEmbeddingFile
   index: number
+}
+
+export interface SearchResult
+{
+  hits: SearchHit[]
+  // the refresh this search ran on; unset when the query was empty
+  stats?: IndexStats
+}
+
+// errors that may come from the text itself. a missing model (404) or a busy
+// server (429, 503) fails every file alike
+function mayBlameText(error: unknown): boolean
+{
+  return (
+    error instanceof PromptOverflowError ||
+    (error instanceof OllamaApiError && ![404, 429, 503].includes(error.status))
+  )
 }
 
 const inFlightRefreshes = new Map<string, InFlightRefresh>()
@@ -81,20 +104,82 @@ export class ProjectIndexer
     return `${resolve(this.cwd)}\0${this.embedder.space.id}`
   }
 
+  private async embedChunks(chunks: PendingChunk[]): Promise<void>
+  {
+    const embeddings = await this.embedder.embed(
+      chunks.map(({ file, index }) => file.chunks[index].text)
+    )
+    if (embeddings.length !== chunks.length)
+    {
+      throw new Error(
+        `Embedding count mismatch for batch: expected ${chunks.length}, got ${embeddings.length}`
+      )
+    }
+    for (const [index, chunk] of chunks.entries())
+    {
+      chunk.file.embeddings[chunk.index] = embeddings[index]
+    }
+  }
+
+  // one text the server refuses fails its whole batch, so retry file by file &
+  // mark only the refused files; when none pass, the server itself is checked
+  private async embedBatch(batch: PendingChunk[]): Promise<void>
+  {
+    try
+    {
+      return await this.embedChunks(batch)
+    }
+    catch (error)
+    {
+      if (!mayBlameText(error)) throw error
+
+      const files = [...new Set(batch.map(({ file }) => file))]
+      const refused: PendingEmbeddingFile[] = []
+      if (files.length === 1) refused.push(files[0]!)
+      else
+      {
+        for (const file of files)
+        {
+          try
+          {
+            await this.embedChunks(batch.filter((chunk) => chunk.file === file))
+          }
+          catch (fileError)
+          {
+            if (!mayBlameText(fileError)) throw fileError
+            refused.push(file)
+          }
+        }
+      }
+      if (refused.length === files.length)
+      {
+        await this.embedder.embed([SERVER_CHECK_TEXT]).catch(() =>
+        {
+          throw error
+        })
+      }
+      for (const file of refused) file.refused = true
+    }
+  }
+
   private async refresh(
     projectId: number,
     options: RefreshOptions = {},
-    staleRetry = 0
+    staleRetry = 0,
+    // chunk count of each file this refresh has stored, across retries
+    committed = new Map<string, number>()
   ): Promise<IndexStats>
   {
     const { force = false, onProgress } = options
 
     const snapshot = this.store.listFiles(projectId, CHUNKER_VERSION)
-    // force bypasses cached state so every file is re-chunked and re-embedded
-    const known = force ? new Map<string, IndexedFileStatus>() : snapshot
+    // force bypasses cached state, except for files an earlier try just stored
+    const known = force
+      ? new Map([...snapshot].filter(([path]) => committed.has(path)))
+      : snapshot
 
     // use metadata as the fast path and hash only after a mismatch
-    const { changed, unchangedPaths, unreadablePaths } =
+    const { changed, unchangedPaths, skippedPaths, truncated } =
       await collectIndexableFiles(this.cwd, (file) =>
       {
         const row = known.get(file.path)
@@ -110,10 +195,9 @@ export class ProjectIndexer
     const currentPaths = new Set(unchangedPaths)
     const total = changed.length
     let processed = 0
-    let embeddedFiles = 0
-    let chunkCount = 0
     // sources whose bytes changed before commit, and CAS losses to another writer
     const staleSourcePaths: string[] = []
+    const refusedPaths: string[] = []
     let storeConflict = false
     const pendingFiles: PendingFileAction[] = []
     const batch: PendingChunk[] = []
@@ -128,6 +212,16 @@ export class ProjectIndexer
       while (pendingFiles.length > 0)
       {
         const action = pendingFiles[0]
+        const { source } = action
+        if (action.kind === 'embed' && action.refused)
+        {
+          pendingFiles.shift()
+          // old rows describe other bytes, so cleanup must remove them
+          currentPaths.delete(source.path)
+          refusedPaths.push(source.path)
+          report(source.path)
+          continue
+        }
         if (
           action.kind === 'embed' &&
           action.embeddings.length !== action.chunks.length
@@ -137,7 +231,6 @@ export class ProjectIndexer
         }
         pendingFiles.shift()
 
-        const { source } = action
         const current = await revalidateSourceFile(this.cwd, source)
         if (current === 'missing')
         {
@@ -192,8 +285,7 @@ export class ProjectIndexer
             indexedFile,
             snapshot.get(source.path)
           )
-          embeddedFiles++
-          chunkCount += action.chunks.length
+          if (stored) committed.set(source.path, action.chunks.length)
         }
         if (!stored) storeConflict = true
         report(source.path)
@@ -205,19 +297,7 @@ export class ProjectIndexer
     {
       if (batch.length > 0)
       {
-        const embeddings = await this.embedder.embed(
-          batch.map(({ file, index }) => file.chunks[index].text)
-        )
-        if (embeddings.length !== batch.length)
-        {
-          throw new Error(
-            `Embedding count mismatch for batch: expected ${batch.length}, got ${embeddings.length}`
-          )
-        }
-        for (const [index, chunk] of batch.entries())
-        {
-          chunk.file.embeddings[chunk.index] = embeddings[index]
-        }
+        await this.embedBatch(batch)
         batch.length = 0
       }
       await drainReadyFiles()
@@ -254,6 +334,7 @@ export class ProjectIndexer
       pendingFiles.push(file)
       for (const index of chunks.keys())
       {
+        if (file.refused) break
         batch.push({ file, index })
         if (batch.length === EMBED_BATCH_SIZE) await flushBatch()
       }
@@ -266,7 +347,7 @@ export class ProjectIndexer
     {
       if (staleRetry < MAX_STALE_SOURCE_RETRIES)
       {
-        return this.refresh(projectId, options, staleRetry + 1)
+        return this.refresh(projectId, options, staleRetry + 1, committed)
       }
       if (storeConflict)
       {
@@ -289,15 +370,24 @@ export class ProjectIndexer
           'Project index changed concurrently during cleanup; retry after the active indexers settle'
         )
       }
-      return this.refresh(projectId, options, staleRetry + 1)
+      return this.refresh(projectId, options, staleRetry + 1, committed)
     }
 
+    // a file stored by an earlier try may since have gone or changed again
+    const stale = new Set(staleSourcePaths)
+    const counted = [...committed].filter(
+      ([path]) => currentPaths.has(path) && !stale.has(path)
+    )
     return {
       totalFiles:
-        changed.length + unchangedPaths.length - staleSourcePaths.length,
-      embeddedFiles,
-      chunks: chunkCount,
-      skippedFiles: [...unreadablePaths, ...staleSourcePaths],
+        changed.length +
+        unchangedPaths.length -
+        staleSourcePaths.length -
+        refusedPaths.length,
+      embeddedFiles: counted.length,
+      chunks: counted.reduce((sum, [, chunks]) => sum + chunks, 0),
+      skippedFiles: [...skippedPaths, ...staleSourcePaths, ...refusedPaths],
+      ...(truncated ? { truncated } : {}),
     }
   }
 
@@ -347,15 +437,22 @@ export class ProjectIndexer
 
   async search(query: string, limit?: number): Promise<SearchHit[]>
   {
-    const trimmed = query.trim()
-    if (!trimmed) return []
+    return (await this.searchWithStats(query, limit)).hits
+  }
 
-    await this.refreshDeduped()
+  // search & say how much of the project the answer covers
+  async searchWithStats(query: string, limit?: number): Promise<SearchResult>
+  {
+    const trimmed = query.trim()
+    if (!trimmed) return { hits: [] }
+
+    const stats = await this.refreshDeduped()
 
     const [queryVector] = await this.embedder.embed([trimmed])
-    if (!queryVector) return []
+    if (!queryVector) return { hits: [], stats }
 
     const projectId = this.store.ensureProject(this.cwd)
-    return this.store.search(projectId, queryVector, clampLimit(limit))
+    const hits = this.store.search(projectId, queryVector, clampLimit(limit))
+    return { hits, stats }
   }
 }

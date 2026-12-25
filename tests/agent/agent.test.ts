@@ -2668,9 +2668,9 @@ test('Agent verifies edit diffs recorded from tool results', async () =>
 
   assert.ok(verifyPrompt.includes('apply the requested edit'))
   assert.ok(verifyPrompt.includes('example.ts'))
-  // a FAIL feeds back one fix attempt, then re-verifies & finishes warn-only
-  assert.deepEqual(verdicts, ['fail:diff mismatch', 'fail:diff mismatch'])
-  assert.deepEqual(retried, [true, false])
+  // a FAIL feeds back one fix attempt; an answer w/o new work is not rechecked
+  assert.deepEqual(verdicts, ['fail:diff mismatch'])
+  assert.deepEqual(retried, [true])
   assert.equal(agent.getReliabilityStats().verifyReprompts, 1)
 })
 

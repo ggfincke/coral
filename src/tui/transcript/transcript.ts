@@ -4,6 +4,7 @@
 import chalk from 'chalk'
 import { renderUnifiedDiff } from './diff.js'
 import {
+  dropFinalNewline,
   resolveToolResultView,
   toolResultCacheKey,
   toolResultExpansionRevision,
@@ -22,9 +23,14 @@ import { buildFileLink } from '../shell/links.js'
 import { formatElapsed } from '../shell/metrics.js'
 import { shimmerText } from './shimmer.js'
 import { getThemeGeneration, style, type Role } from '../theme.js'
-import { expandTabs, physicalLines, visibleWidth } from '../wrap.js'
+import {
+  expandTabs,
+  physicalLines,
+  truncateLine,
+  visibleWidth,
+} from '../wrap.js'
 import type { ToolCallPresentation } from '../../tools/tool.js'
-import { ellipsize } from '../../utils/ellipsize.js'
+import { ellipsize, trimLeadingLowSurrogate } from '../../utils/ellipsize.js'
 import {
   flattenUntrustedText,
   stringifyForDisplay,
@@ -48,6 +54,12 @@ const BAND_INDENT = 3
 // columns left for text after an indent; tiny terminals wrap again later
 const textWidth = (width: number, indent: number): number =>
   Math.max(width - indent, 8)
+
+// loops avoid passing every row as a call argument, which overflows past ~125k
+function appendLines(target: string[], rows: readonly string[]): void
+{
+  for (const row of rows) target.push(row)
+}
 
 // settle every call still owned by a terminal turn so none keeps animating
 export function failPendingToolCalls(
@@ -224,7 +236,11 @@ const FINALIZED_BLOCK_CACHE = new WeakMap<
 
 function blockCacheKey(placed: Placed, view: View): number
 {
-  const expansion = toolResultCacheKey(placed.block, view.forceExpanded)
+  // the pager shows a call's whole summary, so its rows need their own slot
+  const expansion =
+    placed.block.type === 'tool_call'
+      ? Number(view.forceExpanded)
+      : toolResultCacheKey(placed.block, view.forceExpanded)
   return (view.width * 2 + expansion) * 2 + Number(placed.more)
 }
 
@@ -311,32 +327,116 @@ function callMark(
 const stemFor = (more: boolean): string =>
   more ? trunk() : ' '.repeat(TREE_INDENT)
 
-// the newline that ends most output would draw a second blank row
-const dropFinalNewline = (text: string): string => text.replace(/\n$/, '')
+// same cap as the catalog puts on a stored summary; raw arguments have none
+const FULL_SUMMARY_CHARS = 8_000
+const HEADER_ROWS = 2
+// narrow windows get more rows, so they never show less than this
+const HEADER_MIN_CHARS = 80
+// the longest cluster a column can hold in practice; bounds the text measured
+const UNITS_PER_COLUMN = 8
+
+// the longest end of a path whose header fits the rows, so its file name shows
+function pathTailRows(
+  path: string,
+  limit: number,
+  room: number,
+  rowsFor: (summary: string) => string[]
+): string[] | undefined
+{
+  let best: string[] | undefined
+  let low = 1
+  let high = Math.min(path.length - 1, room)
+  while (low <= high)
+  {
+    const keep = (low + high) >> 1
+    const rows = rowsFor(`…${trimLeadingLowSurrogate(path.slice(-keep))}`)
+    if (rows.length <= limit)
+    {
+      best = rows
+      low = keep + 1
+    }
+    else high = keep - 1
+  }
+  return best
+}
+
+// label, summary & duration as rows: all of it in the pager, else a few rows
+// that keep the start of a command, the end of a path & the duration
+function callHeaderRows(
+  block: ToolCallBlock,
+  width: number,
+  forceExpanded: boolean,
+  cwd?: string
+): string[]
+{
+  const label = `${chalk.bold(toolDisplayLabel(block.toolName, block.display))} `
+  const duration =
+    block.duration != null
+      ? style('muted')(` ${formatElapsed(block.duration)}`)
+      : ''
+  // an MCP summary is a short cut of the arguments, so the pager reads them
+  const summary =
+    forceExpanded && block.display?.mcp ? undefined : block.display?.summary
+  const whole = flattenUntrustedText(summary ?? stringifyForDisplay(block.args))
+  const rowsFor = (summary: string, end = duration): string[] =>
+    foldText(
+      label +
+        formatToolArgDisplay(
+          block.toolName,
+          block.args,
+          summary,
+          block.display,
+          cwd
+        ) +
+        end,
+      width
+    )
+  if (forceExpanded) return rowsFor(ellipsize(whole, FULL_SUMMARY_CHARS))
+
+  const limit = Math.max(HEADER_ROWS, Math.ceil(HEADER_MIN_CHARS / width))
+  // no more than fits is folded, so a tick stays cheap on a long command
+  const room = limit * width
+  const start = truncateLine(
+    whole.slice(0, room * UNITS_PER_COLUMN),
+    room + limit,
+    ''
+  )
+  if (start === whole)
+  {
+    const rows = rowsFor(whole)
+    if (rows.length <= limit) return rows
+  }
+  if (
+    PATH_ARG_FIELDS.some(
+      (field) =>
+        typeof block.args[field] === 'string' &&
+        flattenUntrustedText(block.args[field]) === whole
+    )
+  )
+  {
+    const rows = pathTailRows(whole, limit, room, rowsFor)
+    if (rows) return rows
+  }
+  const kept = rowsFor(start, '').slice(0, limit)
+  const lastRoom = Math.max(width - visibleWidth(duration) - 1, 1)
+  const cut = truncateLine(kept.pop() ?? '', lastRoom, '')
+  return [...kept, `${cut}…${duration}`]
+}
 
 // only a pending call depends on the spinner frame
 function formatToolCall(
   block: ToolCallBlock,
   more: boolean,
-  { width, cwd }: View,
+  { width, cwd, forceExpanded }: View,
   spinnerTick = 0
 ): string[]
 {
   const { mark, branch } = callMark(block, spinnerTick)
-  const label = chalk.bold(toolDisplayLabel(block.toolName, block.display))
-  const args = formatToolArgDisplay(
-    block.toolName,
-    block.args,
-    block.display,
+  return callHeaderRows(
+    block,
+    textWidth(width, OUTPUT_INDENT),
+    forceExpanded,
     cwd
-  )
-  const duration =
-    block.duration != null
-      ? style('muted')(` ${formatElapsed(block.duration)}`)
-      : ''
-  return foldText(
-    `${label} ${args}${duration}`,
-    textWidth(width, OUTPUT_INDENT)
   ).map((row, index) =>
     index === 0
       ? `${fork(!more, branch)}${mark} ${row}`
@@ -359,22 +459,87 @@ function formatThinkingLine(line: string, width: number): string[]
   )
 }
 
-interface ThinkingCache
+// finished lines as rows, plus the text after them
+interface ThinkingRows
+{
+  lines: string[]
+  // sanitized finished lines, kept only while raw holds escapes: a later
+  // terminator could rewrite them
+  completed?: string
+  completedLength: number
+  tail: string
+}
+
+interface ThinkingCache extends ThinkingRows
 {
   raw: string
-  completed: string
   width: number
   generation: number
   colorLevel: number
-  lines: string[]
-  lineChars: number
 }
 
-const MAX_THINKING_CACHE_BYTES = 2 * 1_024 * 1_024
+// the one reply being streamed, cleared when it ends. it has no size cap: w/o
+// it every flush would build the same rows again
 let thinkingCache: ThinkingCache | undefined
 
-// only completed lines are reusable; sanitize the whole input before comparing
-// prefixes because a later control-sequence terminator can change earlier text
+const hasEscapeStart = (text: string): boolean =>
+  text.includes('\x1b') || text.includes('\x9b')
+
+function appendCompletedThinking(
+  lines: string[],
+  completedSlice: string,
+  width: number
+): void
+{
+  for (const line of completedSlice.split('\n'))
+  {
+    appendLines(lines, physicalLines(formatThinkingLine(line, width), width))
+  }
+}
+
+// text w/o escapes only adds to the unfinished line, so the rest stays as is
+function extendThinking(cached: ThinkingCache, delta: string): ThinkingRows
+{
+  const text = cached.tail + sanitizeUntrustedText(delta)
+  const end = text.lastIndexOf('\n') + 1
+  if (end > 0)
+  {
+    appendCompletedThinking(cached.lines, text.slice(0, end - 1), cached.width)
+  }
+  return {
+    lines: cached.lines,
+    completedLength: cached.completedLength + end,
+    tail: text.slice(end),
+  }
+}
+
+// sanitize the whole input & keep the rows of finished lines it left alone
+function rebuildThinking(
+  cached: ThinkingCache | undefined,
+  content: string,
+  width: number
+): ThinkingRows
+{
+  const text = sanitizeUntrustedText(content)
+  const reusable =
+    cached?.completed === undefined || text.startsWith(cached.completed)
+      ? cached
+      : undefined
+  const lines = reusable?.lines ?? []
+  const start = reusable?.completedLength ?? 0
+  const end = text.lastIndexOf('\n') + 1
+  if (end > start)
+  {
+    appendCompletedThinking(lines, text.slice(start, end - 1), width)
+  }
+  return {
+    lines,
+    completed: hasEscapeStart(content) ? text.slice(0, end) : undefined,
+    completedLength: end,
+    tail: text.slice(end),
+  }
+}
+
 function formatStreamingThinking(
   content: string,
   width: number,
@@ -386,47 +551,29 @@ function formatStreamingThinking(
     thinkingCache = undefined
     return []
   }
-  const sanitized = sanitizeUntrustedText(content)
-  const cached = thinkingCache
-  const reusable =
-    cached &&
-    cached.width === width &&
-    cached.generation === generation &&
-    cached.colorLevel === chalk.level &&
-    content.startsWith(cached.raw) &&
-    sanitized.startsWith(cached.completed)
-  const completed = sanitized.slice(0, sanitized.lastIndexOf('\n') + 1)
-  const lines = reusable ? cached.lines : []
-  let lineChars = reusable ? cached.lineChars : 0
-  const previousLength = reusable ? cached.completed.length : 0
-  const formatLine = (line: string): string[] =>
-    physicalLines(formatThinkingLine(line, width), width)
-  if (completed.length > previousLength)
-  {
-    for (const line of completed.slice(previousLength, -1).split('\n'))
-    {
-      const rows = formatLine(line)
-      lines.push(...rows)
-      lineChars += rows.reduce((total, row) => total + row.length, 0)
-    }
-  }
-  const bytes = (content.length + completed.length + lineChars) * 2
-  thinkingCache =
-    bytes <= MAX_THINKING_CACHE_BYTES
-      ? {
-          raw: content,
-          completed,
-          width,
-          generation,
-          colorLevel: chalk.level,
-          lines,
-          lineChars,
-        }
+  const cached =
+    thinkingCache?.width === width &&
+    thinkingCache.generation === generation &&
+    thinkingCache.colorLevel === chalk.level &&
+    content.startsWith(thinkingCache.raw)
+      ? thinkingCache
       : undefined
+  const delta = content.slice(cached?.raw.length ?? 0)
+  const rows =
+    cached && cached.completed === undefined && !hasEscapeStart(delta)
+      ? extendThinking(cached, delta)
+      : rebuildThinking(cached, content, width)
+  thinkingCache = {
+    ...rows,
+    raw: content,
+    width,
+    generation,
+    colorLevel: chalk.level,
+  }
   return [
     ...physicalLines([thinkingLabel()], width),
-    ...lines,
-    ...formatLine(sanitized.slice(completed.length)),
+    ...rows.lines,
+    ...physicalLines(formatThinkingLine(rows.tail, width), width),
   ]
 }
 
@@ -437,11 +584,11 @@ function formatStreamingThinking(
 function formatToolArgDisplay(
   toolName: string,
   args: Record<string, unknown>,
+  argSummary: string,
   display?: ToolCallPresentation,
   cwd?: string
 ): string
 {
-  const argSummary = summarizeToolArgs(args, display)
   if (toolName === 'bash')
   {
     return style('muted')('$ ') + argSummary
@@ -615,9 +762,9 @@ function renderPlaced(
   for (let index = from; index < to; index++)
   {
     const entry = placed[index]!
-    lines.push(...gapBetween(placed[index - 1], entry))
+    appendLines(lines, gapBetween(placed[index - 1], entry))
     const start = lines.length
-    lines.push(...formatBlock(entry, view, spinnerTick))
+    appendLines(lines, formatBlock(entry, view, spinnerTick))
     if (entry.block.type === 'tool_result')
       results.push({ block: entry.block, start, end: lines.length })
   }
@@ -757,11 +904,16 @@ export function buildLiveTranscript(
     width,
     themeGeneration
   )
-  if (thinking.length > 0) lines.push(...gap, ...thinking)
+  if (thinking.length > 0)
+  {
+    appendLines(lines, gap)
+    appendLines(lines, thinking)
+  }
   else if (streamingThinking)
   {
     const hint = `${thinkingLabel()} ${style('muted')('· ctrl+t to show')}`
-    lines.push(...gap, ...physicalLines([hint], width))
+    appendLines(lines, gap)
+    appendLines(lines, physicalLines([hint], width))
   }
   if (streamingThinking) gap = ['']
 
@@ -769,18 +921,20 @@ export function buildLiveTranscript(
   const live: string[] = []
   if (streaming)
   {
-    live.push(
-      ...gap,
-      speaker(chalk.bold('Coral')),
-      ...renderStreamingMarkdown(streaming, width, themeGeneration)
+    appendLines(live, gap)
+    live.push(speaker(chalk.bold('Coral')))
+    appendLines(
+      live,
+      renderStreamingMarkdown(streaming, width, themeGeneration)
     )
   }
   else if (showWaitingIndicator)
   {
-    live.push(...gap, speaker(shimmerText('thinking...', waitingElapsed)))
+    appendLines(live, gap)
+    live.push(speaker(shimmerText('thinking...', waitingElapsed)))
   }
 
-  lines.push(...physicalLines(live, width))
+  appendLines(lines, physicalLines(live, width))
   return { lines, results }
 }
 

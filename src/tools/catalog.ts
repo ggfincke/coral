@@ -247,10 +247,26 @@ function fallbackSummary(args: Record<string, unknown>): string
   return ellipsize(revealUntrustedText(stringifyForDisplay(args)).trim(), 60)
 }
 
-function sanitizePresentationSummary(text: string): string
+// a space or line break at either end can be part of a file name, so such text
+// is quoted instead of trimmed
+function quoteOuterWhitespace(text: string): string
 {
+  const trimmed = text.trim()
+  if (trimmed === text) return text
+  const start = text.indexOf(trimmed)
+  const show = (edge: string): string =>
+    edge.replaceAll('\r', '\\r').replaceAll('\n', '\\n').replaceAll('\t', '\\t')
+  return `"${show(text.slice(0, start))}${trimmed}${show(text.slice(start + trimmed.length))}"`
+}
+
+function sanitizePresentationSummary(toolName: string, text: string): string
+{
+  const shown = revealUntrustedText(text)
   return ellipsize(
-    revealUntrustedText(text).trim(),
+    // a shell skips line breaks around a command, & many commands end in one
+    quoteOuterWhitespace(
+      toolName === 'bash' ? shown.replace(/^\n+|\n+$/g, '') : shown
+    ),
     MAX_PRESENTATION_SUMMARY_CHARS,
     PRESENTATION_SUMMARY_TRUNCATION
   )
@@ -376,7 +392,7 @@ export class ToolCatalog
       label: displayLabel || nameLabel || 'tool',
       summary:
         customSummary !== undefined
-          ? sanitizePresentationSummary(customSummary)
+          ? sanitizePresentationSummary(name, customSummary)
           : fallbackSummary(args),
       mcp: profile.source === 'dynamic',
     })

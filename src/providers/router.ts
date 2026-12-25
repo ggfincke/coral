@@ -12,13 +12,51 @@ import type {
   Model,
   ModelInfo,
 } from '../types/inference.js'
-import { hasHostedCredentials, resolveHostedSettings } from './config.js'
+import { raceAbort } from '../utils/abort.js'
+import { toErrorMessage } from '../utils/errors.js'
+import { MissingKeyError, resolveHostedSettings } from './config.js'
+import { HOSTED_LOOKUP_TIMEOUT_MS, RejectedKeyError } from './hosted-wire.js'
 import {
   formatModelRef,
   HOSTED_PROVIDERS,
   parseModelRef,
   type HostedProvider,
 } from './model-ref.js'
+
+// a remote or busy Ollama can be slow, & nothing replaces its models
+const OLLAMA_LOOKUP_TIMEOUT_MS = 30_000
+
+const PROVIDER_LABELS: Record<HostedProvider, string> = {
+  anthropic: 'Anthropic',
+  openai: 'OpenAI',
+}
+
+// give one backend its own time limit, so a stalled one cannot hold up others
+async function within<T>(
+  label: string,
+  ms: number,
+  signal: AbortSignal | undefined,
+  call: (signal: AbortSignal) => Promise<T>
+): Promise<T>
+{
+  const timeout = AbortSignal.timeout(ms)
+  const limited = signal ? AbortSignal.any([signal, timeout]) : timeout
+  const pending = call(limited)
+  // raceAbort never looks at the call when the signal is already aborted
+  pending.catch(() => undefined)
+  try
+  {
+    return await raceAbort(pending, limited)
+  }
+  catch (err)
+  {
+    signal?.throwIfAborted()
+    if (!timeout.aborted) throw err
+    throw new Error(`${label} did not answer within ${ms / 1_000} seconds`, {
+      cause: err,
+    })
+  }
+}
 
 export type HostedClientLoader = () => Promise<AgentInferenceClient>
 
@@ -33,20 +71,23 @@ export interface ListedModelsByBackend
 {
   models: Model[]
   backends: BackendAvailability
+  // why a hosted provider with a key listed nothing
+  hostedErrors?: Partial<Record<HostedProvider, unknown>>
 }
 
-// load each SDK only when a hosted model is first used so Ollama-only runs
-// never import it
+// load each SDK only once a key is found so Ollama-only runs never import it
 const DEFAULT_LOADERS: Record<HostedProvider, HostedClientLoader> = {
   anthropic: async () =>
   {
+    const settings = await resolveHostedSettings('anthropic')
     const { AnthropicClient } = await import('./anthropic/client.js')
-    return new AnthropicClient(await resolveHostedSettings('anthropic'))
+    return new AnthropicClient(settings)
   },
   openai: async () =>
   {
+    const settings = await resolveHostedSettings('openai')
     const { OpenAIClient } = await import('./openai/client.js')
-    return new OpenAIClient(await resolveHostedSettings('openai'))
+    return new OpenAIClient(settings)
   },
 }
 
@@ -54,8 +95,6 @@ export interface RoutingInferenceClientOptions
 {
   ollama?: AgentInferenceClient
   loaders?: Partial<Record<HostedProvider, HostedClientLoader>>
-  // credential probe seam for tests
-  hasCredentials?: (provider: HostedProvider) => boolean | Promise<boolean>
 }
 
 /**
@@ -67,9 +106,6 @@ export class RoutingInferenceClient implements AgentInferenceClient
 {
   private readonly ollama: AgentInferenceClient
   private readonly loaders: Record<HostedProvider, HostedClientLoader>
-  private readonly hasCredentials: (
-    provider: HostedProvider
-  ) => boolean | Promise<boolean>
   private readonly hosted = new Map<
     HostedProvider,
     Promise<AgentInferenceClient>
@@ -82,7 +118,6 @@ export class RoutingInferenceClient implements AgentInferenceClient
   {
     this.ollama = options.ollama ?? new OllamaClient(ollamaHost)
     this.loaders = { ...DEFAULT_LOADERS, ...options.loaders }
-    this.hasCredentials = options.hasCredentials ?? hasHostedCredentials
   }
 
   // share one construction per provider and retry after a failed load
@@ -103,6 +138,12 @@ export class RoutingInferenceClient implements AgentInferenceClient
     return pending
   }
 
+  // a replaced key then works on the next request instead of after a restart
+  private forgetRejectedKey(provider: HostedProvider, err: unknown): void
+  {
+    if (err instanceof RejectedKeyError) this.hosted.delete(provider)
+  }
+
   startKeepAlive(model: string): void
   {
     const ref = parseModelRef(model)
@@ -112,7 +153,12 @@ export class RoutingInferenceClient implements AgentInferenceClient
   async showModel(model: string, signal?: AbortSignal): Promise<ModelInfo>
   {
     const ref = parseModelRef(model)
-    if (ref.provider === 'ollama') return this.ollama.showModel(model, signal)
+    if (ref.provider === 'ollama')
+    {
+      return within('Ollama', OLLAMA_LOOKUP_TIMEOUT_MS, signal, (limited) =>
+        this.ollama.showModel(model, limited)
+      )
+    }
     const client = await this.hostedClient(ref.provider)
     return client.showModel(ref.name, signal)
   }
@@ -126,30 +172,19 @@ export class RoutingInferenceClient implements AgentInferenceClient
   {
     if (options.localOnly)
     {
-      const models = await this.ollama.listModels(signal)
       return {
-        models,
+        models: await this.listOllama(signal),
         backends: { ollama: true, openai: false, anthropic: false },
       }
     }
 
-    const available = await Promise.all(
-      HOSTED_PROVIDERS.map((provider) => this.hasCredentials(provider))
-    )
-    const providers = HOSTED_PROVIDERS.filter((_, index) => available[index])
+    const names = ['ollama', ...HOSTED_PROVIDERS] as const
     const results = await Promise.allSettled([
-      this.ollama.listModels(signal),
-      ...providers.map(async (provider) =>
-      {
-        const client = await this.hostedClient(provider)
-        const models = await client.listModels(signal)
-        return models.map((model) => ({
-          ...model,
-          name: formatModelRef(provider, model.name),
-        }))
-      }),
+      this.listOllama(signal),
+      ...HOSTED_PROVIDERS.map((provider) => this.listHosted(provider, signal)),
     ])
-    signal?.throwIfAborted()
+    // a caller's time limit keeps the backends that answered, a cancel does not
+    if (signal?.reason?.name !== 'TimeoutError') signal?.throwIfAborted()
 
     const backends: BackendAvailability = {
       ollama: false,
@@ -158,35 +193,77 @@ export class RoutingInferenceClient implements AgentInferenceClient
     }
     const models: Model[] = []
     const errors: unknown[] = []
-
-    const ollamaResult = results[0]!
-    if (ollamaResult.status === 'fulfilled')
+    const hostedErrors: Partial<Record<HostedProvider, unknown>> = {}
+    results.forEach((result, index) =>
     {
-      backends.ollama = true
-      models.push(...ollamaResult.value)
-    }
-    else
-    {
-      errors.push(ollamaResult.reason)
-    }
-
-    for (let index = 0; index < providers.length; index += 1)
-    {
-      const provider = providers[index]!
-      const result = results[index + 1]!
-      if (result.status === 'fulfilled')
-      {
-        backends[provider] = true
-        models.push(...result.value)
-      }
-      else
+      const name = names[index]!
+      if (result.status === 'rejected')
       {
         errors.push(result.reason)
+        if (name !== 'ollama') hostedErrors[name] = result.reason
       }
-    }
+      else if (result.value)
+      {
+        backends[name] = true
+        models.push(...result.value)
+      }
+    })
 
-    if (errors.length === results.length) throw errors[0]
-    return { models, backends }
+    if (!Object.values(backends).includes(true))
+    {
+      signal?.throwIfAborted()
+      throw errors.length === 1
+        ? errors[0]
+        : new Error(errors.map(toErrorMessage).join('; '), { cause: errors })
+    }
+    return { models, backends, hostedErrors }
+  }
+
+  // the ref prefix decides where a prompt goes, so an Ollama model that is
+  // itself named openai/... cannot be reached & must not be offered
+  private async listOllama(signal?: AbortSignal): Promise<Model[]>
+  {
+    const models = await within(
+      'Ollama',
+      OLLAMA_LOOKUP_TIMEOUT_MS,
+      signal,
+      (limited) => this.ollama.listModels(limited)
+    )
+    return models.filter(
+      (model) => parseModelRef(model.name).provider === 'ollama'
+    )
+  }
+
+  // undefined when no key is set up; the limit also covers the keyring lookup
+  private async listHosted(
+    provider: HostedProvider,
+    signal?: AbortSignal
+  ): Promise<Model[] | undefined>
+  {
+    try
+    {
+      const models = await within(
+        PROVIDER_LABELS[provider],
+        HOSTED_LOOKUP_TIMEOUT_MS,
+        signal,
+        async (limited) =>
+        {
+          limited.throwIfAborted()
+          const client = await this.hostedClient(provider)
+          return client.listModels(limited)
+        }
+      )
+      return models.map((model) => ({
+        ...model,
+        name: formatModelRef(provider, model.name),
+      }))
+    }
+    catch (err)
+    {
+      if (err instanceof MissingKeyError) return undefined
+      this.forgetRejectedKey(provider, err)
+      throw err
+    }
   }
 
   // list every reachable backend; one failing backend only hides its models
@@ -210,7 +287,15 @@ export class RoutingInferenceClient implements AgentInferenceClient
       return
     }
     const client = await this.hostedClient(ref.provider)
-    yield* client.chatStream({ ...request, model: ref.name }, signal)
+    try
+    {
+      yield* client.chatStream({ ...request, model: ref.name }, signal)
+    }
+    catch (err)
+    {
+      this.forgetRejectedKey(ref.provider, err)
+      throw err
+    }
   }
 }
 

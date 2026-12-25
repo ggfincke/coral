@@ -11,7 +11,8 @@ import {
   realpathSync,
   type Stats,
 } from 'node:fs'
-import { lstat, open, realpath, type FileHandle } from 'node:fs/promises'
+import { lstat, open, realpath, rm, type FileHandle } from 'node:fs/promises'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { resolvePath } from '../cwd.js'
 import { isPathInsideProject } from './path-containment.js'
 import { formatBytes } from './bytes.js'
@@ -20,18 +21,21 @@ import { toErrorMessage } from './errors.js'
 const BYTES_PER_MB = 1_048_576
 
 export const TEXT_FILE_READ_LIMIT_BYTES = BYTES_PER_MB
+const MAX_READ_RETRIES = 3
+const READ_RETRY_MS = 5
 
 // O_NONBLOCK keeps a FIFO from hanging open(); O_NOFOLLOW pins the real path
 const REGULAR_FILE_OPEN_FLAGS =
   constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
 
-// no O_TRUNC: nothing changes until the opened fd passes its checks
+// readable too, so the old text can be compared; no O_TRUNC, so nothing
+// changes until the opened fd passes its checks
 const REGULAR_FILE_WRITE_FLAGS =
-  constants.O_WRONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
+  constants.O_RDWR | constants.O_NOFOLLOW | constants.O_NONBLOCK
 
 // for new files: O_EXCL & O_NOFOLLOW fail on any entry planted at the final
 // component after the caller's checks; a swapped parent dir is not covered
-export const EXCLUSIVE_CREATE_FLAGS =
+const EXCLUSIVE_CREATE_FLAGS =
   constants.O_WRONLY |
   constants.O_CREAT |
   constants.O_EXCL |
@@ -76,6 +80,20 @@ export interface RegularFileOpenOptions
   root?: string
   signal?: AbortSignal
 }
+
+interface ReplaceOpenedFileOptions
+{
+  signal?: AbortSignal
+  // the text the caller read: refuse if the file no longer holds it, and put it
+  // back if the write fails
+  original?: string
+  // the error for a file that no longer holds `original`
+  changedMessage?: string
+}
+
+interface OverwriteRegularFileOptions
+  extends RegularFileOpenOptions, ReplaceOpenedFileOptions
+  {}
 
 /** A regular file opened by its real path; the caller closes `handle`. */
 export interface OpenedRegularFile
@@ -213,7 +231,7 @@ export function openRegularFile(
 
 // openRegularFile for writing an existing file in place; the caller truncates
 // & writes through the handle only after these checks pass
-export function openRegularFileForWrite(
+function openRegularFileForWrite(
   path: string,
   options: RegularFileOpenOptions = {}
 ): Promise<OpenedRegularFile>
@@ -242,17 +260,125 @@ function boundedResult(
   }
 }
 
-// truncate & rewrite a file from openRegularFileForWrite, then close it
-export async function replaceOpenedFile(
-  file: OpenedRegularFile,
-  content: string,
+// positional, since a failed write leaves the handle mid-file & writing on from
+// there after a truncate would open a hole of zero bytes
+async function writeOpenedBytes(
+  handle: FileHandle,
+  bytes: Buffer,
   signal?: AbortSignal
 ): Promise<void>
+{
+  let done = 0
+  while (done < bytes.length)
+  {
+    signal?.throwIfAborted()
+    const { bytesWritten } = await handle.write(
+      bytes,
+      done,
+      bytes.length - done,
+      done
+    )
+    if (bytesWritten === 0) throw new Error('short write')
+    done += bytesWritten
+  }
+}
+
+async function restoreOpenedFile(
+  file: OpenedRegularFile,
+  original: string
+): Promise<string>
 {
   try
   {
     await file.handle.truncate(0)
-    await file.handle.writeFile(content, { encoding: 'utf-8', signal })
+    await writeOpenedBytes(file.handle, Buffer.from(original, 'utf-8'))
+    return 'the original contents were put back'
+  }
+  catch (err)
+  {
+    return `the original contents could not be put back: ${toErrorMessage(err)}`
+  }
+}
+
+// another program may have saved since `original` was read
+async function assertUnchanged(
+  file: OpenedRegularFile,
+  original: string,
+  signal?: AbortSignal,
+  changedMessage?: string
+): Promise<void>
+{
+  const expected = Buffer.from(original, 'utf-8')
+  const current = await readOpenedFile(file, expected.length, signal)
+  if (current.truncated || !current.bytes.equals(expected))
+  {
+    throw new Error(
+      changedMessage ?? 'the file changed since it was read; read it again'
+    )
+  }
+}
+
+// exclusively create a regular file & remove it if writing its contents fails
+export async function createRegularFile(
+  path: string,
+  content: string,
+  signal?: AbortSignal
+): Promise<void>
+{
+  const handle = await open(path, EXCLUSIVE_CREATE_FLAGS)
+  try
+  {
+    await writeOpenedBytes(handle, Buffer.from(content, 'utf-8'), signal)
+  }
+  catch (err)
+  {
+    try
+    {
+      const [opened, current] = await Promise.all([handle.stat(), lstat(path)])
+      if (opened.dev === current.dev && opened.ino === current.ino)
+      {
+        await rm(path, { force: true })
+      }
+    }
+    catch
+    {
+      // keep the original write error when cleanup fails
+    }
+    throw err
+  }
+  finally
+  {
+    await handle.close()
+  }
+}
+
+// truncate & rewrite a file from openRegularFileForWrite, then close it; w/
+// original text, verify bytes first & put them back on a post-truncate failure
+async function replaceOpenedFile(
+  file: OpenedRegularFile,
+  content: string,
+  options: ReplaceOpenedFileOptions = {}
+): Promise<void>
+{
+  const { signal, original, changedMessage } = options
+  let truncated = false
+  try
+  {
+    if (original !== undefined)
+    {
+      await assertUnchanged(file, original, signal, changedMessage)
+    }
+    await file.handle.truncate(0)
+    truncated = true
+    await writeOpenedBytes(file.handle, Buffer.from(content, 'utf-8'), signal)
+  }
+  catch (err)
+  {
+    if (original === undefined || !truncated) throw err
+    throw new Error(
+      `${toErrorMessage(err)}; ${await restoreOpenedFile(file, original)}`,
+      { cause: err }
+    )
   }
   finally
   {
@@ -265,11 +391,11 @@ export async function replaceOpenedFile(
 export async function overwriteRegularFile(
   path: string,
   content: string,
-  options: RegularFileOpenOptions = {}
+  options: OverwriteRegularFileOptions = {}
 ): Promise<void>
 {
   const file = await openRegularFileForWrite(path, options)
-  await replaceOpenedFile(file, content, options.signal)
+  await replaceOpenedFile(file, content, options)
 }
 
 // read at most maxBytes from an opened regular file, flagging overflow
@@ -407,6 +533,30 @@ function decodeText(path: string, bytes: Buffer): TextFileReadSuccess
   }
 }
 
+// a file saved in place is empty or cut for a moment, so read again when it is
+// empty or moved; one that never settles, such as a busy log, is taken as is
+async function readSettledFile(
+  file: OpenedRegularFile,
+  signal?: AbortSignal
+): Promise<BoundedBytes>
+{
+  for (let attempt = 0; ; attempt++)
+  {
+    const before = await file.handle.stat({ bigint: true })
+    const read = await readOpenedFile(file, TEXT_FILE_READ_LIMIT_BYTES, signal)
+    const after = await file.handle.stat({ bigint: true })
+    const settled =
+      before.size === after.size &&
+      before.mtimeNs === after.mtimeNs &&
+      before.ctimeNs === after.ctimeNs &&
+      (read.truncated || BigInt(read.bytes.length) === after.size) &&
+      (attempt > 0 ||
+        (after.size > 0n && BigInt(file.stats.size) === after.size))
+    if (settled || attempt === MAX_READ_RETRIES) return read
+    await sleep(READ_RETRY_MS, undefined, { signal })
+  }
+}
+
 async function readTextFile(
   rawPath: string,
   missingAsEmpty: boolean,
@@ -424,7 +574,7 @@ async function readTextFile(
     {
       return oversizedFailure(path, file.stats.size)
     }
-    const read = await readOpenedFile(file, TEXT_FILE_READ_LIMIT_BYTES, signal)
+    const read = await readSettledFile(file, signal)
     if (read.truncated)
     {
       return oversizedFailure(path, TEXT_FILE_READ_LIMIT_BYTES + 1)

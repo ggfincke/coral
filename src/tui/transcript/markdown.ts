@@ -135,13 +135,24 @@ function inlineRows(tokens: Token[] | undefined, width: number): string[]
   return foldText(renderInline(tokens), width).map(padSpans)
 }
 
+function maxRowWidth(rows: readonly string[]): number
+{
+  let max = 0
+  for (const row of rows)
+  {
+    const width = visibleWidth(row)
+    if (width > max) max = width
+  }
+  return max
+}
+
 function renderHeading(token: Tokens.Heading, width: number): string[]
 {
   const ink = headingStyle(token.depth)
   const rows = inlineRows(token.tokens, width)
   const heading = rows.map((row) => ink(row))
   if (token.depth > 2) return heading
-  const underline = '▔'.repeat(Math.max(...rows.map(visibleWidth)))
+  const underline = '▔'.repeat(maxRowWidth(rows))
   return [...heading, style('stem')(underline)]
 }
 
@@ -187,12 +198,15 @@ function renderTable(token: Tokens.Table, width: number): string[]
   const header = token.header.map((cell) => chalk.bold(cellText(cell)))
   const rows = token.rows.map((row) => row.map(cellText))
   const widths = header.map((cell, index) =>
-    Math.max(
-      visibleWidth(cell),
-      ...rows.map((row) => visibleWidth(row[index] ?? '')),
-      1
-    )
-  )
+  {
+    let widest = Math.max(visibleWidth(cell), 1)
+    for (const row of rows)
+    {
+      const cellWidth = visibleWidth(row[index] ?? '')
+      if (cellWidth > widest) widest = cellWidth
+    }
+    return widest
+  })
   const total = (gap: number): number =>
     widths.reduce((sum, column) => sum + column + gap, 1)
   const gap = [4, 2].find((columns) => total(columns) <= width)
@@ -240,7 +254,14 @@ function renderList(token: Tokens.List, width: number): string[]
       return
     }
 
-    lines.push(...prefixLines(content, ink(bullet), ' '.repeat(bullet.length)))
+    for (const row of prefixLines(
+      content,
+      ink(bullet),
+      ' '.repeat(bullet.length)
+    ))
+    {
+      lines.push(row)
+    }
   })
 
   return lines
@@ -310,7 +331,7 @@ function renderBlocks(tokens: Token[], width: number, spaced = true): string[]
     const above = rendered.at(-1)
     if (above !== undefined && spaced && needsGap(above, block[0]!))
       rendered.push('')
-    rendered.push(...block)
+    for (const row of block) rendered.push(row)
   }
 
   return rendered
@@ -321,5 +342,14 @@ export function renderMarkdownToAnsi(markdown: string, width = 80): string
 {
   const sanitized = sanitizeUntrustedText(markdown)
   if (!sanitized.trim()) return ''
-  return renderBlocks(lexer(sanitized), width).join('\n')
+  try
+  {
+    return renderBlocks(lexer(sanitized), width).join('\n')
+  }
+  catch (error)
+  {
+    // thousands of nested blocks overflow the stack; plain text always fits
+    if (!(error instanceof RangeError)) throw error
+    return foldText(expandTabs(sanitized), width).join('\n')
+  }
 }

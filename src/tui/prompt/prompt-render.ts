@@ -12,6 +12,11 @@ const GRAPHEME_SEGMENTER = new Intl.Segmenter(undefined, {
   granularity: 'grapheme',
 })
 
+// bidi controls reorder what is on screen, & tag characters hide in the glyph
+// before them; the few real flags built from tags are ordinary emoji
+const HIDDEN_CHAR_RE = /[\p{Bidi_Control}\u{E0000}-\u{E007F}]/u
+const TAG_FLAG_RE = /^\p{RGI_Emoji_Tag_Sequence}$/v
+
 // visual rows shown for a draft regardless of how many logical lines it has
 export const MAX_PROMPT_VIEW_ROWS = 8
 
@@ -93,13 +98,18 @@ export function layoutPrompt(
   }
   const append = (segment: PromptCursorSegment) =>
   {
-    // external editor text can contain controls; render their location without
-    // letting them move the terminal cursor or hide the fake cursor cell
-    const safeText = [...segment.text]
-      .map((character) =>
-        isUnsafeTerminalControl(character.codePointAt(0)!) ? '�' : character
-      )
-      .join('')
+    // pasted or edited text can hold controls & hidden characters; show where
+    // they are without letting them move the cursor or reorder the row
+    const safeText = TAG_FLAG_RE.test(segment.text)
+      ? segment.text
+      : [...segment.text]
+          .map((character) =>
+            isUnsafeTerminalControl(character.codePointAt(0)!) ||
+            HIDDEN_CHAR_RE.test(character)
+              ? '�'
+              : character
+          )
+          .join('')
     const rawWidth = stringWidth(safeText)
     const text =
       rawWidth > columnLimit ? '�' : rawWidth === 0 ? `◌${safeText}` : safeText

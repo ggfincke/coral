@@ -87,6 +87,8 @@ export interface ProcessGroupResult
   stopped?: 'timeout' | 'abort'
   // set when the process could not start
   launchError?: string
+  // a background descendant still held the output pipes when the run ended
+  outputOpen?: boolean
 }
 
 // the current env minus hosted provider credentials, plus any overrides
@@ -164,11 +166,12 @@ export class BoundedOutput
 
 // wait for the output pipes to close, but not for a background descendant
 // that keeps them open after the leader exited: its later output is read &
-// dropped (closing the pipes would SIGPIPE it) w/o keeping coral alive
+// dropped (closing the pipes would SIGPIPE it) w/o keeping coral alive. true
+// means such a descendant was left
 export async function drainChildOutput(
   streams: Readable[],
   drainMs = OUTPUT_DRAIN_MS
-): Promise<void>
+): Promise<boolean>
 {
   let timer: ReturnType<typeof setTimeout> | undefined
   const closed = streams.map((stream) =>
@@ -184,15 +187,18 @@ export async function drainChildOutput(
     }),
   ])
   clearTimeout(timer)
+  let open = false
   for (const stream of streams)
   {
     const pipe = stream as Readable & { unref?: () => void }
     if (pipe.closed) continue
+    open = true
     pipe.removeAllListeners('data')
     pipe.on('data', () =>
     {})
     pipe.unref?.()
   }
+  return open
 }
 
 // signal every member of a process group; false once the group is empty
@@ -302,7 +308,7 @@ export async function runProcessGroup(
   clearTimeout(timer)
   options.signal?.removeEventListener('abort', onAbort)
   await stopping
-  await drainChildOutput([child.stdout!, child.stderr!])
+  const outputOpen = await drainChildOutput([child.stdout!, child.stderr!])
   for (const flush of flushes) flush()
   if ('error' in exit)
   {
@@ -312,7 +318,12 @@ export async function runProcessGroup(
       launchError: toErrorMessage(exit.error),
     })
   }
-  return result({ exitCode: exit.code, signal: exit.signal, stopped })
+  return result({
+    exitCode: exit.code,
+    signal: exit.signal,
+    stopped,
+    outputOpen,
+  })
 }
 
 function outputToString(value: unknown): string

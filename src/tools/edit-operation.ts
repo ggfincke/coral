@@ -12,16 +12,17 @@ export type EditRefusalReason =
   | 'no_change'
   | 'repeated_lines'
   | 'indent_mismatch'
+  | 'line_endings'
 
 // share this transformation between editTool.execute and the approval preview
 export type ApplyEditResult =
   | { ok: true; after: string; count: number; matchType: 'exact' | 'fuzzy' }
   | { ok: false; reason: EditRefusalReason; count: number }
 
-// capture a line's leading whitespace for fuzzy-match re-basing
+// capture a line's leading whitespace for fuzzy-match re-basing, excluding BOM
 function leadingWhitespace(line: string): string
 {
-  const match = line.match(/^[^\S\r\n]*/)
+  const match = line.match(/^[^\S\r\n\uFEFF]*/)
   return match ? match[0] : ''
 }
 
@@ -121,37 +122,101 @@ function indentUnitsDiffer(oldLines: string[], fileLines: string[]): boolean
   return false
 }
 
-// re-base a changed replacement line onto the file's indentation while preserving
-// its relative indentation; unchanged lines reuse the file verbatim. returns null
-// when indents use different units, since adding their counts would mix them
-function reindentNewLine(
-  line: string,
-  oldIndent: string,
-  fileIndent: string,
-  unitsDiffer: boolean
-): string | null
+// how one old_string indent shows up in the matched file lines
+interface IndentPair
 {
-  const lineIndent = leadingWhitespace(line)
-  const body = line.slice(lineIndent.length)
-  if (lineIndent === oldIndent) return fileIndent + body
-  if (unitsDiffer) return null
+  from: string
+  to: string
+}
+
+/** What the matched lines say about indentation; blank lines don't count. */
+interface IndentEvidence
+{
+  // the first non-blank line, which old_string may start partway into
+  base: IndentPair
+  // every distinct pair of the match
+  pairs: IndentPair[]
+  // only the base line lost its indent; the other lines were copied exactly
+  baseStripped: boolean
+  // old_string lost all indentation, so its levels can't be told apart
+  flat: boolean
+  unitsDiffer: boolean
+}
+
+function readIndentEvidence(
+  oldLines: string[],
+  fileLines: string[]
+): IndentEvidence
+{
+  const all: IndentPair[] = []
+  for (let i = 0; i < oldLines.length; i++)
+  {
+    if (oldLines[i].trim() === '') continue
+    all.push({
+      from: leadingWhitespace(oldLines[i]),
+      to: leadingWhitespace(fileLines[i]),
+    })
+  }
+  const [base, ...rest] = all
+  return {
+    base,
+    pairs: [
+      ...new Map(
+        all.map((pair) => [`${pair.from}\n${pair.to}`, pair])
+      ).values(),
+    ],
+    baseStripped:
+      base.from === '' &&
+      base.to !== '' &&
+      rest.length > 0 &&
+      rest.every((pair) => pair.from === pair.to),
+    flat: all.every((pair) => pair.from === '' && pair.to !== ''),
+    unitsDiffer: indentUnitsDiffer(oldLines, fileLines),
+  }
+}
+
+// move an indent old_string doesn't show by the shift of one it does; null when
+// tabs meet spaces, since adding their counts would mix them
+function shiftIndent(indent: string, { from, to }: IndentPair): string | null
+{
   // a deeper line keeps its extra indent verbatim, so alignment spaces after a
   // tab stay spaces instead of being counted as tabs
-  if (lineIndent.startsWith(oldIndent))
-  {
-    return fileIndent + lineIndent.slice(oldIndent.length) + body
-  }
+  if (indent.startsWith(from)) return to + indent.slice(from.length)
   // otherwise compare leading units only
-  const units = new Set(
-    [oldIndent[0], lineIndent[0], fileIndent[0]].filter(Boolean)
-  )
+  const units = new Set([from[0], indent[0], to[0]].filter(Boolean))
   if (units.size > 1) return null
-  const cols = Math.max(
-    0,
-    fileIndent.length + lineIndent.length - oldIndent.length
+  const cols = Math.max(0, to.length + indent.length - from.length)
+  return (to[0] ?? indent[0] ?? ' ').repeat(cols)
+}
+
+// pick the file indent for a changed line; unchanged lines reuse the file
+// verbatim. null when the matched lines leave more than one answer
+function rebaseIndent(
+  indent: string,
+  isFirst: boolean,
+  evidence: IndentEvidence
+): string | null
+{
+  const { base, pairs, baseStripped, flat, unitsDiffer } = evidence
+  // new_string starts where old_string does, so their first lines share a level
+  if (isFirst && indent === base.from) return base.to
+  const levels = new Set(
+    pairs.filter((pair) => pair.from === indent).map((pair) => pair.to)
   )
-  const unit = fileIndent[0] ?? lineIndent[0] ?? ' '
-  return unit.repeat(cols) + body
+  if (levels.size > 1 && !flat) return null
+  // below a stripped first line, no indent means column 0 or that line's level
+  if (indent === base.from) return baseStripped ? null : base.to
+  if (unitsDiffer) return null
+  if (levels.size === 1) return [...levels][0]
+
+  const shifted = new Set<string>()
+  for (const pair of pairs)
+  {
+    if (baseStripped && pair === base) continue
+    const moved = shiftIndent(indent, pair)
+    if (moved !== null) shifted.add(moved)
+  }
+  return shifted.size === 1 ? [...shifted][0] : null
 }
 
 // match an edit block by normalized lines, preserving unchanged file text and
@@ -168,13 +233,19 @@ function applyFuzzyEdit(
     reason,
     count,
   })
-  const beforeLines = before.split('\n')
-  const oldLines = contentLines(oldString)
+  const hasBom = before.startsWith('\uFEFF')
+  const fileBefore = hasBom ? before.slice(1) : before
+  const cleanOld =
+    hasBom && oldString.startsWith('\uFEFF') ? oldString.slice(1) : oldString
+  const cleanNew =
+    hasBom && newString.startsWith('\uFEFF') ? newString.slice(1) : newString
+  const beforeLines = fileBefore.split('\n')
+  const oldLines = contentLines(cleanOld)
   // treat an empty replacement as deletion instead of splicing a stray blank line
   const newLines =
-    newString === ''
+    cleanNew === ''
       ? []
-      : contentLines(newString).map((line) => line.replace(/\r$/, ''))
+      : contentLines(cleanNew).map((line) => line.replace(/\r$/, ''))
   if (oldLines.length === 0) return refuse('not_found')
 
   const oldKeys = oldLines.map(editLineKey)
@@ -191,16 +262,13 @@ function applyFuzzyEdit(
   const retainedKeys = oldLines.map(retainedLineKey)
   const bounds = retainedLineBounds(retainedKeys, newLines.map(retainedLineKey))
   if (!bounds) return refuse('repeated_lines')
-  // base indentation on the first non-blank line; a leading blank has none
-  const baseLine = oldKeys.findIndex((key) => key !== '')
-  const oldIndent = leadingWhitespace(oldLines[baseLine])
+  const firstNew = newLines.findIndex((line) => line.trim() !== '')
   const result: string[] = []
   let cursor = 0
   for (const start of starts)
   {
     const fileLines = beforeLines.slice(start, start + oldLines.length)
-    const fileIndent = leadingWhitespace(fileLines[baseLine])
-    const unitsDiffer = indentUnitsDiffer(oldLines, fileLines)
+    const evidence = readIndentEvidence(oldLines, fileLines)
     const useCrlf = fileLines.some((line) => line.endsWith('\r'))
     // count source-text changes per key so an interval check never rescans a run
     const changes = new Array<number>(oldLines.length)
@@ -225,7 +293,12 @@ function applyFuzzyEdit(
         {
           return refuse('repeated_lines')
         }
-        result.push(fileLines[earliest])
+        // the file's last line has no line break until another one follows it
+        const needsCr =
+          useCrlf &&
+          start + earliest === beforeLines.length - 1 &&
+          j < newLines.length - 1
+        result.push(needsCr ? `${fileLines[earliest]}\r` : fileLines[earliest])
         continue
       }
       const line = newLines[j]
@@ -234,25 +307,59 @@ function applyFuzzyEdit(
         result.push(useCrlf ? '\r' : '')
         continue
       }
-      const rebased = reindentNewLine(line, oldIndent, fileIndent, unitsDiffer)
+      const indent = leadingWhitespace(line)
+      const rebased = rebaseIndent(indent, j === firstNew, evidence)
       if (rebased === null) return refuse('indent_mismatch')
-      result.push(useCrlf ? `${rebased}\r` : rebased)
+      const text = rebased + line.slice(indent.length)
+      result.push(useCrlf ? `${text}\r` : text)
     }
     cursor = start + oldLines.length
   }
   for (; cursor < beforeLines.length; cursor++) result.push(beforeLines[cursor])
+  // a CR belongs to the line break after it, so the last line never gains one
+  const last = result.length - 1
+  if (last >= 0 && !fileBefore.endsWith('\r'))
+  {
+    result[last] = result[last].replace(/\r$/, '')
+  }
 
-  const after = result.join('\n')
+  const after = (hasBom ? '\uFEFF' : '') + result.join('\n')
   // report whitespace-only no-ops instead of writing an unchanged file
   if (after === before) return refuse('no_change')
   return { ok: true, after, count: starts.length, matchType: 'fuzzy' }
 }
 
 // true when every line break in the file is CRLF & no lone CR exists; only
-// then do exact edits rewrite new_string to CRLF (mixed files keep it as sent)
+// then do edits normalize line endings to CRLF (mixed files keep new_string)
 function isAllCrlf(before: string): boolean
 {
   return before.includes('\r\n') && !/(?<!\r)\n|\r(?!\n)/.test(before)
+}
+
+function toLf(text: string): string
+{
+  return text.replaceAll('\r\n', '\n')
+}
+
+function applyTextEdit(
+  before: string,
+  oldString: string,
+  newString: string,
+  replaceAll: boolean
+): ApplyEditResult
+{
+  // count non-overlapping occurrences
+  const count = before.split(oldString).length - 1
+  if (count > 1 && !replaceAll) return { ok: false, reason: 'multiple', count }
+  if (count >= 1)
+  {
+    const after = replaceAll
+      ? before.replaceAll(oldString, () => newString)
+      : before.replace(oldString, () => newString)
+    return { ok: true, after, count, matchType: 'exact' }
+  }
+  // try a whitespace-tolerant block match after an exact miss
+  return applyFuzzyEdit(before, oldString, newString, replaceAll)
 }
 
 export function applyEdit(
@@ -267,32 +374,24 @@ export function applyEdit(
   {
     return { ok: false, reason: 'identical', count: 0 }
   }
-  // count non-overlapping occurrences
-  const count = before.split(oldString).length - 1
-  if (count > 1 && !replaceAll) return { ok: false, reason: 'multiple', count }
-  if (count >= 1)
+  if (!isAllCrlf(before))
   {
-    let target = oldString
-    let inserted = newString
-    if (isAllCrlf(before))
-    {
-      // widen a match that splits a CRLF pair to the whole pair, so the
-      // replacement never leaves a bare LF or a lone CR behind
-      if (target.startsWith('\n')) target = `\r${target}`
-      if (target.endsWith('\r'))
-      {
-        target = `${target}\n`
-        inserted = `${inserted}\n`
-      }
-      inserted = inserted.replace(/(?<!\r)\n/g, '\r\n')
-    }
-    const after = replaceAll
-      ? before.replaceAll(target, () => inserted)
-      : before.replace(target, () => inserted)
-    return { ok: true, after, count, matchType: 'exact' }
+    return applyTextEdit(before, oldString, newString, replaceAll)
   }
-  // try a whitespace-tolerant block match after an exact miss
-  return applyFuzzyEdit(before, oldString, newString, replaceAll)
+
+  // match an all-CRLF file as LF text & write its own line breaks back; a match
+  // that ends inside a CRLF pair takes the whole pair
+  const split = oldString.endsWith('\r')
+  const target = toLf(split ? `${oldString}\n` : oldString)
+  const inserted = toLf(split ? `${newString}\n` : newString)
+  if (target === inserted)
+  {
+    return { ok: false, reason: 'line_endings', count: 0 }
+  }
+  const edited = applyTextEdit(toLf(before), target, inserted, replaceAll)
+  return edited.ok
+    ? { ...edited, after: edited.after.replaceAll('\n', '\r\n') }
+    : edited
 }
 
 // describe the first-line mismatch after exact and fuzzy matching fail; a

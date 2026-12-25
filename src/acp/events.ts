@@ -20,6 +20,7 @@ import type {
 } from '../agent/state/compaction.js'
 import { sessionToolGrantFingerprint } from '../runtime/interactive-session.js'
 import { getBuiltInToolRegistration } from '../tools/catalog.js'
+import { describePush } from '../tools/git.js'
 import type { ToolCallPresentation } from '../tools/tool.js'
 import type { SessionCostSnapshot } from '../types/session-cost.js'
 import type { TodoItem } from '../types/todo.js'
@@ -150,7 +151,8 @@ function toolInput(call: ActiveToolCall): Record<string, unknown>
 // a protected write is labelled in the title, as the TUI approval box does
 function permissionToolCall(
   call: ActiveToolCall,
-  protectedPath: boolean
+  protectedPath: boolean,
+  note?: string
 ): ToolCallUpdate
 {
   const title = toolTitle(call.name, call.presentation)
@@ -160,6 +162,11 @@ function permissionToolCall(
     status: 'pending',
     title: protectedPath ? `Protected path: ${title}` : title,
     rawInput: toolInput(call),
+    ...(note
+      ? {
+          content: [{ type: 'content', content: { type: 'text', text: note } }],
+        }
+      : {}),
   }
 }
 
@@ -193,6 +200,7 @@ export class AcpEventProjection
   private assistantMessageId?: string
   private thoughtMessageId?: string
   private latestUsage?: Usage
+  private latestContextTokens?: number
   private promptInputTokens = 0
   private promptOutputTokens = 0
   private promptCachedReadTokens?: number
@@ -224,6 +232,22 @@ export class AcpEventProjection
     // observe failures immediately while retaining the rejection for drain
     void this.notificationTail.catch(() =>
     {})
+  }
+
+  private reportUsage(meta: Record<string, unknown> | undefined): void
+  {
+    const size = this.options.getContextWindow()
+    if (size <= 0) return
+    const used =
+      this.latestContextTokens ?? this.options.insights?.contextTokens() ?? 0
+    const cost = completeCost(this.options.getSessionCost?.())
+    this.enqueue({
+      sessionUpdate: 'usage_update',
+      used: Math.min(Math.max(used, 0), size),
+      size,
+      ...(cost ? { cost } : {}),
+      ...(meta ? { _meta: meta } : {}),
+    })
   }
 
   private resetMessageSegments(): void
@@ -335,6 +359,11 @@ export class AcpEventProjection
     {
       return true
     }
+    // the arguments alone may not say which branch a push lands on
+    const note =
+      name === 'git_push'
+        ? await describePush(args, this.options.cwd)
+        : undefined
     await this.drain()
     if (!this.options.isCurrent()) return false
 
@@ -345,7 +374,7 @@ export class AcpEventProjection
       methods.client.session.requestPermission,
       {
         sessionId: this.options.sessionId,
-        toolCall: permissionToolCall(call, protectedPath),
+        toolCall: permissionToolCall(call, protectedPath, note),
         options: [
           {
             optionId: allowId,
@@ -507,17 +536,10 @@ export class AcpEventProjection
             ? { cachedWriteTokens: this.promptCachedWriteTokens }
             : {}),
         }
-        const size = this.options.getContextWindow()
-        if (size <= 0) return
-        const cost = completeCost(this.options.getSessionCost?.())
-        const meta = this.options.insights?.observe(usage, this.latestUsage)
-        this.enqueue({
-          sessionUpdate: 'usage_update',
-          used: Math.min(Math.max(usage.contextTokens, 0), size),
-          size,
-          ...(cost ? { cost } : {}),
-          ...(meta ? { _meta: meta } : {}),
-        })
+        this.latestContextTokens = usage.contextTokens
+        this.reportUsage(
+          this.options.insights?.observe(usage, this.latestUsage)
+        )
       },
       onCompactionStart: () => this.startCompaction(),
       // pruning keeps the client's instructions, so it is not reported
@@ -580,6 +602,8 @@ export class AcpEventProjection
     }
     this.tools.clear()
     this.closeOpenCompaction()
+    const lateCost = this.options.insights?.finishTurn(this.latestUsage)
+    if (lateCost) this.reportUsage(lateCost)
     this.settled = true
     await this.drain()
   }

@@ -2,6 +2,7 @@
 // host the supervisor and worker with explicit parent and signal lifetimes
 
 import { executeJob } from './worker.js'
+import { jobRuntimePaths, waitForJobLock, type JobLock } from './runtime.js'
 import { runJobSupervisor } from './supervisor.js'
 import { appendJobEvent, flushJobEvents, writeJob } from './store.js'
 import { toErrorMessage } from '../utils/errors.js'
@@ -45,10 +46,23 @@ async function executeWorker(id: string, signal: AbortSignal)
   }
 }
 
+// held until the worker's last write, so a supervisor that cannot see this
+// process, as in another container, still knows a task is running
+async function holdWorkerLock(id: string): Promise<JobLock>
+{
+  const path = jobRuntimePaths().workerLock
+  const lock = await waitForJobLock(path, 2_000)
+  if (lock) return lock
+  const reason = `Another Coral task worker is still running. It holds ${path}.`
+  appendJobEvent(id, 'worker_error', reason)
+  throw new Error(reason)
+}
+
 export async function runJobService(kind: string, id?: string): Promise<void>
 {
   const abort = new AbortController()
   const cancel = () => abort.abort()
+  let lock: JobLock | undefined
   let ownerLost = false
   let deadlineReached = false
   const loseOwner = () =>
@@ -94,7 +108,8 @@ export async function runJobService(kind: string, id?: string): Promise<void>
         once: true,
       })
     })
-    if (started && !abort.signal.aborted)
+    if (started && !abort.signal.aborted) lock = await holdWorkerLock(id)
+    if (lock && !abort.signal.aborted)
     {
       const job = await executeWorker(id, abort.signal)
       if (ownerLost)
@@ -128,6 +143,7 @@ export async function runJobService(kind: string, id?: string): Promise<void>
         // otherwise the run itself failed and only its last events are lost
       }
     }
+    lock?.release()
     process.removeListener('SIGTERM', cancel)
     process.removeListener('SIGINT', cancel)
     process.removeListener('disconnect', loseOwner)

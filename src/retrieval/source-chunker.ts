@@ -34,13 +34,31 @@ export async function chunkSource(
 
   // loading the compiler is deferred until a supported file needs indexing
   const ts = (await import('typescript')).default
+  try
+  {
+    return chunkScript(ts, content, filePath!, extension)
+  }
+  catch
+  {
+    // deep nesting overflows the recursive parser; line windows need none
+    return chunkText(content)
+  }
+}
+
+function chunkScript(
+  ts: typeof import('typescript'),
+  content: string,
+  filePath: string,
+  extension: string
+): CodeChunk[]
+{
   const lines = content.split(/\r?\n/)
   while (lines.at(-1) === '') lines.pop()
   if (lines.length === 0) return []
 
   const text = lines.join('\n')
   const source = ts.createSourceFile(
-    filePath!,
+    filePath,
     text,
     ts.ScriptTarget.Latest,
     false,

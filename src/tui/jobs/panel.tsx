@@ -25,13 +25,17 @@ import {
 } from '../../jobs/types.js'
 import type { SessionData } from '../../session/types.js'
 import { toErrorMessage } from '../../utils/errors.js'
-import { sanitizeUntrustedText } from '../../utils/untrusted-text.js'
+import {
+  revealUntrustedText,
+  sanitizeUntrustedText,
+} from '../../utils/untrusted-text.js'
 import { LineList } from '../components/line-list.js'
 import { useCoralInput } from '../input/use-coral-input.js'
 import { useLiveState } from '../input/use-live-state.js'
 import { runInExternalEditor } from '../prompt/editor-handoff.js'
 import PromptInput from '../prompt/prompt-input.js'
 import { selectionStyle, style } from '../theme.js'
+import type { ToolCallPresenter } from '../transcript/restored-blocks.js'
 import { padEnd, physicalLines, truncateLine } from '../wrap.js'
 import {
   JOB_TABS,
@@ -49,6 +53,7 @@ interface JobPanelProps
   model: string
   host: string
   suspendTerminal: (callback: () => Promise<void>) => Promise<void>
+  presenter: ToolCallPresenter
   onClose: () => void
 }
 
@@ -107,6 +112,7 @@ export default function JobPanel({
   model,
   host,
   suspendTerminal,
+  presenter,
   onClose,
 }: JobPanelProps)
 {
@@ -542,7 +548,7 @@ export default function JobPanel({
           ...(current.pendingCommand?.phase === 'setup'
             ? [
                 style('warning')('This setup command has no settled result:'),
-                sanitizeUntrustedText(current.pendingCommand.command),
+                revealUntrustedText(current.pendingCommand.command),
                 'r = explicitly retry it; k = skip it after inspecting its effects.',
                 `Setup decision: ${screen.setupResolution ?? '(required)'}`,
               ]
@@ -553,7 +559,7 @@ export default function JobPanel({
                 style('warning')(
                   'These Agent shell commands have no settled result:'
                 ),
-                ...unsettledShellCommands(current).map(sanitizeUntrustedText),
+                ...unsettledShellCommands(current).map(revealUntrustedText),
                 'c = continue with existing effects; t = explicitly permit retry after reconciliation.',
                 `Shell decision: ${screen.shellResolution ?? '(required)'}`,
               ]
@@ -564,7 +570,7 @@ export default function JobPanel({
                 style('warning')(
                   'This verification command has no settled result:'
                 ),
-                sanitizeUntrustedText(current.pendingCommand.command),
+                revealUntrustedText(current.pendingCommand.command),
                 't = authorize rerunning the full check suite after inspecting its effects.',
                 `Check retry decision: ${screen.shellResolution === 'retry' ? 'authorized' : '(required)'}`,
               ]
@@ -579,9 +585,20 @@ export default function JobPanel({
       overviewTime,
       events,
       snapshot,
-      diff
+      diff,
+      presenter
     )
-  }, [current, diff, events, host, overviewTime, screen, snapshot, width])
+  }, [
+    current,
+    diff,
+    events,
+    host,
+    overviewTime,
+    presenter,
+    screen,
+    snapshot,
+    width,
+  ])
 
   const promptRows = editing ? Math.min(4, Math.max(1, height - 6)) : 0
   const chromeRows =
@@ -748,7 +765,7 @@ export default function JobPanel({
         navigate({
           kind: 'resume',
           id: current.id,
-          instructions: '',
+          instructions: current.continuation ?? '',
           editing: true,
         })
     },

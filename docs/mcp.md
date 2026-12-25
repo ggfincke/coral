@@ -110,13 +110,13 @@ On first use in **ask**, Coral resolves the executable to a real path and asks y
 - `enabledTools` and `yoloTools`
 - SHA-256 fingerprint
 
-Fingerprint payload (version 1): alias, command, executable, args, launchCwd, sorted `passEnv`, sorted `enabledTools`, and sorted `yoloTools` **only if nonempty**. Empty/missing `yoloTools` is omitted so older ask-only trust records stay valid. Adding, widening, narrowing, or removing yolo authority changes the hash.
+Fingerprint payload (version 1): alias, command, executable, args, launchCwd, sorted `passEnv`, sorted `enabledTools`, and sorted `yoloTools` **only if nonempty**. Empty/missing `yoloTools` is omitted so older ask-only trust records stay valid. Adding, widening, narrowing, or removing yolo authority changes the hash, so Coral asks again unless that exact launch was approved before.
 
 The hash does **not** include executable file bytes or container image contents. An update at the same path or tag does not by itself force reapproval.
 
 Storage:
 
-- Approvals: `CORAL_HOME/mcp-trust.d/<alias>.json`
+- Approvals: `CORAL_HOME/mcp-trust.d/<alias>.<fingerprint>.json`, one per approved launch. A new approval keeps the earlier ones; delete a file to take its approval back. `<alias>.json` files from v0.18 and older still count
 - A missing, unreadable, or invalid record leaves the launch untrusted (fail closed)
 
 Launch approvals in ask run sequentially in configuration order. Coral starts at most **two** authorized servers at once, then installs tools in configuration order (deterministic collisions and budget).
@@ -154,7 +154,7 @@ Yolo banner: only exact `yoloTools` with current trust can start; missing/stale 
 - Images/audio/binary resources: unsupported placeholders
 - `execution.taskSupport === 'required'` tools skipped (server can still be `ready` if others remain)
 - All MCP calls share one queue (serial)
-- Timeout/abort of a call **stops that server** for the session
+- Timeout/abort of a call **stops that server** for the session. The turn does not wait for it to exit; quitting Coral does, for up to about 4.5 seconds
 - Client name `coral`, version from `package.json`; `enforceStrictCapabilities: true`
 
 Launch without a shell, home as cwd, minimal default environment plus named `passEnv`. If every configured tool is `always_deny`, launch is refused.

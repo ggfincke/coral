@@ -2,7 +2,11 @@
 // conversation compaction and summary shaping
 
 import type { OllamaMessage } from '../../types/inference.js'
-import { ellipsize } from '../../utils/ellipsize.js'
+import {
+  ellipsize,
+  trimLeadingLowSurrogate,
+  trimTrailingHighSurrogate,
+} from '../../utils/ellipsize.js'
 import { estimateModelRequestMessageTokens } from '../request/projection.js'
 
 // use a conservative context window when the live value is unknown
@@ -29,6 +33,9 @@ const PRUNE_MARKER_PREFIX = '[tool result pruned — '
 const PRUNE_MARKER_SUFFIX = /, ~\d+ tokens\]$/
 const PRUNE_MARKER_FIELD_MAX_CHARS = 60
 const PRUNE_MARKER_MAX_CHARS = 256
+
+// shortest a stored result is cut to when a refused prompt has to shrink
+const MIN_SHORTENED_RESULT_CHARS = 400
 
 // keep the newest reasoning field for continuity
 const PRUNE_PROTECT_THINKING_COUNT = 1
@@ -409,6 +416,74 @@ export function pruneToolResultsToTarget(
     )
   }
   return result
+}
+
+// notice left where the middle of a tool result was cut out
+export function toolTruncationMarker(content: string): string
+{
+  const redactionNote = content.includes('[redacted]')
+    ? '\n[redacted] content was present in omitted output'
+    : ''
+  return (
+    `\n\n[output truncated from ${content.length} chars to fit request budget` +
+    ` — narrow the scope (e.g. diff a specific path) to see the rest]` +
+    `${redactionNote}\n\n`
+  )
+}
+
+// keep both ends of a tool result around its truncation notice
+export function truncateToolText(
+  content: string,
+  marker: string,
+  retainedChars: number
+): string
+{
+  const headChars = Math.ceil(retainedChars * 0.75)
+  const tailChars = Math.max(retainedChars - headChars, 0)
+  const head = trimTrailingHighSurrogate(content.slice(0, headChars))
+  const tail =
+    tailChars > 0 ? trimLeadingLowSurrogate(content.slice(-tailChars)) : ''
+  return `${head}${marker}${tail}`
+}
+
+function shortenResult(
+  message: OllamaMessage,
+  maxChars: number
+): OllamaMessage
+{
+  const { content } = message
+  if (content.length <= maxChars) return message
+  const marker = toolTruncationMarker(content)
+  const retained = Math.max(maxChars - marker.length, 0)
+  return { ...message, content: truncateToolText(content, marker, retained) }
+}
+
+// cut the largest results of the newest round to one shared length that frees
+// enough; null when even short stubs would not
+export function shortenNewestResults(
+  messages: OllamaMessage[],
+  freeTokens: number,
+  startIndex: number
+): OllamaMessage[] | null
+{
+  const from = messages.length - countUnseenToolResults(messages, startIndex)
+  const round = messages.slice(from)
+  const before = estimateTotalTokens(round)
+  const cut = (maxChars: number) =>
+    round.map((message) => shortenResult(message, maxChars))
+  const freesEnough = (maxChars: number) =>
+    before - estimateTotalTokens(cut(maxChars)) >= freeTokens
+
+  let low = MIN_SHORTENED_RESULT_CHARS
+  let high = Math.max(...round.map((message) => message.content.length), 0)
+  if (high <= low || !freesEnough(low)) return null
+  while (low < high)
+  {
+    const middle = Math.ceil((low + high) / 2)
+    if (freesEnough(middle)) low = middle
+    else high = middle - 1
+  }
+  return [...messages.slice(0, from), ...cut(low)]
 }
 
 // remove thinking blocks before sending messages to the summarizer

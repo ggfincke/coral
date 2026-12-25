@@ -12,6 +12,8 @@ import {
 import { DEFAULT_LIMIT } from '../retrieval/indexer.js'
 import {
   DEFAULT_EMBEDDING_MODEL,
+  MAX_PROJECT_FILES,
+  type IndexStats,
   type IndexStore,
   type SearchHit,
 } from '../retrieval/types.js'
@@ -20,6 +22,7 @@ import { withPullHint } from '../utils/errors.js'
 
 const MAX_SNIPPET_LINES = 12
 const MAX_SNIPPET_CHARS = 1_200
+const MAX_SKIPPED_PATHS_SHOWN = 3
 
 function formatSnippet(text: string): string
 {
@@ -58,6 +61,29 @@ function formatHits(hits: SearchHit[]): string
       })
     })
     .join('\n\n')
+}
+
+// say what the ranking never saw, so no hit is not read as no such code
+function formatIndexGaps(stats: IndexStats | undefined): string
+{
+  const gaps: string[] = []
+  if (stats?.truncated)
+  {
+    gaps.push(
+      `only the first ${MAX_PROJECT_FILES} text files in path order are indexed`
+    )
+  }
+  const skipped = stats?.skippedFiles ?? []
+  if (skipped.length > 0)
+  {
+    const shown = skipped.slice(0, MAX_SKIPPED_PATHS_SHOWN).join(', ')
+    const more = skipped.length > MAX_SKIPPED_PATHS_SHOWN ? ', ...' : ''
+    gaps.push(
+      `${skipped.length} ${skipped.length === 1 ? 'file is' : 'files are'} missing or out of date in the index (${shown}${more})`
+    )
+  }
+  if (gaps.length === 0) return ''
+  return `\n\n(Search is incomplete: ${gaps.join('; ')}. Use grep for the rest.)`
 }
 
 function formatSearchError(
@@ -108,7 +134,7 @@ export function createSearchCodeTool(dependencies: RetrievalDeps = {}): Tool
         return { output: '', error: 'search_code requires a non-empty query' }
       }
 
-      // clamping and defaulting live in ProjectIndexer.search
+      // clamping and defaulting live in ProjectIndexer
       const topK = typeof args.topK === 'number' ? args.topK : undefined
       const cwd = context?.cwd ?? getCwd()
       const ollamaHost = context?.ollamaHost ?? DEFAULT_OLLAMA_HOST
@@ -126,9 +152,9 @@ export function createSearchCodeTool(dependencies: RetrievalDeps = {}): Tool
         embeddingModel = built.embeddingModel
         store = built.store
 
-        const hits = await built.indexer.search(query, topK)
+        const { hits, stats } = await built.indexer.searchWithStats(query, topK)
 
-        return { output: formatHits(hits) }
+        return { output: formatHits(hits) + formatIndexGaps(stats) }
       }
       catch (err)
       {

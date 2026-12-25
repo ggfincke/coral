@@ -1,7 +1,7 @@
 // scripts/check-architecture.mjs
 // validate local source resolution, runtime cycles, & dependency direction
 
-import { readFileSync, readdirSync } from 'node:fs'
+import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { dirname, extname, relative, resolve, sep } from 'node:path'
 import ts from 'typescript'
 
@@ -45,6 +45,32 @@ const HOSTED_CLIENTS = [
   'src/providers/anthropic/client.ts',
   'src/providers/openai/client.ts',
 ]
+const KNOWN_HOSTED_PROVIDERS = new Set(
+  HOSTED_CLIENTS.map((client) => client.split('/')[2])
+)
+const KNOWN_SOURCE_LAYERS = new Set([
+  'acp',
+  'agent',
+  'calibration',
+  'cli',
+  'config',
+  'inventory',
+  'jobs',
+  'lsp',
+  'mcp',
+  'ollama',
+  'providers',
+  'retrieval',
+  'runtime',
+  'session',
+  'shared',
+  'skills',
+  'telemetry',
+  'tools',
+  'tui',
+  'types',
+  'utils',
+])
 // calibration measures a server directly, so it takes only sizing policy from
 // the Agent & no runtime
 const CALIBRATION_DEPS = ['calibration', 'config', 'ollama', 'types', 'utils']
@@ -53,8 +79,9 @@ const SESSION_LAYER_RANKS = new Map([
   ['src/session/types.ts', 0],
   ['src/session/undo-state.ts', 1],
   ['src/session/codec.ts', 2],
-  ['src/session/store.ts', 3],
-  ['src/session/resume.ts', 4],
+  ['src/session/lease.ts', 3],
+  ['src/session/store.ts', 4],
+  ['src/session/resume.ts', 5],
 ])
 
 function toRepoPath(path)
@@ -519,7 +546,7 @@ function dependencyErrors(edges)
       }
     }
     if (
-      ['tui', 'cli', 'session', 'jobs'].includes(source) &&
+      ['tui', 'cli', 'session', 'jobs', 'acp', 'runtime'].includes(source) &&
       (edge.target.startsWith('src/agent/effects/') ||
         edge.target.startsWith('src/agent/loop/'))
     )
@@ -825,10 +852,39 @@ function externalDependencyErrors(external)
   return errors
 }
 
+function directoryErrors(sourceRoot)
+{
+  const errors = []
+  for (const entry of readdirSync(sourceRoot, { withFileTypes: true }))
+  {
+    if (entry.isDirectory() && !KNOWN_SOURCE_LAYERS.has(entry.name))
+    {
+      errors.push(
+        `unknown top-level source directory (register its boundary rules in check-architecture.mjs): src/${entry.name}`
+      )
+    }
+  }
+  const providersRoot = resolve(sourceRoot, 'providers')
+  if (existsSync(providersRoot))
+  {
+    for (const entry of readdirSync(providersRoot, { withFileTypes: true }))
+    {
+      if (entry.isDirectory() && !KNOWN_HOSTED_PROVIDERS.has(entry.name))
+      {
+        errors.push(
+          `unknown hosted provider directory (register its SDK and lazy-load boundary in check-architecture.mjs): src/providers/${entry.name}`
+        )
+      }
+    }
+  }
+  return errors
+}
+
 const files = collectSourceFiles(SOURCE_ROOT)
 const { edges, external, unresolved, opaque } = collectEdges(files)
 const cycles = runtimeCycles(files, edges)
 const errors = [
+  ...directoryErrors(SOURCE_ROOT),
   ...dependencyErrors(edges),
   ...externalDependencyErrors(external),
 ]

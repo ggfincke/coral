@@ -1,8 +1,13 @@
 // src/session/resume.ts
 // session resume target resolution
 
-import { listSessions, loadSession } from './store.js'
-import type { SessionData, SessionMeta } from './types.js'
+import { isSessionInUse } from './lease.js'
+import { findSessionFile, listSessions, loadSession } from './store.js'
+import {
+  isValidSessionId,
+  type SessionData,
+  type SessionMeta,
+} from './types.js'
 import { realpathSync, statSync } from 'node:fs'
 import { resolve } from 'node:path'
 
@@ -38,6 +43,10 @@ export type ResumeSessionResolution =
   | { type: 'target'; session: SessionMeta }
   | { type: 'current'; session: SessionMeta }
   | { type: 'unavailable'; session: SessionMeta }
+  // another live process holds it, so nothing done here could be saved
+  | { type: 'in_use'; session: SessionMeta }
+  // the file exists but does not load, so the conversation may not be lost
+  | { type: 'damaged'; requestedId: string; path: string }
   | { type: 'empty' }
   | { type: 'not_found'; requestedId: string }
   | { type: 'ambiguous'; requestedId: string; matches: SessionMeta[] }
@@ -70,6 +79,7 @@ function asResolution(
   {
     return { type: 'unavailable', session }
   }
+  if (isSessionInUse(session.id)) return { type: 'in_use', session }
   return { type: 'target', session }
 }
 
@@ -88,20 +98,21 @@ export function resolveResumeSessionFromCandidates({
 
   if (!normalizedId)
   {
-    const latest = sessions.find(
-      (session) =>
-        session.id !== currentSessionId &&
-        (!cwd || sameWorkspace(session.cwd, cwd)) &&
-        (!requireExistingCwd || canResumeInCwd(session.cwd))
-    )
-    return latest
-      ? asResolution(
-          latest,
-          currentSessionId,
-          requireExistingCwd,
-          canResumeInCwd
-        )
-      : { type: 'empty' }
+    // sessions open elsewhere are passed over & named only when all are held
+    let held: SessionMeta | undefined
+    for (const session of sessions)
+    {
+      if (
+        session.id === currentSessionId ||
+        session.messageCount === 0 ||
+        (cwd && !sameWorkspace(session.cwd, cwd)) ||
+        (requireExistingCwd && !canResumeInCwd(session.cwd))
+      )
+        continue
+      if (!isSessionInUse(session.id)) return { type: 'target', session }
+      held ??= session
+    }
+    return held ? { type: 'in_use', session: held } : { type: 'empty' }
   }
 
   const exact = sessions.find((session) => session.id === normalizedId)
@@ -141,14 +152,20 @@ export function resolveResumeSessionFromCandidates({
     }
   }
 
-  return { type: 'not_found', requestedId: normalizedId }
+  const path = findSessionFile(normalizedId)
+  return path
+    ? { type: 'damaged', requestedId: normalizedId, path }
+    : { type: 'not_found', requestedId: normalizedId }
 }
 
 export async function resolveResumeSession(
   options: ResolveResumeSessionOptions & { signal?: AbortSignal } = {}
 ): Promise<ResumeSessionResolution>
 {
-  const sessions = await listSessions({ signal: options.signal })
+  // a full id names one file, so the others need no reading
+  const sessions = isValidSessionId(options.requestedId?.trim() ?? '')
+    ? []
+    : await listSessions({ signal: options.signal })
   options.signal?.throwIfAborted()
   return resolveResumeSessionFromCandidates({
     ...options,

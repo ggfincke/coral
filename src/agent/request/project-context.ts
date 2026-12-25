@@ -1,8 +1,8 @@
 // src/agent/request/project-context.ts
 // project context loading for conversation starts
 
-import { readdirSync } from 'node:fs'
-import { basename, join } from 'node:path'
+import { existsSync, readdirSync } from 'node:fs'
+import { basename, dirname, join, relative } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 import { createIgnoredEntrySet } from '../../shared/ignored-entries.js'
 import {
@@ -68,7 +68,8 @@ export interface ProjectContextSnapshot
 {
   readonly rootSummary: string
   readonly files: readonly ContextFile[]
-  // user-facing lines about skipped instruction files; never sent to the model
+  // user-facing lines about instruction files that were not loaded; never sent
+  // to the model
   readonly notices: readonly string[]
 }
 
@@ -95,9 +96,10 @@ type ContextFileRead =
   | { status: 'loaded'; content: string }
   | { status: 'absent' }
   | { status: 'outside' }
+  | { status: 'unreadable' }
 
-// read one context file within the byte limit; a link that resolves outside
-// the workspace is reported so the caller can skip it visibly
+// read one context file within the byte limit; only a missing or blank file
+// counts as absent, so the caller can skip anything else visibly
 function readContextFile(cwd: string, name: string): ContextFileRead
 {
   try
@@ -107,7 +109,6 @@ function readContextFile(cwd: string, name: string): ContextFileRead
       MAX_CONTEXT_FILE_BYTES,
       cwd
     )
-    if (read.bytes.length === 0) return { status: 'absent' }
     if (read.truncated)
     {
       // leave a partial trailing UTF-8 code point out of the retained prefix
@@ -115,14 +116,37 @@ function readContextFile(cwd: string, name: string): ContextFileRead
         new StringDecoder('utf8').write(read.bytes) + '\n… (truncated)'
       return { status: 'loaded', content }
     }
-    return { status: 'loaded', content: read.bytes.toString('utf8') }
+    const content = read.bytes.toString('utf8')
+    return content.trim() ? { status: 'loaded', content } : { status: 'absent' }
   }
   catch (err)
   {
-    return isOutsideRootError(err)
-      ? { status: 'outside' }
-      : { status: 'absent' }
+    if (isOutsideRootError(err)) return { status: 'outside' }
+    const code = (err as NodeJS.ErrnoException).code
+    return code === 'ENOENT' || code === 'ENOTDIR'
+      ? { status: 'absent' }
+      : { status: 'unreadable' }
   }
+}
+
+// nearest instruction file above cwd in the same repository; parents are
+// outside the workspace, so this only looks for one to mention
+function findParentInstructionFile(cwd: string): string | null
+{
+  let found: string | null = null
+  let dir = cwd
+  while (!existsSync(join(dir, '.git')))
+  {
+    const parent = dirname(dir)
+    // not in a repository, so files further up are unrelated
+    if (parent === dir) return null
+    dir = parent
+    found ??=
+      INSTRUCTION_FILES.map(({ name }) => join(dir, name)).find((path) =>
+        existsSync(path)
+      ) ?? null
+  }
+  return found
 }
 
 function readDirectory(dir: string): RootEntry[] | null
@@ -206,9 +230,20 @@ export function captureProjectContext(
       {
         notices.push(`${name} links outside the workspace; not loaded`)
       }
+      if (read.status === 'unreadable')
+      {
+        notices.push(`${name} could not be read; not loaded`)
+      }
       if (read.status !== 'loaded') continue
       loaded.push(Object.freeze({ label, name, content: read.content }))
       break
+    }
+    const parentFile = findParentInstructionFile(cwd)
+    if (parentFile)
+    {
+      notices.push(
+        `${relative(cwd, parentFile)} is above the workspace; not loaded`
+      )
     }
   }
   return Object.freeze({
@@ -216,6 +251,14 @@ export function captureProjectContext(
     files: Object.freeze(loaded),
     notices: Object.freeze(notices),
   })
+}
+
+// longer than any backtick run in the body, so the body cannot close it
+function fenceFor(body: string): string
+{
+  const runs = body.match(/`+/g) ?? []
+  const longest = runs.reduce((max, run) => Math.max(max, run.length), 0)
+  return '`'.repeat(Math.max(3, longest + 1))
 }
 
 export function renderProjectContext(
@@ -254,8 +297,9 @@ export function renderProjectContext(
   for (const file of loaded)
   {
     const body = file.content.trim()
-    const prefix = `### ${file.label}\n\n\`\`\`\n`
-    const suffix = '\n```'
+    const fence = fenceFor(body)
+    const prefix = `### ${file.label}\n\n${fence}\n`
+    const suffix = `\n${fence}`
     const full = `${prefix}${body}${suffix}`
     if (appendIfFits(full)) continue
 

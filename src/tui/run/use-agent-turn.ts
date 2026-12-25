@@ -123,17 +123,28 @@ function formatVerification(result: VerificationResult): string
   return `self-check inconclusive — ${label} reviewed`
 }
 
-// a refused snapshot (one that would not load back) says so once; later
-// failures keep the generic line
+// a refused snapshot (one that would not load back) says so once; any other
+// failure names its cause, & a move to a new session names both
 function persistenceBlocks(completion: TurnCompletion): OutputBlock[]
 {
+  if (completion.copiedFrom && completion.session)
+  {
+    return [
+      {
+        type: 'system',
+        content: `Another Coral process changed session ${completion.copiedFrom}, so this conversation continues as session ${completion.session.id}. Both are saved.`,
+      },
+    ]
+  }
   if (completion.persistence !== 'error') return []
   return [
     {
       type: 'error',
       content: completion.saveRefused
         ? 'Session save refused: the conversation would not load back from disk, so the last good save is kept.'
-        : 'Session save failed; this turn may not be available after exit.',
+        : completion.saveFailure
+          ? `Session save failed: ${completion.saveFailure}. This turn may not be available after exit.`
+          : 'Session save failed; this turn may not be available after exit.',
     },
   ]
 }
@@ -176,6 +187,8 @@ export interface RunAgentTurnOptions
   displayContent?: string
 }
 
+export type TurnOutcome = 'complete' | 'failed' | 'interrupted'
+
 export interface AgentTurnController
 {
   output: OutputBlock[]
@@ -193,6 +206,8 @@ export interface AgentTurnController
   rebuildTranscript: (agent?: Agent | null) => void
   run: (value: string, options: RunAgentTurnOptions) => Promise<void>
   isRunning: boolean
+  // how the last turn ended; null before the first one & while one runs
+  lastOutcome: TurnOutcome | null
   // true while tokens have stopped flowing past the stall threshold
   stalled: boolean
 }
@@ -228,12 +243,14 @@ export function useAgentTurn(
     requestToolApproval,
     runOperation,
   } = session
+  // w/o an agent the model picker is up, & adopting one restores the session
   const [output, setOutput] = useState<OutputBlock[]>(() =>
-    initialSession
-      ? buildRestoredBlocks(initialSession.messages, initialSession.undo)
+    initialSession && agent
+      ? buildRestoredBlocks(initialSession.messages, initialSession.undo, agent)
       : []
   )
   const [runStage, setRunStage] = useState<RunStage>('idle')
+  const [lastOutcome, setLastOutcome] = useState<TurnOutcome | null>(null)
   const [transcriptEpoch, setTranscriptEpoch] = useState(0)
   const [waitStartedAt, setWaitStartedAt] = useState<number | null>(null)
   // read by prompt callbacks that resolve after the render that opened them
@@ -293,11 +310,14 @@ export function useAgentTurn(
   }, [resetAnimation, resetStreamBuffer])
 
   const restoreSession = useCallback(
-    (restored: SessionData, estimatedTokens: number) =>
+    (restored: SessionData, target: Agent) =>
     {
-      setOutput(buildRestoredBlocks(restored.messages, restored.undo))
+      setOutput(buildRestoredBlocks(restored.messages, restored.undo, target))
       setTranscriptEpoch((epoch) => epoch + 1)
-      setTokenUsage({ ...EMPTY_TOKEN_USAGE, context: estimatedTokens })
+      setTokenUsage({
+        ...EMPTY_TOKEN_USAGE,
+        context: target.getEstimatedTokens(),
+      })
       resetRunState()
       scrollToLatest()
     },
@@ -328,7 +348,11 @@ export function useAgentTurn(
     {
       setOutput(
         target
-          ? buildRestoredBlocks(target.getMessages(), target.getUndoStack())
+          ? buildRestoredBlocks(
+              target.getMessages(),
+              target.getUndoStack(),
+              target
+            )
           : []
       )
       setTranscriptEpoch((epoch) => epoch + 1)
@@ -385,6 +409,7 @@ export function useAgentTurn(
         if (acceptedTurn) runAgent.releaseAcceptedTurn(acceptedTurn)
         const completion = completeTurn(operation)
         if (!completion.accepted) return
+        setLastOutcome(completion.aborted ? 'interrupted' : 'failed')
         onInterrupted()
         const pendingBlocks = consumeBufferedBlocks()
         const toolStarts = new Map(toolStartTimesRef.current)
@@ -451,6 +476,7 @@ export function useAgentTurn(
             ? [{ type: 'system' as const, content: historyError }]
             : []),
         ])
+        setLastOutcome(null)
         setRunStage('waiting')
         runStartTimeRef.current = Date.now()
         beginWait()
@@ -674,6 +700,7 @@ export function useAgentTurn(
               if (!completion.accepted) return
               const pendingBlocks = consumeBufferedBlocks()
               const savedBlocks = persistenceBlocks(completion)
+              setLastOutcome(completion.aborted ? 'interrupted' : 'complete')
 
               if (completion.aborted)
               {
@@ -750,6 +777,7 @@ export function useAgentTurn(
     rebuildTranscript,
     run,
     isRunning: runStage !== 'idle',
+    lastOutcome,
     stalled,
   }
 }

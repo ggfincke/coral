@@ -51,6 +51,7 @@ import {
   applyVimInput,
   createVimEngine,
   materializeVimRegister,
+  pasteInVim,
   vimRegister,
   vimView,
   syncVimDraft,
@@ -319,15 +320,27 @@ export default function PromptInput({
     setSearch,
     setSelectedIndex,
   ])
-  // move the cursor to the end when external value changes invalidate its
-  // controlled position; own edits always set value & cursor together
+  // * the live draft follows every value the parent commits, or keys would edit
+  // & send text that is not on screen; own edits already match here
   const hasExternalValue = value !== cursor.value
   useLayoutEffect(() =>
   {
-    if (!hasExternalValue) return
+    const replaced = draftRef.current
+    if (value === replaced.value) return
+    if (replaced.value)
+    {
+      memoryRef.current = pushUndo(memoryRef.current, replaced, 'other')
+    }
     draftRef.current = { value, cursorOffset: value.length }
+    // only a return to the value `cursor` still holds needs a move; any other
+    // recall keeps the completion menu shut so arrows go on through history
+    setCursor((current) =>
+      current.value === value
+        ? { value, cursorOffset: value.length, cursorWidth: 0 }
+        : current
+    )
     lastYankRef.current = null
-  }, [hasExternalValue, value])
+  }, [cursor, value])
   const resolvedCursor = useMemo(
     () => ({
       value,
@@ -447,17 +460,6 @@ export default function PromptInput({
     [onSubmit]
   )
 
-  // splice the highlighted suggestion into the prompt and close the menu; the
-  // caller checked that the rendered menu still matches the live draft
-  const acceptCompletion = useCallback(() =>
-  {
-    if (!query || items.length === 0) return
-    const item = items[Math.min(selectedIndexRef.current, items.length - 1)]!
-    const next = applyCompletion(draftRef.current.value, query, item)
-    setSelectedIndex(0)
-    applyDraft(next.value, next.cursorOffset)
-  }, [applyDraft, items, query, selectedIndexRef, setSelectedIndex])
-
   // every mutation funnels through here so undo capture, menu state, & the
   // vertical column intent stay consistent
   const commitEdit = useCallback(
@@ -498,6 +500,16 @@ export default function PromptInput({
     },
     [applyDraft, setDismissed, setPendingPasteConfirm, setSelectedIndex]
   )
+
+  // splice the highlighted suggestion into the prompt and close the menu; the
+  // caller checked that the rendered menu still matches the live draft
+  const acceptCompletion = useCallback(() =>
+  {
+    if (!query || items.length === 0) return
+    const item = items[Math.min(selectedIndexRef.current, items.length - 1)]!
+    const next = applyCompletion(draftRef.current.value, query, item)
+    commitEdit({ ...next, cursorWidth: 0 }, 'other')
+  }, [commitEdit, items, query, selectedIndexRef])
 
   const undoEdit = useCallback(() =>
   {
@@ -591,7 +603,13 @@ export default function PromptInput({
       if (key.return)
       {
         const preview = historySearchPreview(entries, searchRef.current)
-        if (preview !== null) applyDraft(preview, preview.length)
+        if (preview !== null)
+        {
+          commitEdit(
+            { value: preview, cursorOffset: preview.length, cursorWidth: 0 },
+            'other'
+          )
+        }
         setSearch(IDLE_HISTORY_SEARCH)
         return
       }
@@ -621,7 +639,7 @@ export default function PromptInput({
         )
       )
     },
-    [applyDraft, finishSearch, getHistoryEntries, searchRef, setSearch]
+    [commitEdit, finishSearch, getHistoryEntries, searchRef, setSearch]
   )
 
   // splice pasted text at the cursor through the same edit path as typing so
@@ -630,6 +648,14 @@ export default function PromptInput({
     (text: string) =>
     {
       const live = draftRef.current
+      const engine = viMode ? vimEngineRef.current : null
+      if (engine && vimView(engine).mode === 'normal')
+      {
+        syncVimDraft(engine, live.value, live.cursorOffset)
+        const { value, cursorOffset } = pasteInVim(engine, text)
+        commitEdit({ value, cursorOffset, cursorWidth: 0 }, 'other')
+        return
+      }
       const nextState = applyPromptEdit({
         value: live.value,
         input: text,
@@ -639,7 +665,7 @@ export default function PromptInput({
       if (!nextState || nextState.value === live.value) return
       commitEdit(nextState, 'other')
     },
-    [commitEdit]
+    [commitEdit, viMode]
   )
 
   // bracketed pastes arrive on a channel useInput never sees; DECSET 2004
@@ -948,10 +974,12 @@ export default function PromptInput({
       {
         if (!editorBusyRef.current)
         {
+          // a search left open would put its saved draft over the edit
+          if (searching) finishSearch(true)
           editorBusyRef.current = true
           const editorEpoch = resetEpochRef.current
           void onOpenEditor(
-            expandPastePlaceholders(live.value, (id) =>
+            expandPastePlaceholders(draftRef.current.value, (id) =>
               pasteRegistryRef.current.get(id)
             )
           )

@@ -116,7 +116,6 @@ test('export shows typed prompts only and closes a dangling fence', () =>
     '## User',
     '## Assistant',
     '## Assistant',
-    '## Assistant',
     '## User',
   ])
 })

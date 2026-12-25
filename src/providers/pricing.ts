@@ -1,5 +1,5 @@
 // src/providers/pricing.ts
-// published USD rates per million tokens, verified 2026-10-30
+// published USD rates per million tokens, verified 2026-10-30 unless noted
 
 import type { BillingUsage } from '../types/session-cost.js'
 
@@ -22,6 +22,29 @@ interface RateCard
 // sources: developers.openai.com/api/docs/pricing
 // & platform.claude.com/docs/en/about-claude/pricing
 const OPENAI_RATES: Record<string, RateCard> = {
+  // read from OpenAI's page on 2026-12-25. ultrafast is left out: its price is
+  // a promotion that ends on 2027-02-28
+  'openai/gpt-6.3-astra': {
+    threshold: 272_000,
+    standard: [8, 40, 0.4, 10, 20],
+    standardLong: [16, 60, 0.8, 20, 40],
+    fast: [16, 80, 0.8, 20, 40],
+    fastLong: [32, 120, 1.6, 40, 80],
+  },
+  'openai/gpt-6.2-astra': {
+    threshold: 272_000,
+    standard: [8, 40, 0.4, 10, 20],
+    standardLong: [16, 60, 0.8, 20, 40],
+    fast: [16, 80, 0.8, 20, 40],
+    fastLong: [32, 120, 1.6, 40, 80],
+  },
+  'openai/gpt-6.2-sol': {
+    threshold: 272_000,
+    standard: [2, 10, 0.1, 2.5, 5],
+    standardLong: [4, 15, 0.2, 5, 10],
+    fast: [4, 20, 0.2, 5, 10],
+    fastLong: [8, 30, 0.4, 10, 20],
+  },
   'openai/gpt-6-astra': {
     threshold: 272_000,
     standard: [10, 50, 1, 12.5, 25],
@@ -281,6 +304,9 @@ function claude(input: number, output: number, read = input / 10): RateCard
 }
 
 const ANTHROPIC_RATES: Record<string, RateCard> = {
+  // read from Anthropic's page on 2026-12-25
+  'anthropic/claude-fable-5-2': claude(8, 40, 0.2),
+  'anthropic/claude-mythos-5-2': claude(8, 40, 0.2),
   'anthropic/claude-fable-5-1': claude(10, 50, 0.25),
   'anthropic/claude-mythos-5-1': claude(10, 50, 0.25),
   'anthropic/claude-fable-5': claude(10, 50, 1),
@@ -364,7 +390,8 @@ export function estimateRequestCost(usage: BillingUsage): number | undefined
   let cost = 0
   for (let index = 0; index < values.length; index++)
   {
-    const rate = rates[index]
+    // models without a cache-write price bill those tokens as plain input
+    const rate = rates[index] ?? (index >= 3 ? rates[0] : null)
     if (values[index]! > 0 && (rate === null || rate === undefined))
       return undefined
     cost += (values[index]! * (rate ?? 0)) / 1_000_000

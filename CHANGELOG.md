@@ -22,10 +22,178 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   get outlines instead of fills.
 - **Clearer approvals:** each choice sits on its own row and says exactly what
   it covers when there is room. The keys are the same.
+- **Saved sessions:** `--session`, `--resume`, and `/resume` refuse a session
+  that is open in another process, such as an editor. Bare `--resume` skips
+  those and empty sessions, and opening an old session no longer makes it the
+  newest one.
+- **File search:** outside a Git repository, `@`, `/index`, and `search_code`
+  need `rg` to list files. Every project is indexed again once, and results say
+  when the index is incomplete and which files were left out.
+- **Git tools:** Coral no longer runs Git inside a bare repository; its
+  worktrees still work. `git_add` stays inside the session folder, takes plain
+  names instead of wildcards, and reports what it staged. `git_push` with a
+  branch always pushes to the branch of the same name, and the approval shows
+  the target. In a partial clone, reads that need missing objects fail with an
+  explanation.
+- **Code intelligence:** the TypeScript server stops after 5 idle minutes and
+  starts again on the next query. `references` says that it covers only loaded
+  projects, diagnostics say when no `tsconfig.json` includes the file, and
+  locations outside the workspace show their folder.
+- **MCP approvals:** each approved launch is remembered on its own, so approving
+  a server under one `PATH` no longer cancels its approval under another.
+- **Skills:** `coral skills` and `/skills` list packages that could not be
+  loaded, with the reason. Personal skills come first in the list the model
+  sees.
+- **ACP:** choosing `approval-required` clears earlier "always allow" answers,
+  and `--no-think` hides the reasoning effort option, which had no effect.
+- **Background task ownership:** two Coral installs that share `CORAL_HOME` but
+  not `/tmp` no longer interrupt each other's tasks. Let running tasks finish
+  before you upgrade, because this version does not see a supervisor started by
+  an older one.
+- **Whitespace in names:** `write_file` refuses to create a file whose path
+  starts or ends in whitespace.
 
 ### Fixed
 
 - **`/resume`:** opening the picker with no saved sessions no longer crashes.
+- **Lost conversations:** two Coral processes on the same session no longer
+  overwrite each other's turns; the second one continues in a new session. A
+  failed or refused model lookup, or a lost connection while history is being
+  summarized, no longer drops the conversation or shrinks it to an 8,192-token
+  window.
+- **Saving:** sessions are flushed to disk before they replace the old file, a
+  failed save names its cause, a damaged file is reported with its path, and
+  many processes saving at once no longer hit a lock error. A session held by a
+  crashed process can be opened again.
+- **Approvals:** typing a follow-up, or a paste that arrives in pieces, can no
+  longer answer an approval that opens mid-sentence; prompts accept a letter
+  after half a second without typing. Pressing Esc during a permission check no
+  longer lets the pending write run, and a small window says when an approval is
+  waiting. The MCP launch prompt shows and warns about hidden characters.
+- **Full context:** Coral recovers when Ollama refuses a long prompt, shortens
+  tool results that turn out larger than estimated, and no longer keeps a
+  message that can never fit. `AGENTS.md` is no longer dropped when files change
+  on disk during a nearly full request.
+- **Edits and undo:** `edit_file` keeps a file's own indentation, CRLF line
+  endings, and byte order mark. A failed edit or write puts the old text back,
+  and neither overwrites a file that changed since Coral read it. `/undo` and
+  `/redo` no longer overwrite changes made between two edits.
+- **Repeat guard:** commands that fail without output, such as a `grep` that
+  finds nothing, no longer stop a run, and repeating a denied call now does.
+- **Tool calls written as text:** Coral runs every call a local model writes, in
+  order, and no longer runs ones it only quotes as an example.
+- **Self-check:** `/verify` names the changed files, checks again only after new
+  work, and handles long requests and non-Latin text.
+- **Message box:** history, search, and completion no longer lose a draft, undo
+  brings back a replaced one, pastes leave no control codes behind, and slash
+  commands work when the prompt history cannot be saved. `Shift+Enter` works
+  inside tmux when `extended-keys` is on.
+- **External editor:** a running turn keeps going while the editor is open,
+  Ctrl+C in vi no longer quits Coral, Ctrl+Z no longer hangs the terminal, and
+  `cursor`, `zed`, and `subl` work without a wait flag.
+- **Vi mode:** bracket objects such as `ci(` work, `ci"` between empty quotes
+  starts typing instead of running your text as commands, and words, `.`, `$`,
+  `j`, `k`, and pastes behave as in Vim.
+- **`/copy` and `/export`:** neither hangs on Wayland. Both try the next
+  clipboard program when one fails, and say when the text only reached tmux or
+  the terminal. `/export file` creates a file only you can read.
+- **Transcript:** huge diffs, replies, and reasoning, and very deeply nested
+  Markdown, no longer end Coral with a stack overflow. Tool calls show up to two
+  rows of the command or path instead of 60 characters, and all of it in the
+  pager, MCP arguments included. A long one-line result collapses, resumed
+  sessions show the same tool labels as live ones, long reasoning no longer
+  slows the screen down, and lists and code blocks no longer flicker while they
+  stream.
+- **Task list:** the active task stays visible after eight tasks are done.
+- **CRLF files:** diffs no longer end in a stray `\x0d`, and approvals no longer
+  warn about hidden characters because of it.
+- **`grep` and `glob`:** one unreadable or vanished path no longer hides every
+  result, and a folder pattern such as `src/*.ts` now starts at `path`. Ignored
+  files stay out whatever the pattern, also without a Git repository, and
+  results name tracked files that an ignore rule hides. Your ripgrep config file
+  and very long lines no longer garble or hide matches.
+- **`list_files` and `bash`:** one big folder no longer hides the ones after it,
+  an unreadable folder is an error instead of "empty", and broken links show. A
+  silent command says `(no output)`, and a result says when a background process
+  is still running.
+- **Long output:** text cut to size keeps most of the budget when one line is
+  very long, so a long error keeps its cause and `@` can attach part of a
+  minified file.
+- **Semantic search:** one file that cannot be embedded no longer breaks
+  `search_code` and `/index` for the whole project, both work inside a
+  Git-ignored folder, and a rebuild no longer embeds everything twice.
+- **Code intelligence:** the first query waits for the project to load, so it no
+  longer misses other files, and answers are no longer stale after a cancelled
+  query or a rewritten file.
+- **MCP servers:** servers and their helpers are always stopped when Coral
+  closes them, Escape ends a turn at once during a call, and large results no
+  longer freeze Coral.
+- **Hosted models:** one slow provider no longer blocks the model list, a
+  replaced key works without a restart, an account without quota is told to
+  check billing, tool calls from a declined reply no longer run, and cost
+  estimates cover more models and cache writes.
+- **`coral calibrate`:** accuracy is checked on more Macs and models, replies
+  cut at the token limit no longer look like lost accuracy, a window that stops
+  fitting is no longer saved, and `safe` and `default` fall back to a measured
+  window.
+- **Window size:** one failed model listing no longer makes Coral size a model
+  as if it had no weights, Ollama cloud models are not limited by local memory,
+  and `CORAL_NUM_CTX` ignores values such as `128k` instead of reading 128.
+- **Project instructions:** a blank `.coral.md` no longer hides `AGENTS.md`, an
+  unreadable file is reported, and a notice names a parent folder's file that
+  was not loaded. Skill descriptions that wrap load in full.
+- **Background tasks:** resuming a task with a long history no longer fails
+  because its evidence is larger than the model's window, and the model is told
+  which checks failed and when the diff was cut. A shell command stopped by a
+  cancel or shutdown needs your decision before it can run again. Instructions
+  given to `coral jobs resume` are kept until the writable turn finishes. One
+  damaged or deleted task no longer stops the others, sleep does not count
+  against the time limit, and a container restart no longer keeps tasks from
+  starting.
+- **Closed terminals and pipes:** `coral exec`, `coral acp`, and
+  `coral calibrate` stop their running work and save their results when the
+  terminal closes, and `| head -1` no longer prints a crash. `coral exec` exits
+  129 or 141 in those cases.
+- **`coral exec`:** a second Ctrl+C no longer drops the result file, stopping at
+  the round limit prints an error, an unusable `--result-file` fails before the
+  model is called, and a named pipe as `--prompt-file` is refused instead of
+  hanging.
+- **Command line options:** `coral exec` and `coral acp` refuse options that
+  only make sense in the TUI instead of ignoring them, `coral help jobs` and
+  options placed before `jobs` point to `coral jobs --help`, and `TERM=dumb`
+  points to `coral exec` instead of drawing a broken screen.
+- **ACP:** cancelling `session/new` or `session/resume` no longer leaves the
+  session locked, effort can be changed during a turn, a turn's cost includes
+  subagents and summaries, and `--model qwen3.8` finds `qwen3.8:latest`.
+- **Startup:** Coral starts faster in large projects on Linux, and
+  `coral --resume` opens long sessions faster.
+- **`/diff`:** a Git error is reported instead of being hidden behind partial
+  output.
+- **Notifications:** they say `turn failed` after an error, and none is sent for
+  a turn you interrupted.
+
+### Security
+
+- **Ignored files:** files ignored by Git, such as `.env`, are no longer listed
+  or indexed when Git fails in a repository, or when a plain folder has its own
+  `.gitignore`.
+- **Workspace boundary:** paths containing `..` can no longer reach outside the
+  workspace through a link, `search_code` no longer reads through a tracked
+  folder that became a link, and `git_diff` no longer compares files outside a
+  repository.
+- **Prepared repositories:** opening one, or planning a task in one, no longer
+  runs commands from its partial clone settings, and diffs no longer run
+  programs from a submodule's settings. Writing into a Git directory that is not
+  named `.git` always asks.
+- **Background task permissions:** tasks and planning follow the denied and
+  disabled tools of your checkout and of the folder you planned from, even when
+  the commit does not have that config, and the draft names such files. Commands
+  with raw control characters are refused, and hidden characters are shown when
+  you review a task.
+- **Hosted keys:** `ANTHROPIC_BASE_URL` and `OPENAI_BASE_URL` no longer redirect
+  Coral's key and prompts, and Ollama models named `openai/...` or
+  `anthropic/...` are no longer listed, since choosing one sent the prompt to
+  the hosted API.
 
 ## [0.18.0] - 2026-12-22
 

@@ -1,11 +1,9 @@
 // src/cli/interactive.tsx
 // parse interactive CLI args and render the TUI
 
-import { render } from 'ink'
 import { resolve } from 'node:path'
 import { isSessionDirectory, sameWorkspace } from '../session/resume.js'
 import type { CliOptions } from './args.js'
-import App from '../tui/App.js'
 import { loadPrefs } from '../config/prefs.js'
 import { listSessions } from '../session/store.js'
 import { resolveResumeSession } from '../session/resume.js'
@@ -22,7 +20,10 @@ import {
 } from '../tui/commands/session-output.js'
 import { launchCliApp } from './app-launch.js'
 
-export async function runInteractiveCli(opts: CliOptions): Promise<void>
+export async function runInteractiveCli(
+  opts: CliOptions,
+  releaseClosedOutput?: () => void
+): Promise<void>
 {
   const cwd = opts.cwd ? resolve(opts.cwd) : process.cwd()
   if (!isSessionDirectory(cwd))
@@ -118,7 +119,12 @@ export async function runInteractiveCli(opts: CliOptions): Promise<void>
     resumeSessionId = resolution.session.id
   }
 
-  if (!process.stdin.isTTY || !process.stdout.isTTY)
+  // a dumb terminal cannot perform the cursor movement a redrawn screen needs
+  if (
+    !process.stdin.isTTY ||
+    !process.stdout.isTTY ||
+    process.env.TERM === 'dumb'
+  )
   {
     console.error(
       'Interactive Coral requires terminal stdin and stdout. Use coral exec -m <model> "prompt" or --prompt-file - for pipelines.'
@@ -126,6 +132,13 @@ export async function runInteractiveCli(opts: CliOptions): Promise<void>
     process.exitCode = 1
     return
   }
+  // loaded last, since session listing & resume errors need none of them
+  const [{ createElement }, { render }, { default: App }] = await Promise.all([
+    import('react'),
+    import('ink'),
+    import('../tui/App.js'),
+  ])
+  releaseClosedOutput?.()
   const exitCode = launchCliApp(
     {
       model: opts.model,
@@ -138,7 +151,7 @@ export async function runInteractiveCli(opts: CliOptions): Promise<void>
     },
     (props) =>
     {
-      render(<App {...props} />, {
+      render(createElement(App, props), {
         stdin: tapTerminalControls(process.stdin),
         exitOnCtrlC: false,
         // kitty keyboard protocol is opt-in; the tokenizer learns CSI-u

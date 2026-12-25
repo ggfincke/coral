@@ -24,7 +24,8 @@ import {
 } from '../agent/contracts.js'
 import type { ListModelsOptions } from '../agent/inference-client.js'
 import { AgentTodoState } from '../agent/state/todos.js'
-import { parseModelRef } from '../providers/model-ref.js'
+import { modelLookupKey } from '../ollama/model-name.js'
+import { parseModelRef, type HostedProvider } from '../providers/model-ref.js'
 import { createInferenceClient } from '../providers/router.js'
 import {
   InteractiveSessionRuntime,
@@ -130,6 +131,11 @@ interface CoralAcpControllerDependencies
     signal?: AbortSignal,
     options?: ListModelsOptions
   ) => Promise<Model[]>
+  // why a hosted provider listed no models; undefined once it answers
+  hostedListingError: (
+    provider: HostedProvider,
+    signal?: AbortSignal
+  ) => Promise<string | undefined>
   createRuntimeIdentity: () => ProcessSessionRuntimeIdentity
   acquireLease: typeof acquireSessionLease
   createSession: typeof createProviderSession
@@ -157,6 +163,8 @@ interface BoundSession
   pendingWrite?: PendingWrite
   dirtyError?: Error
   activeTask?: Promise<unknown>
+  // set while activeTask is a turn, which may still change effort
+  turnActive?: boolean
   // close and shutdown share one release per binding
   releaseTask?: Promise<void>
   // in-memory permission state; never persisted & reset on every binding
@@ -318,6 +326,16 @@ export class CoralAcpController
         defaultCreateAgent(options, model, cwd, restored),
       listModels: (signal, listOptions) =>
         client.listModels(signal, listOptions),
+      hostedListingError: async (provider, signal) =>
+      {
+        const { backends, hostedErrors } =
+          await client.listModelsByBackend(signal)
+        if (backends[provider]) return undefined
+        const error = hostedErrors?.[provider]
+        return error === undefined
+          ? `No API key is set for ${provider}/ models`
+          : boundedDiagnostic(error)
+      },
       createRuntimeIdentity: createSessionRuntimeIdentity,
       acquireLease: acquireSessionLease,
       createSession: createProviderSession,
@@ -509,11 +527,30 @@ export class CoralAcpController
     if (configured)
     {
       if (names.includes(configured)) return configured
-      if (parseModelRef(configured).provider === 'ollama')
+      const { provider } = parseModelRef(configured)
+      if (provider === 'ollama')
       {
+        // Ollama reads a bare name as :latest, so the listed name may be longer
+        const key = modelLookupKey(configured)
+        const listed = names.find(
+          (name) =>
+            parseModelRef(name).provider === 'ollama' &&
+            modelLookupKey(name) === key
+        )
+        if (listed) return listed
         // surface an Ollama outage instead of reporting a local model as unknown
         await this.dependencies.listModels(signal, { localOnly: true })
         signal.throwIfAborted()
+      }
+      else
+      {
+        // a refused key or no network hides the model; that is not a wrong name
+        const reason = await this.dependencies.hostedListingError(
+          provider,
+          signal
+        )
+        signal.throwIfAborted()
+        if (reason) throw coralAcpError('invalid_session', reason)
       }
       if (isEmbeddingOnlyModel(configured))
       {
@@ -547,11 +584,15 @@ export class CoralAcpController
     effort: HostedEffort | undefined
   ): acp.SessionConfigOption[]
   {
-    const effortOption = buildEffortConfigOption(
-      agent.getModel(),
-      effort,
-      this.settingsEnabled
-    )
+    // --no-think always wins over effort, so the option would do nothing
+    const effortOption =
+      this.options.think === false
+        ? undefined
+        : buildEffortConfigOption(
+            agent.getModel(),
+            effort,
+            this.settingsEnabled
+          )
     return [
       buildModelConfigOption(agent.getModel(), names),
       buildRuntimeModeConfigOption(runtimeMode),
@@ -627,6 +668,37 @@ export class CoralAcpController
     return binding
   }
 
+  // a client that cancelled setup may never learn the session id, so a binding
+  // that cannot be announced must not keep the connection & lease
+  private async announceBinding(
+    binding: BoundSession,
+    client: acp.AgentContext,
+    signal: AbortSignal
+  ): Promise<acp.ResumeSessionResponse>
+  {
+    try
+    {
+      await binding.insights?.publish(client, binding.session.meta.id, signal)
+      signal.throwIfAborted()
+      const response = {
+        modes: buildInteractionModes('default'),
+        configOptions: this.configOptions(
+          binding.agent,
+          binding.modelNames,
+          binding.runtimeMode,
+          binding.effort
+        ),
+      }
+      if (this.phase === 'binding') this.phase = 'bound'
+      return response
+    }
+    catch (error)
+    {
+      await this.releaseBinding(binding)
+      throw error
+    }
+  }
+
   private async newSession(
     request: acp.NewSessionRequest,
     client: acp.AgentContext,
@@ -676,17 +748,9 @@ export class CoralAcpController
         await created.lease.release()
         throw error
       }
-      await binding.insights?.publish(client, binding.session.meta.id, signal)
-      if (this.phase === 'binding') this.phase = 'bound'
       return {
         sessionId: binding.session.meta.id,
-        modes: buildInteractionModes('default'),
-        configOptions: this.configOptions(
-          binding.agent,
-          names,
-          binding.runtimeMode,
-          binding.effort
-        ),
+        ...(await this.announceBinding(binding, client, signal)),
       }
     }
     catch (error)
@@ -731,7 +795,7 @@ export class CoralAcpController
         request.sessionId,
         runtimeIdentity
       )
-      let resumed: SessionData
+      let binding: BoundSession
       let agent: CoralAcpAgent | undefined
       try
       {
@@ -743,25 +807,14 @@ export class CoralAcpController
             `Session ${request.sessionId} changed while it was being resumed`
           )
         }
-        resumed = this.dependencies.saveMetadata({
-          sessionId: session.meta.id,
-          lease,
-          runtime: runtimeIdentity,
-          model: session.meta.model,
-          cwd: session.meta.cwd,
-          metaHint: {
-            createdAt: session.meta.createdAt,
-            title: session.meta.title,
-            compactionCount: session.meta.compactionCount,
-            lastCompactedAt: session.meta.lastCompactedAt,
-          },
-        })
+        // leave the session file alone, so its saved time still says when it
+        // was last used
         agent = this.dependencies.createAgent(
-          resumed.meta.model,
-          resumed.meta.cwd,
-          resumed
+          session.meta.model,
+          session.meta.cwd,
+          session
         )
-        this.bind(resumed, lease, runtimeIdentity, agent, names)
+        binding = this.bind(session, lease, runtimeIdentity, agent, names)
       }
       catch (error)
       {
@@ -769,18 +822,7 @@ export class CoralAcpController
         await lease.release()
         throw error
       }
-      const binding = this.binding!
-      await binding.insights?.publish(client, binding.session.meta.id, signal)
-      if (this.phase === 'binding') this.phase = 'bound'
-      return {
-        modes: buildInteractionModes('default'),
-        configOptions: this.configOptions(
-          binding.agent,
-          names,
-          binding.runtimeMode,
-          binding.effort
-        ),
-      }
+      return await this.announceBinding(binding, client, signal)
     }
     catch (error)
     {
@@ -836,12 +878,14 @@ export class CoralAcpController
       const prompt = normalizeAcpPrompt(request.prompt)
       const task = this.executePrompt(binding, prompt, client, signal)
       binding.activeTask = task
+      binding.turnActive = true
       try
       {
         return await task
       }
       finally
       {
+        binding.turnActive = false
         if (binding.activeTask === task) binding.activeTask = undefined
       }
     }
@@ -871,7 +915,9 @@ export class CoralAcpController
         cwd: binding.session.meta.cwd,
         client,
         signal,
-        isCurrent: () => binding.runtime.acceptsEvent(handle),
+        // the handle does not see a cancel of the request itself
+        isCurrent: () =>
+          !signal.aborted && binding.runtime.acceptsEvent(handle),
         getTodos: () => handle.agent.getTodos(),
         getContextWindow: () => handle.agent.getFrozenPrefix().contextWindow,
         getSessionCost: () =>
@@ -1174,15 +1220,17 @@ export class CoralAcpController
       // runtime mode can still change at approval time
       if (isRuntimeModeConfigRequest(request))
         return this.setRuntimeMode(binding, request, requestSignal)
-      if (binding.activeTask)
+      // each model request reads effort afresh, so a turn can take a change; a
+      // model switch or a compaction still refuses it
+      const setsEffort = isEffortConfigRequest(request)
+      if (binding.activeTask && !(setsEffort && binding.turnActive))
       {
         throw coralAcpError(
           'session_busy',
           'Session configuration is available only while Coral is idle'
         )
       }
-      if (isEffortConfigRequest(request))
-        return this.setEffort(binding, request, requestSignal)
+      if (setsEffort) return this.setEffort(binding, request, requestSignal)
       const task = this.executeSetConfigOption(
         binding,
         request,
@@ -1239,11 +1287,17 @@ export class CoralAcpController
             ? agent.getModel()
             : selectedModelFromRequest(request, names)
           const changed = model !== agent.getModel()
-          if (
-            request._meta?.[SETTINGS_KEY] !== undefined &&
-            !this.settingsEnabled
-          )
+          const hasSettings = request._meta?.[SETTINGS_KEY] !== undefined
+          if (hasSettings && !this.settingsEnabled)
             throw invalidAcpParams('Model settings were not negotiated')
+          // picking the current model again w/o settings changes nothing
+          if (!changed && !hasSettings && !isControl(request.configId))
+            return this.configOptions(
+              agent,
+              names,
+              binding.runtimeMode,
+              binding.effort
+            )
           if (
             agent.configureModel &&
             (isControl(request.configId) ||
@@ -1256,6 +1310,7 @@ export class CoralAcpController
               model,
               agent.getModelControls?.()
             )
+            if (controls.effort) this.assertEffortApplies()
             try
             {
               await agent.configureModel(model, controls, signal)
@@ -1265,8 +1320,13 @@ export class CoralAcpController
               signal.throwIfAborted()
               throw invalidAcpParams(boundedDiagnostic(error))
             }
-            binding.effort = controls.effort
-            agent.setEffort(controls.effort)
+            // only a settings bundle speaks for effort; otherwise the choice
+            // holds for the session
+            if (hasSettings)
+            {
+              binding.effort = controls.effort
+              agent.setEffort(controls.effort)
+            }
           }
           else if (isControl(request.configId))
             throw invalidAcpParams('This model does not support local controls')
@@ -1331,6 +1391,9 @@ export class CoralAcpController
   {
     requestSignal.throwIfAborted()
     binding.runtimeMode = selectedRuntimeMode(request)
+    // going back to asking for every call takes earlier always-allow answers back
+    if (binding.runtimeMode === 'approval-required')
+      binding.sessionToolGrants.clear()
     return {
       configOptions: this.configOptions(
         binding.agent,
@@ -1341,6 +1404,14 @@ export class CoralAcpController
     }
   }
 
+  private assertEffortApplies(): void
+  {
+    if (this.options.think === false)
+      throw invalidAcpParams(
+        'Reasoning effort is not available because Coral was started with --no-think'
+      )
+  }
+
   // synchronous for the same reason; the next model request uses the new value
   private setEffort(
     binding: BoundSession,
@@ -1349,6 +1420,7 @@ export class CoralAcpController
   ): acp.SetSessionConfigOptionResponse
   {
     requestSignal.throwIfAborted()
+    this.assertEffortApplies()
     const effort = selectedEffort(
       request,
       binding.agent.getModel(),

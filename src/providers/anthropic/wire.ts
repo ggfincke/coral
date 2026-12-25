@@ -264,6 +264,21 @@ export function toAnthropicRequest(
   }
 }
 
+// a model that declined mid-turn leaves calls & signed thinking that must be
+// neither run nor sent back; its text stays because the user already saw it
+function acceptedContent(message: BetaMessage): BetaContentBlock[]
+{
+  const lastFallback = message.content.findLastIndex(
+    (block) => block.type === 'fallback'
+  )
+  return message.content.filter(
+    (block, index) =>
+      index >= lastFallback ||
+      block.type === 'text' ||
+      block.type === 'fallback'
+  )
+}
+
 function toolCallsFrom(content: readonly BetaContentBlock[]): OllamaToolCall[]
 {
   return content.flatMap((block) =>
@@ -290,14 +305,15 @@ function providerStateFrom(
   model: string
 ): ProviderState | undefined
 {
-  const signed = message.content.some(
+  const content = acceptedContent(message)
+  const signed = content.some(
     (block) => block.type === 'thinking' || block.type === 'redacted_thinking'
   )
   if (!signed) return undefined
   return {
     provider: ANTHROPIC_PROVIDER,
     model,
-    items: structuredClone(message.content),
+    items: structuredClone(content),
   }
 }
 
@@ -333,11 +349,14 @@ export function finalChunkFrom(
   // a token-limit cut reports `length` and carries no calls, since the SDK
   // partial-parses an unfinished input; other unfinished stops fail outright
   const truncated = TRUNCATED_STOP_REASONS.has(message.stop_reason)
-  const toolCalls = truncated ? [] : toolCallsFrom(message.content)
-  if (toolCalls.length > 0 && !COMPLETE_STOP_REASONS.has(message.stop_reason))
+  const toolCalls = truncated ? [] : toolCallsFrom(acceptedContent(message))
+  if (!truncated && !COMPLETE_STOP_REASONS.has(message.stop_reason))
   {
+    const reason = message.stop_reason ?? 'no stop reason'
     throw new Error(
-      `Claude stopped mid tool call (${message.stop_reason ?? 'no stop reason'}); the call was not run`
+      toolCalls.length > 0
+        ? `Claude stopped mid tool call (${reason}); the call was not run`
+        : `Claude ended unfinished (${reason})`
     )
   }
 

@@ -213,10 +213,10 @@ hardware the window may use:
 | `default`    | 1,280 MiB              | 50%                                            |
 | `aggressive` | 1,024 MiB              | 65%                                            |
 
-On NVIDIA every profile also needs the whole model on the GPU. Each profile
-takes the largest window that stayed inside its limit with a full prompt. If
-only `safe` or `default` has none, it takes the smallest window that passed
-`aggressive`. An unknown value in the file means `default`. Run
+On NVIDIA every profile also needs the whole model on the GPU. Each profile takes the largest window that stayed inside its limit with every
+full prompt it was given. If `safe` or `default` has none, Coral also measures
+16,384 and that profile uses it, or the smallest window that passed `aggressive`
+when 16,384 did not. An unknown value in the file means `default`. Run
 `CORAL_CONTEXT_PROFILE=safe coral` to switch for one launch.
 
 A measured window can lift the 57,344 prompt cap for that model only.
@@ -304,22 +304,22 @@ Both user and project files accept:
 
 Coral-owned reads in `src/`:
 
-| Variable                  | Behavior                                                                                                                                                                                                                                                                                       |
-| ------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `CORAL_HOME`              | If set and nonempty, `resolve` that path (a relative value resolves against `~`, not the cwd). Else `~/.coral`. Relocates **mutable state only**, not `~/.coral.json`                                                                                                                          |
-| `CORAL_NUM_CTX`           | `parseInt` base 10. Used iff finite and `> 0`. Wins over user and project `maxNumCtx`. Still floored at **8192** unless native is smaller, and capped by native and by memory unless `ollama.minNumCtx` raises it. Local request prompts default to **57,344** tokens, configurable separately |
-| `CORAL_MAX_PROMPT_TOKENS` | `parseInt` base 10. Used iff finite and `> 0`; otherwise falls back to user `context.maxPromptTokens` (or the model's default), lowered by a smaller project value. Local models only; bounded by the window minus response reserve                                                            |
-| `CORAL_CONTEXT_PROFILE`   | `safe`, `default`, or `aggressive`. Overrides user `ollama.contextProfile` for models with a [measured window](#measured-windows). An empty or unknown value is ignored                                                                                                                        |
-| `CORAL_EMBEDDING_MODEL`   | Trimmed nonempty wins over project embedding model                                                                                                                                                                                                                                             |
-| `ANTHROPIC_API_KEY`       | Enables `anthropic/<id>` models and lists them in the picker. Read when a hosted model is first used                                                                                                                                                                                           |
-| `OPENAI_API_KEY`          | Enables `openai/<id>` models and lists them in the picker. Read when a hosted model is first used                                                                                                                                                                                              |
-| `AGENTS_HOME`             | Shared Agents directory; defaults to `~/.agents`. A relative value resolves against `~`. Personal skills use `skills/`, and standing instructions use `AGENTS.md`                                                                                                                              |
+| Variable                  | Behavior                                                                                                                                                                                                                                                                                                                                     |
+| ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `CORAL_HOME`              | If set and nonempty, `resolve` that path (a relative value resolves against `~`, not the cwd). Else `~/.coral`. Relocates **mutable state only**, not `~/.coral.json`                                                                                                                                                                        |
+| `CORAL_NUM_CTX`           | Used only when it is a whole decimal number `> 0`; anything else (`128k`, `1e5`) is ignored. Wins over user and project `maxNumCtx`. Still floored at **8192** unless native is smaller, and capped by native and by memory unless `ollama.minNumCtx` raises it. Local request prompts default to **57,344** tokens, configurable separately |
+| `CORAL_MAX_PROMPT_TOKENS` | Used only when it is a whole decimal number `> 0`; anything else (`128k`, `1e5`) is ignored. Otherwise falls back to user `context.maxPromptTokens` (or the model's default), lowered by a smaller project value. Local models only; bounded by the window minus response reserve                                                            |
+| `CORAL_CONTEXT_PROFILE`   | `safe`, `default`, or `aggressive`. Overrides user `ollama.contextProfile` for models with a [measured window](#measured-windows). An empty or unknown value is ignored                                                                                                                                                                      |
+| `CORAL_EMBEDDING_MODEL`   | Trimmed nonempty wins over project embedding model                                                                                                                                                                                                                                                                                           |
+| `ANTHROPIC_API_KEY`       | Enables `anthropic/<id>` models and lists them in the picker. Read when models are first listed or a hosted model is first used, and again after the provider rejects it                                                                                                                                                                     |
+| `OPENAI_API_KEY`          | Enables `openai/<id>` models and lists them in the picker. Read when models are first listed or a hosted model is first used, and again after the provider rejects it                                                                                                                                                                        |
+| `AGENTS_HOME`             | Shared Agents directory; defaults to `~/.agents`. A relative value resolves against `~`. Personal skills use `skills/`, and standing instructions use `AGENTS.md`                                                                                                                                                                            |
 
 On Linux, hosted credentials can also be stored in the desktop keyring with
 `secret-tool`, using attributes `application coral` and `provider anthropic` or
 `provider openai`. Environment variables take precedence over keyring entries.
 
-No other `CORAL_*` variables are read by the product. Coral does not read `OLLAMA_HOST`.
+No other `CORAL_*` variables are read by the product. Coral does not read `OLLAMA_HOST`, `ANTHROPIC_BASE_URL`, or `OPENAI_BASE_URL`; hosted requests always go to the official APIs.
 `AGENTS_HOME` is separate from `CORAL_HOME` and is not relocated with it.
 
 MCP `passEnv` names are read from `process.env` at launch. **Unset** names disable that server for the session. An empty string is not treated as missing.
@@ -339,18 +339,19 @@ Default root: `~/.coral`. Directories `0o700`, session/trust/index files typical
 | `prefs.json`                                    | Whole-file last-writer-wins; `theme`                                                                                  |
 | `telemetry.d/<uuid>.json`                       | Immutable per-Agent-lifetime reliability counters                                                                     |
 | `eval-telemetry.d/<uuid>.json`                  | Eval harness only (`npm run eval -- --save-telemetry`), not the interactive CLI                                       |
-| `mcp-trust.d/<alias>.json`                      | Atomic per-alias approvals (write path for new trust)                                                                 |
+| `eval-runs/<timestamp>-<id>.jsonl`              | Eval harness only: the finished reps of a run in progress, removed once its report prints                             |
+| `mcp-trust.d/<alias>.<fingerprint>.json`        | Atomic approvals, one per approved launch                                                                             |
 | `tool-grants.d/<64-hex>.json`                   | Persistent per-workspace tool grants from `(p)`; see [Permissions](permissions.md#session-and-workspace-grants)       |
 | `calibration.d/<64-hex>.json`                   | Context measurements, one file per model and server; see [Measured windows](#measured-windows)                        |
-| `retrieval/v2/spaces/<64-hex>.chunks-v2.sqlite` | Semantic indexes, isolated by embedding space and chunker version                                                     |
+| `retrieval/v2/spaces/<64-hex>.chunks-v3.sqlite` | Semantic indexes, isolated by embedding space and chunker version                                                     |
 | `retrieval/index.sqlite`                        | Legacy cache; current Coral does **not** open it                                                                      |
 | `jobs/<8hex>/`                                  | Durable task record, events, checkpoints, command output, and worktree; see [Durable tasks](jobs.md#where-data-lives) |
 
-Durable tasks also use a private control directory, `/tmp/coral-jobs-<uid>-<hash>/`, derived from the resolved `CORAL_HOME`; one supervisor serves each `CORAL_HOME`.
+Durable tasks also use `jobs/control/` for their locks and a private directory, `/tmp/coral-jobs-<uid>-<hash>/`, for the control socket and launch logs; one supervisor serves each `CORAL_HOME`.
 
-Multiple Coral processes may share one `CORAL_HOME`. Session discovery scans files (a stale index cannot hide a session). Same session ID: complete-file last-writer-wins. Telemetry deltas and per-alias trust avoid unrelated lost updates. Preferences are whole-file LWW. History is not rewritten on ordinary reads.
+Multiple Coral processes may share one `CORAL_HOME`. Session discovery scans files (a stale index cannot hide a session). Same session ID: the second process to save continues under a new ID. Telemetry deltas and per-launch trust avoid unrelated lost updates. Preferences are whole-file LWW. History is not rewritten on ordinary reads.
 
-Retrieval uses SQLite WAL and a bounded busy wait. Older `retrieval/v2/spaces/<64-hex>.sqlite` files remain untouched; current Coral builds a separate cache on the first search or `/index`. Coral does not delete old caches while another process might have them open. To drop indexes: quit every Coral, then remove files under `CORAL_HOME/retrieval/`.
+Retrieval uses SQLite WAL and a bounded busy wait. Older `retrieval/v2/spaces/<64-hex>.sqlite` and `<64-hex>.chunks-v2.sqlite` files remain untouched; current Coral builds a separate cache on the first search or `/index`. Coral does not delete old caches while another process might have them open. Opening an index removes the rows of task worktrees and eval workspaces that no longer exist. To drop indexes: quit every Coral, then remove files under `CORAL_HOME/retrieval/`.
 
 ---
 
@@ -362,7 +363,7 @@ Think, yolo, host, model, `--theme` for this process: [CLI](cli.md). Slash-comma
 
 ## Project prompt files (not `.coral.json`)
 
-At request time Coral injects one project instruction file into the system prompt: the first of `.coral.md`, `AGENTS.md`, or `CLAUDE.md` that exists as a regular file inside the workspace. A symlink that resolves outside it is skipped, and the TUI and `/status` show a one-line notice such as "AGENTS.md links outside the workspace; not loaded". READMEs, manifests, and the directory tree are not loaded; the model reads them with tools when it needs them. The prompt always carries a short root summary (project name, project type detected from root manifests, top-level entries), captured once per session and refreshed on a model switch, `/new`, or `/clear` so a new root entry does not rewrite the prompt prefix.
+At request time Coral injects one project instruction file into the system prompt: the first of `.coral.md`, `AGENTS.md`, or `CLAUDE.md` that exists as a regular, non-blank file inside the workspace. A symlink that resolves outside it or a file that cannot be read is skipped, and the TUI and `/status` show a one-line notice such as "AGENTS.md links outside the workspace; not loaded". When Coral starts in a subfolder of a repository, an instruction file in a parent folder is not loaded, and the same notice names it. READMEs, manifests, and the directory tree are not loaded; the model reads them with tools when it needs them. The prompt always carries a short root summary (project name, project type detected from root manifests, top-level entries), captured once per session and refreshed on a model switch, `/new`, or `/clear` so a new root entry does not rewrite the prompt prefix.
 
 Cap 8,192 bytes. Total budget scales with the pinned window (~1/8, clamped 4,096–32,768 characters) and is dropped only after Git context and history compaction cannot make the request fit. Injected text **cannot grant tools**.
 

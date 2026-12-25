@@ -2,7 +2,9 @@
 // shared retrieval types and constants
 
 export const DEFAULT_EMBEDDING_MODEL = 'nomic-embed-text'
-export const CHUNKER_VERSION = 2
+export const CHUNKER_VERSION = 3
+// text files one project's index holds, first ones in path order
+export const MAX_PROJECT_FILES = 2_000
 
 export interface EmbeddingSpace
 {
@@ -75,8 +77,11 @@ export interface IndexStats
   totalFiles: number
   embeddedFiles: number
   chunks: number
-  // paths left out of this round because they were unreadable or kept changing
+  // text files left out of this round: unreadable, still changing, too large,
+  // UTF-16, or refused by the embedding model
   skippedFiles: string[]
+  // set when the project has more text files than the index holds
+  truncated?: boolean
 }
 
 // cached file state, including whether embeddings match the active chunker

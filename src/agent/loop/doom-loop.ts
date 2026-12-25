@@ -17,6 +17,12 @@ const HIDDEN_REPEAT_FACTOR = 2
 // opens the marker that replaces a pruned tool result in state/compaction.ts
 const PRUNED_RESULT_PREFIX = '[tool result pruned'
 
+// a failure that gives only its exit status, as bash (maybe w/ its note on a
+// background process) and as a background task word it; it names no cause, so
+// different calls may share it by chance
+const SILENT_FAILURE =
+  /^(?:\[exit code \d+\](?:\n\[a background process is still running;[^\]]*\])?|Command failed\nCommand exited with status \w+\.)$/
+
 export interface DoomLoopConfig
 {
   threshold: number
@@ -44,6 +50,8 @@ export interface DoomLoopRecordOptions
   mutated?: boolean
   // tool stdout/body; disambiguates generic errors like '[exit code 1]'
   output?: string
+  // true when the call was refused, by policy or by the user, & never ran
+  denied?: boolean
 }
 
 interface CallRecord
@@ -79,7 +87,13 @@ export class DoomLoopDetector
   {
     const signature = callSignature(toolName, args)
     const errorText = error?.trim() ?? ''
-    const errorKey = errorIdentity(errorText, options?.output?.trim() ?? '')
+    const outputText = options?.output?.trim() ?? ''
+    // a refusal or a silent failure says nothing about the next call, so only
+    // the same call can repeat it
+    const errorKey =
+      options?.denied || isSilentFailure(errorText, outputText)
+        ? `${errorText}\0${signature}`
+        : errorIdentity(errorText, outputText)
     const mutated = options?.mutated === true && !errorText
 
     if (mutated)
@@ -173,6 +187,13 @@ export class DoomLoopDetector
 function callSignature(name: string, args: Record<string, unknown>): string
 {
   return `${name}:${stableStringify(args)}`
+}
+
+function isSilentFailure(errorText: string, outputText: string): boolean
+{
+  return SILENT_FAILURE.test(
+    outputText ? `${errorText}\n${outputText}` : errorText
+  )
 }
 
 // hash non-empty tool output into error keys so distinct stdout failures

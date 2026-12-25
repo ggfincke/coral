@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url'
 import { after, test } from 'node:test'
 import Database from 'better-sqlite3'
 import {
+  fingerprintMcpLaunch,
   isMcpLaunchTrusted,
   type McpLaunchDescriptor,
 } from '../../src/mcp/trust.js'
@@ -244,7 +245,7 @@ test('telemetry aggregates concurrent immutable deltas', async () =>
   }
 })
 
-test('MCP trust merges aliases and fails closed on conflicting or invalid sidecars', async () =>
+test('MCP trust keeps concurrent approvals and fails closed on invalid sidecars', async () =>
 {
   const home = await tempDir('coral-trust-race-')
   const distinct = ['alpha', 'beta', 'gamma'].map((alias) =>
@@ -270,13 +271,14 @@ test('MCP trust merges aliases and fails closed on conflicting or invalid sideca
       payload: { kind: 'trust', coralHome: home, descriptors: [item] },
     }))
   )
-  assert.equal(
-    [sharedA, sharedB].filter((item) => isMcpLaunchTrusted(item)).length,
-    1
-  )
+  for (const item of [sharedA, sharedB])
+  {
+    assert.equal(isMcpLaunchTrusted(item), true)
+  }
 
   const sidecarDir = join(home, 'mcp-trust.d')
-  await writeFile(join(sidecarDir, 'alpha.json'), '{"broken":true}', {
+  const alphaSidecar = `alpha.${fingerprintMcpLaunch(distinct[0]!)}.json`
+  await writeFile(join(sidecarDir, alphaSidecar), '{"broken":true}', {
     encoding: 'utf-8',
     mode: 0o600,
   })
@@ -446,7 +448,7 @@ test('same-space SQLite initialization and refresh serialize across processes', 
     assert.equal(await readFile(legacyPath, 'utf-8'), 'legacy cache sentinel\n')
     assert.match(
       dbPath,
-      /\/retrieval\/v2\/spaces\/[a-f\d]{64}\.chunks-v2\.sqlite$/
+      /\/retrieval\/v2\/spaces\/[a-f\d]{64}\.chunks-v3\.sqlite$/
     )
 
     if (process.platform !== 'win32')

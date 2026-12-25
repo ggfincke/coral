@@ -2,6 +2,9 @@
 // shared ripgrep execution and error handling
 
 import { spawn, type ChildProcess } from 'node:child_process'
+import { existsSync } from 'node:fs'
+import { access, constants, lstat, realpath, stat } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 import type { ToolResult } from './tool.js'
 import { getCwd } from '../cwd.js'
@@ -10,17 +13,81 @@ import { formatProjectPath } from '../shared/project-tree.js'
 import { isPathInsideProject } from '../utils/path-containment.js'
 import { BoundedOutput, childProcessEnv } from '../utils/process.js'
 import { toErrorMessage } from '../utils/errors.js'
+import { runGitCommand } from '../utils/git.js'
 import { ItemPage } from '../utils/truncate-output.js'
 
 interface RgSearchTarget
 {
   searchPath: string
+  // folder rg runs in; it matches a glob w/ a slash from there
   cwd: string
   isProjectPath: boolean
+  // searched path as seen from cwd, '' when a glob already starts there
+  globPrefix: string
+  // spellings of cwd an absolute pattern may start with
+  roots: string[]
+  // real searched folder; unset for a file or a path that cannot be opened
+  folder?: string
+  inRepository: boolean
+  // flags that make rg honor .gitignore where it would not by default
+  ignoreArgs: string[]
   error?: string
 }
 
-// resolve raw tool path into rg searchPath + optional project cwd
+// real path of a folder a process can run in, else undefined
+async function realFolder(path: string): Promise<string | undefined>
+{
+  try
+  {
+    const real = await realpath(path)
+    if (!(await stat(real)).isDirectory()) return undefined
+    await access(real, constants.X_OK)
+    return real
+  }
+  catch
+  {
+    return undefined
+  }
+}
+
+// rg reads .gitignore only below a .git, so a plain folder needs a flag. a
+// .gitignore above the project was not written for it & may hold just '*',
+// so then rg ignores all parents & gets the rules that do count by name
+function ignoreRules(
+  folder: string,
+  project: string
+): Pick<RgSearchTarget, 'inRepository' | 'ignoreArgs'>
+{
+  let foreignRules = false
+  // outermost first, because rg lets a later file win
+  const parentRules: string[] = []
+  for (let dir = folder; ; dir = dirname(dir))
+  {
+    if (existsSync(join(dir, '.git')))
+    {
+      return { inRepository: true, ignoreArgs: [] }
+    }
+    const inProject = isPathInsideProject(project, dir)
+    foreignRules ||= !inProject && existsSync(join(dir, '.gitignore'))
+    if (dir !== folder)
+    {
+      const names = [...(inProject ? ['.gitignore'] : []), '.ignore']
+      const paths = names.map((name) => join(dir, name))
+      parentRules.unshift(...paths.filter((path) => existsSync(path)))
+    }
+    if (dirname(dir) === dir) break
+  }
+  const parentArgs = parentRules.map((path) => `--ignore-file=${path}`)
+  return {
+    inRepository: false,
+    ignoreArgs: [
+      '--no-require-git',
+      ...(foreignRules ? ['--no-ignore-parent', ...parentArgs] : []),
+    ],
+  }
+}
+
+// resolve raw tool path into what rg searches and the folder it runs in
 export async function resolveRgSearchTarget(
   rawPath?: string,
   cwd = getCwd(),
@@ -28,35 +95,124 @@ export async function resolveRgSearchTarget(
 ): Promise<RgSearchTarget>
 {
   const allowed = await checkWorkspacePath(cwd, rawPath, allowOutsideWorkspace)
+  const path = allowed.path
   if (!allowed.ok)
   {
     return {
-      searchPath: allowed.path,
+      searchPath: path,
       cwd,
       isProjectPath: false,
+      globPrefix: '',
+      roots: [],
+      inRepository: false,
+      ignoreArgs: [],
       error: allowed.error,
     }
   }
 
-  const path = allowed.path
-  const isProjectPath = isPathInsideProject(cwd, path)
-  const projectPath = isProjectPath ? formatProjectPath(cwd, path) : path
-  // callers also pass '--' before the path; the ./ prefix keeps a dash-led
-  // name from reading as an rg flag even if that separator is ever dropped
-  const searchPath = projectPath.startsWith('-')
-    ? `./${projectPath}`
-    : projectPath
-  return { searchPath, cwd, isProjectPath }
+  const folder = await realFolder(path)
+  if (!isPathInsideProject(cwd, path))
+  {
+    // rg compares globs w/ the real folder it runs in, so a linked folder is
+    // searched by its real path; a file is searched from its parent
+    const runIn = folder ?? (await realFolder(dirname(path))) ?? cwd
+    return {
+      searchPath: folder ?? path,
+      cwd: runIn,
+      isProjectPath: false,
+      globPrefix: '',
+      roots: [path, runIn],
+      folder,
+      ...(folder
+        ? ignoreRules(folder, folder)
+        : { inRepository: false, ignoreArgs: [] }),
+    }
+  }
+
+  const realCwd = (await realFolder(cwd)) ?? cwd
+  const projectPath = formatProjectPath(cwd, path)
+  return {
+    // callers also pass '--' before the path; the ./ prefix keeps a dash-led
+    // name from reading as an rg flag even if that separator is ever dropped
+    searchPath: projectPath.startsWith('-') ? `./${projectPath}` : projectPath,
+    cwd,
+    isProjectPath: true,
+    globPrefix: projectPath === '.' ? '' : projectPath,
+    roots: [cwd, realCwd],
+    folder,
+    ...(folder
+      ? ignoreRules(
+          folder,
+          isPathInsideProject(realCwd, folder) ? realCwd : folder
+        )
+      : { inRepository: false, ignoreArgs: [] }),
+  }
 }
 
-// keep rg out of git internals since --hidden would otherwise include them;
-// callers add it after any user glob because a later rg glob wins
-export const RG_EXCLUDE_GIT_DIR = ['--glob', '!.git'] as const
+// which files rg looks at: hidden ones but no git internals. callers add it
+// after any user glob because a later rg glob wins
+export function rgScopeArgs(target: RgSearchTarget): string[]
+{
+  return [
+    '--hidden',
+    '--no-ignore-messages',
+    ...target.ignoreArgs,
+    '--glob',
+    '!.git',
+  ]
+}
+
+// how a glob reaches rg
+interface GlobPlan
+{
+  args: string[]
+  // a positive --glob beats .gitignore, so its results need a second check
+  overridesIgnore: boolean
+}
+
+// a glob w/ a slash starts at the searched folder, but one that repeats that
+// folder's path works too, so rg gets both forms
+function anchoredGlobs(pattern: string, target: RgSearchTarget): string[]
+{
+  const root = target.roots.find((dir) => pattern.startsWith(`${dir}/`))
+  if (root) return [pattern.slice(root.length)]
+  const glob = pattern.replace(/^(?:\.\/+)+/, '/')
+  if (!glob.includes('/') || !target.globPrefix) return [glob]
+  const prefix = target.globPrefix.replace(/[\\*?[\]{}]/g, '\\$&')
+  return [glob, `/${prefix}/${glob.replace(/^\/+/, '')}`]
+}
+
+// a glob that only names files becomes an rg file type, which leaves
+// .gitignore in force; one w/ a folder has to override it
+export function planGlob(pattern: string, target: RgSearchTarget): GlobPlan
+{
+  if (pattern.startsWith('!'))
+  {
+    return { args: [`--glob=${pattern}`], overridesIgnore: false }
+  }
+  const globs = anchoredGlobs(pattern, target)
+  // rg trims trailing spaces on --glob but not on a type
+  const name = /^(?:\/?(?:\*\*\/)+)?([^!/:\\][^/:\\]*)$/.exec(
+    globs[0]!.replace(/ +$/, '')
+  )?.[1]
+  if (name)
+  {
+    const typeGlob = name === '**' ? '*' : name
+    return {
+      args: [`--type-add=coral:${typeGlob}`, '--type=coral'],
+      overridesIgnore: false,
+    }
+  }
+  return { args: globs.map((glob) => `--glob=${glob}`), overridesIgnore: true }
+}
 
 const RG_TIMEOUT = 15_000
 // retained match text; a run past it keeps counting but stops buffering
 const RG_MAX_RETAINED_CHARS = 5 * 1024 * 1024
 const RG_MAX_STDERR_CHARS = 64 * 1024
+// unreadable paths & skipped tracked files named in a note
+const MAX_NOTE_ITEMS = 3
+const GIT_FILE_LIST_MAX_BUFFER = 16 * 1024 * 1024
 
 // no-match sentinels for caller comparisons
 export const NO_MATCHES_MESSAGE = 'No matches found.'
@@ -64,7 +220,9 @@ export const NO_MATCHING_FILES_MESSAGE = 'No matching files found.'
 
 interface RipgrepOptions
 {
-  cwd?: string
+  target: RgSearchTarget
+  // set when a glob in args beats the ignore rules
+  overridesIgnore: boolean
   // abort kills the rg child so a cancelled run doesn't keep scanning
   signal?: AbortSignal
   // output lines shown before the Showing-N-of-M note
@@ -81,11 +239,40 @@ interface RipgrepRun
   error?: NodeJS.ErrnoException
 }
 
-// stream rg stdout into the page so memory holds only what is shown
+// where rg stdout goes; end runs once after the last append
+interface OutputSink
+{
+  append(text: string): unknown
+  end?(): void
+}
+
+// hand whole lines of streamed text to a callback
+class LineSink implements OutputSink
+{
+  private rest = ''
+
+  constructor(private readonly onLine: (line: string) => void)
+  {}
+
+  append(text: string): void
+  {
+    const lines = (this.rest + text).split('\n')
+    this.rest = lines.pop()!
+    for (const line of lines) this.onLine(line)
+  }
+
+  end(): void
+  {
+    if (this.rest) this.onLine(this.rest)
+    this.rest = ''
+  }
+}
+
+// stream rg stdout into the sink so memory holds only what is kept
 function runRipgrep(
   args: string[],
-  page: ItemPage,
-  options: RipgrepOptions
+  sink: OutputSink,
+  options: { cwd: string; signal?: AbortSignal }
 ): Promise<RipgrepRun>
 {
   return new Promise((resolve) =>
@@ -95,7 +282,8 @@ function runRipgrep(
     let child: ChildProcess
     try
     {
-      child = spawn('rg', args, {
+      // a user's ripgreprc could recolor, reshape, or widen the search
+      child = spawn('rg', ['--no-config', ...args], {
         cwd: options.cwd,
         env: childProcessEnv(),
         signal: options.signal,
@@ -114,7 +302,7 @@ function runRipgrep(
     }, RG_TIMEOUT)
     const decoder = new StringDecoder('utf8')
     child.stdout!.on('data', (chunk: Buffer) =>
-      page.append(decoder.write(chunk))
+      sink.append(decoder.write(chunk))
     )
     const flushStderr = stderr.capture(child.stderr!)
     let settled = false
@@ -123,13 +311,197 @@ function runRipgrep(
       if (settled) return
       settled = true
       clearTimeout(timer)
-      page.append(decoder.end())
+      sink.append(decoder.end())
+      sink.end?.()
       flushStderr()
       resolve({ code, stderr: stderr.toString(), timedOut, error })
     }
     child.once('error', (error) => settle(null, error))
     child.once('close', (code) => settle(code))
   })
+}
+
+// why a run has no usable output; exit 1 (no match) & exit 2 (an error, maybe
+// after results) are left to the caller
+function runFailure(run: RipgrepRun): string | undefined
+{
+  if (run.error?.code === 'ENOENT')
+  {
+    return 'ripgrep (rg) is not installed. Install it: https://github.com/BurntSushi/ripgrep#installation'
+  }
+  if (run.error) return toErrorMessage(run.error)
+  if (run.timedOut) return `rg timed out after ${RG_TIMEOUT} ms`
+  if (run.code === null || run.code > 2) return exitMessage(run)
+  return undefined
+}
+
+function exitMessage(run: RipgrepRun): string
+{
+  return run.stderr.trim() || `rg exited with code ${String(run.code)}`
+}
+
+function plainPath(path: string): string
+{
+  return path.startsWith('./') ? path.slice(2) : path
+}
+
+interface SearchedFiles
+{
+  files: Set<string>
+  // directories holding at least one searched file, for vanish races
+  dirs: Set<string>
+  // paths rg already failed to read while honoring ignore rules
+  errorPaths: Set<string>
+  error?: string
+}
+
+// extract the path from an rg OS error line, else undefined
+function rgIoErrorPath(line: string): string | undefined
+{
+  const ioOp = /^rg: (.+?): IO error for operation on .+\(os error \d+\)$/.exec(
+    line
+  )
+  if (ioOp) return plainPath(ioOp[1]!)
+  const osErr = /^rg: (.+): [^:]+ \(os error \d+\)$/.exec(line)
+  return osErr ? plainPath(osErr[1]!) : undefined
+}
+
+function addParentDirs(dirs: Set<string>, file: string): void
+{
+  let slash = file.lastIndexOf('/')
+  while (slash > 0)
+  {
+    const dir = file.slice(0, slash)
+    if (dirs.has(dir)) return
+    dirs.add(dir)
+    slash = dir.lastIndexOf('/')
+  }
+}
+
+// the files rg reads when no glob overrides the ignore rules
+async function listSearchedFiles(
+  target: RgSearchTarget,
+  signal?: AbortSignal
+): Promise<SearchedFiles>
+{
+  const files = new Set<string>()
+  const dirs = new Set<string>()
+  const run = await runRipgrep(
+    ['--files', ...rgScopeArgs(target), '--', target.searchPath],
+    new LineSink((line) =>
+    {
+      const file = plainPath(line)
+      files.add(file)
+      addParentDirs(dirs, file)
+    }),
+    { cwd: target.cwd, signal }
+  )
+  const errorPaths = new Set<string>()
+  for (const line of run.stderr.split('\n'))
+  {
+    const path = rgIoErrorPath(line)
+    if (path) errorPaths.add(path)
+  }
+  return { files, dirs, errorPaths, error: runFailure(run) }
+}
+
+// drop OS errors from ignored paths that a positive --glob forced rg to enter
+function filterIgnoredErrors(stderr: string, listing: SearchedFiles): string
+{
+  return stderr
+    .split('\n')
+    .filter((line) =>
+    {
+      if (!line) return false
+      const path = rgIoErrorPath(line)
+      if (!path) return true
+      return (
+        listing.errorPaths.has(path) ||
+        listing.files.has(path) ||
+        listing.dirs.has(path)
+      )
+    })
+    .join('\n')
+}
+
+// rg's notices about binary files carry no NUL after the path
+const BINARY_NOTICE =
+  /: (?:binary file matches|WARNING: stopped searching binary file)/
+
+// pass on only results in files; grep output needs --null, so that a colon in
+// a path is never taken for its end
+function ignoredResultFilter(page: ItemPage, files: Set<string>): LineSink
+{
+  return new LineSink((line) =>
+  {
+    const nul = line.indexOf('\0')
+    const end = nul === -1 ? line.search(BINARY_NOTICE) : nul
+    const path = end === -1 ? line : line.slice(0, end)
+    if (!files.has(plainPath(path))) return
+    page.append(`${nul === -1 ? line : `${path}:${line.slice(nul + 1)}`}\n`)
+  })
+}
+
+// tracked files that git's own ignore rules match, relative to the folder; a
+// failed lookup only costs the note
+async function trackedIgnoredFiles(
+  target: RgSearchTarget,
+  signal?: AbortSignal
+): Promise<string[]>
+{
+  if (!target.folder || !target.inRepository) return []
+  try
+  {
+    const { output, error } = await runGitCommand(
+      ['ls-files', '-ci', '--exclude-standard', '-z'],
+      target.folder,
+      { maxBuffer: GIT_FILE_LIST_MAX_BUFFER, signal, namesOnly: true }
+    )
+    return error ? [] : [...new Set(output.split('\0').filter(Boolean))]
+  }
+  catch
+  {
+    return []
+  }
+}
+
+// name the tracked files rg skipped, since git & search_code do count them
+async function skippedTrackedNote(
+  target: RgSearchTarget,
+  tracked: string[],
+  searched: Set<string>
+): Promise<string>
+{
+  const base = target.searchPath.replace(/\/$/, '')
+  const candidates = tracked
+    .map((file) => ({
+      path: base === '.' ? file : plainPath(`${base}/${file}`),
+      absolutePath: join(target.folder!, file),
+    }))
+    .filter(({ path }) => !searched.has(path))
+  // rg never reads links, & a deleted file is still in the index
+  const infos = await Promise.all(
+    candidates.map(({ absolutePath }) =>
+      lstat(absolutePath).catch(() => undefined)
+    )
+  )
+  const skipped = candidates.filter((_, index) => infos[index]?.isFile())
+  if (skipped.length === 0) return ''
+  const names = skipped.slice(0, MAX_NOTE_ITEMS).map(({ path }) => path)
+  if (skipped.length > names.length) names.push('...')
+  const subject =
+    skipped.length === 1
+      ? '1 tracked file matches ignore rules and was'
+      : `${skipped.length} tracked files match ignore rules and were`
+  return `(${subject} not searched: ${names.join(', ')}; pass a file as path to search it)`
+}
+
+function unreadableNote(stderr: string): string
+{
+  const lines = stderr.split('\n').filter(Boolean)
+  const more = lines.length - MAX_NOTE_ITEMS
+  const shown = lines.slice(0, MAX_NOTE_ITEMS).join('; ')
+  return `(Results are incomplete: ${shown}${more > 0 ? `; ${more} more` : ''})`
 }
 
 // execute ripgrep with shared error handling and a streamed item page
@@ -139,38 +511,49 @@ export async function execRipgrep(
   options: RipgrepOptions
 ): Promise<ToolResult>
 {
+  const { target, signal } = options
   const page = new ItemPage(
     options.maxItems,
     options.label,
     RG_MAX_RETAINED_CHARS
   )
-  const run = await runRipgrep(args, page, options)
-
-  if (run.error?.code === 'ENOENT')
+  const trackedIgnored = trackedIgnoredFiles(target, signal)
+  let listing: SearchedFiles | undefined
+  if (options.overridesIgnore)
   {
-    return {
-      output: '',
-      error:
-        'ripgrep (rg) is not installed. Install it: https://github.com/BurntSushi/ripgrep#installation',
-    }
+    listing = await listSearchedFiles(target, signal)
+    if (listing.error) return { output: '', error: listing.error }
   }
-  if (run.error) return { output: '', error: toErrorMessage(run.error) }
-  if (run.timedOut)
+  const run = await runRipgrep(
+    args,
+    listing ? ignoredResultFilter(page, listing.files) : page,
+    { cwd: target.cwd, signal }
+  )
+  const failure = runFailure(run)
+  if (failure) return { output: '', error: failure }
+
+  // exit code 2 is a pattern or path error, or a search that finished but
+  // could not read some paths; ignore OS errors from gitignored paths only
+  const found = page.finish()
+  const stderr =
+    run.code === 2 && listing
+      ? filterIgnoredErrors(run.stderr, listing)
+      : run.stderr
+  const hasError =
+    run.code === 2 && (!listing || !run.stderr.trim() || Boolean(stderr))
+  if (hasError && !found)
   {
-    return { output: '', error: `rg timed out after ${RG_TIMEOUT} ms` }
+    return { output: '', error: exitMessage({ ...run, stderr }) }
   }
 
-  // exit code 1 = no matches
-  if (run.code === 1) return { output: noMatchMessage }
-
-  // exit code 2 = pattern/config error, other codes = signal/etc
-  if (run.code !== 0)
+  const parts = [found || noMatchMessage]
+  if (hasError) parts.push(unreadableNote(stderr))
+  const tracked = await trackedIgnored
+  if (tracked.length > 0)
   {
-    return {
-      output: '',
-      error: run.stderr.trim() || `rg exited with code ${String(run.code)}`,
-    }
+    const searched =
+      listing?.files ?? (await listSearchedFiles(target, signal)).files
+    parts.push(await skippedTrackedNote(target, tracked, searched))
   }
-
-  return { output: page.finish() }
+  return { output: parts.filter(Boolean).join('\n\n') }
 }

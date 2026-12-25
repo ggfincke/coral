@@ -2,9 +2,10 @@
 // coordinate revision-checked conversation compaction
 
 import type { AgentInferenceClient } from '../inference-client.js'
-import type {
-  ModelRequestMessage,
-  OllamaMessage,
+import {
+  InferenceConnectionError,
+  type ModelRequestMessage,
+  type OllamaMessage,
 } from '../../types/inference.js'
 import {
   buildCompactedMessages,
@@ -663,7 +664,8 @@ export class CompactionCoordinator
     return this.fitPrompt(transcript, maxTokens) ?? ''
   }
 
-  // null covers a failed or empty summary; an abort propagates instead
+  // null covers a failed or empty summary. an abort propagates instead, & so
+  // does a lost server: the turn is about to fail on it, so history stays
   private async hardFitSummary(
     attempt: HardFitAttempt,
     messages: OllamaMessage[]
@@ -681,6 +683,7 @@ export class CompactionCoordinator
     if (outcome.status === 'ok') return outcome.summary
     attempt.summaryFailed = true
     attempt.operation.noteFailure(outcome.reason)
+    if (outcome.error instanceof InferenceConnectionError) throw outcome.error
     return null
   }
 

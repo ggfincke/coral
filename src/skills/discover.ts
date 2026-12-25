@@ -1,7 +1,13 @@
 // src/skills/discover.ts
 // discover skill packages, format the prompt catalog, and load confined files
 
-import { existsSync, readdirSync, realpathSync, statSync } from 'node:fs'
+import {
+  existsSync,
+  lstatSync,
+  readdirSync,
+  realpathSync,
+  statSync,
+} from 'node:fs'
 import { isAbsolute, join, resolve } from 'node:path'
 import { ellipsize, excerpt, truncateUtf8 } from '../utils/ellipsize.js'
 import { readRegularFileSync } from '../utils/file-read.js'
@@ -15,10 +21,16 @@ import {
   type SkillCollision,
   type SkillRecord,
   type SkillSource,
+  type SkippedSkill,
 } from './types.js'
 
 export { EMPTY_SKILL_INDEX, SkillIndex } from './types.js'
-export type { SkillCollision, SkillRecord, SkillSource } from './types.js'
+export type {
+  SkillCollision,
+  SkillRecord,
+  SkillSource,
+  SkippedSkill,
+} from './types.js'
 
 // local prompts trim further; hosted prompts carry the whole loaded body
 const USER_INSTRUCTIONS_READ_LIMIT_BYTES = 32_768
@@ -124,27 +136,48 @@ function readConfinedRegularFile(
   }
 }
 
+// a folder that cannot be searched counts as a package that failed to load
+function hasSkillFile(packageRoot: string): boolean
+{
+  try
+  {
+    const path = join(packageRoot, 'SKILL.md')
+    return lstatSync(path, { throwIfNoEntry: false }) !== undefined
+  }
+  catch
+  {
+    return true
+  }
+}
+
+// the package's record, or why it was skipped; null for a folder that holds
+// no SKILL.md & so was never meant as a package
 function recordFromPackage(
   packageDir: string,
   root: SkillRoot
-): SkillRecord | null
+): SkillRecord | { reason: string } | null
 {
   const packageRoot = resolveDirectory(packageDir)
-  if (!packageRoot) return null
+  if (!packageRoot)
+  {
+    return existsSync(packageDir)
+      ? null
+      : { reason: 'broken or unreadable link' }
+  }
   if (root.confinePackages && !isPathInsideProject(root.dir, packageRoot))
   {
-    return null
+    return { reason: 'links outside the project skill folder' }
   }
   const loaded = readConfinedRegularFile(packageRoot, ['SKILL.md'])
-  if (!loaded) return null
-  const parsed = parseSkillFrontmatter(loaded.content)
-  if (!parsed) return null
-  return {
-    name: parsed.name,
-    description: parsed.description,
-    source: root.source,
-    root: packageRoot,
+  if (!loaded)
+  {
+    return hasSkillFile(packageRoot)
+      ? { reason: 'SKILL.md is unreadable, unsafe, or larger than 1 MiB' }
+      : null
   }
+  const parsed = parseSkillFrontmatter(loaded.content)
+  if (!parsed.ok) return { reason: parsed.reason }
+  return { ...parsed.frontmatter, source: root.source, root: packageRoot }
 }
 
 // roots arrive in precedence order; lexical package order is the stable tie-breaker
@@ -152,6 +185,7 @@ export function discoverSkills(options: DiscoverSkillsOptions): SkillIndex
 {
   const winners = new Map<string, SkillRecord>()
   const rejected = new Map<string, SkillRecord[]>()
+  const skipped: SkippedSkill[] = []
 
   for (const root of skillRoots(options))
   {
@@ -174,8 +208,14 @@ export function discoverSkills(options: DiscoverSkillsOptions): SkillIndex
 
     for (const entry of entries)
     {
-      const record = recordFromPackage(join(root.dir, entry), root)
+      const path = join(root.dir, entry)
+      const record = recordFromPackage(path, root)
       if (!record) continue
+      if ('reason' in record)
+      {
+        skipped.push({ source: root.source, path, reason: record.reason })
+        continue
+      }
       const key = canonicalSkillName(record.name)
       if (!winners.has(key)) winners.set(key, record)
       else
@@ -202,7 +242,7 @@ export function discoverSkills(options: DiscoverSkillsOptions): SkillIndex
     .sort((left, right) =>
       compareSkillText(left.canonicalName, right.canonicalName)
     )
-  return new SkillIndex(records, collisions)
+  return new SkillIndex(records, collisions, skipped)
 }
 
 const DISPLAY_NAME_MAX = 128
@@ -232,10 +272,22 @@ export function skillDisplayFields(record: SkillRecord): SkillDisplayFields
   }
 }
 
+// one line per skipped package, for the same two surfaces
+export function formatSkippedSkill(skipped: SkippedSkill): string
+{
+  const path = excerpt(flattenUntrustedText(skipped.path), DISPLAY_ROOT_MAX)
+  const reason = excerpt(
+    flattenUntrustedText(skipped.reason),
+    DISPLAY_DESCRIPTION_MAX
+  )
+  return `skipped: ${path}  ${skipped.source}  ${reason}`
+}
+
 export interface FormatSkillCatalogOptions
 {
   maxChars?: number
   maxBytes?: number
+  // 0 lists names only
   descriptionMaxChars?: number
 }
 
@@ -257,12 +309,25 @@ export function formatSkillCatalog(
     // repository-supplied packages are tagged so they never read as the
     // user's own instructions
     const origin = record.source === 'user' ? '' : ' (project)'
-    return `- **${record.name}**${origin}: ${description}`
+    const label = `- **${record.name}**${origin}`
+    return descriptionMaxChars === 0 ? label : `${label}: ${description}`
   }
+  // a names-only list is what the marker points to, so it has no next step;
+  // "?" can never be a skill name, so the call always lists instead of loading
+  const omittedMarker = (omitted: number): string =>
+    `- ... ${omitted} more skills omitted` +
+    (descriptionMaxChars === 0
+      ? ''
+      : '; call the skill tool with an unknown name such as "?" to list all')
+  // personal skills come first, so a repository's can never crowd them out
+  const records = [
+    ...index.records.filter((record) => record.source === 'user'),
+    ...index.records.filter((record) => record.source !== 'user'),
+  ]
 
   if (options.maxChars === undefined && options.maxBytes === undefined)
   {
-    return index.records.map(formatRecord).join('\n')
+    return records.map(formatRecord).join('\n')
   }
   const maxChars =
     options.maxChars === undefined
@@ -276,20 +341,22 @@ export function formatSkillCatalog(
     value.length <= maxChars && Buffer.byteLength(value, 'utf-8') <= maxBytes
 
   const kept: string[] = []
-  for (const record of index.records)
+  for (const record of records)
   {
     const line = formatRecord(record)
     const next = [...kept, line]
     const omitted = index.size - next.length
-    const marker = `- ... ${omitted} more skills omitted; call the skill tool with any name to list all`
-    const candidate = [...next, ...(omitted > 0 ? [marker] : [])].join('\n')
+    const candidate = [
+      ...next,
+      ...(omitted > 0 ? [omittedMarker(omitted)] : []),
+    ].join('\n')
     if (!fits(candidate)) break
     kept.push(line)
   }
 
   if (kept.length === index.size) return kept.join('\n')
   const omitted = index.size - kept.length
-  const marker = `- ... ${omitted} more skills omitted; call the skill tool with any name to list all`
+  const marker = omittedMarker(omitted)
   const prefix = kept.length > 0 ? `${kept.join('\n')}\n` : ''
   const markerChars = Math.max(maxChars - prefix.length, 0)
   const markerBytes = Math.max(maxBytes - Buffer.byteLength(prefix, 'utf-8'), 0)

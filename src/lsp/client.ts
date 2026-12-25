@@ -2,6 +2,7 @@
 // lazy TypeScript language-server client owned by Agent
 
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import { stat } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { basename, dirname, extname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -24,6 +25,7 @@ import {
   formatDiagnostics,
   formatHoverResult,
   formatLocationResult,
+  withLineNote,
   type LspDiagnostic,
 } from './format.js'
 import {
@@ -40,6 +42,12 @@ const SHUTDOWN_TIMEOUT_MS = 2_000
 const PROCESS_EXIT_TIMEOUT_MS = 500
 const MAX_STDERR_CHARS = 8_000
 const MAX_START_ATTEMPTS = 2
+// one timeout can be a slow project load; two in a row mean a hung server
+const MAX_TIMEOUTS_IN_A_ROW = 2
+// an idle tsserver holds hundreds of MiB
+const IDLE_STOP_MS = 5 * 60_000
+// a missing named import & a missing side-effect import
+const MISSING_MODULE_CODES = [2307, 2882]
 
 // undefined content marks an interrupted write; the next sync resends full text
 interface OpenDocument
@@ -47,6 +55,16 @@ interface OpenDocument
   version: number
   content?: string
 }
+
+interface DiagnosticsAnswer
+{
+  items: LspDiagnostic[]
+  // true when no config file covers the queried file
+  inferredProject: boolean
+}
+
+class RequestTimeoutError extends Error
+{}
 
 function waitForSpawn(child: ChildProcessWithoutNullStreams): Promise<void>
 {
@@ -93,7 +111,7 @@ async function controlledRequest<T>(
     timeout = setTimeout(() =>
     {
       source.cancel()
-      reject(new Error(`${label} timed out after ${timeoutMs}ms`))
+      reject(new RequestTimeoutError(`${label} timed out after ${timeoutMs}ms`))
     }, timeoutMs)
 
     if (signal)
@@ -187,6 +205,37 @@ function diagnosticResponse(value: unknown): LspDiagnostic[]
   })
 }
 
+function isInferredProject(value: unknown): boolean
+{
+  if (!isPlainObject(value) || !isPlainObject(value.body)) return false
+  const name = value.body.configFileName
+  return (
+    typeof name === 'string' && name.startsWith('/dev/null/inferredProject')
+  )
+}
+
+// name each unresolved import; a relative one also carries its folder's mtime,
+// so the name changes once files appear or vanish there
+async function missingModules(
+  path: string,
+  items: LspDiagnostic[]
+): Promise<string[]>
+{
+  const messages = items
+    .filter((item) => MISSING_MODULE_CODES.includes(Number(item.code)))
+    .map((item) => item.message ?? '')
+  return Promise.all(
+    [...new Set(messages)].map(async (message) =>
+    {
+      const specifier = /'(\.{1,2}\/[^']*)'/.exec(message)?.[1]
+      if (!specifier) return message
+      const target = resolve(dirname(path), specifier)
+      const folder = await stat(dirname(target)).catch(() => null)
+      return `${target} ${folder?.mtimeMs ?? 'no folder'}`
+    })
+  )
+}
+
 // initialize params for the bundled TypeScript language server
 export function initializeParams(cwd: string, tsserver: string)
 {
@@ -197,7 +246,9 @@ export function initializeParams(cwd: string, tsserver: string)
     workspaceFolders: [{ name: basename(cwd), uri: pathToFileURL(cwd).href }],
     // ATA would send npm registry requests that reveal project dependency names
     initializationOptions: {
-      tsserver: { path: tsserver },
+      // the partial server answers before the project loads, so a first
+      // references query would silently miss every other file
+      tsserver: { path: tsserver, useSyntaxServer: 'never' },
       disableAutomaticTypingAcquisition: true,
     },
     capabilities: {
@@ -235,6 +286,13 @@ export class TypeScriptCodeIntel implements CodeIntelService
   private queryTail: Promise<void> = Promise.resolve()
   private lifetime = new AbortController()
   private disposePromise?: Promise<void>
+  private idleTimer?: ReturnType<typeof setTimeout>
+  // settles once a server whose pipe closed has exited or been stopped
+  private closing?: Promise<void>
+  private answered = false
+  private timeoutsInARow = 0
+  // imports a project reload did not find; see missingModules
+  private unresolvedImports = new Set<string>()
 
   constructor(private cwd: string)
   {
@@ -257,7 +315,10 @@ export class TypeScriptCodeIntel implements CodeIntelService
   private markStopped(error?: Error): void
   {
     this.started = false
+    this.answered = false
+    this.timeoutsInARow = 0
     this.documents.clear()
+    this.unresolvedImports.clear()
     if (error) this.lastError = error
   }
 
@@ -293,10 +354,14 @@ export class TypeScriptCodeIntel implements CodeIntelService
       new Error('TypeScript language server connection closed unexpectedly')
     const child = this.child
     this.connection = undefined
-    this.child = undefined
     this.markStopped(error)
     connection.dispose()
-    child?.kill('SIGTERM')
+    if (!child) return
+    // the pipe can close just before the exit that explains it, so the exit
+    // handler still gets to record the reason
+    this.closing = this.waitForExit(child, PROCESS_EXIT_TIMEOUT_MS)
+      .then((exited) => (exited ? undefined : this.stopProcess()))
+      .catch(() => undefined)
   }
 
   private registerServerHandlers(connection: MessageConnection): void
@@ -419,6 +484,7 @@ export class TypeScriptCodeIntel implements CodeIntelService
   private async ensureStarted(signal?: AbortSignal): Promise<void>
   {
     if (this.started && this.connection) return
+    await this.closing
     if (!this.startPromise)
     {
       signal?.throwIfAborted()
@@ -468,7 +534,7 @@ export class TypeScriptCodeIntel implements CodeIntelService
     params: unknown,
     signal: AbortSignal,
     path: string,
-    version: number,
+    version: number | undefined,
     commit: () => void
   ): Promise<void>
   {
@@ -490,8 +556,9 @@ export class TypeScriptCodeIntel implements CodeIntelService
       {
         if (signal.aborted)
         {
-          // the write may have landed; full-text syncs repair it next query
-          this.documents.set(path, { version })
+          // the write may have landed; the next sync resends the full text
+          if (version === undefined) this.documents.delete(path)
+          else this.documents.set(path, { version })
         }
         else
         {
@@ -504,6 +571,23 @@ export class TypeScriptCodeIntel implements CodeIntelService
     }
   }
 
+  private closeDocument(
+    path: string,
+    connection: MessageConnection,
+    signal: AbortSignal
+  ): Promise<void>
+  {
+    return this.notifyDocument(
+      connection,
+      'textDocument/didClose',
+      { textDocument: { uri: pathToFileURL(path).href } },
+      signal,
+      path,
+      undefined,
+      () => this.documents.delete(path)
+    )
+  }
+
   private async syncDocument(
     path: string,
     file: TextFileReadResult,
@@ -514,24 +598,25 @@ export class TypeScriptCodeIntel implements CodeIntelService
   {
     this.assertConnection(connection, signal)
     const uri = pathToFileURL(path).href
-    const current = this.documents.get(path)
+    let current = this.documents.get(path)
     if (!file.ok)
     {
-      if (current)
-      {
-        await this.notifyDocument(
-          connection,
-          'textDocument/didClose',
-          { textDocument: { uri } },
-          signal,
-          path,
-          current.version,
-          () => this.documents.delete(path)
-        )
-      }
+      if (current) await this.closeDocument(path, connection, signal)
       // the server reads closed dependencies itself; only the target can fail
       if (required) throw new Error(file.message)
       return
+    }
+
+    // the language server & tsserver disagree on these line breaks, so a change
+    // would leave old text behind; unknown text may hold them too
+    if (
+      current &&
+      current.content !== file.content &&
+      (current.content === undefined || /[\u2028\u2029]/.test(current.content))
+    )
+    {
+      await this.closeDocument(path, connection, signal)
+      current = undefined
     }
 
     if (!current)
@@ -591,12 +676,36 @@ export class TypeScriptCodeIntel implements CodeIntelService
     return result
   }
 
+  // send a raw tsserver command to the server that has the whole project
+  private tsserverCommand(
+    connection: MessageConnection,
+    source: CancellationTokenSource,
+    command: string,
+    args: object,
+    expectsResult = true
+  ): Promise<unknown>
+  {
+    return connection.sendRequest<unknown>(
+      'workspace/executeCommand',
+      {
+        command: 'typescript.tsserverRequest',
+        arguments: [
+          command,
+          args,
+          { executionTarget: 0, expectsResult, isAsync: false },
+        ],
+      },
+      source.token
+    )
+  }
+
   // request complete categories after sync; push notifications can be stale or partial
-  private async queryDiagnostics(
+  private async requestDiagnostics(
     path: string,
     connection: MessageConnection,
-    signal: AbortSignal
-  ): Promise<string>
+    signal: AbortSignal,
+    reload: boolean
+  ): Promise<DiagnosticsAnswer>
   {
     this.assertConnection(connection, signal)
     const commands = [
@@ -604,33 +713,87 @@ export class TypeScriptCodeIntel implements CodeIntelService
       'semanticDiagnosticsSync',
       'suggestionDiagnosticsSync',
     ]
-    const results = await controlledRequest(
-      (source) =>
-        Promise.all(
-          commands.map((command) =>
-            connection.sendRequest<unknown>(
-              'workspace/executeCommand',
-              {
-                command: 'typescript.tsserverRequest',
-                arguments: [
-                  command,
-                  { file: path },
-                  { executionTarget: 0, expectsResult: true, isAsync: false },
-                ],
-              },
-              source.token
-            )
-          )
-        ),
-      DIAGNOSTICS_TIMEOUT_MS,
+    const [project, ...results] = await controlledRequest(
+      async (source) =>
+      {
+        const send = (command: string, args: object, expectsResult = true) =>
+          this.tsserverCommand(connection, source, command, args, expectsResult)
+        if (reload) await send('reloadProjects', {}, false)
+        return Promise.all([
+          // only decides about a note, so its failure must not hide diagnostics
+          send('projectInfo', { file: path, needFileNameList: false }).catch(
+            () => null
+          ),
+          ...commands.map((command) => send(command, { file: path })),
+        ])
+      },
+      // the first answer & a reload include loading the project
+      this.answered && !reload ? DIAGNOSTICS_TIMEOUT_MS : REQUEST_TIMEOUT_MS,
       'TypeScript diagnostics',
       signal
     )
     this.assertConnection(connection, signal)
+    return {
+      items: results.flatMap(diagnosticResponse),
+      inferredProject: isInferredProject(project),
+    }
+  }
+
+  // tsserver can keep a failed import after its file came back, so reload the
+  // projects once for each new set of missing modules
+  private async reloadMissing(
+    path: string,
+    answer: DiagnosticsAnswer,
+    connection: MessageConnection,
+    signal: AbortSignal
+  ): Promise<DiagnosticsAnswer>
+  {
+    const missing = await missingModules(path, answer.items)
+    // a server that has not answered yet has only just read the disk
+    if (
+      !this.answered ||
+      missing.every((name) => this.unresolvedImports.has(name))
+    )
+    {
+      return answer
+    }
+    try
+    {
+      const reloaded = await this.requestDiagnostics(
+        path,
+        connection,
+        signal,
+        true
+      )
+      const still = await missingModules(path, reloaded.items)
+      for (const name of missing)
+      {
+        if (still.includes(name)) this.unresolvedImports.add(name)
+      }
+      return reloaded
+    }
+    catch (error)
+    {
+      if (!(error instanceof RequestTimeoutError)) throw error
+      // a reload too slow to wait for must not cost the answer already in hand
+      for (const name of missing) this.unresolvedImports.add(name)
+      return answer
+    }
+  }
+
+  private async queryDiagnostics(
+    path: string,
+    connection: MessageConnection,
+    signal: AbortSignal
+  ): Promise<string>
+  {
+    const first = await this.requestDiagnostics(path, connection, signal, false)
+    const answer = await this.reloadMissing(path, first, connection, signal)
     return formatDiagnostics(
-      results.flatMap(diagnosticResponse),
+      answer.items,
       this.cwd,
-      path
+      path,
+      answer.inferredProject
     )
   }
 
@@ -671,7 +834,53 @@ export class TypeScriptCodeIntel implements CodeIntelService
     if (!connection)
       throw new Error('TypeScript language server is unavailable')
     this.assertConnection(connection, signal)
-    // refresh only overlays we retained; unopened workspace files stay server-owned
+    try
+    {
+      await this.syncDocuments(path, target, connection, signal)
+      const output =
+        request.operation === 'diagnostics'
+          ? await this.queryDiagnostics(path, connection, signal)
+          : await this.queryPosition(request, path, connection, signal)
+      this.answered = true
+      this.timeoutsInARow = 0
+      return target.ok ? withLineNote(output, target.content) : output
+    }
+    catch (error)
+    {
+      throw await this.queryFailure(error, connection, signal)
+    }
+  }
+
+  // explain a failed query & retire a server that stopped answering
+  private async queryFailure(
+    error: unknown,
+    connection: MessageConnection,
+    signal: AbortSignal
+  ): Promise<unknown>
+  {
+    if (signal.aborted) return error
+    if (this.connection !== connection)
+    {
+      // a dropped connection only says the request was rejected, not why
+      await this.closing
+      return this.lastError ?? error
+    }
+    if (error instanceof RequestTimeoutError)
+    {
+      this.timeoutsInARow++
+      if (this.timeoutsInARow >= MAX_TIMEOUTS_IN_A_ROW) await this.stopProcess()
+    }
+    return error
+  }
+
+  // refresh only overlays we retained; unopened workspace files stay server-owned
+  private async syncDocuments(
+    path: string,
+    target: TextFileReadResult,
+    connection: MessageConnection,
+    signal: AbortSignal
+  ): Promise<void>
+  {
     const retained = [...this.documents.keys()].filter((open) => open !== path)
     const files = await Promise.all(
       retained.map((open) => readRequiredTextFile(open, { signal }))
@@ -681,13 +890,21 @@ export class TypeScriptCodeIntel implements CodeIntelService
       await this.syncDocument(open, files[index]!, connection, signal, false)
     }
     await this.syncDocument(path, target, connection, signal, true)
-    if (request.operation === 'diagnostics')
-      return this.queryDiagnostics(path, connection, signal)
+  }
 
-    const uri = pathToFileURL(path).href
+  private async queryPosition(
+    request: CodeIntelQuery,
+    path: string,
+    connection: MessageConnection,
+    signal: AbortSignal
+  ): Promise<string>
+  {
     const params = {
-      textDocument: { uri },
-      position: { line: line! - 1, character: character! - 1 },
+      textDocument: { uri: pathToFileURL(path).href },
+      position: {
+        line: request.line! - 1,
+        character: request.character! - 1,
+      },
     }
 
     if (request.operation === 'definition')
@@ -725,14 +942,31 @@ export class TypeScriptCodeIntel implements CodeIntelService
     const signal = request.signal
       ? AbortSignal.any([request.signal, this.lifetime.signal])
       : this.lifetime.signal
+    clearTimeout(this.idleTimer)
     const work = this.queryTail.then(() =>
       this.queryTransaction(request, signal)
     )
-    this.queryTail = work.then(
-      () => undefined,
-      () => undefined
-    )
+    const settled = () =>
+    {
+      if (this.queryTail === tail) this.scheduleIdleStop()
+    }
+    const tail: Promise<void> = work.then(settled, settled)
+    this.queryTail = tail
     return waitForQuery(work, signal)
+  }
+
+  // the next query starts the server again; joining the queue keeps the stop
+  // from overlapping one
+  private scheduleIdleStop(): void
+  {
+    if (this.disposed || !this.child) return
+    this.idleTimer = setTimeout(() =>
+    {
+      this.queryTail = this.queryTail
+        .then(() => this.stopProcess())
+        .catch(() => undefined)
+    }, IDLE_STOP_MS)
+    this.idleTimer.unref()
   }
 
   private waitForExit(
@@ -810,10 +1044,12 @@ export class TypeScriptCodeIntel implements CodeIntelService
   {
     if (this.disposePromise) return this.disposePromise
     this.disposed = true
+    clearTimeout(this.idleTimer)
     this.lifetime.abort()
     this.disposePromise = (async () =>
     {
       await this.queryTail
+      await this.closing
       await this.startPromise?.catch(() => undefined)
       await this.stopProcess()
     })()

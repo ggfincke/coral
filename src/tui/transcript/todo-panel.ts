@@ -50,8 +50,24 @@ const countDone = (todos: TodoItem[]): string =>
 // one row for screens too short for the whole list
 export function buildTodoSummary(todos: TodoItem[], width: number): string
 {
-  const text = `tasks ${countDone(todos)} · /todo`
+  const active = todos.find((todo) => todo.status === 'in_progress')
+  const text = active
+    ? `tasks ${countDone(todos)} · /todo · ${todoText(active)}`
+    : `tasks ${countDone(todos)} · /todo`
   return fork(true) + style('muted')(truncateLine(text, width - TREE_INDENT))
+}
+
+// keep the active or first unfinished task visible when the list exceeds the cap
+function todoWindowStart(todos: TodoItem[]): number
+{
+  if (todos.length <= MAX_ROWS) return 0
+  const active = todos.findIndex((todo) => todo.status === 'in_progress')
+  const focus =
+    active >= 0
+      ? active
+      : todos.findIndex((todo) => todo.status !== 'completed')
+  if (focus < MAX_ROWS) return 0
+  return Math.min(focus, todos.length - MAX_ROWS)
 }
 
 // returns [] when the list is empty so callers can skip the panel entirely
@@ -60,9 +76,14 @@ export function buildTodoPanel(todos: TodoItem[], width: number): string[]
   if (todos.length === 0) return []
 
   const room = Math.max(width - TREE_INDENT, 1)
-  const rows = todos.slice(0, MAX_ROWS).map((todo) => buildTodoRow(todo, room))
-  const hidden = todos.length - rows.length
-  if (hidden > 0) rows.push(style('muted')(`…+${hidden} more`))
+  const start = todoWindowStart(todos)
+  const end = Math.min(start + MAX_ROWS, todos.length)
+  const rows = todos.slice(start, end).map((todo) => buildTodoRow(todo, room))
+  if (start > 0)
+    rows.unshift(style('muted')(truncateLine(`…+${start} above`, room)))
+  const hiddenBelow = todos.length - end
+  if (hiddenBelow > 0)
+    rows.push(style('muted')(truncateLine(`…+${hiddenBelow} more`, room)))
   const lines = rows.map((row, index) => fork(index === rows.length - 1) + row)
 
   const count = `${style('muted')('tasks')} ${chalk.bold(countDone(todos))}`

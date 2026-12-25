@@ -5,7 +5,7 @@
 export function modelLookupKey(model: string): string
 {
   let key = model.trim().replace(/^https?:\/\//i, '')
-  key = key.replace(/^registry\.ollama\.ai\/library\//i, '')
+  key = key.replace(/^registry\.ollama\.ai\//i, '')
   key = key.replace(/^library\//i, '')
 
   if (key.lastIndexOf(':') <= key.lastIndexOf('/'))

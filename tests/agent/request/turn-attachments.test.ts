@@ -342,16 +342,22 @@ describe('attachments', () =>
       [{ path: 'third.txt', reason: 'over budget' }]
     )
 
-    // removing that one character backs off to a sub-minimum first line, so the
-    // second attachment is skipped rather than emitting a misleading fragment;
-    // the later tiny file can still use space the large file could not
-    const tighter = materializeAttachments(capture, expected.length)
-    assert.deepEqual(tighter.attached, [
+    // two characters fewer leave the last line break too far back, so
+    // the cut lands inside the line instead of giving up half the budget
+    const tighter = materializeAttachments(capture, expected.length - 1)
+    assert.equal(tighter.context, expected.slice(0, -1))
+    assert.deepEqual(tighter.attached, rendered.attached)
+    assert.deepEqual(tighter.skipped, rendered.skipped)
+
+    // below the minimum body a file is skipped, & the later tiny file can still
+    // use space the large file could not
+    const tooSmall = materializeAttachments(capture, expected.length - 10)
+    assert.deepEqual(tooSmall.attached, [
       { path: 'first.txt', truncated: false },
       { path: 'third.txt', truncated: false },
     ])
     assert.deepEqual(
-      tighter.skipped.map(({ path, reason }) => ({ path, reason })),
+      tooSmall.skipped.map(({ path, reason }) => ({ path, reason })),
       [{ path: 'second.txt', reason: 'over budget' }]
     )
   })
@@ -968,11 +974,11 @@ describe('turn-context', () =>
     assert.equal(overflow.streams(), 0)
     assert.equal(overflowReads, 0)
     assert.equal(overflowDone, 0)
-    assert.deepEqual(overflow.agent.getMessages().at(-1), {
-      role: 'user',
-      content: cleanOverflow,
-      displayContent: cleanOverflow,
-    })
+    // a prompt that can never fit is not kept for later turns to pay for
+    assert.deepEqual(
+      overflow.agent.getMessages().map((message) => message.role),
+      ['system']
+    )
     const overflowBudget = overflow.agent.getLastRequestBudget()
     assert.ok(overflowBudget)
     assert.equal(overflowBudget.fits, false)
@@ -1209,6 +1215,13 @@ describe('turn-context', () =>
       },
       {
         tools: [],
+        // a lookup that works but reports no length
+        inferenceClient: {
+          async showModel()
+          {
+            return { contextLength: 0, architecture: 'gemma' }
+          },
+        },
         turnContext: {
           async buildGitContext()
           {
@@ -1241,5 +1254,53 @@ describe('turn-context', () =>
     )
     assert.equal(agent.getFrozenPrefix().contextWindow, MIN_NUM_CTX)
     assert.equal(agent.getLastRequestBudget()?.contextWindow, MIN_NUM_CTX)
+  })
+
+  test('a failed context lookup fails the turn, keeps history, and is retried', async () =>
+  {
+    const cwd = await tempDir('coral-turn-context-lookup-')
+    let lookups = 0
+    const { agent, streams } = makeFakeAgent(
+      cwd,
+      async function* ()
+      {
+        yield { message: { role: 'assistant', content: 'done' }, done: true }
+      },
+      {
+        tools: [],
+        inferenceClient: {
+          async showModel()
+          {
+            lookups++
+            if (lookups === 1) throw new Error('show failed')
+            return { contextLength: 65_536, architecture: 'gemma' }
+          },
+        },
+      }
+    )
+    const history = Array.from({ length: 8 }, (_, index) => ({
+      role: index % 2 === 0 ? ('user' as const) : ('assistant' as const),
+      content: `message ${index} ${'x'.repeat(6_000)}`,
+    }))
+    agent.restoreMessages(history)
+    const kept = () =>
+      agent
+        .getMessages()
+        .filter((message) => /^message \d/.test(message.content)).length
+
+    let error = ''
+    const failed = await agent.run(
+      'while the server is down',
+      makeAgentEvents({ onError: (cause) => void (error = cause.message) })
+    )
+    assert.equal(failed.status, 'failed')
+    assert.equal(error, 'show failed')
+    assert.equal(streams(), 0)
+    assert.equal(kept(), history.length)
+
+    const next = await agent.run('once it is back', makeAgentEvents())
+    assert.equal(next.status, 'completed')
+    assert.equal(agent.getLastRequestBudget()?.contextWindow, 65_536)
+    assert.equal(kept(), history.length)
   })
 })

@@ -75,12 +75,12 @@ rank models, so its score is labelled `smoke passes` and gets no ranking:
 
 Every rep ends one of four ways:
 
-| Outcome    | Meaning                                                                                        | In the score   |
-| ---------- | ---------------------------------------------------------------------------------------------- | -------------- |
-| `passed`   | the agent finished and the grader accepted its work                                            | yes            |
-| `failed`   | the agent finished and the grader rejected its work                                            | yes, as a miss |
-| `stopped`  | the run ended early: time limit, iteration limit, doom loop, or server error. It is not graded | yes, as a miss |
-| `ungraded` | setup, the grader, or the sandbox broke, which says nothing about the model                    | no             |
+| Outcome    | Meaning                                                                                           | In the score   |
+| ---------- | ------------------------------------------------------------------------------------------------- | -------------- |
+| `passed`   | the agent finished and the grader accepted its work                                               | yes            |
+| `failed`   | the agent finished and the grader rejected its work                                               | yes, as a miss |
+| `stopped`  | the run ended early: time limit, iteration limit, doom loop, or a one-off error. It is not graded | yes, as a miss |
+| `ungraded` | setup, the grader, the sandbox, or the model server broke, which says nothing about the model     | no             |
 
 A report with any ungraded run says `INCOMPLETE` in text and `complete: false`
 in JSON.
@@ -139,12 +139,14 @@ skipped.
 - **passed (per task)** — strict-majority pass across reps: a task passes when
   more than half of its scored reps passed. Ties fail.
 - **pass rate (per model)** — passing reps over scored reps, across all tasks.
-- **range** — the 95% Wilson interval printed after each pass rate, such as
-  `60% (31-83%)`. When two ranges overlap, the report calls it a tie: the runs
-  cannot tell the two apart.
-- **ranking**: a hard run with two or more models orders them by pass rate. It
-  prints `No ranking` and the reasons instead when a model has an ungraded run
-  or the models used different context windows.
+- **range** — the 95% Wilson interval printed after each pass rate on
+  model-sampled runs, such as `60% (31-83%)`. When two ranges overlap, the
+  report calls it a tie: the runs cannot tell the two apart. Pinned runs omit
+  the range because their reps are not independent samples.
+- **ranking**: a hard run with two or more models orders them by pass rate
+  (naming the tasks in the heading when not the whole set). It prints
+  `No ranking` and the reasons instead when sampling is pinned, a model has an
+  ungraded run, or the models used different context windows.
 
 Ungraded reps are left out of every figure below. Per-task counters and rates
 are the mean across reps; wall time and token
@@ -211,7 +213,8 @@ npm run --silent eval -- qwen3.8:27b --json > after.json
 npm run eval -- compare before.json after.json
 ```
 
-Pass rates print with their ranges and a verdict: `higher`, `lower`, or `tie`.
+Pass rates print with their ranges and a verdict: `higher`, `lower`, or `tie`
+(pinned runs omit the range and print `n/a`).
 Other deltas are after minus before. Rates print in percentage points; wall
 time, total prompt tokens, first-round prompt tokens (the system prompt cost),
 prompt-eval time, and follow-up prefill time print as absolute and relative
@@ -236,13 +239,14 @@ context window per model, so two models often get different ones. Set
 ## Run metadata
 
 Each `--json` report records what it depended on under `metadata`: the Coral
-revision, a hash of uncommitted changes, the Ollama version, hardware (CPU or
-chip, NVIDIA GPUs, memory), the set and a hash of its task and grading sources,
-the tasks and reps, thinking, sampling, the iteration and time limits, and the
-user settings that reach every eval agent (`context.maxPromptTokens` and
-`tools`). Each model adds its digest and context window. Reports hold no user
-name, hostname, or home path. Reports saved before metadata existed cannot be
-compared.
+revision, a hash of uncommitted changes, the Ollama and Node versions, hardware
+(CPU or chip, NVIDIA GPUs, memory), the set and a hash of its task, harness, and
+grading sources, the tasks, the offered tools (`code_intel` reaches only tasks
+with a JS or TS project), reps, thinking, sampling, the iteration and time
+limits, and the user settings that reach every eval agent
+(`context.maxPromptTokens` and `tools`). Each model adds its digest and context
+window. Reports hold no user name, hostname, or home path. Reports saved before
+metadata existed cannot be compared.
 
 Two limits. Coral cannot see the server's own settings, such as its KV cache
 type. It also cannot see the hardware behind a remote `--host`, so those
@@ -278,6 +282,10 @@ printed below the per-run report (suppressed under `--json`).
 - Each run is bounded by a **`maxIterations` cap** (default 15 per turn) and a
   per-rep timeout shared by every turn of the rep. Hitting either one stops the
   run.
+- As each rep finishes, the harness prints a progress line to stderr and appends
+  the outcome to a JSONL partial log under `~/.coral/eval-runs/` (removed once
+  the final report prints), so an interrupted run keeps every completed rep on
+  disk.
 - Tasks run **sequentially**, not in parallel: a single local Ollama runner serves
   every rep, so concurrent reps would contend for the host. Each per-rep Agent is
   disposed before its work is graded, while Ollama's request

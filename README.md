@@ -25,7 +25,7 @@ fit together is in [`docs/architecture.md`](docs/architecture.md).
 - A running [Ollama](https://ollama.com/) server
 - At least one model already pulled into Ollama
 - [ripgrep](https://github.com/BurntSushi/ripgrep) (`rg`) for the `grep` and
-  `glob` tools
+  `glob` tools, and to list files for `@` and search outside a git repository
 - Optional: the executable or container runtime required by any MCP server you
   configure
 - Optional: `nomic-embed-text` (or another configured Ollama embedding model)
@@ -250,7 +250,8 @@ measurements show a dash. `/status` includes the session ID and message count.
   Coral asks you to enlarge the terminal before accepting further input.
 - Pastes up to 1,000 characters stay inline; larger pastes collapse. Multiline and large pastes require two Enters to send, even after editing.
   `Ctrl+J` or `Meta+Enter` inserts a newline; `Shift+Enter` also works when the
-  terminal reports it distinctly. `Ctrl+G` opens the draft in `$VISUAL` or
+  terminal reports it distinctly; inside tmux that needs `extended-keys on`.
+  `Ctrl+G` opens the draft in `$VISUAL` or
   `$EDITOR`, and `/vim` toggles modal editing.
 - Use `PageUp`/`PageDown` to move through the transcript. Up/Down move through visual draft rows and recall history only beyond the first/last row. Completion menus temporarily own arrows, Tab, Enter, and Esc.
 
@@ -263,7 +264,7 @@ measurements show a dash. `/status` includes the session ID and message count.
 | `/compact`                                                | Summarize older conversation history to free context                    |
 | `/status`                                                 | Show model, session, token, context, permission, and Git branch info    |
 | `/mcp`                                                    | Show MCP config, launch, server, and available-tool status              |
-| `/skills`                                                 | Show skill winners and rejected name collisions                         |
+| `/skills`                                                 | Show skill winners, rejected name collisions, and skipped packages      |
 | `/model [name]`                                           | Open the model picker or switch to a named installed model              |
 | `/permissions [ask\|yolo]` (`/perm`, `/perms`)            | Show or change approval mode                                            |
 | `/verify [on\|off]`                                       | Toggle the post-edit read-only self-check                               |
@@ -309,11 +310,11 @@ User keybinding overrides are an array of `{ "action": "open-editor",
 (or `$CORAL_HOME/prefs.json`). Restart Coral after editing this file.
 `/keybindings` reports unsupported actions, reserved shortcuts, and conflicts.
 
-Completion and approval notifications are quiet while the terminal reports
-that it is focused. Terminals without focus reporting retain notifications;
-set `notifications` to `false` in the same preferences file to disable them.
-`CORAL_KITTY_KEYBOARD=1` enables the optional extended keyboard protocol,
-`CORAL_HYPERLINKS=1` enables file hyperlinks, and
+Completion, failure, and approval notifications are quiet while the terminal
+reports that it is focused. A turn you interrupt sends none. Terminals without
+focus reporting retain notifications; set `notifications` to `false` in the same
+preferences file to disable them. `CORAL_KITTY_KEYBOARD=1` enables the optional
+extended keyboard protocol, `CORAL_HYPERLINKS=1` enables file hyperlinks, and
 `CORAL_REDUCED_MOTION=1` disables animated shimmer and spinner frames.
 
 ## Agent capabilities
@@ -338,10 +339,11 @@ Coral exposes a small structured toolset to the model:
   budget, and never exposed to read-only subagents
 
 `code_intel` starts its bundled TypeScript language server only on first use,
-shares it with read-only subagents, and shuts it down when Coral disposes the
-owning Agent. It supports `.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`,
-and `.cjs`. Other languages, code actions, rename/refactor operations, and
-workspace-wide diagnostics are not part of the current MVP.
+shares it with read-only subagents, and shuts it down after 5 idle minutes or
+when Coral disposes the owning Agent. It supports `.ts`, `.tsx`, `.mts`, `.cts`,
+`.js`, `.jsx`, `.mjs`, and `.cjs`. Other languages, code actions,
+rename/refactor operations, and workspace-wide diagnostics are not part of the
+current MVP.
 
 ## Permissions and safety
 
@@ -392,7 +394,8 @@ paths outside the active workspace even when their normal policy is
 `always_allow`. Symlink paths that escape the workspace fail closed.
 
 Undo/redo verifies that the current file still matches Coral's recorded state
-before changing it. Session snapshots used by undo can duplicate edited file
+before changing it, and refuses a turn in which something else changed a file
+between two of Coral's edits. Session snapshots used by undo can duplicate edited file
 contents, including secrets, under `~/.coral/sessions/` (or `CORAL_HOME`). Treat
 that directory with the same care as the workspace.
 
@@ -546,9 +549,10 @@ On first use, Coral resolves the executable to its real path and asks you to
 approve the alias, configured command, resolved executable, complete ordered
 arguments, neutral home-directory working directory, environment names,
 enabled tools, yolo-eligible tools, and SHA-256 launch fingerprint. Approvals
-are stored as per-alias records under `CORAL_HOME/mcp-trust.d/`. A nonempty `yoloTools` list is
-fingerprinted, so adding, widening, narrowing, or removing yolo authority
-requires ask-mode approval again. Missing or empty `yoloTools` is omitted from
+are stored as one record per approved launch under `CORAL_HOME/mcp-trust.d/`. A
+nonempty `yoloTools` list is fingerprinted, so adding, widening, narrowing, or
+removing yolo authority requires ask-mode approval again unless that exact
+launch was approved before. Missing or empty `yoloTools` is omitted from
 the hash so unchanged v0.13 ask-only trust records stay valid. The fingerprint
 does not hash executable contents or resolve a mutable container tag, so an
 update at the same path or tag does not trigger reapproval.
@@ -606,9 +610,10 @@ By default Coral stores:
 | `~/.coral/prefs.json`                             | Mutable UI preferences such as the selected theme                      |
 | `~/.coral/telemetry.d/`                           | Immutable per-Agent-lifetime counter deltas                            |
 | `~/.coral/eval-telemetry.d/`                      | Optional immutable eval counter deltas                                 |
-| `~/.coral/retrieval/v2/spaces/*.chunks-v2.sqlite` | Semantic indexes isolated by embedding space and chunker version       |
+| `~/.coral/eval-runs/`                             | Finished reps of an eval run in progress                               |
+| `~/.coral/retrieval/v2/spaces/*.chunks-v3.sqlite` | Semantic indexes isolated by embedding space and chunker version       |
 | `~/.coral/retrieval/index.sqlite`                 | Preserved legacy retrieval cache; current Coral does not open it       |
-| `~/.coral/mcp-trust.d/<alias>.json`               | Atomic per-alias MCP launch approval records                           |
+| `~/.coral/mcp-trust.d/<alias>.<fingerprint>.json` | Atomic MCP launch approval records, one per approved launch            |
 | `~/.coral/calibration.d/*.json`                   | Context-window measurements, one file per model and server             |
 | `~/.coral/jobs/<id>/`                             | Durable task records, events, checkpoints, command output, worktree    |
 
@@ -619,7 +624,7 @@ Those user-owned paths are not relocated by `CORAL_HOME`.
 `CORAL_HOME` relocates every path in this table. The separate read-only user
 configuration remains `~/.coral.json`.
 
-Durable tasks also keep a private control directory at
+Durable tasks also keep a private directory for the control socket at
 `/tmp/coral-jobs-<uid>-<hash>/`, a locked worktree for each task in the source
 repository's worktree list, and a `coral/job-<id>` branch. Coral retains all of
 these after a task settles. See [Durable coding tasks](docs/jobs.md).
@@ -631,11 +636,11 @@ processes coexist; the next search or `/index` builds the new cache.
 Multiple Coral processes may share one `CORAL_HOME`. Atomic replacements use
 private unique temporary files. Session discovery scans the authoritative
 session files, so a stale legacy `sessions/index.json` cannot hide a session;
-concurrent saves of the same session ID are complete-file last-writer-wins and
-do not merge divergent conversations. Telemetry deltas and per-alias trust
-records avoid unrelated lost updates. Preferences remain whole-file
-last-writer-wins. History is not compacted during ordinary reads, so its file
-can grow beyond the 500 entries retained for navigation.
+two processes working on the same session ID are not merged; the second one to
+save continues under a new ID. Telemetry deltas and per-launch trust records
+avoid unrelated lost updates. Preferences remain whole-file last-writer-wins.
+History is not compacted during ordinary reads, so its file can grow beyond the
+500 entries retained for navigation.
 
 Retrieval databases use a bounded SQLite wait and WAL transactions when two
 processes index the same workspace and embedding space. Coral preserves old and

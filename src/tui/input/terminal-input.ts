@@ -7,6 +7,7 @@ const ESC = '\u001b'
 const SGR_MOUSE_PACKET_RE = new RegExp(`^${ESC}\\[<(\\d+);\\d+;\\d+[Mm]$`)
 const SGR_MOUSE_PREFIX_RE = new RegExp(`^${ESC}\\[<\\d+;\\d+;\\d+[Mm]`)
 const SGR_MOUSE_FRAGMENT_RE = new RegExp(`^${ESC}\\[<[0-9;]*$`)
+const SGR_MOUSE_START_RE = new RegExp(`^${ESC}\\[<[0-9;]*`)
 const BRACKETED_PASTE_PACKET_RE = new RegExp(`^${ESC}\\[(?:200|201)~$`)
 const BRACKETED_PASTE_PREFIX_RE = new RegExp(`^${ESC}\\[(?:200|201)~`)
 const BRACKETED_PASTE_FRAGMENT_RE = new RegExp(`^${ESC}\\[(?:2|20|200|201)?$`)
@@ -22,6 +23,12 @@ const CONTROL_PREFIXES = [
   '\x1b[I',
   '\x1b[O',
 ]
+// how long a held tail & the next read count as one sequence cut in transit
+const HELD_TAIL_MS = 50
+// key & mouse packets nobody types after `ESC[`, so they join a tail of any age
+const LATE_PACKET_RE = new RegExp(
+  `^${ESC}\\[(?:\\d+(?:(?:;\\d+)*~|(?:;\\d+)+[A-Za-z])|<\\d+;\\d+;\\d+[Mm])`
+)
 const WHEEL_UP = 0x40
 const WHEEL_DOWN = 0x41
 const WHEEL_MASK = 0x43
@@ -117,6 +124,22 @@ export function isMouseOrFocusPacket(packet: string): boolean
   return SGR_MOUSE_PACKET_RE.test(packet) || FOCUS_PACKET_RE.test(packet)
 }
 
+// * Alt+[ sends a bare `ESC[` that nothing completes, so a stale tail is
+// dropped unless the next read really finishes its packet
+export function joinHeldTail(
+  held: string,
+  input: string,
+  heldAt: number
+): string
+{
+  // a new ESC starts its own sequence
+  if (!held || input.startsWith(ESC)) return input
+  const joined = held + input
+  return Date.now() - heldAt <= HELD_TAIL_MS || LATE_PACKET_RE.test(joined)
+    ? joined
+    : input
+}
+
 function findNextControlIndex(input: string): number
 {
   const indexes = CONTROL_PREFIXES.map((p) => input.indexOf(p)).filter(
@@ -133,18 +156,25 @@ function isControlByte(code: number): boolean
 }
 
 // Ink splits only backspace & ctrl+c out of a text run, so `fix it\r` would be
-// one event; give each control byte its own token. an ESC-led run is one
-// escape sequence from Ink's parser and stays whole
+// one event; give each control byte its own token. an ESC-led run stays whole
+// (`ESC` + a control byte is a meta chord) unless a later key cut it short
 function pushTextRun(tokens: string[], run: string): void
 {
+  let start = 0
   if (run.startsWith(ESC))
   {
-    tokens.push(run)
-    return
+    const cut = run
+      .split('')
+      .findIndex((char) => isControlByte(char.charCodeAt(0)))
+    if (cut < 2)
+    {
+      tokens.push(run)
+      return
+    }
+    start = cut
   }
 
-  let start = 0
-  for (let index = 0; index < run.length; index++)
+  for (let index = start; index < run.length; index++)
   {
     if (!isControlByte(run.charCodeAt(index))) continue
     if (index > start) tokens.push(run.slice(start, index))
@@ -215,8 +245,9 @@ export function tokenizeTerminalChunk(
       continue
     }
 
-    tokens.push(remaining[0]!)
-    remaining = remaining.slice(1)
+    // a mouse report that broke off is dropped whole, or its ESC would act as
+    // the Escape key & its numbers as typed text
+    remaining = remaining.replace(SGR_MOUSE_START_RE, '')
   }
 
   return { tokens, pending: '' }

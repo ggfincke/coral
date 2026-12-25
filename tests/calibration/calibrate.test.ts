@@ -445,6 +445,20 @@ test('answers that get worse at every confirmed window measure a smaller one', a
   )
   assert.deepEqual(Object.values(result.windows), [80 * K, 80 * K, 80 * K])
 
+  // MLX reuses only whole blocks of 8,192 tokens, so a second round of short
+  // questions looks reread & must not end the step down
+  const stock = interpolate(STOCK_SHARE)
+  const mlx = await calibration({
+    kind: 'unified',
+    native: 1_024 * K,
+    runner: 'mlx',
+    estimate: 1_024 * K,
+    used: (_, promptTokens) => stock(promptTokens) * MAC_BYTES,
+    forgetsAbove: 800_000,
+  }).run.run()
+  assert.ok(mlx.status === 'measured')
+  assert.equal(mlx.record.accuracy?.capWindow, 768 * K)
+
   // nothing is called good when even the smallest window forgets
   const hopeless = calibration({
     ...rtx3090(QWEN38_FREE, 24 * K),

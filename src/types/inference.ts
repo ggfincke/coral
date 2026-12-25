@@ -134,19 +134,29 @@ export interface ChatRequest
   temperature?: number
 }
 
-// a prompt the server refused, w/ the counts it measured
+// a prompt the server refused, w/ the counts it measured; Ollama's own check
+// refuses w/o naming any
 export class PromptOverflowError extends Error
 {
   constructor(
-    readonly promptTokens: number,
-    readonly contextTokens: number
+    readonly promptTokens?: number,
+    readonly contextTokens?: number
   )
   {
-    super(
-      `The prompt needs ${promptTokens} tokens but the model's context window is ${contextTokens}; start a new session, compact, or raise the context limit`
-    )
+    const cause =
+      promptTokens === undefined || contextTokens === undefined
+        ? "The prompt is larger than the model's context window"
+        : `The prompt needs ${promptTokens} tokens but the model's context window is ${contextTokens}`
+    super(`${cause}; start a new session, compact, or raise the context limit`)
     this.name = 'PromptOverflowError'
   }
+}
+
+// the server could not be reached or hung up mid-reply, so the failure says
+// nothing about the request itself
+export class InferenceConnectionError extends Error
+{
+  override name = 'InferenceConnectionError'
 }
 
 export interface ChatResponse

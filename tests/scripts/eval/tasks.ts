@@ -325,14 +325,11 @@ const bugFixVerify: EvalTask = {
     {
       return { passed: false, detail: 'sum.test.mjs was modified, not sum.mjs' }
     }
-    // require the source to keep sum & implement addition
+    // the locked test proves sum's export & behavior; only require the file
     const source = await readFileSafe(ctx.dir, 'sum.mjs')
-    if (source === null || !/function\s+sum\b/.test(source))
+    if (source === null)
     {
-      return {
-        passed: false,
-        detail: 'sum.mjs missing or no longer defines sum',
-      }
+      return { passed: false, detail: 'sum.mjs missing' }
     }
     // run the locked test so only a real fix passes
     return runLockedTests(ctx.dir, ['sum.test.mjs'], SUM_TEST_NAMES)
