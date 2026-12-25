@@ -14,6 +14,7 @@ import {
   isBootIdentity,
   linuxProcessStartTime,
   processIdentity,
+  psLaunchError,
 } from '../utils/process-identity.js'
 import {
   BoundedOutput,
@@ -66,7 +67,7 @@ function ps(args: string[], maxBuffer = OUTPUT_LIMIT): Promise<string>
       { maxBuffer, env: { ...process.env, TZ: 'UTC', LC_ALL: 'C' } },
       (error, stdout) =>
       {
-        if (error && Number(error.code) !== 1) reject(error)
+        if (error && Number(error.code) !== 1) reject(psLaunchError(error))
         else resolve(stdout.trim())
       }
     )
@@ -95,7 +96,8 @@ async function tokenMembers(token: string): Promise<number[]>
 function identityStartMs(identity: string): number | undefined
 {
   const split = identity.trimEnd().lastIndexOf(' ')
-  const started = Date.parse(identity.slice(0, split))
+  // ps prints it in UTC, w/o naming the zone
+  const started = Date.parse(`${identity.slice(0, split)} UTC`)
   return split > 0 && Number.isFinite(started) ? started : undefined
 }
 
@@ -302,13 +304,14 @@ async function waitForGroup(
   seen?: Map<number, string>
 ): Promise<boolean>
 {
-  const until = Date.now() + durationMs
+  const until = performance.now() + durationMs
   do
   {
     if (!(await inspectOwnedGroup(owner, seen)).members.length) return true
     await new Promise((resolve) => setTimeout(resolve, 25))
-  } while (Date.now() < until)
-  return false
+  } while (performance.now() < until)
+  // the last sleep may have been a long one, as when the host was suspended
+  return !(await inspectOwnedGroup(owner, seen)).members.length
 }
 
 export async function terminateOwnedGroup(
@@ -426,6 +429,18 @@ export async function cleanupJobProcesses(id: string): Promise<void>
   }
 }
 
+interface CommandExit
+{
+  code: number | null
+  signal: NodeJS.Signals | null
+}
+
+function exitNote({ code, signal }: CommandExit): string | undefined
+{
+  if (signal) return `Command killed by ${signal}.`
+  return code === 0 ? undefined : `Command exited with status ${String(code)}.`
+}
+
 export async function runJobCommand(
   command: string,
   options: JobCommandOptions
@@ -460,10 +475,10 @@ export async function runJobCommand(
   )
   child.stdin.on('error', () =>
   {})
-  const exited = new Promise<number | null>((resolve, reject) =>
+  const exited = new Promise<CommandExit>((resolve, reject) =>
   {
     child.once('error', reject)
-    child.once('exit', resolve)
+    child.once('exit', (code, signal) => resolve({ code, signal }))
   })
   // attach a rejection handler before awaiting process-identity I/O
   void exited.catch(() =>
@@ -472,10 +487,11 @@ export async function runJobCommand(
   let recordPath: string | undefined
   let stop: Promise<void> | undefined
   let stopError: unknown
-  let cancelled = false
-  const requestStop = () =>
+  let stopNote: string | undefined
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const requestStop = (note: string) =>
   {
-    cancelled = true
+    stopNote ??= note
     child.stdin.end()
     if (owner && !stop)
     {
@@ -487,7 +503,12 @@ export async function runJobCommand(
       })
     }
   }
-  let timer: ReturnType<typeof setTimeout> | undefined
+  const onAbort = () => requestStop('Command cancelled.')
+  const clearStopWatch = () =>
+  {
+    if (timer) clearTimeout(timer)
+    options.signal?.removeEventListener('abort', onAbort)
+  }
   try
   {
     if (!child.pid) throw new Error('Could not launch task command.')
@@ -497,14 +518,20 @@ export async function runJobCommand(
       recordPath = join(processesDirectory(options.jobId), `${token}.json`)
       writeJsonFile(recordPath, owner)
     }
-    options.signal?.addEventListener('abort', requestStop, { once: true })
+    options.signal?.addEventListener('abort', onAbort, { once: true })
     if (options.timeoutMs !== undefined)
     {
-      timer = setTimeout(requestStop, Math.max(1, options.timeoutMs))
+      const timeoutMs = Math.max(1, options.timeoutMs)
+      timer = setTimeout(
+        () => requestStop(`Command deadline expired after ${timeoutMs} ms.`),
+        timeoutMs
+      )
     }
-    if (options.signal?.aborted) requestStop()
+    if (options.signal?.aborted) onAbort()
     else child.stdin.end('start\n')
-    const code = await exited
+    const exit = await exited
+    // a finished command cannot time out or be cancelled during the checks below
+    clearStopWatch()
     // 'exit' can fire before the last reads; descendants left holding the
     // pipes are stopped below
     await drainChildOutput([child.stdout, child.stderr])
@@ -514,25 +541,24 @@ export async function runJobCommand(
     const leftover = (await ownedGroupMembers(owner)).length > 0
     if (leftover) await terminateOwnedGroup(owner)
     if (recordPath) rmSync(recordPath)
-    const text = output.toString()
-    const result =
-      text +
-      (cancelled ? '\nCommand cancelled or its deadline expired.' : '') +
-      (leftover
-        ? '\nBackground descendants were stopped; task commands must remain foreground.'
-        : '') +
-      (code !== 0 && !text
-        ? `\nCommand exited with status ${String(code)}.`
-        : '')
+    const notes = [
+      stopNote,
+      leftover
+        ? 'Background descendants were stopped; task commands must remain foreground.'
+        : undefined,
+      // a stopped command's own status only says that it was stopped
+      stopNote ? undefined : exitNote(exit),
+    ].filter((note) => note !== undefined)
     return {
-      ok: code === 0 && !cancelled && !leftover,
-      output: sanitizeUntrustedText(result).slice(-OUTPUT_LIMIT),
+      ok: exit.code === 0 && notes.length === 0,
+      output: sanitizeUntrustedText(
+        [output.toString(), ...notes].join('\n')
+      ).slice(-OUTPUT_LIMIT),
     }
   }
   finally
   {
-    if (timer) clearTimeout(timer)
-    options.signal?.removeEventListener('abort', requestStop)
+    clearStopWatch()
     child.stdin.end()
     if (owner)
     {

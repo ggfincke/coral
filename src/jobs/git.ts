@@ -1,8 +1,8 @@
 // src/jobs/git.ts
 // committed source selection and preserved task worktree identity
 
-import { existsSync, rmSync } from 'node:fs'
-import { lstat, readFile, readlink, realpath } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
+import { lstat, readFile, readlink, realpath, rm } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { truncateUtf8 } from '../utils/ellipsize.js'
 import { toErrorMessage } from '../utils/errors.js'
@@ -15,6 +15,8 @@ import type { JobRecord, JobRepository } from './types.js'
 
 const MAX_GIT_BYTES = 4 * 1024 * 1024
 const MAX_DIFF_BYTES = 1024 * 1024
+// a very large repo lists more than the usual cap in path names alone
+const MAX_FILE_LIST_BYTES = 64 * 1024 * 1024
 
 interface TaskGitOptions
 {
@@ -151,6 +153,8 @@ async function discardPendingWorktree(
   )
     .split('\0')
     .includes(`worktree ${path}`)
+  // git refuses a checkout that lost its .git file, so the folder goes first
+  await rm(path, { recursive: true, force: true })
   // double force also removes a locked entry whose directory is gone
   if (registered)
     await git(
@@ -158,7 +162,6 @@ async function discardPendingWorktree(
       ['worktree', 'remove', '--force', '--force', '--', path],
       { signal, timeout: null }
     )
-  if (existsSync(path)) rmSync(path, { recursive: true, force: true })
 }
 
 // the persisted path is an intent record before any branch or checkout is
@@ -187,7 +190,7 @@ export async function ensureJobWorktree(
       if (!existsSync(path))
       {
         throw new Error(
-          `Task worktree is missing: ${path}. It held this task's changes on branch ${branch}; restore it or prepare a new task.`
+          `Task worktree is missing: ${path}. Its uncommitted changes were only in that folder. Restore the folder from a backup, or prepare a new task.`
         )
       }
       await assertJobWorktree(job, signal)
@@ -212,15 +215,29 @@ export async function ensureJobWorktree(
   job.worktree = { path, branch, pending: true }
   job.updatedAt = new Date().toISOString()
   writeJob(job)
-  // an interrupted earlier attempt may have created the branch already; reuse
-  // it only while it still names the approved commit
-  const existing = (
+  const parent = branch.slice(0, branch.lastIndexOf('/'))
+  const refs = (
     await git(
       source,
-      ['for-each-ref', '--format=%(objectname)', `refs/heads/${branch}`],
+      [
+        'for-each-ref',
+        '--format=%(objectname) %(refname)',
+        `refs/heads/${parent}`,
+      ],
       { signal }
     )
-  ).trim()
+  ).split('\n')
+  const commitOf = (name: string) =>
+    refs.find((ref) => ref.endsWith(` refs/heads/${name}`))?.split(' ')[0]
+  if (commitOf(parent))
+  {
+    throw new Error(
+      `The source repository has a branch named ${parent}, so Git cannot create the task branch ${branch}. Rename that branch, then resume this task.`
+    )
+  }
+  // an interrupted earlier attempt may have created the branch already; reuse
+  // it only while it still names the approved commit
+  const existing = commitOf(branch)
   if (existing && existing !== job.spec.repository.commit)
   {
     throw new Error(
@@ -392,16 +409,21 @@ export async function getJobDiff(
   const { head } = await verifyJobWorktree(job, signal, true)
   const path = job.worktree.path
   const headMoved = head !== job.spec.repository.commit
+  const note = headMoved
+    ? `Note: HEAD moved from approved commit ${job.spec.repository.commit} to ${head}; showing changes since the approved commit.\n\n`
+    : ''
+  const staged = await diffPart(
+    path,
+    ['--cached', job.spec.repository.commit],
+    signal
+  )
+  const unstaged = await diffPart(path, [], signal)
   const parts = [
-    ...(headMoved
-      ? [
-          `Note: HEAD moved from approved commit ${job.spec.repository.commit} to ${head}; showing changes since the approved commit.\n\n`,
-        ]
-      : []),
+    note,
     headMoved ? 'Committed and staged changes\n' : 'Staged changes\n',
-    await diffPart(path, ['--cached', job.spec.repository.commit], signal),
+    staged,
     '\nUnstaged changes\n',
-    await diffPart(path, [], signal),
+    unstaged,
     '\nUntracked files\n',
   ]
   let bytes = parts.reduce((total, part) => total + Buffer.byteLength(part), 0)
@@ -417,6 +439,9 @@ export async function getJobDiff(
       ? listed.stdout.slice(0, Math.max(0, listed.stdout.lastIndexOf('\0')))
       : listed.stdout
   const files = rawList.split('\0').filter(Boolean)
+  // never empty, since the task panel shows an empty diff as still loading
+  if (!staged && !unstaged && !listed.stdout)
+    return `${note}No worktree changes.`
   let omittedNoted = false
   for (const [index, file] of files.entries())
   {
@@ -472,12 +497,26 @@ export async function readJobSource(
     {
       signal,
       timeout: 30_000,
-      maxBuffer: 64 * 1024,
       cutMarker: '\n[file truncated]',
       failure: `Cannot read committed file ${file}`,
     }
   )
   return text.includes('\0') ? '[binary file]' : text
+}
+
+// git show on a committed link prints its target path, not the file's text
+export async function isJobSourceLink(
+  repository: JobRepository,
+  file: string,
+  signal?: AbortSignal
+): Promise<boolean>
+{
+  const entry = await git(
+    repository.source,
+    ['ls-tree', '-z', repository.commit, '--', file],
+    { signal }
+  )
+  return entry.startsWith('120000 ')
 }
 
 export async function listJobSource(
@@ -489,7 +528,7 @@ export async function listJobSource(
     await git(
       repository.source,
       ['ls-tree', '-r', '--name-only', '-z', repository.commit],
-      { signal }
+      { signal, maxBuffer: MAX_FILE_LIST_BYTES }
     )
   )
     .split('\0')

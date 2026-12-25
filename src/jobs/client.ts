@@ -3,7 +3,7 @@
 
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { closeSync, openSync, readFileSync } from 'node:fs'
+import { closeSync, openSync, readFileSync, rmSync } from 'node:fs'
 import { createConnection } from 'node:net'
 import { join } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
@@ -95,13 +95,16 @@ export function sendJobRequest(
   })
 }
 
+// cap silent relaunches in one wait window so a crashing loop cannot spin-spawn
+const MAX_SUPERVISOR_LAUNCHES = 5
+
 export async function ensureJobSupervisor(
   signal?: AbortSignal,
   options: { allowMismatchedBusy?: boolean } = {}
 ): Promise<void>
 {
   assertJobsPlatform()
-  const until = Date.now() + 30_000
+  const until = performance.now() + 30_000
   let lastError: unknown = new Error('Task supervisor is not running.')
   // a stopping or blocked supervisor exits shortly, so its refusal is retried
   // like an absent one and a replacement is launched once its owner is gone
@@ -175,12 +178,29 @@ export async function ensureJobSupervisor(
   let launchLog: string | undefined
   let launchError: Error | undefined
   let launchFinished = false
+  let launches = 0
+  const removeLaunchLog = () =>
+  {
+    if (!launchLog) return
+    const path = launchLog
+    launchLog = undefined
+    try
+    {
+      rmSync(path, { force: true })
+    }
+    catch
+    {
+      // best-effort cleanup; the control directory may already be gone
+    }
+  }
   // recovery may need several joined termination rounds; a live owner is never displaced
   const launchIfOwnerGone = () =>
   {
-    if (!isSupervisorOwnerGone()) return
-    launchLog = join(jobRuntimePaths().directory, `launch-${randomUUID()}.log`)
-    const descriptor = openSync(launchLog, 'wx', 0o600)
+    if (launches >= MAX_SUPERVISOR_LAUNCHES || !isSupervisorOwnerGone()) return
+    launches++
+    const path = join(jobRuntimePaths().directory, `launch-${randomUUID()}.log`)
+    const descriptor = openSync(path, 'wx', 0o600)
+    launchLog = path
     try
     {
       const child = spawn(process.execPath, coralJobProcessArgs('_supervise'), {
@@ -203,25 +223,32 @@ export async function ensureJobSupervisor(
       closeSync(descriptor)
     }
   }
-  do
+  try
   {
-    signal?.throwIfAborted()
-    if (launchError) throw launchError
-    if (await ping()) return
-    signal?.throwIfAborted()
-    if (!launchLog) launchIfOwnerGone()
-    else if (launchFinished)
+    do
     {
-      const diagnostics = readFileSync(launchLog, 'utf8').slice(-8192).trim()
-      if (diagnostics)
-        throw new Error(`Task supervisor could not start: ${diagnostics}`)
-      // it found the lock taken; launch again if that was only a brief check
-      launchLog = undefined
-      launchFinished = false
-    }
-    await delay(100, undefined, { signal })
-  } while (Date.now() < until)
-  throw unreachableSupervisor(lastError)
+      signal?.throwIfAborted()
+      if (launchError) throw launchError
+      if (await ping()) return
+      signal?.throwIfAborted()
+      if (!launchLog) launchIfOwnerGone()
+      else if (launchFinished)
+      {
+        const diagnostics = readFileSync(launchLog, 'utf8').slice(-8192).trim()
+        removeLaunchLog()
+        if (diagnostics)
+          throw new Error(`Task supervisor could not start: ${diagnostics}`)
+        // it found the lock taken; launch again if that was only a brief check
+        launchFinished = false
+      }
+      await delay(100, undefined, { signal })
+    } while (performance.now() < until)
+    throw unreachableSupervisor(lastError)
+  }
+  finally
+  {
+    removeLaunchLog()
+  }
 }
 
 // a held lock w/o an answer usually means the supervisor runs in another

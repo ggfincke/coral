@@ -27,9 +27,11 @@ import {
   readJobSnapshot,
   MAX_JOB_ACTIVE_MS,
 } from '../jobs/store.js'
-import type { JobRecord } from '../jobs/types.js'
+import { unsettledShellCommands, type JobRecord } from '../jobs/types.js'
 import { DEFAULT_OLLAMA_HOST } from '../ollama/host.js'
+import { nonBlank } from './args.js'
 import { onClosedOutput } from './closed-output.js'
+import { readPromptStream } from './exec.js'
 import { toErrorMessage } from '../utils/errors.js'
 import {
   revealUntrustedText,
@@ -93,6 +95,29 @@ function orphanListNote(): string
   return 'No live task supervisor owns queued/running tasks; run coral jobs resume <id> or coral jobs cancel <id> to reconcile.'
 }
 
+interface ResumeDecisions
+{
+  setupResolution?: 'retry' | 'skip'
+  shellResolution?: 'continue' | 'retry'
+}
+
+// the resume flags for decisions this task still waits for; one without time
+// left can't be resumed whatever the owner decides
+function missingDecisions(job: JobRecord, made: ResumeDecisions = {}): string
+{
+  if (job.consumedMs >= job.spec.activeTimeLimitMs) return ''
+  const flags: string[] = []
+  if (job.pendingCommand?.phase === 'setup' && !made.setupResolution)
+    flags.push('--setup-resolution retry|skip')
+  if (job.pendingCommand?.phase === 'checks')
+  {
+    if (made.shellResolution !== 'retry') flags.push('--shell-resolution retry')
+  }
+  else if (unsettledShellCommands(job).length && !made.shellResolution)
+    flags.push('--shell-resolution continue|retry')
+  return flags.join(' ')
+}
+
 function describe(job: JobRecord, transcript = false, orphan = false): void
 {
   output(
@@ -129,6 +154,11 @@ function describe(job: JobRecord, transcript = false, orphan = false): void
     reveal(
       `Shell execution since the last settled task turn:\n${JSON.stringify(job.unsettledShells, null, 2)}`
     )
+  const decisions = missingDecisions(job)
+  if (decisions && (orphan || !isActiveStatus(job.status)))
+    output(
+      `Decide about the unsettled commands: coral jobs resume ${job.id} ${decisions}`
+    )
   if (job.commandResults.length)
   {
     output('Command results:')
@@ -164,15 +194,21 @@ function describe(job: JobRecord, transcript = false, orphan = false): void
 }
 
 async function objectiveFromInput(
-  value?: string,
-  path?: string
+  value: string | undefined,
+  path: string | undefined,
+  signal: AbortSignal
 ): Promise<string>
 {
   if (value !== undefined && path !== undefined)
     throw new Error('Provide an objective argument or --prompt-file, not both.')
   if (path !== undefined)
   {
-    const contents = await readFile(resolve(path))
+    if (path === '-' && process.stdin.isTTY)
+      throw new Error('--prompt-file - requires piped stdin')
+    const contents =
+      path === '-'
+        ? Buffer.from(await readPromptStream(process.stdin, signal))
+        : await readFile(resolve(path))
     if (contents.byteLength > 128 * 1024)
       throw new Error('Objective file exceeds 128 KiB.')
     value = contents.toString('utf8')
@@ -294,15 +330,21 @@ export async function runJobsCli(args: string[]): Promise<number>
     )
     .requiredOption(
       '-m, --model <model>',
-      'Ollama model, or anthropic/<id> or openai/<id> for a hosted API'
+      'Ollama model, or anthropic/<id> or openai/<id> for a hosted API',
+      nonBlank
     )
-    .option('--prompt-file <path>', 'read the objective from a UTF-8 file')
-    .option('--cwd <path>', 'source Git checkout', process.cwd())
+    .option(
+      '--prompt-file <path>',
+      'read the objective from a UTF-8 file; - reads stdin',
+      nonBlank
+    )
+    .option('--cwd <path>', 'source Git checkout', nonBlank, process.cwd())
     .option(
       '--ref <commit>',
-      'committed starting point; explicitly use HEAD to exclude dirty changes'
+      'committed starting point; explicitly use HEAD to exclude dirty changes',
+      nonBlank
     )
-    .option('--host <url>', 'Ollama host URL', DEFAULT_OLLAMA_HOST)
+    .option('--host <url>', 'Ollama host URL', nonBlank, DEFAULT_OLLAMA_HOST)
     .option(
       '--time-limit <minutes>',
       'active execution budget in minutes',
@@ -343,7 +385,11 @@ export async function runJobsCli(args: string[]): Promise<number>
           process.stderr.write(`${sanitizeUntrustedText(issue)}\n`)
         const job = await createJobPlan(
           {
-            objective: await objectiveFromInput(objective, options.promptFile),
+            objective: await objectiveFromInput(
+              objective,
+              options.promptFile,
+              abort.signal
+            ),
             cwd,
             ref: options.ref,
             model: options.model,
@@ -371,7 +417,8 @@ export async function runJobsCli(args: string[]): Promise<number>
     )
     .requiredOption(
       '--approve <digest>',
-      'specification digest printed by plan or show'
+      'specification digest printed by plan or show',
+      nonBlank
     )
     .option(
       '--allow-host-shell',
@@ -528,10 +575,15 @@ export async function runJobsCli(args: string[]): Promise<number>
     .description(
       'Explicitly reconcile and continue a settled or interrupted task with retained budgets'
     )
-    .option('--instructions <text>', 'additional continuation instructions')
+    .option(
+      '--instructions <text>',
+      'additional continuation instructions',
+      nonBlank
+    )
     .option(
       '--prompt-file <path>',
-      'read continuation instructions from a UTF-8 file'
+      'read continuation instructions from a UTF-8 file; - reads stdin',
+      nonBlank
     )
     .addOption(
       new Option(
@@ -550,11 +602,9 @@ export async function runJobsCli(args: string[]): Promise<number>
       async (
         id: string,
         instructions: string | undefined,
-        options: {
+        options: ResumeDecisions & {
           promptFile?: string
           instructions?: string
-          setupResolution?: 'retry' | 'skip'
-          shellResolution?: 'continue' | 'retry'
           json?: boolean
         }
       ) =>
@@ -567,7 +617,11 @@ export async function runJobsCli(args: string[]): Promise<number>
         // empty text keeps instructions an earlier resume did not finish
         const text =
           supplied !== undefined || options.promptFile !== undefined
-            ? await objectiveFromInput(supplied, options.promptFile)
+            ? await objectiveFromInput(
+                supplied,
+                options.promptFile,
+                abort.signal
+              )
             : ''
         const response = await control({
           action: 'resume',
@@ -577,10 +631,18 @@ export async function runJobsCli(args: string[]): Promise<number>
           shellResolution: options.shellResolution,
         })
         const job = response.job ?? readJob(id)
-        if (options.json) json(job)
-        else
+        if (options.json)
+        {
+          json(job)
+          return
+        }
+        output(
+          `Task ${id}: ${job.status}. Consumed time and repair attempts are retained.\nFollow: coral jobs logs ${id} --follow`
+        )
+        const decisions = missingDecisions(job, options)
+        if (decisions)
           output(
-            `Task ${id}: ${job.status}. Consumed time and repair attempts are retained.\nFollow: coral jobs logs ${id} --follow`
+            `This run can only inspect; it then waits for a decision about the unsettled commands: coral jobs resume ${id} ${decisions}`
           )
       }
     )
@@ -597,7 +659,7 @@ export async function runJobsCli(args: string[]): Promise<number>
       if (!job.worktree) throw new Error('This task has no worktree yet.')
       const diff = await getJobDiff(job, abort.signal)
       if (options.json) json({ id, worktree: job.worktree, diff })
-      else output(diff || 'No worktree changes.')
+      else output(diff)
     })
 
   // a reader that left ends a plan or a followed log; a command that already

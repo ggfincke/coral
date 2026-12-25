@@ -9,7 +9,11 @@ import {
 } from '../agent/agent.js'
 import { gatherProjectContext } from '../agent/request/project-context.js'
 import { AgentTodoState } from '../agent/state/todos.js'
-import { SURFACE_MAX_ITERATIONS, type AgentEvents } from '../agent/contracts.js'
+import {
+  INTERRUPTED_REPLY_PLACEHOLDER,
+  SURFACE_MAX_ITERATIONS,
+  type AgentEvents,
+} from '../agent/contracts.js'
 import { assertCoralConfigReadable } from '../config/project-config.js'
 import type { SessionData } from '../session/types.js'
 import { discoverSkills, loadUserInstructions } from '../skills/discover.js'
@@ -26,11 +30,15 @@ import { runJobCommand } from './process.js'
 import { awakeTicker, JOB_HEARTBEAT_MS } from './runtime.js'
 import {
   appendJobEvent,
+  formatJobError,
   isJobCommand,
   JOB_OUTPUT_TAIL_CHARS,
+  JOB_SHELL_OUTPUT_TAIL_CHARS,
   jobCommandControlError,
   jobSpecDigest,
   MAX_JOB_COMMAND_CHARS,
+  MAX_JOB_COMMAND_RESULTS,
+  MAX_JOB_UNSETTLED_SHELLS,
   readJob,
   readJobSnapshot,
   writeJob,
@@ -447,14 +455,18 @@ export async function executeJob(
     if (clearShells) job.unsettledShells = undefined
     save()
   }
-  const restrictions = [
-    'Work only in this owned task worktree and follow the approved plan.',
-    'Do not commit, push, merge, switch branches, change Git metadata, or create/remove worktrees.',
-    'Do not background commands, start servers or daemons, spawn nested agents, or use MCP.',
-    'Shell commands execute on the host; this worktree is not a sandbox.',
-    'An interrupted command may already have produced effects. Inspect current state first;',
-    'never replay an uncertain command without an explicit user instruction to do so.',
-  ].join('\n')
+  // inspection carries out no plan, so only the writable phases name it
+  const restrictionsFor = (phase: JobPhase) =>
+    [
+      phase === 'reconcile'
+        ? 'Work only in this owned task worktree.'
+        : 'Work only in this owned task worktree and follow the approved plan.',
+      'Do not commit, push, merge, switch branches, change Git metadata, or create/remove worktrees.',
+      'Do not background commands, start servers or daemons, spawn nested agents, or use MCP.',
+      'Shell commands execute on the host; this worktree is not a sandbox.',
+      'An interrupted command may already have produced effects. Inspect current state first;',
+      'never replay an uncertain command without an explicit user instruction to do so.',
+    ].join('\n')
   const prohibitedShellReplays = new Set<string>()
   let response = ''
   let doomLoopMessage: string | undefined
@@ -560,6 +572,13 @@ export async function executeJob(
                   error:
                     'The owner chose to continue without replaying this interrupted command. Inspect existing effects and proceed without repeating it.',
                 }
+              if (
+                (job.unsettledShells?.length ?? 0) >= MAX_JOB_UNSETTLED_SHELLS
+              )
+                return {
+                  output: '',
+                  error: `This task already ran ${MAX_JOB_UNSETTLED_SHELLS} shell commands since its last finished turn, the most it can record, so this one was not run. Finish without the shell.`,
+                }
               const intent: NonNullable<JobRecord['unsettledShells']>[number] =
                 {
                   command,
@@ -581,7 +600,9 @@ export async function executeJob(
               if (result.ok || !(runSignal.aborted || signal.aborted))
                 intent.result = {
                   ok: result.ok,
-                  output: sanitizeUntrustedText(result.output).slice(-16_384),
+                  output: sanitizeUntrustedText(result.output).slice(
+                    -JOB_SHELL_OUTPUT_TAIL_CHARS
+                  ),
                 }
               save()
               event('shell_result', JSON.stringify({ command, ...result }))
@@ -618,6 +639,10 @@ export async function executeJob(
       contextCwd: join(source, folder ?? ''),
       mcpMode: 'off',
       verifyEdits: false,
+      interactive: false,
+      allowGitMutations: false,
+      // the inspection prompt already holds the diff
+      turnContext: readOnly ? { buildGitContext: async () => null } : undefined,
       todoState: new AgentTodoState(restored?.todos),
       sessionCost: restored?.sessionCost,
       historicalUsageUnknown: Boolean(
@@ -645,7 +670,7 @@ export async function executeJob(
     response = ''
     doomLoopMessage = undefined
     const outcome = await agent!.run(
-      `${restrictions}\n\n${prompt}`,
+      `${restrictionsFor(phase)}\n\n${prompt}`,
       events,
       signal
     )
@@ -656,7 +681,17 @@ export async function executeJob(
     if (phase === 'implement' && outcome.status === 'completed')
       job.continuation = undefined
     snapshot(phase !== 'reconcile')
-    job.summary = sanitizeUntrustedText(response).slice(-65_536)
+    // the last reply sums up the turn; the stream also holds text between tools
+    const lastReply = agent!
+      .getMessages()
+      .findLast((message) => message.role === 'assistant')?.content
+    const summary =
+      response &&
+      lastReply?.trim() &&
+      lastReply !== INTERRUPTED_REPLY_PLACEHOLDER
+        ? lastReply
+        : response
+    job.summary = sanitizeUntrustedText(summary).slice(-65_536)
     save()
     await io.assertJobWorktree(job, signal)
     return outcome
@@ -677,7 +712,9 @@ export async function executeJob(
       const reason = doomLoopMessage
         ? sanitizeUntrustedText(doomLoopMessage).replace(/\.$/, '')
         : 'repeated tool calls'
-      job.error = `Stopped by the doom-loop guard: ${reason}. Explicit continuation is required.`
+      job.error = formatJobError(
+        `Stopped by the doom-loop guard: ${reason}. Explicit continuation is required.`
+      )
     }
     else if (outcome.status === 'iteration_limit')
     {
@@ -695,6 +732,10 @@ export async function executeJob(
     index: number
   ) =>
   {
+    if (job.commandResults.length >= MAX_JOB_COMMAND_RESULTS)
+      throw new Error(
+        `This task already recorded ${MAX_JOB_COMMAND_RESULTS} setup and check results, the most it can hold. Prepare a new task to continue.`
+      )
     await enter(phase)
     const startedAt = new Date().toISOString()
     job.pendingCommand = { phase, command, index, attempt: job.repairs }
@@ -751,7 +792,13 @@ export async function executeJob(
       agent = createAgent(restored, true)
       const outcome = await runTurn(
         'reconcile',
-        await boundedReconcilePrompt(job, agent, diff, restrictions, signal)
+        await boundedReconcilePrompt(
+          job,
+          agent,
+          diff,
+          restrictionsFor('reconcile'),
+          signal
+        )
       )
       if (!acceptOutcome(outcome)) return job
       await agent.dispose()
@@ -889,7 +936,7 @@ export async function executeJob(
         : 'failed'
     job.error = deadlineExpired
       ? 'Task active execution budget exhausted'
-      : toError(error).message
+      : formatJobError(toError(error).message)
     return job
   }
   finally
@@ -903,7 +950,9 @@ export async function executeJob(
     catch (error)
     {
       job.status = 'interrupted'
-      job.error = `Worker resource settlement failed: ${toError(error).message}`
+      job.error = formatJobError(
+        `Worker resource settlement failed: ${toError(error).message}`
+      )
     }
     clearTimeout(timer)
     if (!durabilityBroken)

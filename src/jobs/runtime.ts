@@ -60,6 +60,7 @@ export function jobRuntimePaths(): {
   workerLock: string
   owner: string
   active: string
+  cancel: string
 }
 {
   const hash = createHash('sha256')
@@ -83,6 +84,7 @@ export function jobRuntimePaths(): {
     workerLock: join(control, 'worker.sqlite'),
     owner: join(control, 'owner.json'),
     active: join(control, 'active.json'),
+    cancel: join(control, 'cancel.json'),
   }
 }
 
