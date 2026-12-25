@@ -2,13 +2,17 @@
 // read-only committed-source planning for editable durable task drafts
 
 import { randomBytes } from 'node:crypto'
-import { existsSync } from 'node:fs'
+import { existsSync, realpathSync } from 'node:fs'
+import { join, relative, resolve } from 'node:path'
 import type { AgentInferenceClient } from '../agent/inference-client.js'
 import { usefulLocalContextWindow } from '../agent/request/budget.js'
 import { MIN_NUM_CTX, resolvePinnedContextWindow } from '../config/context.js'
 import { resolveMemoryBudget } from '../config/memory-budget.js'
+import { resolvePermissions } from '../config/permissions.js'
+import { resolveToolsConfig } from '../config/tools.js'
 import { parseModelRef } from '../providers/model-ref.js'
 import { createInferenceClient } from '../providers/router.js'
+import { isMissingShowRoute } from '../ollama/client.js'
 import { normalizeOllamaHost } from '../ollama/host.js'
 import {
   MALFORMED_TOOL_ARGUMENTS_KEY,
@@ -78,6 +82,54 @@ const READ_TOOLS: OllamaTool[] = [
   },
 ]
 
+// files that shape a session in this checkout but may be missing from a commit
+const LOCAL_CONFIG_FILES = [
+  '.coral.json',
+  '.coral.md',
+  'AGENTS.md',
+  'CLAUDE.md',
+]
+
+// tools that any of these folders' settings deny or turn off
+export function resolveJobToolPolicy(folders: readonly string[]): {
+  denied: Set<string>
+  disabled: Set<string>
+}
+{
+  return {
+    denied: new Set(
+      folders.flatMap((folder) =>
+        Object.entries(resolvePermissions(folder))
+          .filter(([, policy]) => policy === 'always_deny')
+          .map(([name]) => name)
+      )
+    ),
+    disabled: new Set(
+      folders.flatMap((folder) => resolveToolsConfig(folder).disabled)
+    ),
+  }
+}
+
+// the task runs from the commit, so say which local files it will not see
+function missingConfigNotice(
+  repository: JobRepository,
+  files: string[]
+): string | undefined
+{
+  const folders = repository.folder ? ['', repository.folder] : ['']
+  const missing = folders
+    .flatMap((folder) => LOCAL_CONFIG_FILES.map((name) => join(folder, name)))
+    .filter(
+      (name) =>
+        !files.includes(name) && existsSync(join(repository.source, name))
+    )
+  if (!missing.length) return undefined
+  const policy = missing.some((name) => name.endsWith('.coral.json'))
+    ? ' Tools that .coral.json denies or disables stay off.'
+    : ''
+  return `Not in the chosen commit, so the task will not see: ${missing.join(', ')}.${policy}`
+}
+
 function parseProposal(text: string): Proposal
 {
   const trimmed = text
@@ -115,9 +167,12 @@ async function readTool(
   call: OllamaToolCall,
   repository: JobRepository,
   files: string[],
+  offered: OllamaTool[],
   signal: AbortSignal
 ): Promise<string>
 {
+  if (!offered.some((tool) => tool.function.name === call.function.name))
+    return `${call.function.name} is not available during planning; commands and file changes are not permitted.`
   const args = call.function.arguments
   // answer unparseable arguments w/ their error instead of a default listing
   const malformed = args[MALFORMED_TOOL_ARGUMENTS_KEY]
@@ -138,7 +193,7 @@ async function readTool(
     if (!files.includes(path)) return `No file at the selected commit: ${path}`
     return readJobSource(repository, path, signal)
   }
-  return 'Only read_file and list_files are available during planning; commands and file changes are not permitted.'
+  return 'read_file needs a path.'
 }
 
 // match Agent's local context pin, including its thinking-on default, so
@@ -152,20 +207,37 @@ async function resolveLocalNumCtx(
 ): Promise<number | undefined>
 {
   if (parseModelRef(model).provider !== 'ollama') return undefined
+  let lookupError: unknown
   const resolved = await resolvePinnedContextWindow(
     {
       model,
       cwd,
       host,
       memory: resolveMemoryBudget(),
-      showModel: (targetModel, requestSignal) =>
-        client.showModel(targetModel, requestSignal),
+      showModel: async (targetModel, requestSignal) =>
+      {
+        try
+        {
+          return await client.showModel(targetModel, requestSignal)
+        }
+        catch (err)
+        {
+          lookupError = err
+          throw err
+        }
+      },
       listModels: (requestSignal) =>
         client.listModels(requestSignal, { localOnly: true }),
     },
     signal
   )
-  if (resolved === undefined) return MIN_NUM_CTX
+  if (resolved === undefined)
+  {
+    // like Agent, guess a window only when the lookup itself worked
+    if (lookupError !== undefined && !isMissingShowRoute(lookupError))
+      throw lookupError
+    return MIN_NUM_CTX
+  }
   if (resolved.hostedOutputTokens !== undefined) return undefined
   return Math.min(
     resolved.contextWindow,
@@ -199,6 +271,12 @@ export async function createJobPlan(
     options.ref,
     planningSignal
   )
+  // native, like the source path, so a case-insensitive disk gives one spelling
+  const folder = relative(
+    repository.source,
+    realpathSync.native(resolve(options.cwd))
+  )
+  if (folder) repository.folder = folder
   // reject fields the draft record would refuse before spending a planning run
   parseJobSpec({
     objective,
@@ -212,14 +290,30 @@ export async function createJobPlan(
     maxRepairs,
   })
   const files = await listJobSource(repository, planningSignal)
+  const policy = resolveJobToolPolicy([
+    repository.source,
+    join(repository.source, folder),
+  ])
+  const tools = READ_TOOLS.filter(
+    ({ function: { name } }) =>
+      !policy.denied.has(name) && !policy.disabled.has(name)
+  )
+  const offers = (name: string) =>
+    tools.some((tool) => tool.function.name === name)
   const seeds: string[] = []
+  // instruction files are standing rules, which a session loads w/o a tool
   for (const name of [
     'AGENTS.md',
-    'package.json',
-    'pyproject.toml',
-    'Cargo.toml',
-    'Makefile',
-    'README.md',
+    ...(folder ? [join(folder, 'AGENTS.md')] : []),
+    ...(offers('read_file')
+      ? [
+          'package.json',
+          'pyproject.toml',
+          'Cargo.toml',
+          'Makefile',
+          'README.md',
+        ]
+      : []),
   ])
   {
     if (files.includes(name))
@@ -237,14 +331,14 @@ export async function createJobPlan(
     },
     {
       role: 'user',
-      content: `Objective:\n${objective}\n\nSelected commit: ${repository.commit}\nModel: ${options.model}\nActive execution limit: ${activeTimeLimitMs}ms; repair attempts: ${maxRepairs}.\n\nCommitted files (bounded):\n${files.slice(0, 1000).join('\n').slice(0, 32_768)}\n\n${seeds.join('\n\n')}`,
+      content: `Objective:\n${objective}\n\nSelected commit: ${repository.commit}\n${folder ? `Planned from folder: ${folder}\n` : ''}Model: ${options.model}\nActive execution limit: ${activeTimeLimitMs}ms; repair attempts: ${maxRepairs}.\n\nCommitted files (bounded):\n${offers('list_files') ? files.slice(0, 1000).join('\n').slice(0, 32_768) : '(not available)'}\n\n${seeds.join('\n\n')}`,
     },
   ]
   const client = dependencies.client ?? createInferenceClient(host)
   const numCtx = await resolveLocalNumCtx(
     client,
     options.model,
-    repository.source,
+    join(repository.source, folder),
     host,
     planningSignal
   )
@@ -259,7 +353,7 @@ export async function createJobPlan(
       {
         model: options.model,
         messages,
-        tools: READ_TOOLS,
+        tools: tools.length ? tools : undefined,
         think: false,
         num_ctx: numCtx,
         num_predict: 8192,
@@ -294,7 +388,7 @@ export async function createJobPlan(
       let result: string
       try
       {
-        result = await readTool(call, repository, files, planningSignal)
+        result = await readTool(call, repository, files, tools, planningSignal)
       }
       catch (error)
       {
@@ -325,6 +419,7 @@ export async function createJobPlan(
   let id = randomBytes(4).toString('hex')
   while (existsSync(jobDirectory(id))) id = randomBytes(4).toString('hex')
   const now = new Date().toISOString()
+  const notice = missingConfigNotice(repository, files)
   const job: JobRecord = {
     version: 1,
     id,
@@ -344,6 +439,7 @@ export async function createJobPlan(
     consumedMs: 0,
     repairs: 0,
     commandResults: [],
+    ...(notice ? { error: notice } : {}),
   }
   writeJob(job)
   appendJobEvent(

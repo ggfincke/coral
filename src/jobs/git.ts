@@ -4,37 +4,63 @@
 import { existsSync, rmSync } from 'node:fs'
 import { lstat, readFile, readlink, realpath } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
-import { READ_ONLY_GIT_CONFIG } from '../utils/git.js'
+import { truncateUtf8 } from '../utils/ellipsize.js'
+import { gitEnv, gitLimitHint, READ_ONLY_GIT_CONFIG } from '../utils/git.js'
 import { execFileCommand, formatProcessError } from '../utils/process.js'
-import { sanitizeUntrustedText } from '../utils/untrusted-text.js'
+import { revealUntrustedText } from '../utils/untrusted-text.js'
 import { assertJobsPlatform } from './process.js'
 import { jobBranchName, jobDirectory, writeJob } from './store.js'
 import type { JobRecord, JobRepository } from './types.js'
 
 const MAX_GIT_BYTES = 4 * 1024 * 1024
 const MAX_DIFF_BYTES = 1024 * 1024
-// task git runs no fsmonitor & no hooks for index, checkout, or ref events
-const GIT_OPTIONS = READ_ONLY_GIT_CONFIG
 
+interface TaskGitOptions
+{
+  signal?: AbortSignal
+  // only the approved checkout may fetch what a partial clone is missing
+  mayFetch?: boolean
+  timeout?: number
+  maxBuffer?: number
+  // output past maxBuffer is cut & ends w/ this instead of failing
+  cutMarker?: string
+  // leads the error when git fails
+  failure?: string
+}
+
+// task git runs no fsmonitor & no hooks for index, checkout, or ref events.
+// filter drivers stay on, since a checkout w/o them breaks LFS repos
 async function git(
   cwd: string,
   args: string[],
-  signal?: AbortSignal
+  options: TaskGitOptions = {}
 ): Promise<string>
 {
+  const {
+    signal,
+    mayFetch = false,
+    timeout = 60_000,
+    maxBuffer = MAX_GIT_BYTES,
+    cutMarker,
+    failure = 'Task Git operation failed',
+  } = options
   const result = await execFileCommand(
     'git',
-    [...GIT_OPTIONS, '-C', cwd, ...args],
-    {
-      timeout: 60_000,
-      maxBuffer: MAX_GIT_BYTES,
-      signal,
-    }
+    [...READ_ONLY_GIT_CONFIG, '-C', cwd, ...args],
+    { env: gitEnv(mayFetch), timeout, maxBuffer, signal }
   )
   signal?.throwIfAborted()
-  if (!result.ok)
-    throw new Error(`Task Git operation failed: ${formatProcessError(result)}`)
-  return result.stdout
+  if (result.ok) return result.stdout
+  if (
+    cutMarker !== undefined &&
+    result.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER'
+  )
+  {
+    return result.stdout + cutMarker
+  }
+  throw new Error(
+    `${failure}: ${formatProcessError(result)}${gitLimitHint(result.stderr)}`
+  )
 }
 
 export async function resolveJobRepository(
@@ -46,21 +72,23 @@ export async function resolveJobRepository(
   assertJobsPlatform()
   signal?.throwIfAborted()
   const source = await realpath(
-    (await git(resolve(cwd), ['rev-parse', '--show-toplevel'], signal)).trim()
+    (
+      await git(resolve(cwd), ['rev-parse', '--show-toplevel'], { signal })
+    ).trim()
   )
   const commonDir = await realpath(
     (
       await git(
         source,
         ['rev-parse', '--path-format=absolute', '--git-common-dir'],
-        signal
+        { signal }
       )
     ).trim()
   )
   const dirty = await git(
     source,
     ['status', '--porcelain=v1', '-z', '--untracked-files=normal'],
-    signal
+    { signal }
   )
   if (dirty.length > 0 && !ref)
   {
@@ -77,7 +105,7 @@ export async function resolveJobRepository(
         '--end-of-options',
         `${ref ?? 'HEAD'}^{commit}`,
       ],
-      signal
+      { signal }
     )
   ).trim()
   return { source, commonDir, commit }
@@ -92,7 +120,7 @@ async function discardPendingWorktree(
 ): Promise<void>
 {
   const registered = (
-    await git(source, ['worktree', 'list', '--porcelain', '-z'], signal)
+    await git(source, ['worktree', 'list', '--porcelain', '-z'], { signal })
   )
     .split('\0')
     .includes(`worktree ${path}`)
@@ -101,7 +129,7 @@ async function discardPendingWorktree(
     await git(
       source,
       ['worktree', 'remove', '--force', '--force', '--', path],
-      signal
+      { signal }
     )
   if (existsSync(path)) rmSync(path, { recursive: true, force: true })
 }
@@ -144,7 +172,7 @@ export async function ensureJobWorktree(
       await git(
         job.spec.repository.source,
         ['rev-parse', '--path-format=absolute', '--git-common-dir'],
-        signal
+        { signal }
       )
     ).trim()
   )
@@ -163,7 +191,7 @@ export async function ensureJobWorktree(
     await git(
       source,
       ['for-each-ref', '--format=%(objectname)', `refs/heads/${branch}`],
-      signal
+      { signal }
     )
   ).trim()
   if (existing && existing !== job.spec.repository.commit)
@@ -185,7 +213,7 @@ export async function ensureJobWorktree(
       path,
       existing ? branch : job.spec.repository.commit,
     ],
-    signal
+    { signal, mayFetch: true }
   )
   await assertJobWorktree(job, signal)
   delete job.worktree.pending
@@ -213,14 +241,12 @@ export async function assertJobWorktree(
     throw new Error('Task worktree location or branch identity changed')
   }
   const [topLevel, commonDir, head, branch, gitFile] = await Promise.all([
-    git(path, ['rev-parse', '--show-toplevel'], signal),
-    git(
-      path,
-      ['rev-parse', '--path-format=absolute', '--git-common-dir'],
-      signal
-    ),
-    git(path, ['rev-parse', '--verify', 'HEAD'], signal),
-    git(path, ['symbolic-ref', '--quiet', 'HEAD'], signal),
+    git(path, ['rev-parse', '--show-toplevel'], { signal }),
+    git(path, ['rev-parse', '--path-format=absolute', '--git-common-dir'], {
+      signal,
+    }),
+    git(path, ['rev-parse', '--verify', 'HEAD'], { signal }),
+    git(path, ['symbolic-ref', '--quiet', 'HEAD'], { signal }),
     lstat(join(path, '.git')),
   ])
   if (
@@ -237,7 +263,7 @@ export async function assertJobWorktree(
     )
   }
   const entries = (
-    await git(path, ['worktree', 'list', '--porcelain', '-z'], signal)
+    await git(path, ['worktree', 'list', '--porcelain', '-z'], { signal })
   ).split('\0\0')
   if (
     !entries.some(
@@ -253,37 +279,23 @@ export async function assertJobWorktree(
   }
 }
 
-async function diffPart(
+function diffPart(
   cwd: string,
   args: string[],
   signal?: AbortSignal
 ): Promise<string>
 {
-  const result = await execFileCommand(
-    'git',
-    [
-      ...GIT_OPTIONS,
-      '-C',
-      cwd,
-      'diff',
-      '--no-ext-diff',
-      '--no-textconv',
-      '--no-color',
-      ...args,
-      '--',
-    ],
+  return git(
+    cwd,
+    ['diff', '--no-ext-diff', '--no-textconv', '--no-color', ...args, '--'],
     {
+      signal,
       timeout: 30_000,
       maxBuffer: MAX_DIFF_BYTES,
-      signal,
+      cutMarker: '\n[diff truncated]\n',
+      failure: 'Cannot read task diff',
     }
   )
-  signal?.throwIfAborted()
-  if (!result.ok && result.code !== 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER')
-  {
-    throw new Error(`Cannot read task diff: ${formatProcessError(result)}`)
-  }
-  return result.stdout + (result.ok ? '' : '\n[diff truncated]\n')
 }
 
 // untracked text as a real added-file hunk, so every content row carries its
@@ -319,11 +331,9 @@ export async function getJobDiff(
   ]
   let bytes = parts.reduce((total, part) => total + Buffer.byteLength(part), 0)
   const files = (
-    await git(
-      path,
-      ['ls-files', '--others', '--exclude-standard', '-z'],
-      signal
-    )
+    await git(path, ['ls-files', '--others', '--exclude-standard', '-z'], {
+      signal,
+    })
   )
     .split('\0')
     .filter(Boolean)
@@ -356,9 +366,10 @@ export async function getJobDiff(
     parts.push(shown)
     bytes += Buffer.byteLength(shown)
   }
-  const output = sanitizeUntrustedText(parts.join(''))
-  return output.length > MAX_DIFF_BYTES
-    ? output.slice(0, MAX_DIFF_BYTES) +
+  // control characters show as text, so a reviewer sees every added line
+  const output = revealUntrustedText(parts.join(''))
+  return Buffer.byteLength(output) > MAX_DIFF_BYTES
+    ? truncateUtf8(output, MAX_DIFF_BYTES) +
         '\n[diff truncated; inspect the preserved worktree]\n'
     : output
 }
@@ -381,27 +392,18 @@ export async function readJobSource(
       'Planning file paths must be relative to the selected committed tree'
     )
   }
-  const result = await execFileCommand(
-    'git',
-    [
-      ...GIT_OPTIONS,
-      '-C',
-      repository.source,
-      'show',
-      `${repository.commit}:${file}`,
-    ],
-    { maxBuffer: 64 * 1024, timeout: 30_000, signal }
+  const text = await git(
+    repository.source,
+    ['show', `${repository.commit}:${file}`],
+    {
+      signal,
+      timeout: 30_000,
+      maxBuffer: 64 * 1024,
+      cutMarker: '\n[file truncated]',
+      failure: `Cannot read committed file ${file}`,
+    }
   )
-  signal?.throwIfAborted()
-  if (!result.ok && result.code !== 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER')
-  {
-    throw new Error(
-      `Cannot read committed file ${file}: ${formatProcessError(result)}`
-    )
-  }
-  return result.stdout.includes('\0')
-    ? '[binary file]'
-    : result.stdout + (result.ok ? '' : '\n[file truncated]')
+  return text.includes('\0') ? '[binary file]' : text
 }
 
 export async function listJobSource(
@@ -413,7 +415,7 @@ export async function listJobSource(
     await git(
       repository.source,
       ['ls-tree', '-r', '--name-only', '-z', repository.commit],
-      signal
+      { signal }
     )
   )
     .split('\0')

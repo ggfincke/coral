@@ -8,10 +8,16 @@ import {
   type JobRecord,
 } from '../../jobs/types.js'
 import type { SessionData } from '../../session/types.js'
-import { sanitizeUntrustedText } from '../../utils/untrusted-text.js'
+import {
+  revealUntrustedText,
+  sanitizeUntrustedText,
+} from '../../utils/untrusted-text.js'
 import { style } from '../theme.js'
 import { renderUnifiedDiff } from '../transcript/diff.js'
-import { buildRestoredBlocks } from '../transcript/restored-blocks.js'
+import {
+  buildRestoredBlocks,
+  type ToolCallPresenter,
+} from '../transcript/restored-blocks.js'
 import { buildTranscriptLines } from '../transcript/transcript.js'
 import type { OutputBlock } from '../transcript/types.js'
 import { physicalLines } from '../wrap.js'
@@ -47,13 +53,14 @@ export function orderJobs(jobs: JobRecord[]): JobRecord[]
   )
 }
 
+// what the owner approves is shown w/ hidden characters escaped, never dropped
 function commandLines(title: string, commands: string[]): string[]
 {
   return [
     style('primary').bold(title),
     ...(commands.length
       ? commands.map(
-          (command, index) => `${index + 1}. ${sanitizeUntrustedText(command)}`
+          (command, index) => `${index + 1}. ${revealUntrustedText(command)}`
         )
       : ['(none)']),
     '',
@@ -67,9 +74,12 @@ export function jobOverview(job: JobRecord, now: number): string[]
     (job.activeSince ? Math.max(0, now - Date.parse(job.activeSince)) : 0)
   const lines = [
     style('primary').bold('Objective'),
-    sanitizeUntrustedText(job.spec.objective),
+    revealUntrustedText(job.spec.objective),
     '',
     `Repository: ${sanitizeUntrustedText(job.spec.repository.source)}`,
+    ...(job.spec.repository.folder
+      ? [`Folder: ${sanitizeUntrustedText(job.spec.repository.folder)}`]
+      : []),
     `Pinned commit: ${job.spec.repository.commit}`,
     `Model: ${sanitizeUntrustedText(job.spec.model)}`,
     `Ollama host: ${sanitizeUntrustedText(job.spec.host)}`,
@@ -79,7 +89,7 @@ export function jobOverview(job: JobRecord, now: number): string[]
     ...(job.worktree ? [`Branch: ${job.worktree.branch}`] : []),
     '',
     style('primary').bold('Plan'),
-    sanitizeUntrustedText(job.spec.plan),
+    revealUntrustedText(job.spec.plan),
     '',
     ...commandLines('Setup commands', job.spec.setup),
     ...commandLines('Verification commands', job.spec.checks),
@@ -89,7 +99,7 @@ export function jobOverview(job: JobRecord, now: number): string[]
       style('warning')(
         'Unsettled command; inspect its effects before continuation:'
       ),
-      sanitizeUntrustedText(job.pendingCommand.command),
+      revealUntrustedText(job.pendingCommand.command),
       ''
     )
   const unsettled = unsettledShellCommands(job)
@@ -98,7 +108,7 @@ export function jobOverview(job: JobRecord, now: number): string[]
       style('warning')(
         'Agent shell commands with uncertain results; inspect their effects before continuation:'
       ),
-      ...unsettled.map(sanitizeUntrustedText),
+      ...unsettled.map(revealUntrustedText),
       ''
     )
   if (job.summary)
@@ -110,7 +120,7 @@ export function jobOverview(job: JobRecord, now: number): string[]
   if (job.error)
     lines.push(
       style('error')('Task needs attention'),
-      sanitizeUntrustedText(job.error),
+      revealUntrustedText(job.error),
       ''
     )
   if (job.status === 'draft')
@@ -128,12 +138,15 @@ export function jobOverview(job: JobRecord, now: number): string[]
 // identity, so a poll that leaves the checkpoint unchanged re-renders nothing
 const SNAPSHOT_BLOCKS = new WeakMap<SessionData, OutputBlock[]>()
 
-function snapshotBlocks(snapshot: SessionData): OutputBlock[]
+function snapshotBlocks(
+  snapshot: SessionData,
+  presenter: ToolCallPresenter
+): OutputBlock[]
 {
   let blocks = SNAPSHOT_BLOCKS.get(snapshot)
   if (!blocks)
   {
-    blocks = buildRestoredBlocks(snapshot.messages, snapshot.undo)
+    blocks = buildRestoredBlocks(snapshot.messages, snapshot.undo, presenter)
     SNAPSHOT_BLOCKS.set(snapshot, blocks)
   }
   return blocks
@@ -146,7 +159,8 @@ export function jobDetailLines(
   now: number,
   events: JobEvent[],
   snapshot: SessionData | undefined,
-  diff: string
+  diff: string,
+  presenter: ToolCallPresenter
 ): string[]
 {
   let lines: string[]
@@ -160,7 +174,7 @@ export function jobDetailLines(
           '',
           ...buildTranscriptLines({
             cwd: job.worktree?.path,
-            blocks: snapshotBlocks(snapshot),
+            blocks: snapshotBlocks(snapshot, presenter),
             streaming: '',
             width,
           }),
@@ -185,7 +199,7 @@ export function jobDetailLines(
           style(result.ok ? 'success' : 'error')(
             `${result.ok ? 'PASS' : 'FAIL'} · ${result.phase} · attempt ${result.attempt}`
           ),
-          sanitizeUntrustedText(result.command),
+          revealUntrustedText(result.command),
           style('muted')(`${result.startedAt} -> ${result.finishedAt}`),
           sanitizeUntrustedText(result.output || '(no output)'),
           ...(result.outputFile

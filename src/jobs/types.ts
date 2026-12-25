@@ -42,6 +42,8 @@ export interface JobRepository
   source: string
   commonDir: string
   commit: string
+  // the folder the task was planned from, relative to source; absent at its root
+  folder?: string
 }
 
 export interface JobSpec

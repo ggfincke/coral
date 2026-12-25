@@ -7,24 +7,43 @@ import { closeSync, openSync, readFileSync } from 'node:fs'
 import { createConnection } from 'node:net'
 import { join } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
+import { setTimeout as delay } from 'node:timers/promises'
+import { toErrorMessage } from '../utils/errors.js'
 import { assertJobsPlatform } from './process.js'
 import {
   coralJobProcessArgs,
   jobProcessEnvironment,
   jobRuntimePaths,
 } from './runtime.js'
-import { isSupervisorOwnerGone, readSupervisorOwner } from './supervisor.js'
+import {
+  isSupervisorOwnerGone,
+  readSupervisorOwner,
+  type SupervisorOwner,
+} from './supervisor.js'
 import type { JobRequest, JobResponse } from './types.js'
 
-export function sendJobRequest(request: JobRequest): Promise<JobResponse>
+export function sendJobRequest(
+  request: JobRequest,
+  signal?: AbortSignal
+): Promise<JobResponse>
 {
   assertJobsPlatform()
-  const owner = readSupervisorOwner()
+  if (signal?.aborted) return Promise.reject(signal.reason)
+  let owner: SupervisorOwner | undefined
+  try
+  {
+    owner = readSupervisorOwner()
+  }
+  catch (error)
+  {
+    // the next supervisor replaces a damaged record, so this is not final
+    return Promise.reject(error)
+  }
   if (!owner)
     return Promise.reject(new Error('Task supervisor is not running.'))
   return new Promise((resolve, reject) =>
   {
-    const socket = createConnection(jobRuntimePaths().socket)
+    const socket = createConnection({ path: jobRuntimePaths().socket, signal })
     let text = ''
     let settled = false
     // multibyte characters may straddle chunk boundaries
@@ -75,7 +94,7 @@ export function sendJobRequest(request: JobRequest): Promise<JobResponse>
   })
 }
 
-export async function ensureJobSupervisor(): Promise<void>
+export async function ensureJobSupervisor(signal?: AbortSignal): Promise<void>
 {
   assertJobsPlatform()
   const until = Date.now() + 30_000
@@ -84,7 +103,7 @@ export async function ensureJobSupervisor(): Promise<void>
   // like an absent one and a replacement is launched once its owner is gone
   const ping = async () =>
   {
-    const response = await sendJobRequest({ action: 'ping' }).catch(
+    const response = await sendJobRequest({ action: 'ping' }, signal).catch(
       (error: unknown) =>
       {
         lastError = error
@@ -102,10 +121,9 @@ export async function ensureJobSupervisor(): Promise<void>
   let launchError: Error | undefined
   let launchFinished = false
   // recovery may need several joined termination rounds; a live owner is never displaced
-  const launchIfOwnerGone = async () =>
+  const launchIfOwnerGone = () =>
   {
-    const owner = readSupervisorOwner()
-    if (owner && !(await isSupervisorOwnerGone(owner))) return
+    if (!isSupervisorOwnerGone()) return
     launchLog = join(jobRuntimePaths().directory, `launch-${randomUUID()}.log`)
     const descriptor = openSync(launchLog, 'wx', 0o600)
     try
@@ -132,18 +150,44 @@ export async function ensureJobSupervisor(): Promise<void>
   }
   do
   {
+    signal?.throwIfAborted()
     if (launchError) throw launchError
     if (await ping()) return
-    if (!launchLog) await launchIfOwnerGone()
+    signal?.throwIfAborted()
+    if (!launchLog) launchIfOwnerGone()
     else if (launchFinished)
     {
       const diagnostics = readFileSync(launchLog, 'utf8').slice(-8192).trim()
       if (diagnostics)
         throw new Error(`Task supervisor could not start: ${diagnostics}`)
+      // it found the lock taken; launch again if that was only a brief check
+      launchLog = undefined
+      launchFinished = false
     }
-    await new Promise((resolve) => setTimeout(resolve, 100))
+    await delay(100, undefined, { signal })
   } while (Date.now() < until)
-  throw lastError
+  throw unreachableSupervisor(lastError)
+}
+
+// a held lock w/o an answer usually means the supervisor runs in another
+// container, which only the user can stop, so name it
+function unreachableSupervisor(cause: unknown): unknown
+{
+  if (isSupervisorOwnerGone()) return cause
+  let holder = 'Another process'
+  try
+  {
+    const owner = readSupervisorOwner()
+    if (owner)
+      holder = `The task supervisor (pid ${owner.pid} on ${owner.host})`
+  }
+  catch
+  {
+    // the lock path below still identifies it
+  }
+  return new Error(
+    `${holder} is running but cannot be reached from here: ${toErrorMessage(cause)}. If it runs in another container that shares this Coral folder, control tasks there or stop it first. It holds ${jobRuntimePaths().lock}.`
+  )
 }
 
 function currentEnvironment(): Record<string, string>
@@ -156,10 +200,13 @@ function currentEnvironment(): Record<string, string>
 }
 
 export async function controlJob(
-  request: Exclude<JobRequest, { action: 'ping' }>
+  request: Exclude<JobRequest, { action: 'ping' }>,
+  signal?: AbortSignal
 ): Promise<JobResponse>
 {
-  await ensureJobSupervisor()
+  await ensureJobSupervisor(signal)
+  // an abort stops the wait only; a sent request may already be accepted
+  signal?.throwIfAborted()
   // starting or resuming runs the task with this shell's environment, not
   // whichever shell happened to launch the long-lived supervisor
   const response = await sendJobRequest(

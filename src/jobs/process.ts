@@ -3,7 +3,7 @@
 
 import { randomUUID } from 'node:crypto'
 import { execFile, spawn } from 'node:child_process'
-import { readdirSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { ensurePrivateDir } from '../utils/fs.js'
 import { toErrorMessage } from '../utils/errors.js'
@@ -331,7 +331,9 @@ export function decodeOwner(value: unknown): OwnedJobProcess
 
 export async function cleanupJobProcesses(id: string): Promise<void>
 {
-  const directory = processesDirectory(id)
+  // looking for leftovers must not recreate a task folder the user deleted
+  const directory = join(jobDirectory(id), 'processes')
+  if (!existsSync(directory)) return
   for (const name of readdirSync(directory))
   {
     if (!/^[0-9a-f-]{36}\.json$/.test(name)) continue

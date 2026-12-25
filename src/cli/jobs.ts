@@ -27,12 +27,23 @@ import {
 } from '../jobs/store.js'
 import type { JobRecord } from '../jobs/types.js'
 import { DEFAULT_OLLAMA_HOST } from '../ollama/host.js'
+import { onClosedOutput } from './closed-output.js'
 import { toErrorMessage } from '../utils/errors.js'
-import { sanitizeUntrustedText } from '../utils/untrusted-text.js'
+import {
+  revealUntrustedText,
+  sanitizeUntrustedText,
+} from '../utils/untrusted-text.js'
 
 function output(text: string): void
 {
   process.stdout.write(`${sanitizeUntrustedText(text)}\n`)
+}
+
+// for commands & specs, where dropping a hidden character would misreport what
+// runs, so it is shown escaped instead
+function reveal(text: string): void
+{
+  output(revealUntrustedText(text))
 }
 
 function json(value: unknown): void
@@ -71,9 +82,11 @@ function describe(job: JobRecord, transcript = false): void
   )
   if (job.worktree)
     output(`Worktree: ${job.worktree.path}\nBranch: ${job.worktree.branch}`)
-  if (job.error) output(`Attention: ${job.error}`)
+  if (job.error) reveal(`Attention: ${job.error}`)
+  if (job.continuation)
+    output(`Pending continuation instructions:\n${job.continuation}`)
   if (job.summary) output(`Summary:\n${job.summary}`)
-  output(`Exact specification:\n${JSON.stringify(job.spec, null, 2)}`)
+  reveal(`Exact specification:\n${JSON.stringify(job.spec, null, 2)}`)
   output(`Specification digest: ${jobSpecDigest(job.spec)}`)
   if (job.status === 'draft')
   {
@@ -89,9 +102,9 @@ function describe(job: JobRecord, transcript = false): void
     )
   }
   if (job.pendingCommand)
-    output(`Unsettled command:\n${JSON.stringify(job.pendingCommand, null, 2)}`)
+    reveal(`Unsettled command:\n${JSON.stringify(job.pendingCommand, null, 2)}`)
   if (job.unsettledShells?.length)
-    output(
+    reveal(
       `Shell execution since the last settled task turn:\n${JSON.stringify(job.unsettledShells, null, 2)}`
     )
   if (job.commandResults.length)
@@ -99,7 +112,7 @@ function describe(job: JobRecord, transcript = false): void
     output('Command results:')
     for (const result of job.commandResults)
       output(
-        `[${result.phase}, attempt ${result.attempt}, ${result.ok ? 'pass' : 'fail'}] ${result.command}\n${result.output}` +
+        `[${result.phase}, attempt ${result.attempt}, ${result.ok ? 'pass' : 'fail'}] ${revealUntrustedText(result.command)}\n${result.output}` +
           (result.outputFile
             ? `\nFull output: ${jobCommandOutputPath(job.id, result.outputFile)}`
             : '')
@@ -176,6 +189,13 @@ async function followLogs(
   } while (!signal.aborted)
 }
 
+// what a shell reports for a command each signal ended
+const SIGNAL_EXIT_CODES = [
+  ['SIGHUP', 129],
+  ['SIGINT', 130],
+  ['SIGTERM', 143],
+] as const
+
 export async function runJobsCli(args: string[]): Promise<number>
 {
   // internal commands stay outside commander help and retain parent-owned service lifetimes
@@ -194,16 +214,23 @@ export async function runJobsCli(args: string[]): Promise<number>
   }
 
   const abort = new AbortController()
-  let interruptedBy: 'SIGINT' | 'SIGTERM' | undefined
-  const interrupt = () =>
+  let signalExitCode: number | undefined
+  const handlers = SIGNAL_EXIT_CODES.map(([signal, code]) =>
   {
-    interruptedBy = 'SIGINT'
-    abort.abort()
-  }
-  const terminate = () =>
+    const listener = () =>
+    {
+      signalExitCode = code
+      abort.abort()
+    }
+    return [signal, listener] as const
+  })
+  // set once the supervisor took a request, which a later Ctrl+C cannot undo
+  let accepted = false
+  const control = async (request: Parameters<typeof controlJob>[0]) =>
   {
-    interruptedBy = 'SIGTERM'
-    abort.abort()
+    const response = await controlJob(request, abort.signal)
+    accepted = true
+    return response
   }
   const command = new Command()
     .name('coral jobs')
@@ -321,7 +348,7 @@ export async function runJobsCli(args: string[]): Promise<number>
           throw new Error(
             'The draft differs from the approved digest. Run jobs show and review its current specification.'
           )
-        const response = await controlJob({
+        const response = await control({
           action: 'start',
           id,
           digest: options.approve,
@@ -408,7 +435,7 @@ export async function runJobsCli(args: string[]): Promise<number>
     .option('--json', 'print the task and whether cancellation is pending')
     .action(async (id: string, options: { json?: boolean }) =>
     {
-      const response = await controlJob({ action: 'cancel', id })
+      const response = await control({ action: 'cancel', id })
       const job = response.job ?? readJob(id)
       const pending = job.status === 'running'
       if (options.json) json({ job, cancellationPending: pending })
@@ -461,11 +488,12 @@ export async function runJobsCli(args: string[]): Promise<number>
             'Provide positional instructions or --instructions, not both.'
           )
         const supplied = options.instructions ?? instructions
+        // empty text keeps instructions an earlier resume did not finish
         const text =
           supplied !== undefined || options.promptFile !== undefined
             ? await objectiveFromInput(supplied, options.promptFile)
-            : 'Inspect current changes and reconcile uncertain effects before continuing the approved task.'
-        const response = await controlJob({
+            : ''
+        const response = await control({
           action: 'resume',
           id,
           instructions: text,
@@ -496,23 +524,31 @@ export async function runJobsCli(args: string[]): Promise<number>
       else output(diff || 'No worktree changes.')
     })
 
-  process.once('SIGINT', interrupt)
-  process.once('SIGTERM', terminate)
+  // a reader that left ends a plan or a followed log; a command that already
+  // did its work keeps its own exit code
+  let outputClosed = false
+  onClosedOutput([process.stdout, process.stderr], () =>
+  {
+    outputClosed = true
+    abort.abort()
+  })
+  for (const [signal, listener] of handlers) process.once(signal, listener)
   try
   {
     await command.parseAsync(args.length ? args : ['--help'], { from: 'user' })
-    return interruptedBy === 'SIGTERM' ? 143 : interruptedBy ? 130 : 0
+    return accepted ? 0 : (signalExitCode ?? 0)
   }
   catch (error)
   {
-    if (interruptedBy) return interruptedBy === 'SIGTERM' ? 143 : 130
+    if (signalExitCode) return signalExitCode
+    if (error instanceof CommanderError && error.exitCode === 0) return 0
+    if (outputClosed) return 141
     if (error instanceof CommanderError) return error.exitCode
     process.stderr.write(`${sanitizeUntrustedText(toErrorMessage(error))}\n`)
     return 1
   }
   finally
   {
-    process.removeListener('SIGINT', interrupt)
-    process.removeListener('SIGTERM', terminate)
+    for (const [signal, listener] of handlers) process.off(signal, listener)
   }
 }
