@@ -3,29 +3,40 @@
 
 import OpenAI from 'openai'
 import type { AgentInferenceClient } from '../../agent/inference-client.js'
-import type {
-  ChatRequest,
-  ChatResponse,
-  Model,
-  ModelInfo,
+import {
+  InferenceConnectionError,
+  type ChatRequest,
+  type ChatResponse,
+  type Model,
+  type ModelInfo,
 } from '../../types/inference.js'
 import type { HostedProviderSettings } from '../config.js'
-import { isBillingRejectedStatus } from '../hosted-wire.js'
+import {
+  isBillingRejectedStatus,
+  RejectedKeyError,
+  SDK_LOGGER,
+} from '../hosted-wire.js'
 import {
   billingUsageFrom,
   finalChunkFrom,
   isOpenAIChatModel,
   openAIModelLimits,
+  ResponseCollector,
   toOpenAIModel,
   toOpenAIRequest,
 } from './wire.js'
+
+// always passed, or OPENAI_BASE_URL would send the key & prompts elsewhere
+const OFFICIAL_BASE_URL = 'https://api.openai.com/v1'
 
 // translate SDK failures into short actionable text without request bodies
 function describeError(err: unknown, keySource: string, model?: string): Error
 {
   if (err instanceof OpenAI.AuthenticationError)
   {
-    return new Error(`OpenAI rejected the API key from ${keySource} (401)`)
+    return new RejectedKeyError(
+      `OpenAI rejected the API key from ${keySource} (401)`
+    )
   }
   if (err instanceof OpenAI.PermissionDeniedError)
   {
@@ -41,11 +52,17 @@ function describeError(err: unknown, keySource: string, model?: string): Error
   }
   if (err instanceof OpenAI.RateLimitError)
   {
-    return new Error('OpenAI rate limit or quota hit (429); retry shortly')
+    return new Error(
+      err.code === 'insufficient_quota'
+        ? 'OpenAI says this account has no quota left (429); check its billing'
+        : 'OpenAI rate limit hit (429); retry shortly'
+    )
   }
   if (err instanceof OpenAI.APIConnectionError)
   {
-    return new Error(`Cannot reach the OpenAI API: ${err.message}`)
+    return new InferenceConnectionError(
+      `Cannot reach the OpenAI API: ${err.message}`
+    )
   }
   if (err instanceof OpenAI.APIError)
   {
@@ -67,7 +84,11 @@ export class OpenAIClient implements AgentInferenceClient
   constructor(settings: HostedProviderSettings)
   {
     this.settings = settings
-    this.sdk = new OpenAI({ apiKey: settings.apiKey })
+    this.sdk = new OpenAI({
+      apiKey: settings.apiKey,
+      baseURL: OFFICIAL_BASE_URL,
+      logger: SDK_LOGGER,
+    })
   }
 
   // hosted models have no runner residency to manage
@@ -116,16 +137,19 @@ export class OpenAIClient implements AgentInferenceClient
     signal?: AbortSignal
   ): AsyncGenerator<ChatResponse>
   {
-    const stream = this.sdk.responses.stream(
-      toOpenAIRequest(request, this.settings.effort),
-      { signal }
-    )
-    let settled = false
     try
     {
+      // the SDK's own accumulator fails the turn on an event type it does not
+      // know, so read the raw events; leaving the loop aborts the request
+      const stream = await this.sdk.responses.create(
+        { ...toOpenAIRequest(request, this.settings.effort), stream: true },
+        { signal }
+      )
+      const collector = new ResponseCollector()
       for await (const event of stream)
       {
         if (signal?.aborted) return
+        collector.add(event)
         if (event.type === 'response.output_text.delta' && event.delta)
         {
           yield {
@@ -144,8 +168,7 @@ export class OpenAIClient implements AgentInferenceClient
           }
         }
       }
-      const final = await stream.finalResponse()
-      settled = true
+      const final = collector.finish()
       const billingUsage = billingUsageFrom(final)
       if (billingUsage)
       {
@@ -160,7 +183,6 @@ export class OpenAIClient implements AgentInferenceClient
     }
     catch (err)
     {
-      settled = true
       if (
         err instanceof OpenAI.APIError &&
         isBillingRejectedStatus(err.status)
@@ -174,11 +196,6 @@ export class OpenAIClient implements AgentInferenceClient
       }
       if (signal?.aborted) return
       throw describeError(err, this.settings.apiKeySource, request.model)
-    }
-    finally
-    {
-      // stop the HTTP stream only when the consumer leaves early
-      if (!settled) stream.abort()
     }
   }
 }

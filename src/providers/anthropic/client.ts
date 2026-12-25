@@ -3,26 +3,76 @@
 
 import Anthropic from '@anthropic-ai/sdk'
 import type { AgentInferenceClient } from '../../agent/inference-client.js'
-import type {
-  ChatRequest,
-  ChatResponse,
-  Model,
-  ModelInfo,
+import {
+  InferenceConnectionError,
+  type ChatRequest,
+  type ChatResponse,
+  type Model,
+  type ModelInfo,
 } from '../../types/inference.js'
 import type { HostedProviderSettings } from '../config.js'
-import { isBillingRejectedStatus } from '../hosted-wire.js'
+import {
+  HOSTED_LOOKUP_TIMEOUT_MS,
+  isBillingRejectedStatus,
+  RejectedKeyError,
+  SDK_LOGGER,
+} from '../hosted-wire.js'
 import { billingUsageFrom, finalChunkFrom, toAnthropicRequest } from './wire.js'
 
 // used only when the Models API omits a limit
 const FALLBACK_INPUT_TOKENS = 200_000
 const FALLBACK_OUTPUT_TOKENS = 64_000
+// always passed, or ANTHROPIC_BASE_URL would send the key & prompts elsewhere
+const OFFICIAL_BASE_URL = 'https://api.anthropic.com'
+// a longer wait is reported instead of slept through
+const MAX_RETRY_WAIT_MS = 60_000
+
+// the wait the SDK would obey: the ms header first, then seconds or a date
+function retryWaitMs(headers: Headers | undefined): number
+{
+  const wait = parseFloat(headers?.get('retry-after-ms') ?? '')
+  if (wait) return wait
+  const value = headers?.get('retry-after')
+  if (!value) return 0
+  const seconds = parseFloat(value)
+  return Number.isNaN(seconds)
+    ? Date.parse(value) - Date.now() || 0
+    : seconds * 1_000
+}
+
+// the SDK sleeps as long as the server asks, so mark long waits as final
+async function fetchWithoutLongWaits(
+  input: string | URL | Request,
+  init?: RequestInit
+): Promise<Response>
+{
+  const response = await fetch(input, init)
+  if (response.ok || retryWaitMs(response.headers) <= MAX_RETRY_WAIT_MS)
+  {
+    return response
+  }
+  const headers = new Headers(response.headers)
+  headers.set('x-should-retry', 'false')
+  const { status, statusText } = response
+  return new Response(response.body, { status, statusText, headers })
+}
+
+function retryAdvice(headers: Headers | undefined): string
+{
+  const wait = retryWaitMs(headers)
+  return wait > MAX_RETRY_WAIT_MS
+    ? `retry in ${Math.ceil(wait / 60_000)} minutes`
+    : 'retry shortly'
+}
 
 // translate SDK failures into short actionable text without request bodies
 function describeError(err: unknown, keySource: string, model?: string): Error
 {
   if (err instanceof Anthropic.AuthenticationError)
   {
-    return new Error(`Anthropic rejected the API key from ${keySource} (401)`)
+    return new RejectedKeyError(
+      `Anthropic rejected the API key from ${keySource} (401)`
+    )
   }
   if (err instanceof Anthropic.PermissionDeniedError)
   {
@@ -38,17 +88,23 @@ function describeError(err: unknown, keySource: string, model?: string): Error
   }
   if (err instanceof Anthropic.RateLimitError)
   {
-    return new Error('Anthropic rate limit hit (429); retry shortly')
+    return new Error(
+      `Anthropic rate limit hit (429); ${retryAdvice(err.headers)}`
+    )
   }
   if (err instanceof Anthropic.APIConnectionError)
   {
-    return new Error(`Cannot reach the Anthropic API: ${err.message}`)
+    return new InferenceConnectionError(
+      `Cannot reach the Anthropic API: ${err.message}`
+    )
   }
   if (err instanceof Anthropic.APIError)
   {
     if (err.status === 529)
     {
-      return new Error('Anthropic is overloaded (529); retry shortly')
+      return new Error(
+        `Anthropic is overloaded (529); ${retryAdvice(err.headers)}`
+      )
     }
     return new Error(`Anthropic API error ${err.status ?? ''}: ${err.message}`)
   }
@@ -68,7 +124,12 @@ export class AnthropicClient implements AgentInferenceClient
   constructor(settings: HostedProviderSettings)
   {
     this.settings = settings
-    this.sdk = new Anthropic({ apiKey: settings.apiKey })
+    this.sdk = new Anthropic({
+      apiKey: settings.apiKey,
+      baseURL: OFFICIAL_BASE_URL,
+      fetch: fetchWithoutLongWaits,
+      logger: SDK_LOGGER,
+    })
   }
 
   // hosted models have no runner residency to manage
@@ -81,9 +142,14 @@ export class AnthropicClient implements AgentInferenceClient
   {
     let nativeInput = FALLBACK_INPUT_TOKENS
     let maxOutputTokens = FALLBACK_OUTPUT_TOKENS
+    const timeout = AbortSignal.timeout(HOSTED_LOOKUP_TIMEOUT_MS)
     try
     {
-      const info = await this.sdk.models.retrieve(model, {}, { signal })
+      const info = await this.sdk.models.retrieve(
+        model,
+        {},
+        { signal: signal ? AbortSignal.any([signal, timeout]) : timeout }
+      )
       nativeInput = info.max_input_tokens ?? nativeInput
       maxOutputTokens = info.max_tokens ?? maxOutputTokens
     }

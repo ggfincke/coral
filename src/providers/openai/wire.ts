@@ -6,7 +6,9 @@ import type {
   Response,
   ResponseInputItem,
   ResponseCreateParamsStreaming,
+  ResponseOutputItem,
   ResponseReasoningItem,
+  ResponseStreamEvent,
 } from 'openai/resources/responses/responses'
 import type { ReasoningEffort } from 'openai/resources/shared'
 import type {
@@ -234,6 +236,57 @@ export function toOpenAIRequest(
     // stateless: OpenAI keeps nothing, so reasoning returns encrypted for replay
     store: false,
     include: ['reasoning.encrypted_content'],
+  }
+}
+
+/**
+ * Keeps the latest response while raw stream events pass by. Event types it
+ * does not know are skipped, so a new one from OpenAI cannot fail a turn.
+ */
+export class ResponseCollector
+{
+  private latest: Response | undefined
+  private readonly started = new Set<number>()
+  private readonly finished = new Map<number, ResponseOutputItem>()
+
+  add(event: ResponseStreamEvent): void
+  {
+    switch (event.type)
+    {
+      case 'response.output_item.added':
+        this.started.add(event.output_index)
+        break
+      case 'response.output_item.done':
+        this.finished.set(event.output_index, event.item)
+        break
+      case 'response.created':
+      case 'response.queued':
+      case 'response.in_progress':
+      case 'response.completed':
+      case 'response.failed':
+      case 'response.incomplete':
+        this.latest = event.response
+        break
+      case 'error':
+        throw new Error(`OpenAI stream failed: ${event.message}`)
+    }
+  }
+
+  // the last event may leave out the output that its item events already gave
+  finish(): Response
+  {
+    const response = this.latest
+    if (!response) throw new Error('OpenAI ended the stream without a response')
+    if (response.output as unknown) return response
+    const lost = [...this.started].some((index) => !this.finished.has(index))
+    if (lost && response.status === 'completed')
+    {
+      throw new Error('OpenAI completed a response with unfinished output')
+    }
+    const output = [...this.finished]
+      .sort(([left], [right]) => left - right)
+      .map(([, item]) => item)
+    return { ...response, output }
   }
 }
 
