@@ -61,11 +61,20 @@ export interface PendingAttachmentPlan
   maxChars: number
 }
 
+export interface PlacedFileNotice
+{
+  // stored-message index this notice goes in front of
+  at: number
+  message: OllamaMessage
+}
+
 export interface ModelRequestPlanInput extends RequestPlanningSnapshot
 {
-  fileChanges?: OllamaMessage | null
-  // stored-message index the notice goes in front of; omitted -> the tail
-  fileChangesAt?: number
+  // request-only file-change notices in ascending stored-message order
+  fileNotices?: readonly PlacedFileNotice[]
+  // whether any observed file is currently stale; decides whether tight-budget
+  // degradation keeps a short warning or drops already-superseded notices
+  hasStaleFiles?: boolean
   // cut reply being continued; always the last messages of the request
   heldReply?: readonly OllamaMessage[]
   pendingAttachments?: PendingAttachmentPlan
@@ -86,6 +95,8 @@ export interface PreparedModelRequest
   // snapshot text this request carries on the active turn; the caller stores
   // it so later requests project the same bytes
   gitContext: string | null
+  // exact file-change notices spliced into messages
+  fileNotices: readonly PlacedFileNotice[]
   attachmentCommit?: AttachmentCommit
 }
 
@@ -98,7 +109,7 @@ export type ModelRequestPlan =
       kind: 'needs_history_compaction'
       budget: RequestBudgetBreakdown
       systemContent: string
-      fileChanges?: OllamaMessage | null
+      fileNotices?: readonly PlacedFileNotice[]
     }
 
 export interface RequestMeasurementInput
@@ -111,7 +122,7 @@ export interface RequestMeasurementInput
   tools: readonly OllamaTool[]
   // snapshot suffix on the active message; earlier turns count as history
   gitContext: string | null
-  fileChanges?: OllamaMessage | null
+  fileNotices?: readonly OllamaMessage[]
   heldReply?: readonly OllamaMessage[]
 }
 
@@ -143,8 +154,8 @@ export interface ToolResultReservationInput extends RequestPlanningSnapshot
 {
   assistantMessage: OllamaMessage
   minimumResultMessages: readonly OllamaMessage[]
-  // the notice this round's request carried; it stays until the files are reread
-  fileChanges?: OllamaMessage | null
+  // notices this round's request carried; they stay until history rewrites
+  fileNotices?: readonly OllamaMessage[]
   historyCompactionAvailable: boolean
 }
 
@@ -351,7 +362,7 @@ export class RequestPlanner
     let systemContent = currentSystem.content
     // start from the stored snapshot so a degrade stays in place for the turn
     let gitContext = storedActive.gitContext ?? null
-    let fileChanges = input.fileChanges ?? null
+    let fileNotices: readonly PlacedFileNotice[] = input.fileNotices ?? []
     let finalMaterialization = fullMaterialization
     // each step changes one binding and re-measures with the current values
     const measureWith = (attachmentContext?: string | null) =>
@@ -359,7 +370,7 @@ export class RequestPlanner
         input,
         systemContent,
         gitContext,
-        fileChanges,
+        fileNotices,
         attachmentContext
       )
     const measure = () => measureWith(finalMaterialization?.context)
@@ -399,10 +410,14 @@ export class RequestPlanner
       candidate = measure()
     }
 
-    // keep a minimal stale-file warning before shedding durable context
-    if (!candidate.budget.fits && fileChanges)
+    // keep a minimal stale-file warning only when files are still stale; drop
+    // already-superseded historical notices otherwise
+    if (!candidate.budget.fits && fileNotices.length > 0)
     {
-      fileChanges = FILE_CHANGE_WARNING
+      fileNotices =
+        input.hasStaleFiles === false
+          ? []
+          : [{ at: input.storedMessages.length, message: FILE_CHANGE_WARNING }]
       candidate = measure()
     }
 
@@ -412,7 +427,7 @@ export class RequestPlanner
         kind: 'needs_history_compaction',
         budget: candidate.budget,
         systemContent,
-        fileChanges,
+        fileNotices,
       }
     }
 
@@ -437,9 +452,9 @@ export class RequestPlanner
     }
 
     // notices stay pending in turn context when even the warning cannot fit
-    if (!candidate.budget.fits && fileChanges)
+    if (!candidate.budget.fits && fileNotices.length > 0)
     {
-      fileChanges = null
+      fileNotices = []
       if (input.pendingAttachments) fitAttachments(input.pendingAttachments)
       candidate = measure()
     }
@@ -461,6 +476,7 @@ export class RequestPlanner
         budget: candidate.budget,
         systemContent,
         gitContext,
+        fileNotices,
         ...(attachmentCommit ? { attachmentCommit } : {}),
       },
     }
@@ -552,16 +568,17 @@ export class RequestPlanner
       )
     }
 
-    // the next request adds a file-change notice, & this round can cause one,
-    // so results leave room for it instead of pushing project context out
+    // carried notices stay in place and this round may add a new one, so
+    // results leave room for both instead of pushing project context out
+    const carried = input.fileNotices ?? []
+    const carriedTokens = carried.reduce(
+      (total, notice) => total + estimateModelRequestMessageTokens(notice),
+      0
+    )
     const noticeTokens =
-      Math.max(
-        FIRST_NOTICE_TOKENS,
-        input.fileChanges
-          ? estimateModelRequestMessageTokens(input.fileChanges)
-          : 0
-      ) +
-      estimateRequestFramingTokens(messageCount + 1) -
+      carriedTokens +
+      FIRST_NOTICE_TOKENS +
+      estimateRequestFramingTokens(messageCount + carried.length + 1) -
       estimateRequestFramingTokens(messageCount)
 
     return {
@@ -613,11 +630,12 @@ export class RequestPlanner
     const gitContextTokens = input.gitContext
       ? estimateModelRequestMessageDeltaTokens(activeWithoutGit, active)
       : 0
-    const fileChangeTokens = input.fileChanges
-      ? estimateModelRequestMessageTokens(
-          toModelRequestMessage(input.fileChanges)
-        )
-      : 0
+    const fileChangeTokens = (input.fileNotices ?? []).reduce(
+      (total, notice) =>
+        total +
+        estimateModelRequestMessageTokens(toModelRequestMessage(notice)),
+      0
+    )
     const heldReplyTokens = estimateModelRequestMessagesTokens(
       input.heldReply ?? []
     )
@@ -700,7 +718,7 @@ export class RequestPlanner
     input: ModelRequestPlanInput,
     systemContent: string,
     gitContext: string | null,
-    fileChanges: OllamaMessage | null,
+    fileNotices: readonly PlacedFileNotice[],
     attachmentContext?: string | null
   ): RequestCandidate
   {
@@ -721,14 +739,20 @@ export class RequestPlanner
       gitContext: gitContext ?? undefined,
     })
     let activeIndex = input.activeIndex
-    if (fileChanges)
+    let inserted = 0
+    for (const notice of fileNotices)
     {
-      const at = Math.min(
-        Math.max(input.fileChangesAt ?? messages.length, 1),
-        messages.length
+      const clamped = Math.min(
+        Math.max(notice.at, 1),
+        input.storedMessages.length
       )
-      messages.splice(at, 0, toModelRequestMessage(fileChanges))
-      if (at <= activeIndex) activeIndex++
+      messages.splice(
+        clamped + inserted,
+        0,
+        toModelRequestMessage(notice.message)
+      )
+      if (clamped <= input.activeIndex) activeIndex++
+      inserted++
     }
     messages.push(...(input.heldReply ?? []).map(toModelRequestMessage))
 
@@ -742,7 +766,7 @@ export class RequestPlanner
         baseSystemContent: input.baseSystemContent,
         tools: input.tools,
         gitContext,
-        fileChanges,
+        fileNotices: fileNotices.map((notice) => notice.message),
         heldReply: input.heldReply,
       }),
     }
@@ -771,60 +795,117 @@ function placementKey(message: ModelRequestMessage | undefined): string
   return JSON.stringify(message ?? null)
 }
 
+interface PlacedNoticeEntry
+{
+  message: OllamaMessage
+  at: number
+  before: string
+  covered: ReadonlyMap<string, string>
+}
+
 /**
- * Keeps an outstanding file-change notice where it first went out.
- *
- * The notice is request-only, so at the tail the next assistant reply would
- * land on its bytes; holding its position keeps later requests a byte prefix.
- * A notice w/ different content moves to the tail of the next request.
+ * Keeps every sent file-change notice at the stored-message boundary where it
+ * first went out, so later rereads or newly changed files never rewrite earlier
+ * prompt bytes. Dropped whenever history itself is rewritten.
  */
 export class FileNoticePlacement
 {
-  private placed?: { content: string; at: number; before: string }
+  private entries: PlacedNoticeEntry[] = []
 
-  // stored-message index the notice goes in front of for this request
-  indexFor(
-    notice: OllamaMessage | null,
+  // surviving placed notices for storedMessages, pruning from any changed anchor
+  activeFor(
     storedMessages: readonly OllamaMessage[]
-  ): number
+  ): readonly PlacedFileNotice[]
   {
-    const placed = this.placed
-    const held =
-      notice !== null &&
-      placed !== undefined &&
-      placed.content === notice.content &&
-      placed.at <= storedMessages.length &&
-      // a tool result must stay right after the call that asked for it
-      storedMessages[placed.at]?.role !== 'tool' &&
-      placementKey(
-        storedMessages[placed.at - 1] &&
-          toModelRequestMessage(storedMessages[placed.at - 1]!)
-      ) === placed.before
-    return held ? placed.at : storedMessages.length
+    const valid: PlacedNoticeEntry[] = []
+    for (const entry of this.entries)
+    {
+      const ok =
+        entry.at >= 1 &&
+        entry.at <= storedMessages.length &&
+        // a tool result must stay right after the call that asked for it
+        storedMessages[entry.at]?.role !== 'tool' &&
+        placementKey(
+          storedMessages[entry.at - 1] &&
+            toModelRequestMessage(storedMessages[entry.at - 1]!)
+        ) === entry.before
+      if (!ok) break
+      valid.push(entry)
+    }
+    this.entries = valid
+    return valid.map(({ at, message }) => ({ at, message }))
   }
 
-  // remember where a sent request carried the full notice; a dropped or
-  // shortened one is placed afresh next time
-  record(
-    notice: OllamaMessage | null,
-    at: number,
-    requestMessages: readonly ModelRequestMessage[]
-  ): void
+  // latest file state already announced by surviving placed notices
+  coveredFor(
+    storedMessages: readonly OllamaMessage[]
+  ): ReadonlyMap<string, string>
   {
-    if (!notice || requestMessages[at]?.content !== notice.content)
+    this.activeFor(storedMessages)
+    const covered = new Map<string, string>()
+    for (const entry of this.entries)
+    {
+      for (const [path, key] of entry.covered) covered.set(path, key)
+    }
+    return covered
+  }
+
+  // commit the notices carried by a delivered request; degraded or dropped
+  // notices reset placement so still-stale files re-announce cleanly
+  record(input: {
+    sent: readonly PlacedFileNotice[]
+    newNotice: {
+      at: number
+      message: OllamaMessage
+      covered: ReadonlyMap<string, string>
+    } | null
+    storedMessages: readonly OllamaMessage[]
+  }): boolean
+  {
+    const { sent, newNotice, storedMessages } = input
+    const expectedCount = this.entries.length + (newNotice ? 1 : 0)
+    if (sent.length !== expectedCount)
     {
       this.clear()
-      return
+      return false
     }
-    this.placed = {
-      content: notice.content,
-      at,
-      before: placementKey(requestMessages[at - 1]),
+    for (let i = 0; i < this.entries.length; i++)
+    {
+      if (
+        sent[i]!.at !== this.entries[i]!.at ||
+        sent[i]!.message !== this.entries[i]!.message
+      )
+      {
+        this.clear()
+        return false
+      }
     }
+    if (!newNotice) return true
+    const tail = sent[this.entries.length]!
+    if (tail.at !== newNotice.at || tail.message !== newNotice.message)
+    {
+      this.clear()
+      return false
+    }
+    if (newNotice.at < 1 || newNotice.at > storedMessages.length)
+    {
+      this.clear()
+      return false
+    }
+    this.entries.push({
+      message: newNotice.message,
+      at: newNotice.at,
+      before: placementKey(
+        storedMessages[newNotice.at - 1] &&
+          toModelRequestMessage(storedMessages[newNotice.at - 1]!)
+      ),
+      covered: newNotice.covered,
+    })
+    return true
   }
 
   clear(): void
   {
-    this.placed = undefined
+    this.entries = []
   }
 }

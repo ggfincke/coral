@@ -11,12 +11,12 @@ import {
   shouldIncludeProjectTreeEntry,
 } from '../../shared/project-tree.js'
 import { formatBytes } from '../../utils/bytes.js'
-import { trimTrailingHighSurrogate } from '../../utils/ellipsize.js'
 import {
   isOutsideRootError,
   readRegularFileSync,
 } from '../../utils/file-read.js'
 import { CHARS_PER_TOKEN } from '../../utils/limits.js'
+import { truncateToLineBoundary } from '../../utils/truncate-output.js'
 
 // cap the bytes read from any single context file
 const MAX_CONTEXT_FILE_BYTES = 8_192
@@ -39,6 +39,8 @@ const INSTRUCTION_FILES: { name: string; label: string }[] = [
   { name: 'CLAUDE.md', label: 'Agent Instructions (CLAUDE.md)' },
 ]
 
+export const INSTRUCTION_FILE_NAMES = INSTRUCTION_FILES.map(({ name }) => name)
+
 // root manifests that identify the project type
 const PROJECT_TYPES: { names: string[]; type: string }[] = [
   { names: ['package.json'], type: 'Node.js/JavaScript' },
@@ -49,8 +51,9 @@ const PROJECT_TYPES: { names: string[]; type: string }[] = [
   { names: ['pom.xml', 'build.gradle'], type: 'Java/JVM' },
 ]
 
-// directories to skip in the project tree
-const IGNORED_DIRS = createIgnoredEntrySet()
+// noise to leave out of the root summary
+const IGNORED_ENTRIES = createIgnoredEntrySet()
+const MAX_ROOT_ENTRIES = 12
 
 // loaded project context
 interface ContextFile
@@ -207,12 +210,11 @@ function formatRootSummary(cwd: string, root: RootEntry[] | null): string
   {
     return `Project name: ${basename(cwd)}\nTop-level entries: unavailable`
   }
-  const entries = root
-    .filter((entry) => shouldIncludeProjectTreeEntry(entry.name, IGNORED_DIRS))
+  const visible = root
+    .filter((entry) => shouldIncludeProjectTreeEntry(entry, IGNORED_ENTRIES))
     .sort(compareProjectTreeEntries)
-    .slice(0, 12)
-    .map(formatRootEntryName)
-  const suffix = entries.length === 12 ? ' (truncated)' : ''
+  const entries = visible.slice(0, MAX_ROOT_ENTRIES).map(formatRootEntryName)
+  const suffix = visible.length > MAX_ROOT_ENTRIES ? ' (truncated)' : ''
   const summary = entries.length > 0 ? entries.join(', ') : '(empty)'
   const projectType = detectProjectType(root)
   const typeLine = projectType ? `\nProject type: ${projectType}` : ''
@@ -268,7 +270,7 @@ function renderContextFile(
   const bodyBudget =
     maxTotalChars - prefix.length - suffix.length - marker.length
   const kept =
-    bodyBudget > 0 ? trimTrailingHighSurrogate(body.slice(0, bodyBudget)) : ''
+    bodyBudget > 0 ? truncateToLineBoundary(body, bodyBudget).head : ''
   if (kept.length === 0)
   {
     return { text: '', truncated: true, keptChars: 0 }

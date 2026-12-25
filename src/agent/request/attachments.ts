@@ -1,7 +1,7 @@
 // src/agent/request/attachments.ts
 // workspace attachment capture and request-budget rendering
 
-import { realpath } from 'node:fs/promises'
+import { realpath, stat } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { checkWorkspacePath } from '../../shared/workspace-path.js'
 import { isPathInsideProject } from '../../utils/path-containment.js'
@@ -102,10 +102,12 @@ function frozen<T extends object>(value: T): Readonly<T>
   return Object.freeze(value)
 }
 
-function failureReason(result: Extract<TextFileReadResult, { ok: false }>): {
-  reason: AttachmentSkipReason
-  message: string
-}
+async function failureReason(
+  result: Extract<TextFileReadResult, { ok: false }>,
+  path: string,
+  resolvedPath: string,
+  signal?: AbortSignal
+): Promise<{ reason: AttachmentSkipReason; message: string }>
 {
   if (result.reason === 'missing')
   {
@@ -114,6 +116,15 @@ function failureReason(result: Extract<TextFileReadResult, { ok: false }>): {
   if (result.reason === 'oversized')
   {
     return { reason: 'too large', message: result.message }
+  }
+  const info = await stat(resolvedPath).catch(() => null)
+  signal?.throwIfAborted()
+  if (info?.isDirectory())
+  {
+    return {
+      reason: 'directory',
+      message: `${path} is a directory and cannot be attached`,
+    }
   }
   return { reason: 'unreadable', message: result.message }
 }
@@ -297,7 +308,12 @@ export async function captureAttachments(
 
     if (!result.ok)
     {
-      const failure = failureReason(result)
+      const failure = await failureReason(
+        result,
+        path,
+        canonical.path,
+        options.signal
+      )
       entries.push(skip(path, failure.reason, failure.message))
       continue
     }

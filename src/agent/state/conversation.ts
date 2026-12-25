@@ -39,6 +39,9 @@ import {
 import type { OllamaMessage } from '../../types/inference.js'
 
 export const DEFAULT_MAX_HISTORY = 100
+// messages kept while the window is mostly empty, where a trim would only
+// make the model read its history again
+export const MAX_ROOMY_HISTORY = 300
 // a count trim drops to this many messages so the next one waits for real growth
 export const HISTORY_TRIM_WATERMARK = 70
 
@@ -123,6 +126,9 @@ export interface PreparedConversationSummary
   messages: OllamaMessage[]
   // stored tokens an in-turn plan frees after its replacement allowance
   savedTokens: number
+  // stored tokens that leave before a summary is added; a Git snapshot that
+  // moves to a kept turn is not one of them
+  replacedTokens: number
 }
 
 export interface ConversationFinalizeResult
@@ -704,7 +710,24 @@ export class ConversationState
       removedToolResults: removed.removedToolResults,
       removedReasoning: removed.removedReasoning,
     })
-    return { plan, messages: cloneMessages(toSummarize), savedTokens }
+    return {
+      plan,
+      messages: cloneMessages(toSummarize),
+      savedTokens,
+      replacedTokens: this.replacedTokens(toSummarize),
+    }
+  }
+
+  private replacedTokens(messages: OllamaMessage[]): number
+  {
+    const newest = this.messages.findLast(
+      (message) => message.gitContext !== undefined
+    )
+    return estimateTotalTokens(
+      messages.map((message) =>
+        message === newest ? { ...message, gitContext: undefined } : message
+      )
+    )
   }
 
   // a manual summary replaces these arrays and clears undo before the
@@ -734,6 +757,8 @@ export class ConversationState
     }
   }
 
+  // replace planned messages w/ their summary. one inside the active turn
+  // leaves earlier turns in place, so their undo records survive
   commitSummary(
     plan: ConversationSummaryPlan,
     summary: string,
@@ -749,7 +774,7 @@ export class ConversationState
     if (!record) return { status: 'stale' }
 
     this.applySummary(record, summary)
-    this.clearUndoRedoStacks()
+    if (record.mode !== 'in-turn') this.clearUndoRedoStacks()
     if (record.mode !== 'manual') this.compactFailureCount = 0
     this.summariesPausedAt = null
     this.recordSuccessfulCompaction(compactedAt)
@@ -995,10 +1020,12 @@ export class ConversationState
     if (record.kind === 'undo')
     {
       if (this.undoStack.at(-1) !== record.turn) return { status: 'stale' }
-      const removedMessages = this.messages.length - record.turn.startIndex
+      const removed = this.messages.slice(record.turn.startIndex)
       this.messages = this.messages.slice(0, record.turn.startIndex)
       const undone = this.undoStack.pop()!
-      const redo = cloneUndoTurn(undone)
+      // the record still holds what a prune took out of the turn since, so redo
+      // restores the messages as they were just now
+      const redo = cloneUndoTurn({ ...undone, messages: removed })
       redo.startIndex = this.messages.length
       redo.endIndex = this.messages.length + redo.messages.length
       this.redoStack.push(redo)
@@ -1008,7 +1035,7 @@ export class ConversationState
       return {
         status: 'committed',
         kind: 'undo',
-        removedMessages,
+        removedMessages: removed.length,
       } as ConversationReplayCommit<Kind>
     }
 

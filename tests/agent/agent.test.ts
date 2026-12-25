@@ -772,8 +772,9 @@ test('Agent mid-run trim preserves current-turn undo recording', async () =>
 {
   const dir = await tempDir('coral-agent-mid-trim-')
   const target = join(dir, 'created.txt')
-  // fill to MAX_HISTORY so the run's user push + tool loop trip mid-run trim
-  const prior = Array.from({ length: 99 }, (_unused, index) => ({
+  // sit just below the cap of a mostly empty window, so the tool loop trips
+  // the mid-run trim
+  const prior = Array.from({ length: 279 }, (_unused, index) => ({
     role: index % 2 === 0 ? ('user' as const) : ('assistant' as const),
     content: `prior ${index}`,
   }))

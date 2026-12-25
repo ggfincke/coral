@@ -2,6 +2,7 @@
 // carry a reply across output-limit cuts as one assistant message
 
 import type { OllamaMessage } from '../../types/inference.js'
+import { namePromptCap } from '../request/budget.js'
 import { estimateModelRequestMessagesTokens } from '../request/projection.js'
 
 // per accepted turn; tool rounds do not refill it
@@ -123,12 +124,19 @@ export class CutReply
       : written
   }
 
-  // why the reply is still incomplete; the latest cut speaks for a held one
-  error(windowCut = this.windowCut): Error
+  // why the reply is still incomplete; the latest cut speaks for a held one.
+  // cap is what set the window
+  error(
+    windowCut = this.windowCut,
+    cap?: { window: number; source: string }
+  ): Error
   {
     return new Error(
       windowCut
-        ? 'The context window filled up before the model finished its response. No tools from this response were executed. Compact the conversation or raise the context window.'
+        ? namePromptCap(
+            'The context window filled up before the model finished its response. No tools from this response were executed. Compact the conversation or raise the context window.',
+            cap
+          )
         : 'Model response reached its output token limit and was truncated. No tools from this response were executed.'
     )
   }
