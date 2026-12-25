@@ -1,6 +1,9 @@
 // src/tui/transcript/expansion.ts
 // expandable tool-output state & per-kind collapse budgets
 
+import { trimTrailingHighSurrogate } from '../../utils/ellipsize.js'
+import { pluralize } from '../../utils/pluralize.js'
+import { sanitizeUntrustedText } from '../../utils/untrusted-text.js'
 import type { OutputBlock } from './types.js'
 
 // default collapsed view: bash keeps its historical 30 lines, MCP results
@@ -8,6 +11,10 @@ import type { OutputBlock } from './types.js'
 const BASH_BUDGET_LINES = 30
 const DEFAULT_BUDGET_LINES = 30
 const MCP_BUDGET_LINES = 15
+// long lines count too: a one-line JSON payload can fill a thousand rows;
+// slack avoids adding a whole footer row just to hide a few trailing chars
+const BUDGET_CHARS_PER_LINE = 200
+const BUDGET_CHAR_SLACK = 200
 
 export function toolResultBudgetLines(toolName: string): number
 {
@@ -31,12 +38,37 @@ function hasMoreLinesThan(text: string, max: number): boolean
   return lines > max
 }
 
-export function isExpandableBlock(block: OutputBlock): boolean
+function exceedsBudget(text: string, lines: number): boolean
 {
   return (
-    block.type === 'tool_result' &&
-    hasMoreLinesThan(block.content, toolResultBudgetLines(block.toolName))
+    text.length > lines * BUDGET_CHARS_PER_LINE + BUDGET_CHAR_SLACK ||
+    hasMoreLinesThan(text, lines)
   )
+}
+
+// the newline that ends most output would otherwise count as a hidden line
+export const dropFinalNewline = (text: string): string =>
+  text.replace(/\n$/, '')
+
+// budgets count sanitized text, so a cut never lands inside an escape sequence
+const cleanBody = (content: string): string =>
+  dropFinalNewline(sanitizeUntrustedText(content))
+
+const EXPANDABLE = new WeakMap<OutputBlock, boolean>()
+
+export function isExpandableBlock(block: OutputBlock): boolean
+{
+  if (block.type !== 'tool_result') return false
+  const budget = toolResultBudgetLines(block.toolName)
+  // sanitizing only shortens, so a result that fits raw needs no closer look
+  if (!exceedsBudget(block.content, budget)) return false
+  let expandable = EXPANDABLE.get(block)
+  if (expandable === undefined)
+  {
+    expandable = exceedsBudget(cleanBody(block.content), budget)
+    EXPANDABLE.set(block, expandable)
+  }
+  return expandable
 }
 
 // expansion lives in a WeakMap keyed by block identity: indices shift on
@@ -117,7 +149,7 @@ export function toolResultCacheKey(
 export interface CollapsedResultView
 {
   text: string
-  // hidden line count when collapsed (0 = nothing was cut)
+  // lines hidden while collapsed; 0 too when only characters were cut
   hiddenLines: number
   expanded: boolean
 }
@@ -137,18 +169,27 @@ export function resolveToolResultView(
   const expanded = forceExpanded || toolResultExpansionKey(block) === 1
   if (expanded) return { text: block.content, hiddenLines: 0, expanded: true }
 
-  const budget = toolResultBudgetLines(block.toolName)
-  if (!hasMoreLinesThan(block.content, budget))
+  if (!isExpandableBlock(block))
   {
     return { text: block.content, hiddenLines: 0, expanded: false }
   }
 
-  const lines = block.content.split('\n')
+  const budget = toolResultBudgetLines(block.toolName)
+  const body = cleanBody(block.content)
+  const lines = body.split('\n')
   const total = lines.length
-  const shown = lines.slice(0, budget).join('\n')
-  return {
-    text: `${shown}\n… (${total - budget} more lines)`,
-    hiddenLines: total - budget,
-    expanded: false,
+  const charBudget = budget * BUDGET_CHARS_PER_LINE
+  const byLines = lines.slice(0, budget).join('\n')
+  let shown = byLines
+  if (byLines.length > charBudget + BUDGET_CHAR_SLACK)
+  {
+    shown = trimTrailingHighSurrogate(byLines.slice(0, charBudget))
+    if (shown.endsWith('\n')) shown = shown.slice(0, -1)
   }
+  const hiddenLines = total - shown.split('\n').length
+  const hidden =
+    hiddenLines > 0
+      ? pluralize(hiddenLines, 'more line')
+      : pluralize(body.length - shown.length, 'more character')
+  return { text: `${shown}\n… (${hidden})`, hiddenLines, expanded: false }
 }

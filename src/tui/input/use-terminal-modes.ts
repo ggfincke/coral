@@ -4,12 +4,23 @@
 import type { EventEmitter } from 'node:events'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useApp, useStdin, useStdout } from 'ink'
-import { tokenizeTerminalChunk, toInputEvent } from './terminal-input.js'
+import {
+  joinHeldTail,
+  tokenizeTerminalChunk,
+  toInputEvent,
+} from './terminal-input.js'
 import { terminalControlEvents } from './control-tap.js'
 
 const ENABLE_MOUSE = '\x1b[?1000h\x1b[?1006h'
 const DISABLE_MOUSE = '\x1b[?1006l\x1b[?1000l'
 const DISABLE_MODES = '\x1b[?1004l\x1b[?1006l\x1b[?1000l'
+
+// tmux w/ `extended-keys on` sends Shift+Enter only to a program that asks
+const ENABLE_EXTENDED_KEYS = '\x1b[>4;1m'
+const DISABLE_EXTENDED_KEYS = '\x1b[>4;0m'
+
+const nextMacrotask = () =>
+  new Promise<void>((resolve) => setImmediate(resolve))
 
 export function useTerminalModes({
   enableMouseTracking,
@@ -23,14 +34,16 @@ export function useTerminalModes({
   const { suspendTerminal: suspendInk } = useApp()
   // ink 8 types stdout as a bare WritableStream; render() still uses process.stdout
   const stdout = useStdout().stdout as typeof process.stdout
-  const { internal_eventEmitter, setBracketedPasteMode } =
+  const { stdin, internal_eventEmitter, setBracketedPasteMode } =
     useStdin() as unknown as {
+      stdin: NodeJS.ReadStream
       internal_eventEmitter: EventEmitter
       setBracketedPasteMode: (isEnabled: boolean) => void
     }
   const [focused, setFocused] = useState<boolean | null>(null)
   const mountedRef = useRef(false)
   const suspendedRef = useRef(false)
+  const suspendJobRef = useRef<(() => void) | null>(null)
 
   const writeModes = useCallback(
     (enabled: boolean) =>
@@ -41,6 +54,10 @@ export function useTerminalModes({
           ? (enableMouseTracking ? ENABLE_MOUSE : DISABLE_MOUSE) + '\x1b[?1004h'
           : DISABLE_MODES
       )
+      if (process.env.TMUX)
+      {
+        stdout.write(enabled ? ENABLE_EXTENDED_KEYS : DISABLE_EXTENDED_KEYS)
+      }
     },
     [enableMouseTracking, stdout]
   )
@@ -52,18 +69,38 @@ export function useTerminalModes({
       suspendedRef.current = true
       writeModes(false)
       setFocused(null)
+      // a caught SIGTSTP would stop the editor but not Coral, and the shell
+      // would never get the terminal back
+      const sigtstpHandler =
+        process.platform !== 'win32' ? suspendJobRef.current : null
+      if (sigtstpHandler) process.removeListener('SIGTSTP', sigtstpHandler)
       try
       {
         // leave raw mode, bracketed paste, kitty state, and rendering to Ink
-        await suspendInk(callback)
+        await suspendInk(async () =>
+        {
+          // Ink's read loop re-arms stdin after the key that led here, and an
+          // armed stdin takes keys from the child; let it end, then pause
+          await nextMacrotask()
+          stdin.pause()
+          await nextMacrotask()
+          await callback()
+        })
       }
       finally
       {
         suspendedRef.current = false
-        if (mountedRef.current) writeModes(true)
+        if (mountedRef.current)
+        {
+          if (sigtstpHandler && suspendJobRef.current === sigtstpHandler)
+          {
+            process.on('SIGTSTP', sigtstpHandler)
+          }
+          writeModes(true)
+        }
       }
     },
-    [suspendInk, writeModes]
+    [stdin, suspendInk, writeModes]
   )
 
   // * bracketed paste & one paste listener live as long as the App, so Ink never
@@ -85,6 +122,7 @@ export function useTerminalModes({
     mountedRef.current = true
     writeModes(true)
     let pending = ''
+    let pendingAt = 0
 
     const suspendJob = () =>
     {
@@ -93,12 +131,7 @@ export function useTerminalModes({
         () =>
           new Promise<void>((resolve, reject) =>
           {
-            const resume = () =>
-            {
-              if (mountedRef.current) process.on('SIGTSTP', suspendJob)
-              resolve()
-            }
-            process.removeListener('SIGTSTP', suspendJob)
+            const resume = () => resolve()
             process.once('SIGCONT', resume)
             try
             {
@@ -107,18 +140,21 @@ export function useTerminalModes({
             catch (error)
             {
               process.removeListener('SIGCONT', resume)
-              if (mountedRef.current) process.on('SIGTSTP', suspendJob)
               reject(error)
             }
           })
       ).catch(() => undefined)
     }
+    suspendJobRef.current = suspendJob
 
     const handleData = (data: string | Buffer) =>
     {
       const raw = typeof data === 'string' ? data : data.toString()
-      const parsed = tokenizeTerminalChunk(raw, pending)
+      const parsed = tokenizeTerminalChunk(
+        joinHeldTail(pending, raw, pendingAt)
+      )
       pending = parsed.pending
+      pendingAt = Date.now()
       for (const token of parsed.tokens)
       {
         const event = toInputEvent(token)
@@ -140,6 +176,7 @@ export function useTerminalModes({
     return () =>
     {
       mountedRef.current = false
+      suspendJobRef.current = null
       internal_eventEmitter.removeListener('input', handleData)
       terminalControlEvents.removeListener('packet', handlePacket)
       process.removeListener('SIGTSTP', suspendJob)

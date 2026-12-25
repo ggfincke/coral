@@ -52,15 +52,15 @@ function parseCommand(input: string): ParsedCommand | null
   const withoutSlash = trimmed.slice(1)
   if (!withoutSlash) return null
 
-  const spaceIndex = withoutSlash.indexOf(' ')
-  if (spaceIndex === -1)
+  const nameEnd = withoutSlash.search(/\s/)
+  if (nameEnd === -1)
   {
     return { name: withoutSlash, args: '' }
   }
 
   return {
-    name: withoutSlash.slice(0, spaceIndex),
-    args: withoutSlash.slice(spaceIndex + 1).trim(),
+    name: withoutSlash.slice(0, nameEnd),
+    args: withoutSlash.slice(nameEnd).trim(),
   }
 }
 

@@ -747,13 +747,14 @@ test('streaming thinking preserves ANSI rows and only wraps newly completed line
   })
   assert.ok(completedWraps > beforeThemeChange)
 
-  const oversized = `completed-work-marker ${'v'.repeat(550_000)}\n`
+  const oversized = `completed-work-marker ${'v'.repeat(1_050_000)}\n`
   buildTranscriptLines({
     blocks: [],
     streaming: '',
     streamingThinking: oversized,
     width: 80,
   })
+  // size alone never drops the cache
   const firstOversized = completedWraps
   buildTranscriptLines({
     blocks: [],
@@ -761,7 +762,7 @@ test('streaming thinking preserves ANSI rows and only wraps newly completed line
     streamingThinking: oversized,
     width: 80,
   })
-  assert.ok(completedWraps > firstOversized)
+  assert.equal(completedWraps, firstOversized)
 })
 
 test('session list formatters sanitize session identifiers and models', () =>
@@ -1338,7 +1339,7 @@ test('/model honors command cancellation and reports only committed switches', a
       await dispatchCommand('/model next-model', abortedContext),
       true
     )
-    assert.equal(seenSignals.at(-1), aborted.signal)
+    assert.equal(seenSignals.at(-1)?.aborted, true)
     assert.equal(abortedSwitches, 0)
     assert.ok(!plain(abortedOutput.map(blockText)).includes('Switched model'))
     assert.match(

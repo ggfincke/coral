@@ -1,7 +1,14 @@
 // src/tui/App.tsx
 // render the interactive terminal view and route user input
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react'
 import { Box, Text, useApp, useStdout } from 'ink'
 import type { OutputBlock } from './transcript/types.js'
 import type { Agent } from '../agent/agent.js'
@@ -95,6 +102,7 @@ import {
   renderPromptBox,
   resolveApprovalKey,
 } from './run/approval-box.js'
+import { clearTimerRef } from './run/clear-timer-ref.js'
 import { buildStatusLine, describeRunStage } from './run/status-line.js'
 import { LineList } from './components/line-list.js'
 import { buildTodoPanel, buildTodoSummary } from './transcript/todo-panel.js'
@@ -144,6 +152,8 @@ const CTX_LOW_RATIO = 0.8
 const BACKTRACK_DOUBLE_ESC_MS = 700
 // quiet period after the last resize event before the transcript re-wraps
 const RESIZE_SETTLE_MS = 80
+// how long typing must stop before a letter can answer a prompt
+const PROMPT_QUIET_MS = 500
 
 interface SlashDispatchResult
 {
@@ -239,12 +249,30 @@ export default function App({
     draft: string
   } | null>(null)
   const [promptScrollOffset, setPromptScrollOffset] = useState(0)
+  // a prompt can open in the middle of a sentence meant for the message box, so
+  // letters answer it only after a quiet spell, which every letter restarts
+  const promptHeldRef = useRef(false)
+  const promptHoldTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const holdPromptKeys = useCallback(() =>
+  {
+    clearTimerRef(promptHoldTimerRef)
+    promptHeldRef.current = true
+    const timer = setTimeout(() =>
+    {
+      // keys that piled up behind a slow frame are read before the immediate
+      // runs, & they start a new spell
+      setImmediate(() =>
+      {
+        if (promptHoldTimerRef.current === timer) promptHeldRef.current = false
+      })
+    }, PROMPT_QUIET_MS)
+    promptHoldTimerRef.current = timer
+  }, [])
   const [scrollOffset, setScrollOffset] = useState(0)
   const [terminalSize, setTerminalSize] = useState({
     columns: terminal.columns ?? 80,
     rows: terminal.rows ?? 24,
   })
-  const previousLineCountRef = useRef(0)
   const {
     navigateUp,
     navigateDown,
@@ -271,8 +299,8 @@ export default function App({
   })
   const interactiveView = useMemo<InteractiveSessionView>(
     () => ({
-      restoreSession: (session, estimate) =>
-        interactiveViewRef.current.restoreSession(session, estimate),
+      restoreSession: (session, target) =>
+        interactiveViewRef.current.restoreSession(session, target),
       clearSession: () => interactiveViewRef.current.clearSession(),
       resetTokenUsage: (estimate) =>
         interactiveViewRef.current.resetTokenUsage(estimate),
@@ -373,8 +401,9 @@ export default function App({
   )
   {
     setQueueBinding({ agent, sessionId: sessionLabelId })
-    // assigning the first persisted id does not replace the conversation
-    if (queueBinding.agent !== agent || queueBinding.sessionId !== null)
+    // a first save or a move to a new file gives the same conversation an id;
+    // only another Agent or an unbound session ends it
+    if (queueBinding.agent !== agent || sessionLabelId === null)
     {
       setQueued(emptyMessageQueue())
     }
@@ -394,6 +423,7 @@ export default function App({
     rebuildTranscript,
     run: runAgentTurn,
     isRunning,
+    lastOutcome,
     stalled,
   } = useAgentTurn({
     initialSession: resumeSession,
@@ -459,8 +489,8 @@ export default function App({
   const currentCwd = agent?.getCwd() ?? cwd ?? getCwd()
 
   // say once per working dir and transcript when an instruction file was
-  // skipped for linking outside it (/resume, /clear, /undo, and compaction
-  // replace the transcript); /status repeats the notice
+  // not loaded (/resume, /clear, /undo, and compaction replace the
+  // transcript); /status repeats the notice
   const contextNoticeKey = useRef<string | null>(null)
   useEffect(() =>
   {
@@ -882,6 +912,21 @@ export default function App({
     ]
   )
   const transcriptLines = transcriptLayout.lines
+  // keep a scrolled-up view on the same rows; correcting it while rendering
+  // means no frame is drawn w/ the old offset
+  const [anchoredLineCount, setAnchoredLineCount] = useState(
+    transcriptLines.length
+  )
+  if (anchoredLineCount !== transcriptLines.length)
+  {
+    setAnchoredLineCount(transcriptLines.length)
+    if (scrollOffset > 0)
+    {
+      setScrollOffset(
+        Math.max(scrollOffset + transcriptLines.length - anchoredLineCount, 1)
+      )
+    }
+  }
   const stickyResult = useRef<OutputBlock | null>(null)
   const pendingExpansionAnchor = useRef<{
     block: OutputBlock
@@ -1073,8 +1118,6 @@ export default function App({
   useEffect(() =>
   {
     const nextLineCount = transcriptLines.length
-    const previousLineCount = previousLineCountRef.current
-
     const anchor = pendingExpansionAnchor.current
     if (anchor)
     {
@@ -1091,14 +1134,6 @@ export default function App({
           )
         )
     }
-    else if (scrollOffset > 0 && nextLineCount > previousLineCount)
-    {
-      setScrollOffset(
-        (current) => current + (nextLineCount - previousLineCount)
-      )
-    }
-
-    previousLineCountRef.current = nextLineCount
   }, [
     output,
     scrollOffset,
@@ -1117,6 +1152,16 @@ export default function App({
       setScrollOffset((current) => Math.min(current, maxOffset))
     })
   }, [maxOffset, scrollOffset])
+
+  // the spell starts when a prompt comes on screen, in the same commit that
+  // hands it the keys
+  const activePromptId = activePrompt?.id
+  useLayoutEffect(() =>
+  {
+    if (activePromptId === undefined || terminalTooSmall) return
+    holdPromptKeys()
+    return () => clearTimerRef(promptHoldTimerRef)
+  }, [activePromptId, holdPromptKeys, terminalTooSmall])
 
   useCoralInput(
     (ch, key) =>
@@ -1180,13 +1225,25 @@ export default function App({
           )
         }
         else if (step.kind === 'reject') settlePrompt(activePrompt.id, false)
-        else if (step.kind === 'exit') setRejectReason(null)
+        else if (step.kind === 'exit')
+        {
+          setRejectReason(null)
+          holdPromptKeys()
+        }
         return
       }
 
       if (activePrompt)
       {
         const action = resolveApprovalKey(activePrompt.kind, ch, key)
+        // esc & the ctrl chords work at once, & a wheel tick is not typing
+        const typed = !key.escape && !key.wheelUp && !key.wheelDown
+        if (typed && action !== 'abort' && action !== 'locked')
+        {
+          const held = promptHeldRef.current
+          holdPromptKeys()
+          if (held) return
+        }
         if (action === 'abort') abortRun()
         else if (action === 'locked') setLockedPromptId(activePrompt.id)
         else if (action === 'reason')
@@ -1503,6 +1560,14 @@ export default function App({
         {
           run: (work) => runOperation(commandOperation, work),
           recordHistory: () => addHistoryEntry(value.trim(), getSessionId()),
+          onHistoryError: (error) =>
+          {
+            if (!acceptsTerminal()) return
+            setOutput((prev) => [
+              ...prev,
+              systemBlock(`Prompt history not saved: ${toErrorMessage(error)}`),
+            ])
+          },
           setRunning: setCommandRunning,
           finish: () => finishCommand(commandOperation),
           onError: (error) =>
@@ -1860,7 +1925,7 @@ export default function App({
       promptActive ||
       commandRunning ||
       transitioningSession ||
-      jobsOpen ||
+      pickerOverlay ||
       queued.entries.length === 0 ||
       queued.paused
     )
@@ -1901,7 +1966,7 @@ export default function App({
     commandRunning,
     hasActiveOperation,
     isAcceptingTransitions,
-    jobsOpen,
+    pickerOverlay,
     promptActive,
     queued,
     runAgentTurn,
@@ -1954,7 +2019,9 @@ export default function App({
       !promptActive
     )
     {
-      message = 'turn complete'
+      // whoever interrupted a turn already knows it stopped
+      if (lastOutcome === 'complete') message = 'turn complete'
+      else if (lastOutcome === 'failed') message = 'turn failed'
     }
     else if (!prevPromptActiveRef.current && promptActive)
     {
@@ -1969,7 +2036,7 @@ export default function App({
     }
     prevRunStageRef.current = runStage
     prevPromptActiveRef.current = promptActive
-  }, [promptActive, runStage, terminalFocused])
+  }, [lastOutcome, promptActive, runStage, terminalFocused])
 
   // raw-mode payload: whole committed transcript as plain text
   const rawDump = useMemo(
@@ -2059,9 +2126,14 @@ export default function App({
           ),
         ])
       }
+      finally
+      {
+        // a prompt that opened behind the editor is on screen only now
+        holdPromptKeys()
+      }
       return edited
     },
-    [resetNavigation, suspendTerminal, setOutput]
+    [holdPromptKeys, resetNavigation, suspendTerminal, setOutput]
   )
 
   // the composer drops an editor result when the draft was reset meanwhile;
@@ -2148,6 +2220,9 @@ export default function App({
     if (
       !agent ||
       isRunning ||
+      hasActiveOperation() ||
+      // a waiting message starts its turn right after the last one ends
+      (queued.entries.length > 0 && !queued.paused) ||
       commandRunning ||
       transitioningSession ||
       promptActive ||
@@ -2160,9 +2235,11 @@ export default function App({
   }, [
     agent,
     commandRunning,
+    hasActiveOperation,
     isRunning,
     jobsOpen,
     promptActive,
+    queued,
     transitioningSession,
   ])
 
@@ -2318,7 +2395,14 @@ export default function App({
     >
       {terminalTooSmall && (
         <Text wrap="truncate-end" color={inkColor('warning')}>
-          Resize terminal to show controls and stats
+          {promptActive
+            ? 'Answer needed: enlarge the window'
+            : 'Enlarge the window to show controls'}
+        </Text>
+      )}
+      {terminalTooSmall && terminalSize.rows > 1 && (
+        <Text wrap="truncate-end" color={inkColor('warning')}>
+          {hasActiveOperation() ? 'ctrl+c interrupts' : 'ctrl+c quits'}
         </Text>
       )}
       {pagerVisible && !terminalTooSmall && (
@@ -2373,6 +2457,7 @@ export default function App({
               model={activeModel}
               host={host}
               suspendTerminal={suspendTerminal}
+              presenter={agent}
               onClose={() => setJobsOpen(false)}
             />
           ) : paletteVisible ? (

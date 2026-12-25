@@ -5,7 +5,7 @@ import { homedir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { writeFileSync } from 'node:fs'
 import type { CompactionResult } from '../../agent/agent.js'
-import { copyToClipboard } from '../../utils/clipboard.js'
+import { copyToClipboard, type ClipboardTarget } from '../../utils/clipboard.js'
 import { toErrorMessage } from '../../utils/errors.js'
 import { pluralize } from '../../utils/pluralize.js'
 import { style } from '../theme.js'
@@ -151,6 +151,14 @@ const redoCommand: Command = {
   },
 }
 
+// name only what is known to hold the text
+const COPY_TARGETS: Record<ClipboardTarget, string> = {
+  clipboard: 'clipboard',
+  tmux: 'the tmux buffer; it reaches the clipboard only if your terminal allows it',
+  terminal:
+    'the terminal; it reaches the clipboard only if your terminal allows it',
+}
+
 // /copy command
 
 const copyCommand: Command = {
@@ -159,6 +167,17 @@ const copyCommand: Command = {
     "Copy the last response (or its code block w/ 'code') to clipboard",
   async execute(args, ctx)
   {
+    const arg = args.trim().toLowerCase()
+    if (arg && arg !== 'code')
+    {
+      ctx.pushOutput(
+        systemBlock(
+          `Unknown option: "${arg}"\nUsage: ${style('user')('/copy')}, ${style('user')('/copy code')}`
+        )
+      )
+      return
+    }
+
     const text = lastAssistantText(ctx.agent.getMessages())
     if (!text)
     {
@@ -166,11 +185,10 @@ const copyCommand: Command = {
       return
     }
 
-    const wantCode = args.trim().toLowerCase() === 'code'
     let payload = text
     let label = 'response'
 
-    if (wantCode)
+    if (arg === 'code')
     {
       const block = lastCodeBlock(text)
       if (!block)
@@ -182,22 +200,19 @@ const copyCommand: Command = {
       label = 'code block'
     }
 
-    const result = await copyToClipboard(payload)
+    const result = await copyToClipboard(payload, ctx.signal)
     if (!result.ok)
     {
-      ctx.pushOutput(
-        systemBlock(
-          `Failed to copy: ${result.error ?? 'clipboard unavailable'}`
-        )
-      )
+      ctx.pushOutput(systemBlock(`Failed to copy: ${result.error}`))
       return
     }
 
     const lineCount = payload.split('\n').length
     const detail = pluralize(lineCount, 'line')
-    const transport = result.via ? ` · ${result.via}` : ''
     ctx.pushOutput(
-      systemBlock(`Copied last ${label} to clipboard (${detail}${transport})`)
+      systemBlock(
+        `Copied last ${label} to ${COPY_TARGETS[result.target]} (${detail} · ${result.via})`
+      )
     )
   },
 }
@@ -226,12 +241,12 @@ const exportCommand: Command = {
     let includeThinking = false
     for (let index = 0; index < tokens.length; index++)
     {
-      const token = tokens[index]!
-      if (token === 'tools' || token === '--tools') includeTools = true
-      else if (token === '--thinking') includeThinking = true
-      else if (token === 'file' && !asFile) asFile = true
+      const option = tokens[index]!.toLowerCase()
+      if (option === 'tools' || option === '--tools') includeTools = true
+      else if (option === '--thinking') includeThinking = true
+      else if (option === 'file' && !asFile) asFile = true
       else if (
-        token === '--file' &&
+        option === '--file' &&
         !asFile &&
         tokens[index + 1] &&
         !tokens[index + 1]!.startsWith('--')
@@ -274,19 +289,19 @@ const exportCommand: Command = {
 
     if (!asFile)
     {
-      const result = await copyToClipboard(markdown)
+      const result = await copyToClipboard(markdown, ctx.signal)
       if (!result.ok)
       {
         ctx.pushOutput(
           systemBlock(
-            `Failed to copy export: ${result.error ?? 'clipboard unavailable'} — try /export file`
+            `Failed to copy export: ${result.error} — try /export file`
           )
         )
         return
       }
       ctx.pushOutput(
         systemBlock(
-          `Exported ${markdown.length} chars of Markdown to clipboard (tools ${includeTools ? 'included' : 'omitted'}${result.via ? ` · ${result.via}` : ''})`
+          `Exported ${markdown.length} chars of Markdown to ${COPY_TARGETS[result.target]} (tools ${includeTools ? 'included' : 'omitted'} · ${result.via})`
         )
       )
       return
@@ -299,7 +314,12 @@ const exportCommand: Command = {
     )
     try
     {
-      writeFileSync(path, markdown, { encoding: 'utf-8', flag: 'wx' })
+      // an export can hold secrets from tool output, so only the user reads it
+      writeFileSync(path, markdown, {
+        encoding: 'utf-8',
+        flag: 'wx',
+        mode: 0o600,
+      })
     }
     catch (error)
     {

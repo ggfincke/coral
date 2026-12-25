@@ -3,6 +3,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { Agent } from '../../agent/agent.js'
+import { modelLookupKey } from '../../ollama/model-name.js'
 import { createInferenceClient } from '../../providers/router.js'
 import type { SessionData } from '../../session/types.js'
 import type { Model } from '../../types/inference.js'
@@ -134,22 +135,21 @@ export function useModelPicker(
 
       if (!isReopening)
       {
-        if (loadedModels.length === 1)
+        // a resumed session never moves to another model w/o being asked, even
+        // when only one is listed
+        const sessionKey =
+          initialSession && modelLookupKey(initialSession.meta.model)
+        const startModel = initialSession
+          ? loadedModels.find(
+              (loadedModel) => modelLookupKey(loadedModel.name) === sessionKey
+            )
+          : loadedModels.length === 1
+            ? loadedModels[0]
+            : undefined
+        if (startModel)
         {
-          chooseModel(loadedModels[0]!.name, initialSession)
+          chooseModel(startModel.name, initialSession)
           return
-        }
-
-        if (initialSession)
-        {
-          const sessionModel = loadedModels.find(
-            (loadedModel) => loadedModel.name === initialSession.meta.model
-          )
-          if (sessionModel)
-          {
-            chooseModel(sessionModel.name, initialSession)
-            return
-          }
         }
       }
 

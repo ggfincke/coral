@@ -158,7 +158,7 @@ test('0 ^ $ jump within the line', () =>
   assert.equal(press(engine, 'j', '$').cursorOffset, 13)
 })
 
-test('w/b/e walk words, skipping separators and punctuation', () =>
+test('w/b/e walk words and treat a punctuation run as its own word', () =>
 {
   const engine = createVimEngine('alpha beta\ngamma')
   assert.equal(press(engine, 'w').cursorOffset, 6)
@@ -175,7 +175,7 @@ test('w/b/e walk words, skipping separators and punctuation', () =>
   assert.equal(press(ends, 'e').cursorOffset, 15)
 
   const punct = createVimEngine('ab.c d')
-  assert.equal(press(punct, 'w').cursorOffset, 3)
+  assert.equal(press(punct, 'w').cursorOffset, 2)
   assert.equal(press(punct, 'b').cursorOffset, 0)
   const punctEnd = createVimEngine('ab.c d')
   assert.equal(press(punctEnd, 'e').cursorOffset, 1)
@@ -251,12 +251,12 @@ test('cw changes the word and hands off to INSERT', () =>
 {
   const engine = createVimEngine('foo bar baz')
   const changed = press(engine, 'c', 'w')
-  assert.equal(changed.value, 'bar baz')
+  assert.equal(changed.value, ' bar baz')
   assert.equal(changed.mode, 'insert')
   assert.equal(changed.cursorOffset, 0)
   press(engine, 'q', 'u', 'x')
   const exited = applyVimInput(engine, { escape: true })
-  assert.equal(exited.value, 'quxbar baz')
+  assert.equal(exited.value, 'qux bar baz')
   assert.equal(exited.mode, 'normal')
   assert.equal(exited.cursorOffset, 2)
 })
@@ -295,10 +295,10 @@ test('Unicode modal editing preserves whole graphemes across motions, registers,
   assert.equal(press(engine, 'x').value, 'e\u0301 word')
   assert.equal(press(engine, 'w').cursorOffset, 3)
   assert.equal(press(engine, 'b').cursorOffset, 0)
-  assert.equal(press(engine, 'c', 'w').value, 'word')
+  assert.equal(press(engine, 'c', 'w').value, ' word')
   press(engine, '🏳️‍🌈')
   assert.equal(applyVimInput(engine, { escape: true }).cursorOffset, 0)
-  assert.equal(vimView(engine).value, '🏳️‍🌈word')
+  assert.equal(vimView(engine).value, '🏳️‍🌈 word')
   assert.ok(vimView(engine).value.isWellFormed())
 
   const words = createVimEngine('cafe\u0301 next')

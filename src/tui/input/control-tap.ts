@@ -1,9 +1,10 @@
 // src/tui/input/control-tap.ts
-// forward the mouse & focus reports Ink 8 drops before its input event
+// forward & repair the terminal packets Ink 8 drops or splits
 
 import { EventEmitter } from 'node:events'
 import {
   isMouseOrFocusPacket,
+  joinHeldTail,
   tokenizeTerminalChunk,
 } from './terminal-input.js'
 
@@ -15,6 +16,47 @@ export const terminalControlEvents = new EventEmitter()
 // belongs to no packet
 const PENDING_TAIL_MS = 20
 
+const PASTE_START = '\x1b[200~'
+const PASTE_END = '\x1b[201~'
+/* eslint-disable no-control-regex */
+// xterm's modified-key form, which tmux sends by default & Ink drops
+const XTERM_KEY_RE = /\x1b\[27;(\d+);(\d+)~/g
+// a read can end inside a paste marker or a modified key
+const KEY_TAIL_RE = /\x1b\[(?:20{0,2}|27(?:;\d*){0,2})?$/
+const PASTE_END_TAIL_RE = /\x1b(?:\[(?:2(?:01?)?)?)?$/
+/* eslint-enable no-control-regex */
+
+// * Ink flushes a paste start cut after `ESC[`, `ESC[2` or `ESC[20` as keys, &
+// the pasted text could then answer an approval, so cut tails wait here
+function createPacketRepair(): (text: string) => string
+{
+  let held = ''
+  let heldAt = 0
+  let inPaste = false
+
+  return (text) =>
+  {
+    let rest = inPaste ? held + text : joinHeldTail(held, text, heldAt)
+    let repaired = ''
+    for (;;)
+    {
+      const marker = inPaste ? PASTE_END : PASTE_START
+      const at = rest.indexOf(marker)
+      const run = at < 0 ? rest : rest.slice(0, at + marker.length)
+      // pasted bytes stay as they are; keys become the CSI-u form Ink keeps
+      repaired += inPaste ? run : run.replace(XTERM_KEY_RE, '\x1b[$2;$1u')
+      if (at < 0) break
+      rest = rest.slice(run.length)
+      inPaste = !inPaste
+    }
+
+    const tail = inPaste ? PASTE_END_TAIL_RE : KEY_TAIL_RE
+    held = tail.exec(rest)?.[0] ?? ''
+    heldAt = Date.now()
+    return repaired.slice(0, repaired.length - held.length)
+  }
+}
+
 // wrap the stdin handed to render() so every chunk Ink reads is also scanned;
 // a Proxy keeps listeners & raw mode on the real stream
 export function tapTerminalControls(
@@ -23,29 +65,30 @@ export function tapTerminalControls(
 {
   let pending = ''
   let pendingAt = 0
-  const read = (size?: number) =>
+  const repair = createPacketRepair()
+  const read = (size?: number): string | null =>
   {
     const chunk: unknown = stdin.read(size)
-    if (chunk !== null)
+    if (chunk === null) return null
+    const text = repair(String(chunk))
+    if (!text) return read(size)
+
+    const now = Date.now()
+    if (now - pendingAt > PENDING_TAIL_MS) pending = ''
+    const parsed = tokenizeTerminalChunk(text, pending)
+    pending = parsed.pending
+    // a burst can end on the ESC that opens the next packet; a lone ESC
+    // read is the Escape key and is never held
+    if (!pending && text.length > 1 && text.endsWith('\x1b')) pending = '\x1b'
+    pendingAt = now
+    for (const token of parsed.tokens)
     {
-      const text = String(chunk)
-      const now = Date.now()
-      if (now - pendingAt > PENDING_TAIL_MS) pending = ''
-      const parsed = tokenizeTerminalChunk(text, pending)
-      pending = parsed.pending
-      // a burst can end on the ESC that opens the next packet; a lone ESC
-      // read is the Escape key and is never held
-      if (!pending && text.length > 1 && text.endsWith('\x1b')) pending = '\x1b'
-      pendingAt = now
-      for (const token of parsed.tokens)
+      if (isMouseOrFocusPacket(token))
       {
-        if (isMouseOrFocusPacket(token))
-        {
-          terminalControlEvents.emit('packet', token)
-        }
+        terminalControlEvents.emit('packet', token)
       }
     }
-    return chunk
+    return text
   }
 
   return new Proxy(stdin, {

@@ -1,32 +1,31 @@
 // src/tui/prompt/paste.ts
 // pure bracketed-paste handling for Coral's inline prompt
 
-const ESC = '\u001b'
-const PASTE_START_MARKER_RE = new RegExp(`${ESC}\\[200~`, 'g')
-const PASTE_END_MARKER_RE = new RegExp(`${ESC}\\[201~`, 'g')
-const OSC_PATTERN_RE = new RegExp(
-  `${ESC}\\][^\\x07${ESC}]*(?:\\x07|${ESC}\\\\)`,
-  'g'
-)
-const CSI_PATTERN_RE = new RegExp(`${ESC}\\[[0-9;:?]*[A-Za-z]`, 'g')
-// keep \t (\x09) & \n (\x0a); drop every other C0 control plus DEL
-const controlChar = (code: number): string => String.fromCharCode(code)
-const CONTROL_PATTERN_RE = new RegExp(
-  `[${controlChar(0)}-${controlChar(8)}${controlChar(11)}${controlChar(12)}${controlChar(14)}-${controlChar(31)}${controlChar(127)}]`,
-  'g'
-)
+import {
+  trimLeadingLowSurrogate,
+  trimTrailingHighSurrogate,
+} from '../../utils/ellipsize.js'
+import { sanitizeUntrustedText } from '../../utils/untrusted-text.js'
+
+/* eslint-disable no-control-regex */
+// OSC, DCS, SOS, PM & APC strings w/ their payload; one that never ends stops
+// at the line break. only ESC opens one: a bare C1 byte is mostly garbled text
+const CONTROL_STRING_RE =
+  /\x1b[\]PX^_](?:[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)|[^\x07\x1b\x9c\n]*)/g
+// any CSI, private forms like `ESC[>4;1m` & paste markers included
+const CSI_RE = /\x1b\[[0-?]*[ -/]*[@-~]/g
+/* eslint-enable no-control-regex */
 
 // pasted content can carry terminal styling from the source app; strip it so
 // a paste can never inject escape sequences into the composer
 export function sanitizePastedText(raw: string): string
 {
-  return raw
-    .replace(OSC_PATTERN_RE, '')
-    .replace(PASTE_START_MARKER_RE, '')
-    .replace(PASTE_END_MARKER_RE, '')
-    .replace(CSI_PATTERN_RE, '')
-    .replace(/\r\n?/g, '\n')
-    .replace(CONTROL_PATTERN_RE, '')
+  return sanitizeUntrustedText(
+    raw
+      .replace(/\r\n?/g, '\n')
+      .replace(CONTROL_STRING_RE, '')
+      .replace(CSI_RE, '')
+  )
 }
 
 // short pastes stay inline; confirmation is independent of this display choice
@@ -73,12 +72,12 @@ export function boundPastedText(text: string): BoundedPaste
     return { text, truncatedChars: 0 }
   }
 
-  const truncatedChars = text.length - (PASTE_KEEP_HEAD + PASTE_KEEP_TAIL)
+  // a cut inside an emoji drops the emoji, never half of it
+  const head = trimTrailingHighSurrogate(text.slice(0, PASTE_KEEP_HEAD))
+  const tail = trimLeadingLowSurrogate(text.slice(-PASTE_KEEP_TAIL))
+  const truncatedChars = text.length - head.length - tail.length
   return {
-    text:
-      text.slice(0, PASTE_KEEP_HEAD) +
-      `\n[Pasted text truncated: ${truncatedChars} chars dropped]\n` +
-      text.slice(text.length - PASTE_KEEP_TAIL),
+    text: `${head}\n[Pasted text truncated: ${truncatedChars} chars dropped]\n${tail}`,
     truncatedChars,
   }
 }

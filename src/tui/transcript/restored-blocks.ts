@@ -2,12 +2,22 @@
 // rebuild transcript blocks from saved messages
 
 import { FROZEN_SUMMARY_MARKER } from '../../agent/state/compaction.js'
+import type { ToolCallPresentation } from '../../tools/tool.js'
 import type { OllamaMessage } from '../../types/inference.js'
 import { parseStoredToolResult } from '../../types/tool-result.js'
 import { findUserTurnStarts, type UndoTurn } from '../../types/undo.js'
 import { capStoredOutput } from '../../utils/truncate-output.js'
 import type { OutputBlock, ToolCallBlock } from './types.js'
 import { formatMentionNotice } from '../prompt/mentions.js'
+
+// the active Agent, which labels a saved call the way it labels a live one
+export interface ToolCallPresenter
+{
+  presentToolCall: (
+    name: string,
+    args: Record<string, unknown>
+  ) => ToolCallPresentation | undefined
+}
 
 // the live transcript shows a compaction as a notice, never the handoff text
 const COMPACTED_CONTEXT_NOTICE = 'Earlier context compacted into a summary'
@@ -36,7 +46,8 @@ export function findCompactionHandoffs(
 // showed; turns older than the undo window keep the role-based view
 export function buildRestoredBlocks(
   messages: readonly OllamaMessage[],
-  undo: readonly UndoTurn[] = []
+  undo: readonly UndoTurn[] = [],
+  presenter?: ToolCallPresenter
 ): OutputBlock[]
 {
   const restoredBlocks: OutputBlock[] = []
@@ -91,12 +102,15 @@ export function buildRestoredBlocks(
       pendingCalls = []
       for (const call of msg.tool_calls ?? [])
       {
+        const args = call.function.arguments ?? {}
+        const display = presenter?.presentToolCall(call.function.name, args)
         const block: ToolCallBlock = {
           type: 'tool_call',
           toolName: call.function.name,
-          args: call.function.arguments,
+          args,
           callId: restoredBlocks.length,
           status: 'recorded',
+          ...(display ? { display } : {}),
         }
         restoredBlocks.push(block)
         pendingCalls.push(block)

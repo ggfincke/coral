@@ -58,9 +58,10 @@ test('expandability matches a full line split at the budget edges', () =>
   assert.equal(isExpandableBlock(resultBlock('bash', 30)), false)
   assert.equal(isExpandableBlock(resultBlock('bash', 31)), true)
   assert.equal(isExpandableBlock(resultBlock('bash', 10_000)), true)
-  // a trailing newline adds an empty last line, same as split('\n')
+  // a single trailing newline ends the last line instead of adding one
   assert.equal(isExpandableBlock(content(`${'x\n'.repeat(29)}x`)), false)
-  assert.equal(isExpandableBlock(content(`${'x\n'.repeat(30)}`)), true)
+  assert.equal(isExpandableBlock(content(`${'x\n'.repeat(30)}`)), false)
+  assert.equal(isExpandableBlock(content(`${'x\n'.repeat(31)}`)), true)
 })
 
 test('toggle flips only the newest tool result & reports its state', () =>
