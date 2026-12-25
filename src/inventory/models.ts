@@ -12,6 +12,10 @@ import {
   type HostedEffortSummary,
 } from '../config/model-controls.js'
 import {
+  envMaxPromptTokens,
+  type ResolvedContextWindow,
+} from '../config/context.js'
+import {
   resolveMemoryBudget,
   type MemoryBudget,
 } from '../config/memory-budget.js'
@@ -121,6 +125,22 @@ function hostedEffortFor(name: string): HostedEffortSummary | undefined
   }
 }
 
+// what to say about a local window. why its measurement is out of date or unused
+// comes first, then the prompt cap when that trimmed the window
+function localReason(
+  context: ResolvedContextWindow,
+  window: number,
+  sizingReason: string | undefined
+): string | undefined
+{
+  const measurement = context.staleMeasurement ?? context.ignoredMeasurement
+  if (measurement || window >= context.contextWindow)
+    return measurement ?? sizingReason
+  return envMaxPromptTokens() !== undefined
+    ? 'CORAL_MAX_PROMPT_TOKENS'
+    : 'context.maxPromptTokens'
+}
+
 // run an async mapper across items with a fixed concurrency ceiling
 async function mapBounded<T, R>(
   items: readonly T[],
@@ -182,7 +202,7 @@ export async function collectModelInventory(
   ])
 
   const localModels = sortLocalChatModels(listed.models)
-  const preferredModel = localModels[0]?.name
+  const preferredModel = resolvePreferredLocalModel(listed.models)
 
   const seen = new Set<string>(localModels.map((model) => model.name))
   const hostedModels: Model[] = []
@@ -400,12 +420,14 @@ export async function collectModelDetails(
         if (controls.context)
         {
           entry.window = effectiveWindow(controls.context)
-          if (entry.window < controls.context.contextWindow)
-            entry.reason = 'context.maxPromptTokens'
           entry.native = controls.context.nativeContext
         }
         if (controls.provenance) entry.provenance = controls.provenance
-        if (controls.reason) entry.reason ??= controls.reason
+        const reason =
+          controls.context && entry.window !== undefined
+            ? localReason(controls.context, entry.window, controls.reason)
+            : controls.reason
+        if (reason) entry.reason = reason
         attachRunningMetadata(entry, running, controls.digest)
         if (controls.context && controls.contextProfiles.length > 0)
         {

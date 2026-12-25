@@ -57,34 +57,61 @@ function modifiedAt(model: Model): number
   return Number.isNaN(timestamp) ? 0 : timestamp
 }
 
-// order local Ollama chat models w/ startup preference first, then newest
-export function sortLocalChatModels(models: readonly Model[]): Model[]
+// Ollama cloud models run on remote hardware instead of local memory
+export function isOllamaCloudModel(model: Pick<Model, 'remote_host'>): boolean
+{
+  return (
+    typeof model.remote_host === 'string' && model.remote_host.trim().length > 0
+  )
+}
+
+function matchedStartupModel(models: readonly Model[]): string | undefined
+{
+  const startupModel = resolveStartupModel()
+  const exact = models.find((model) => model.name === startupModel)?.name
+  if (exact) return exact
+  const startupKey = modelLookupKey(startupModel)
+  const keyMatches = models.filter(
+    (model) => modelLookupKey(model.name) === startupKey
+  )
+  return keyMatches.length === 1 ? keyMatches[0]!.name : undefined
+}
+
+function isRemoteChatModel(model: Model): boolean
+{
+  return (
+    parseModelRef(model.name).provider !== 'ollama' || isOllamaCloudModel(model)
+  )
+}
+
+// chat models w/ the startup preference first, local before cloud, then newest
+export function sortChatModels(
+  models: readonly Model[],
+  options: { localOnly?: boolean } = {}
+): Model[]
 {
   const byName = new Map<string, Model>()
   for (const model of models)
   {
     const name = model.name.trim()
     if (!name || byName.has(name)) continue
-    if (parseModelRef(name).provider !== 'ollama') continue
+    if (options.localOnly && parseModelRef(name).provider !== 'ollama') continue
     if (isEmbeddingOnlyModel(name)) continue
     byName.set(name, { ...model, name })
   }
 
-  const local = [...byName.values()]
-  const startupModel = resolveStartupModel()
-  const exactStartup = local.find((model) => model.name === startupModel)?.name
-  const startupKey = modelLookupKey(startupModel)
-  const keyMatches = exactStartup
-    ? []
-    : local.filter((model) => modelLookupKey(model.name) === startupKey)
-  const preferred =
-    exactStartup ?? (keyMatches.length === 1 ? keyMatches[0]!.name : undefined)
+  const chat = [...byName.values()]
+  const preferred = matchedStartupModel(chat)
 
-  return local.sort((left, right) =>
+  return chat.sort((left, right) =>
   {
     const leftPreferred = preferred !== undefined && left.name === preferred
     const rightPreferred = preferred !== undefined && right.name === preferred
     if (leftPreferred !== rightPreferred) return leftPreferred ? -1 : 1
+
+    const leftRemote = isRemoteChatModel(left)
+    const rightRemote = isRemoteChatModel(right)
+    if (leftRemote !== rightRemote) return leftRemote ? 1 : -1
 
     const dateDiff = modifiedAt(right) - modifiedAt(left)
     if (dateDiff !== 0) return dateDiff
@@ -92,12 +119,22 @@ export function sortLocalChatModels(models: readonly Model[]): Model[]
   })
 }
 
-// pick the preferred local Ollama chat model; never chooses a hosted model
+// order local Ollama chat models w/ startup preference first, then newest
+export function sortLocalChatModels(models: readonly Model[]): Model[]
+{
+  return sortChatModels(models, { localOnly: true })
+}
+
+// pick the preferred Ollama chat model: an explicit startup model wins,
+// otherwise only local models (never hosted or Ollama cloud models)
 export function resolvePreferredLocalModel(
   models: readonly Model[]
 ): string | undefined
 {
-  return sortLocalChatModels(models)[0]?.name
+  const sorted = sortLocalChatModels(models)
+  const preferred = matchedStartupModel(sorted)
+  if (preferred) return preferred
+  return sorted.find((model) => !isOllamaCloudModel(model))?.name
 }
 
 export interface HostedEffortSummary

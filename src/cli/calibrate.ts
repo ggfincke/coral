@@ -1,7 +1,6 @@
 // src/cli/calibrate.ts
 // measure how large a context window this machine can run for one model
 
-import { availableModelNames } from '../acp/model-config.js'
 import { CalibrationStop, systemMemoryMeter } from '../calibration/machine.js'
 import {
   CalibrationRun,
@@ -22,6 +21,7 @@ import {
   resolveMemoryBudget,
   type MemoryKind,
 } from '../config/memory-budget.js'
+import { resolvePreferredLocalModel } from '../config/model-controls.js'
 import { OllamaClient } from '../ollama/client.js'
 import { parseModelRef } from '../providers/model-ref.js'
 import { formatElapsed } from '../tui/shell/metrics.js'
@@ -150,7 +150,7 @@ function finish(
 // the model a plain coral launch would offer first
 function startupModel(installed: readonly Model[]): string
 {
-  const [model] = availableModelNames(installed)
+  const model = resolvePreferredLocalModel(installed)
   if (!model) throw new Error('No installed model found. Run: ollama pull')
   return model
 }
@@ -187,10 +187,15 @@ function windowName(window: number): string
 
 function describeMemory(trial: CalibrationTrial, kind: MemoryKind): string
 {
-  if (kind === 'unified') return `${Math.round(trial.modelShare * 100)}% of RAM`
+  const split = 'partly on the CPU'
+  if (kind === 'unified')
+  {
+    const share = `${Math.round(trial.modelShare * 100)}% of RAM`
+    return trial.fullyOnGpu ? share : `${share}, ${split}`
+  }
   return trial.fullyOnGpu
     ? `${count(Math.floor(trial.lowestFreeBytes / MiB))} MiB free`
-    : 'partly on the CPU'
+    : split
 }
 
 function describeProgress(
@@ -264,7 +269,8 @@ function describePlan(setup: CalibrationSetup): string
   ].join('\n')
 }
 
-// a window can be filled twice, & its worst reading is the one that decided
+// a window can be filled twice, & its worst reading is the one that decided. on
+// a Mac a load that did not fit on the GPU is worse than any that did
 function worstConfirmTrial(
   trials: readonly CalibrationTrial[],
   window: number,
@@ -272,7 +278,9 @@ function worstConfirmTrial(
 ): CalibrationTrial
 {
   const pressure = (trial: CalibrationTrial) =>
-    kind === 'discrete' ? -trial.lowestFreeBytes : trial.modelShare
+    kind === 'discrete'
+      ? -trial.lowestFreeBytes
+      : trial.modelShare + (trial.fullyOnGpu ? 0 : 1)
   return trials
     .filter((trial) => trial.kind === 'confirm' && trial.window === window)
     .reduce((worst, trial) =>

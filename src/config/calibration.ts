@@ -207,6 +207,13 @@ export function checkCalibration(
   const mismatch = conditionMismatch(record, current)
   if (mismatch) return { status: 'ignored', reason: mismatch }
 
+  if (!record.machine.gpu || !current.machine.gpu)
+  {
+    return {
+      status: 'stale',
+      reason: `the ${record.machine.platform === 'darwin' ? 'Mac chip' : 'GPU'} is unknown`,
+    }
+  }
   if (!record.ollamaVersion || !current.ollamaVersion)
     return { status: 'stale', reason: 'the Ollama version is unknown' }
   if (record.ollamaVersion !== current.ollamaVersion)
@@ -231,7 +238,9 @@ function conditionMismatch(
   const now = current.machine
   if (was.platform !== now.platform || was.arch !== now.arch)
     return 'the operating system or CPU type changed'
-  if (was.memoryKind !== now.memoryKind || was.gpu !== now.gpu)
+  // a name that could not be read is no proof of other hardware
+  const otherGpu = was.gpu && now.gpu && was.gpu !== now.gpu
+  if (was.memoryKind !== now.memoryKind || otherGpu)
     return `the ${was.platform === 'darwin' ? 'Mac chip' : 'GPU'} changed`
   if (was.memoryBytes !== now.memoryBytes)
     return `the amount of ${was.memoryKind === 'discrete' ? 'VRAM' : 'RAM'} changed`

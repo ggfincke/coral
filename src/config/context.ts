@@ -23,6 +23,7 @@ import {
 } from '../ollama/model-name.js'
 import { readOllamaVersion } from '../ollama/server-version.js'
 import type { Model, ModelInfo } from '../types/inference.js'
+import { raceAbort } from '../utils/abort.js'
 import { isPlainObject, positiveInteger } from '../utils/guards.js'
 
 // reserve a fixed fraction of unified memory for the GPU on Apple Silicon
@@ -142,6 +143,8 @@ export interface ResolvedContextWindow
   staleMeasurement?: string
   // why a measurement for this model was not used
   ignoredMeasurement?: string
+  // why the estimate rests on system RAM instead of VRAM
+  memoryProbeFailure?: string
   // active profile from profileOptions when a usable local measurement exists
   activeProfile?: ContextProfile
   // distinct effective profile choices from a usable local measurement,
@@ -302,6 +305,48 @@ function userMinNumCtx(): number | undefined
   const raw = loadUserConfig().ollama
   const value = isPlainObject(raw) ? raw.minNumCtx : undefined
   return Number.isInteger(value) ? positiveInteger(value) : undefined
+}
+
+// values in the ollama section that the readers above & the startup model skip
+export function ollamaConfigIssues(): string[]
+{
+  const raw = loadUserConfig().ollama
+  if (raw === undefined) return []
+  if (!isPlainObject(raw)) return ['~/.coral.json: ollama must be an object']
+  const { kvCacheType, contextProfile, defaultModel, minNumCtx } = raw
+  const oneOf = (names: Iterable<string>) => `one of ${[...names].join(', ')}`
+  const expected: Array<readonly [string, unknown, boolean, string]> = [
+    [
+      'kvCacheType',
+      kvCacheType,
+      typeof kvCacheType === 'string' &&
+        KV_ELEMENT_BYTES.has(kvCacheType.trim().toLowerCase()),
+      oneOf(KV_ELEMENT_BYTES.keys()),
+    ],
+    [
+      'contextProfile',
+      contextProfile,
+      parseContextProfile(contextProfile) !== undefined,
+      oneOf(CONTEXT_PROFILES),
+    ],
+    [
+      'defaultModel',
+      defaultModel,
+      typeof defaultModel === 'string' && defaultModel.trim() !== '',
+      'a nonempty string',
+    ],
+    [
+      'minNumCtx',
+      minNumCtx,
+      userMinNumCtx() !== undefined,
+      'a positive integer',
+    ],
+  ]
+  return expected.flatMap(([key, value, valid, wanted]) =>
+    value === undefined || valid
+      ? []
+      : [`~/.coral.json: ollama.${key} is ignored, expected ${wanted}`]
+  )
 }
 
 // estimate full-attention KV-cache bytes per token, or return undefined when
@@ -484,7 +529,9 @@ async function resolveMeasurement(
     ollamaVersion,
     runner,
   })
-  if (check.status === 'ignored') return { ignored: check.reason }
+  // the hardware did not change when VRAM just could not be read
+  if (check.status === 'ignored')
+    return { ignored: memory.probeFailure ?? check.reason }
   const windows = selectCalibratedWindows(
     record.trials,
     record.machine.memoryKind,
@@ -517,7 +564,8 @@ async function resolveLocalWindow(
   } = deps
   const nativeContext = info.contextLength
   const manifest = await resolveModelManifest(model, listModels, signal)
-  const memory = await deps.memory
+  // a hung GPU tool can take ten seconds, so a cancel does not wait for it
+  const memory = await raceAbort(Promise.resolve(deps.memory), signal)
   const measured = await resolveMeasurement(
     manifest.digest,
     host,
@@ -598,6 +646,9 @@ async function resolveLocalWindow(
         : undefined,
     ignoredMeasurement:
       measured?.window === undefined ? measured?.ignored : undefined,
+    ...(memory.probeFailure && !manifest.remote
+      ? { memoryProbeFailure: memory.probeFailure }
+      : {}),
     ...(activeProfile ? { activeProfile } : {}),
     ...(profileOptions ? { profileOptions } : {}),
     provenance,

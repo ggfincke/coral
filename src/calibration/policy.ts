@@ -15,6 +15,10 @@ const KiB = 1_024
 // smaller windows leave a coding turn too little room to be worth pinning
 export const MIN_MEASURED_WINDOW = 16 * KiB
 
+// long enough to show how long documents tokenize & whether prompts are reused,
+// since MLX saves its place only every several thousand tokens. reads in seconds
+export const SAMPLE_TOKENS = 20_000
+
 // fine steps where a GPU runs out, coarse ones where a prompt takes minutes
 const FINE_STEP = 8 * KiB
 const FINE_LIMIT = 256 * KiB
@@ -77,13 +81,21 @@ export function nextSearch(
 ): number | undefined
 {
   const searched = trials.filter((trial) => trial.kind === 'search')
-  // one short request is still needed for the prompt density & weights
-  if (!plan.allocatesAtLoad)
-    return searched.length === 0 ? plan.firstConfirm : undefined
-
   const meets = (trial: CalibrationTrial) =>
     trialMeetsProfile(trial, plan.memoryKind, 'aggressive')
   const { windows } = plan
+  if (!plan.allocatesAtLoad)
+  {
+    // one load is still needed for the weights & a long sample. keep it small,
+    // since a runner w/o a name may claim its whole cache at load after all
+    if (searched.length === 0)
+      return (
+        windows.find((next) => promptLimit(next) >= SAMPLE_TOKENS) ?? windows[0]
+      )
+    const smallerLeft = searched.every((trial) => trial.window !== windows[0])
+    return smallerLeft && !searched.some(meets) ? windows[0] : undefined
+  }
+
   const low = searched
     .filter(meets)
     .reduce((best, trial) => Math.max(best, windows.indexOf(trial.window)), -1)
@@ -124,11 +136,11 @@ export function nextConfirm(
     trialMeetsProfile(trial, plan.memoryKind, profile)
   const searched = trials.filter((trial) => trial.kind === 'search')
   // weights that miss the limit almost empty miss it at every window
-  if (!plan.allocatesAtLoad && !searched.every(meets)) return undefined
+  if (!plan.allocatesAtLoad && searched.length > 0 && !searched.some(meets))
+    return undefined
 
   const confirmed = passingWindows(trials, plan.memoryKind, profile).at(-1) ?? 0
   const missed = trials
-    .filter((trial) => trial.kind === 'confirm' || plan.allocatesAtLoad)
     .filter((trial) => !meets(trial))
     .reduce((best, trial) => Math.min(best, trial.window), Infinity)
   const open = plan.windows.filter(

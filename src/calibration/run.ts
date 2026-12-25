@@ -42,6 +42,7 @@ import {
 } from '../types/inference.js'
 import { toErrorMessage } from '../utils/errors.js'
 import {
+  batteryStop,
   CalibrationStop,
   gainedMemory,
   MemoryFloorError,
@@ -59,6 +60,7 @@ import {
   nextConfirm,
   nextSearch,
   promptLimit,
+  SAMPLE_TOKENS,
   windowGrid,
   type WindowPlan,
 } from './policy.js'
@@ -74,8 +76,8 @@ import {
 const MAX_ANSWER_TOKENS = 1_024
 // short prompt answers a model needs right before losing them means anything
 const MIN_CONTROL_CORRECT = 6
-// long documents came out up to 1.8% denser than the short one they are first
-// sized from, which is enough to pass the edge of a 1M window
+// long documents came out up to 1.8% denser than a short one, which is enough to
+// pass the edge of a 1M window, so the first full prompt leaves some room
 const FIRST_FILL_SHARE = 0.98
 // share of the input limit a confirm has to read fresh, & a floor on the
 // server's token counts that keeps the generated document finite
@@ -92,9 +94,6 @@ const MAX_REUSED_TIME_SHARE = 0.25
 // hybrid models on llama.cpp only rewind to a checkpoint one batch (up to 2,048
 // tokens) before the end, which is most of a short prompt
 const MAX_REREAD_TOKENS = 4_096
-// MLX saves its place only every several thousand tokens, so a longer document
-// settles what the short one cannot, & still reads in seconds
-const REUSE_PROBE_TOKENS = 20_000
 // outOfMemorySubstrings in Ollama 0.40.25 llm/status.go, in lowercase
 const OUT_OF_MEMORY = [
   'out of memory',
@@ -108,6 +107,8 @@ const OUT_OF_MEMORY = [
   'vk_error_out_of_device_memory',
   'erroroutofmemory',
   'failed to reserve graph',
+  // Ollama's own words when even system RAM cannot take the load
+  'model is too large for system memory',
 ]
 // the load check in Ollama 0.40.25 mlxrunner/client.go
 const MLX_TOO_LARGE =
@@ -186,6 +187,10 @@ interface Reply
   cut?: boolean
 }
 
+// what a document was made for: the questions alone, a first look at how long
+// ones tokenize, or filling the window
+type DocumentSize = 'short' | 'sample' | 'full'
+
 // what this run last asked the server to load
 interface LoadedWindow
 {
@@ -197,8 +202,8 @@ interface LoadedWindow
   // our runner as the server last reported it
   runner?: RunningModel
   document: string
-  // the document was made to fill the window, & a confirm accepted it
-  long: boolean
+  size: DocumentSize
+  // a confirm accepted the document as filling the window
   filled: boolean
   // reply that read the document into the cache, & its question
   first?: { question: Question; reply: Reply }
@@ -225,6 +230,12 @@ export async function prepareCalibration(
     )
   await meter.checkPower()
   await meter.readFree()
+  const machine = await resolveMachineIdentity(memory)
+  // a record w/o the chip name could never be matched to this Mac again
+  if (memory.kind === 'unified' && !machine.gpu)
+    throw new CalibrationStop(
+      'The name of this Mac chip could not be read. Try again.'
+    )
 
   const models = await client.listModels(signal)
   const model = pickModel(models)
@@ -271,7 +282,7 @@ export async function prepareCalibration(
       resolved.contextWindow,
       usefulLocalContextWindow(resolved.maxPromptTokens)
     ),
-    machine: await resolveMachineIdentity(memory),
+    machine,
     kvCacheType: resolveKvCacheType(),
     ollamaVersion: await readOllamaVersion(host, signal),
     runner: info.runner,
@@ -322,8 +333,8 @@ export class CalibrationRun
   private lastConfirm?: { trial: CalibrationTrial; before: Baseline }
   private remeasures = 0
   private documents = 0
-  // from the last full prompt, or the short one until there is one
-  private density?: { tokensPerChar: number; full: boolean }
+  // from the last full prompt, or the longest document read until there is one
+  private density?: { tokensPerChar: number; from: DocumentSize }
 
   constructor(
     private readonly setup: CalibrationSetup,
@@ -340,10 +351,9 @@ export class CalibrationRun
     {
       const trial = await this.measure('search', next)
       // the first load that fits already holds the short document
-      if (this.trials.length === 1 && this.fits(trial))
-      {
-        if (await this.askControl(0)) await this.probeReuse()
-      }
+      if (!this.control[0] && this.fits(trial)) await this.askControl(0)
+      // running out of memory while asked fails the trial after all
+      if (this.fits(trial)) await this.readSample()
       next = nextSearch(plan, this.trials)
     }
 
@@ -358,8 +368,9 @@ export class CalibrationRun
       // ask now, while the prompt that filled this window is still cached
       verdict = await this.judge(aggressive)
       if (verdict === 'missed') continue
-      await this.confirm('default')
-      await this.confirm('safe')
+      const askBelow = verdict === 'lost' ? aggressive : undefined
+      await this.confirm('default', plan, askBelow)
+      await this.confirm('safe', plan, askBelow)
       await this.checkFinalConfirm()
       // a trial dropped on the way leaves a gap to measure again
     } while (
@@ -428,10 +439,11 @@ export class CalibrationRun
   }
 
   // fill windows for a profile until none larger is expected to fit; true when
-  // it measured any
+  // it measured any. askBelow is a window that lost its answers
   private async confirm(
     profile: ContextProfile,
-    plan = this.setup.plan
+    plan = this.setup.plan,
+    askBelow?: number
   ): Promise<boolean>
   {
     let next = nextConfirm(plan, this.trials, profile)
@@ -439,12 +451,27 @@ export class CalibrationRun
     while (next !== undefined)
     {
       await this.measure('confirm', next)
+      if (askBelow !== undefined) await this.askWhileLoaded(askBelow)
       next = nextConfirm(plan, this.trials, profile)
     }
     return true
   }
 
-  // the window kept by a step down was loaded again, & a worse reading may rule
+  // a step down asks about the largest confirmed window next. ask now if that is
+  // the one just filled, since asking later means filling it again
+  private async askWhileLoaded(limit: number): Promise<void>
+  {
+    const next = confirmedWindows(this.setup.plan, this.trials).findLast(
+      (window) => window < limit && this.judged.get(window) !== 'lost'
+    )
+    if (next === undefined || this.judged.has(next)) return
+    if (this.loaded?.window !== next || !this.loaded.filled) return
+    // its memory still counts for the smaller profiles unless it was dropped
+    if ((await this.judge(next, true)) === 'missed')
+      this.lastConfirm = undefined
+  }
+
+  // the window kept by a step down may be loaded again, & a worse reading can rule
   // it out for the smaller profiles while a window below it still fits them
   private async confirmBelowCap(capWindow: number): Promise<void>
   {
@@ -495,7 +522,8 @@ export class CalibrationRun
     const { meter, signal } = this.deps
     const { memoryBytes } = this.setup.plan
     await this.unload(signal)
-    await meter.checkPower()
+    const stop = await batteryStop(meter)
+    if (stop) throw stop
     const baseline = await settledBaseline(
       meter,
       signal,
@@ -519,7 +547,7 @@ export class CalibrationRun
       sent: false,
       owned: false,
       document: '',
-      long: false,
+      size: 'short',
       filled: false,
     }
     const { value, error, lowestFree } =
@@ -632,27 +660,37 @@ export class CalibrationRun
   }
 
   // a prompt at the Agent's input limit, sized from the server's own counts
-  private async fillWindow(): Promise<WatchedRequest<Reply>>
+  private fillWindow(): Promise<WatchedRequest<Reply>>
   {
     const limit = promptLimit(this.loaded!.window)
-    const { tokensPerChar, full } = this.density!
-    const chars = (full ? limit : limit * FIRST_FILL_SHARE) / tokensPerChar
-    this.loaded!.long = true
-    const fill = (size: number) =>
+    const sized = this.density!.from === 'full'
+    this.loaded!.size = 'full'
+    return this.readLong(sized ? limit : limit * FIRST_FILL_SHARE, limit)
+  }
+
+  // read a long document of about this many tokens, & once more at the right
+  // size when Ollama refuses it as too long
+  private async readLong(
+    tokens: number,
+    limit: number
+  ): Promise<WatchedRequest<Reply>>
+  {
+    const chars = tokens / this.density!.tokensPerChar
+    const read = (size: number) =>
       this.read(
         longDocument(this.documentId(), Math.floor(size)),
         questionsFor(0)[0]!
       )
     try
     {
-      return await fill(chars)
+      return await read(chars)
     }
     catch (error)
     {
       // a refusal names the real size, or omits counts under shift: false
-      const refusal = error instanceof CalibrationStop ? error.cause : undefined
-      if (!(refusal instanceof PromptOverflowError)) throw error
-      return fill(
+      const refusal = promptRefusal(error)
+      if (!refusal) throw error
+      return read(
         refusal.promptTokens === undefined
           ? chars * UNCOUNTED_REFUSAL_SHARE
           : (chars * limit) / refusal.promptTokens
@@ -662,7 +700,7 @@ export class CalibrationRun
 
   private readShort(round: number): Promise<WatchedRequest<Reply>>
   {
-    this.loaded!.long = false
+    this.loaded!.size = 'short'
     return this.read(
       shortDocument(this.documentId(), round),
       questionsFor(round)[0]!
@@ -793,9 +831,9 @@ export class CalibrationRun
         throw new CalibrationStop(
           `Answers got worse at ${from} tokens and could not be checked at ${window}.`
         )
-      // worse answers & running out of memory both mean going smaller, so what
-      // this window used no longer matters
-      this.lastConfirm = undefined
+      // worse answers & running out of memory both mean going smaller, but a
+      // window that only lost answers still says what the smaller ones use
+      if (verdict === 'missed') this.lastConfirm = undefined
       window = await this.confirmedBelow(window)
     }
     throw new CalibrationStop(
@@ -846,22 +884,29 @@ export class CalibrationRun
     return true
   }
 
-  // ask twice about a longer document when the short one looked reread
-  private async probeReuse(): Promise<void>
+  // read a longer document in the first window that holds one, so the first full
+  // prompt is sized from it. ask about it twice when the short one looked reread
+  private async readSample(): Promise<void>
   {
     if (
-      this.reusesPrompt ||
-      promptLimit(this.loaded!.window) < REUSE_PROBE_TOKENS
+      this.density!.from !== 'short' ||
+      promptLimit(this.loaded!.window) < SAMPLE_TOKENS
     )
       return
-    const chars = REUSE_PROBE_TOKENS / this.density!.tokensPerChar
-    const [first, second] = questionsFor(0)
-    const read = await this.read(
-      longDocument(this.documentId(), Math.floor(chars)),
-      first!
-    )
-    if (!read.value) return
-    const { value } = await this.ask(second!)
+    this.loaded!.size = 'sample'
+    let read: WatchedRequest<Reply>
+    try
+    {
+      read = await this.readLong(SAMPLE_TOKENS, SAMPLE_TOKENS)
+    }
+    catch (error)
+    {
+      // the sample only sharpens an estimate, so a run goes on w/o one
+      if (promptRefusal(error)) return
+      throw error
+    }
+    if (!read.value || this.reusesPrompt) return
+    const { value } = await this.ask(questionsFor(0)[1]!)
     if (!value) return
     this.reuseProbed = true
     this.reusesPrompt = isReused(value, read.value)
@@ -897,7 +942,7 @@ export class CalibrationRun
       if (filled) cut.push(reply.cut === true)
       answers.push(isCorrect(question, reply.text))
     }
-    // a later short round looks reread on MLX, which would undo probeReuse
+    // a later short round looks reread on MLX, which would undo readSample
     if (!filled && round === 0) this.reusesPrompt = reused
     return { answers, cut }
   }
@@ -1035,8 +1080,9 @@ export class CalibrationRun
       throw new CalibrationStop(
         `Ollama reported ${reply.promptTokens} prompt tokens for ${chars} characters, so no prompt can be sized.`
       )
-    const full = this.loaded!.long
-    if (full || !this.density?.full) this.density = { tokensPerChar, full }
+    const from = this.loaded!.size
+    if (from !== 'short' || (this.density?.from ?? 'short') === 'short')
+      this.density = { tokensPerChar, from }
   }
 
   // the server must hold our runner & nothing else. after running out of memory
@@ -1126,6 +1172,13 @@ function otherRunner(running: readonly RunningModel[]): CalibrationStop
   return new CalibrationStop(
     `Something else is using Ollama: it now has ${describe(running)} loaded.`
   )
+}
+
+// the server's refusal of a prompt as too long, when that ended a request
+function promptRefusal(error: unknown): PromptOverflowError | undefined
+{
+  const cause = error instanceof CalibrationStop ? error.cause : undefined
+  return cause instanceof PromptOverflowError ? cause : undefined
 }
 
 // only these say the window itself is too large. the wording is matched in what
