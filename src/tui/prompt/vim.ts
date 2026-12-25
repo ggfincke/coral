@@ -62,6 +62,19 @@ interface PendingChangeInsert
   start: number
 }
 
+// what Vim would read after a command: one key, a motion or text object, a
+// line up to Enter, or text up to Esc
+type SkipUntil = 'key' | 'motion' | 'enter' | 'escape'
+
+// a command Coral lacks, still taking the keys that belong to it
+interface SkippedCommand
+{
+  name: string
+  until: SkipUntil
+  // `c` starts typing once its motion is complete
+  thenText: boolean
+}
+
 interface VimState
 {
   mode: VimMode
@@ -72,6 +85,7 @@ interface VimState
   pendingOperator: Operator | null
   pendingObject: 'i' | 'a' | null
   pendingG: boolean
+  skipped: SkippedCommand | null
   cmdlineActive: boolean
   cmdlineText: string
   stickyHint: string | null
@@ -89,6 +103,16 @@ type CharKind = 'blank' | 'word' | 'punctuation'
 
 const OPERATORS: Operator[] = ['d', 'c', 'y']
 const MOTION_TARGETS = ['h', 'j', 'k', 'l', '0', '^', '$', 'w', 'b', 'e']
+// one-key forms of an operator w/ its motion
+const SHORT_CHANGES: Record<string, ChangeSpec> = {
+  C: { operator: 'c', target: '$' },
+  D: { operator: 'd', target: '$' },
+  s: { operator: 'c', target: 'l' },
+  S: { operator: 'c', target: '' },
+}
+// Vim's motions & text objects Coral lacks; after `c` they still start typing
+const MISSING_MOTIONS = "WBEGHLMnN(){}*#%;,|+-_fFtTg'`[]/? \n"
+const MISSING_OBJECTS = 'WspbBt<>`'
 const CLOSER_FOR: Record<string, string> = {
   '(': ')',
   '[': ']',
@@ -758,19 +782,168 @@ function enterInsert(state: VimState, cursor: number): void
   state.cursor = cursor
 }
 
+function cancelPending(state: VimState): void
+{
+  state.pendingOperator = null
+  state.pendingObject = null
+  state.pendingG = false
+  state.countPending = false
+  state.skipped = null
+}
+
+// the key as Vim writes it, for hints
+function keyName(key: VimKey): string
+{
+  const ch = key.input ?? ''
+  if (key.return || ch === '\n') return '<CR>'
+  if (key.backspace) return '<BS>'
+  if (key.delete) return '<Del>'
+  if (ch === ' ') return '<Space>'
+  return /\S/.test(ch) ? ch : '<key>'
+}
+
+// what else a motion takes; null when the key completes it
+function skipAfterMotion(ch: string): SkipUntil | null
+{
+  if (!ch) return null
+  if ("fFtTg'`[]".includes(ch)) return 'key'
+  return '/?'.includes(ch) ? 'enter' : null
+}
+
+function skipAfterCommand(ch: string): SkipUntil | null
+{
+  if ('rm"@qzZ'.includes(ch)) return 'key'
+  if ('<>='.includes(ch)) return 'motion'
+  if ('RvV'.includes(ch)) return 'escape'
+  return ch === '!' ? 'enter' : skipAfterMotion(ch)
+}
+
+function skipAfterG(ch: string): SkipUntil | null
+{
+  if (!ch) return null
+  if ("r'`".includes(ch)) return 'key'
+  if ('uU~qwc@'.includes(ch)) return 'motion'
+  return 'iIRvhH'.includes(ch) ? 'escape' : null
+}
+
+// a hint alone is not enough: the keys that belong to a command Coral lacks
+// must go w/ it, or they run as commands of their own
+function skipCommand(
+  state: VimState,
+  name: string,
+  until: SkipUntil | null,
+  thenText = false
+): void
+{
+  if (until) state.skipped = { name, until, thenText }
+  else if (thenText) state.skipped = { name, until: 'escape', thenText: false }
+  else state.stickyHint = `not supported: ${name}`
+}
+
+// counts are not supported; swallow them so the `0` in `10x` is not a motion
+function isCountKey(state: VimState, ch: string): boolean
+{
+  return /^[1-9]$/.test(ch) || (state.countPending && ch === '0')
+}
+
+function applySkippedInput(
+  state: VimState,
+  skipped: SkippedCommand,
+  key: VimKey
+): void
+{
+  const ch = key.input ?? ''
+  if (skipped.until === 'escape') return
+  if (skipped.until === 'enter' && !key.return && ch !== '\n') return
+  if (skipped.until === 'motion')
+  {
+    if (isCountKey(state, ch))
+    {
+      state.countPending = true
+      return
+    }
+    state.countPending = false
+    const until = ch === 'i' || ch === 'a' ? 'key' : skipAfterMotion(ch)
+    if (until)
+    {
+      state.skipped = { ...skipped, until }
+      return
+    }
+  }
+  state.skipped = null
+  skipCommand(state, skipped.name, null, skipped.thenText)
+}
+
+function changeText(state: VimState, change: ChangeSpec): void
+{
+  if (applyOperator(state, change.operator, change.target))
+  {
+    recordChange(state, change)
+  }
+}
+
+// the key after an operator, or after its `i` / `a`
+function applyOperatorInput(
+  state: VimState,
+  operator: Operator,
+  key: VimKey
+): void
+{
+  const ch = key.input ?? ''
+  const scope = state.pendingObject
+  if (!scope && (ch === 'i' || ch === 'a'))
+  {
+    state.pendingObject = ch
+    return
+  }
+  state.pendingOperator = null
+  state.pendingObject = null
+  const name = `${operator}${scope ?? ''}${keyName(key)}`
+  if (scope)
+  {
+    const object = ch === 'w' || ch === '"' || ch === "'" ? ch : openerOf(ch)
+    if (object) changeText(state, { operator, target: `${scope}${object}` })
+    else
+    {
+      const known = ch !== '' && MISSING_OBJECTS.includes(ch)
+      skipCommand(state, name, null, operator === 'c' && known)
+    }
+    return
+  }
+  if (ch === operator) changeText(state, { operator, target: '' })
+  else if (MOTION_TARGETS.includes(ch))
+  {
+    changeText(state, { operator, target: ch })
+  }
+  else
+  {
+    // a key w/o input (Enter, Backspace, an arrow) is a motion too, but Delete
+    // only takes back a count
+    const known = !key.delete && MISSING_MOTIONS.includes(ch)
+    skipCommand(state, name, skipAfterMotion(ch), operator === 'c' && known)
+  }
+}
+
 function applyNormalInput(state: VimState, key: VimKey): void
 {
   if (key.escape)
   {
-    state.pendingOperator = null
-    state.pendingObject = null
+    cancelPending(state)
+    return
+  }
+  if (state.skipped)
+  {
+    applySkippedInput(state, state.skipped, key)
+    return
+  }
+  if (state.pendingG && key.input !== 'g')
+  {
     state.pendingG = false
-    state.countPending = false
+    skipCommand(state, `g${keyName(key)}`, skipAfterG(key.input ?? ''))
     return
   }
   const ch = key.input && key.input.length > 0 ? key.input : null
-  // counts are not supported; swallow them so the `0` in `10x` is not a motion
-  if (ch && (/^[1-9]$/.test(ch) || (state.countPending && ch === '0')))
+  if (ch && isCountKey(state, ch))
   {
     state.countPending = true
     return
@@ -778,6 +951,11 @@ function applyNormalInput(state: VimState, key: VimKey): void
   state.countPending = false
   if (!ch)
   {
+    // a key w/o input must not leave an operator armed for the next one
+    if (state.pendingOperator)
+    {
+      applyOperatorInput(state, state.pendingOperator, key)
+    }
     return
   }
   // only `$`, `j` and `k` hand a column on to the next vertical move
@@ -787,12 +965,8 @@ function applyNormalInput(state: VimState, key: VimKey): void
   if (state.pendingG)
   {
     state.pendingG = false
-    if (ch === 'g')
-    {
-      moveToRow(state, 0, cursorColumn(state))
-      return
-    }
-    // fall through and process this key as a fresh command
+    moveToRow(state, 0, cursorColumn(state))
+    return
   }
 
   if (ch === ':')
@@ -806,52 +980,7 @@ function applyNormalInput(state: VimState, key: VimKey): void
 
   if (state.pendingOperator)
   {
-    const op = state.pendingOperator
-    if (!state.pendingObject && (ch === 'i' || ch === 'a'))
-    {
-      state.pendingObject = ch
-      return
-    }
-    if (state.pendingObject)
-    {
-      const scope = state.pendingObject
-      state.pendingOperator = null
-      state.pendingObject = null
-      let target: string | null = null
-      if (ch === 'w' || ch === '"' || ch === "'")
-      {
-        target = `${scope}${ch}`
-      }
-      else
-      {
-        const opener = openerOf(ch)
-        if (opener)
-        {
-          target = `${scope}${opener}`
-        }
-      }
-      if (target && applyOperator(state, op, target))
-      {
-        recordChange(state, { operator: op, target })
-      }
-      return
-    }
-    state.pendingOperator = null
-    if (ch === op)
-    {
-      if (applyOperator(state, op, ''))
-      {
-        recordChange(state, { operator: op, target: '' })
-      }
-    }
-    else if (MOTION_TARGETS.includes(ch))
-    {
-      if (applyOperator(state, op, ch))
-      {
-        recordChange(state, { operator: op, target: ch })
-      }
-    }
-    // any other key just cancels the pending operator
+    applyOperatorInput(state, state.pendingOperator, key)
     return
   }
 
@@ -873,6 +1002,13 @@ function applyNormalInput(state: VimState, key: VimKey): void
   {
     state.pendingOperator = ch as Operator
     state.pendingObject = null
+    return
+  }
+
+  const shortChange = SHORT_CHANGES[ch]
+  if (shortChange)
+  {
+    changeText(state, shortChange)
     return
   }
 
@@ -932,7 +1068,11 @@ function applyNormalInput(state: VimState, key: VimKey): void
       return
   }
 
-  if (MOTION_TARGETS.includes(ch))
+  if (!MOTION_TARGETS.includes(ch))
+  {
+    skipCommand(state, keyName(key), skipAfterCommand(ch))
+  }
+  else
   {
     const span = lineSpanAt(state.value, state.cursor)
     switch (ch)
@@ -1003,6 +1143,7 @@ export function createVimEngine(value: string): VimEngine
     pendingOperator: null,
     pendingObject: null,
     pendingG: false,
+    skipped: null,
     cmdlineActive: false,
     cmdlineText: '',
     stickyHint: null,
@@ -1037,9 +1178,33 @@ export function syncVimDraft(
 export function pasteInVim(engine: VimEngine, text: string): VimView
 {
   const state = engine as unknown as VimState
+  // a half-typed command ends here
+  cancelPending(state)
   const end = insertCharwise(state, text, true)
   if (text.endsWith('\n')) state.cursor = clampNormal(state.value, end)
   return vimView(engine)
+}
+
+// true while a command Coral lacks takes the text that follows it, like the
+// words after `/`; a paste is part of that text
+export function vimSkipsText(engine: VimEngine): boolean
+{
+  const { skipped } = engine as unknown as VimState
+  return skipped?.until === 'enter' || skipped?.until === 'escape'
+}
+
+// true while Esc still has something of the engine's own to end
+export function vimHasPending(engine: VimEngine): boolean
+{
+  const state = engine as unknown as VimState
+  return (
+    state.mode === 'insert' ||
+    state.cmdlineActive ||
+    state.pendingOperator !== null ||
+    state.pendingG ||
+    state.countPending ||
+    state.skipped !== null
+  )
 }
 
 export function vimRegister(engine: VimEngine): string
@@ -1078,6 +1243,12 @@ export function vimView(engine: VimEngine): VimView
   else if (state.pendingG)
   {
     statusHint = 'g'
+  }
+  else if (state.skipped)
+  {
+    const { name, until } = state.skipped
+    const end = { enter: 'Enter', escape: 'Esc', key: '', motion: '' }[until]
+    statusHint = `not supported: ${name}${end && ` · ${end} to continue`}`
   }
   else
   {

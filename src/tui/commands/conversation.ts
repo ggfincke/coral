@@ -384,10 +384,19 @@ const vimCommand: Command = {
 
     const enabled =
       arg === 'on' ? true : arg === 'off' ? false : !ctx.isVimMode()
-    ctx.setVimMode(enabled)
+    // the mode still applies when prefs.json cannot be written, like /theme
+    let unsaved = ''
+    try
+    {
+      ctx.setVimMode(enabled)
+    }
+    catch (error)
+    {
+      unsaved = ` (applied, but not saved to prefs: ${toErrorMessage(error)})`
+    }
     ctx.pushOutput(
       systemBlock(
-        `Vi mode ${enabled ? 'on — esc for NORMAL, i to insert' : 'off'}`
+        `Vi mode ${enabled ? 'on — esc for NORMAL, i to insert' : 'off'}${unsaved}`
       )
     )
   },

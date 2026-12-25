@@ -69,6 +69,8 @@ export function shouldApplyEdit(
 interface EditorOutcome
 {
   text: string | null
+  // the user emptied the file, which cancels on purpose
+  empty?: boolean
 }
 
 // Ctrl+C in the editor also signals Coral: swap its listeners for a no-op, and
@@ -132,6 +134,7 @@ export async function runInExternalEditor(
     writeFileSync(filePath, draft, 'utf-8')
     await runEditorOnce(filePath, command)
     const edited = normalizeEditorResult(readFileSync(filePath, 'utf-8'))
+    if (!edited.trim()) return { text: null, empty: true }
     return { text: shouldApplyEdit(draft, edited) ? edited : null }
   }
   finally

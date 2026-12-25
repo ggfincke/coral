@@ -45,6 +45,7 @@ function sessionFor(
       saveRefused: false,
     }),
     getSessionId: () => runtime.getSessionId(),
+    isCurrentOperation: (handle) => runtime.isCurrentOperation(handle),
     isYolo: () => false,
     requestPrompt: (handle, prompt) => runtime.requestPrompt(handle, prompt),
     requestToolApproval: (handle, request) =>

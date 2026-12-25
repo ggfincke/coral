@@ -99,6 +99,85 @@ export function expandPastePlaceholders(
   })
 }
 
+// spans of the intact tokens in a draft whose paste is still stored
+function livePasteSpans(
+  value: string,
+  hasPaste: (id: number) => boolean
+): { start: number; end: number }[]
+{
+  return [...value.matchAll(PLACEHOLDER_PATTERN)]
+    .filter((match) => hasPaste(Number.parseInt(match[1]!, 10)))
+    .map((match) => ({
+      start: match.index,
+      end: match.index + match[0].length,
+    }))
+}
+
+export interface DraftEdit
+{
+  value: string
+  cursorOffset: number
+  cursorWidth: number
+  // text for the kill ring, on commands that fill it
+  killed?: string
+}
+
+// * a stored paste's label leaves the draft whole or not at all: half a label
+// would be sent as plain text. text put inside one goes after it instead
+export function keepPasteLabelsWhole(
+  before: string,
+  next: DraftEdit,
+  hasPaste: (id: number) => boolean
+): DraftEdit
+{
+  const { value } = next
+  const spans = livePasteSpans(before, hasPaste)
+  if (spans.length === 0) return next
+
+  // the one range that changed, found from both ends
+  const limit = Math.min(before.length, value.length)
+  let start = 0
+  while (start < limit && before[start] === value[start]) start++
+  let kept = 0
+  while (kept < limit - start && before.at(-1 - kept) === value.at(-1 - kept))
+    kept++
+  let end = before.length - kept
+  const inserted = value.slice(start, value.length - kept)
+  const added = livePasteSpans(inserted, hasPaste).length
+  if (livePasteSpans(value, hasPaste).length >= spans.length + added)
+    return next
+  const cutSpans = () =>
+    spans.filter(
+      (span) =>
+        start < span.end &&
+        end > span.start &&
+        (start > span.start || end < span.end)
+    )
+  // equal text around a cut hides where it was, so slide it off the labels
+  while (
+    !inserted &&
+    start > 0 &&
+    before[start - 1] === before[end - 1] &&
+    cutSpans().length > 0
+  )
+  {
+    start--
+    end--
+  }
+
+  const cut = cutSpans()
+  if (cut.length === 0) return next
+  const to = Math.max(end, ...cut.map((span) => span.end))
+  const from =
+    start === end ? to : Math.min(start, ...cut.map((span) => span.start))
+  return {
+    ...next,
+    value: before.slice(0, from) + inserted + before.slice(to),
+    cursorOffset: from + inserted.length,
+    ...(next.killed !== undefined && { killed: before.slice(from, to) }),
+  }
+}
+
 // payload ids still reachable from any retained editor text
 export function referencedPasteIds(texts: Iterable<string>): Set<number>
 {

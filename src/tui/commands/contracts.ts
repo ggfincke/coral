@@ -56,6 +56,8 @@ export interface CommandContext
   toolGrants: {
     list: () => ToolGrantRecord[]
     revoke: (toolName: string) => boolean
+    // every saved grant of the workspace & every session-only one
+    revokeAll: () => { workspace: number; session: number }
   }
 }
 

@@ -6,6 +6,7 @@ import {
   encodeMentionPath,
   MENTION_BOUNDARY,
   QUOTED_BODY,
+  trimUnquotedMention,
   UNQUOTED_RUN,
 } from './mention-path.js'
 
@@ -19,7 +20,7 @@ export interface CompletionQuery
   token: string
   // index of the sigil; start of the replaceable span
   start: number
-  // end of the replaceable span (the cursor offset)
+  // end of the replaceable span: the cursor, or the end of an unquoted mention
   end: number
 }
 
@@ -87,11 +88,15 @@ export function detectCompletion(
   if (mention)
   {
     const token = mention[1] ?? ''
+    const start = cursorOffset - token.length - 1
+    // the rest of the path goes w/ it, but not the punctuation after the path
+    const run = new RegExp(`^${UNQUOTED_RUN}*`).exec(value.slice(start + 1))
+    const path = trimUnquotedMention(run?.[0] ?? '')
     return {
       kind: 'file',
       token,
-      start: cursorOffset - token.length - 1,
-      end: cursorOffset,
+      start,
+      end: Math.max(cursorOffset, start + 1 + path.length),
     }
   }
 

@@ -1,8 +1,8 @@
 // src/tui/theme.ts
 // role-based theme system: mutable active theme and call-time style accessors
 
-import chalk, { type ChalkInstance } from 'chalk'
-import { DEFAULT_THEME } from './themes.js'
+import chalk, { Chalk, type ChalkInstance } from 'chalk'
+import { ADAPTIVE, DEFAULT_THEME } from './themes.js'
 
 // text & line colors; mark tints the sprig, stem the branches under it, line
 // the rules & dividers, output plain tool output
@@ -96,15 +96,43 @@ export function getThemeGeneration(): number
   return generation
 }
 
-// chalk foreground style for a role, resolved at call time
+// chalk foreground style for a role, resolved at call time; w/ 16 colors the
+// rgb roles round to black or to each other, so the ansi ones stand in
 export function style(role: Role): ChalkInstance
 {
-  return colorStyle(active.roles[role])
+  const { roles } = chalk.level === 1 ? ADAPTIVE : active
+  return colorStyle(roles[role])
+}
+
+// 256-color code closest to an rgb color, from the 6x6x6 cube or the gray ramp
+function closestAnsi256({ r, g, b }: RGB): number
+{
+  // cube levels are 0, 95, 135, 175, 215 & 255
+  const step = (v: number): number =>
+    v < 48 ? 0 : v < 115 ? 1 : Math.floor((v - 35) / 40)
+  const level = (index: number): number => (index === 0 ? 0 : 55 + index * 40)
+  const distance = (cr: number, cg: number, cb: number): number =>
+    (cr - r) ** 2 + (cg - g) ** 2 + (cb - b) ** 2
+
+  const [ri, gi, bi] = [step(r), step(g), step(b)]
+  // the ramp holds 24 grays from 8 to 238
+  const ramp = Math.round(((r + g + b) / 3 - 8) / 10)
+  const grayIndex = Math.min(Math.max(ramp, 0), 23)
+  const gray = 8 + grayIndex * 10
+  return distance(gray, gray, gray) < distance(level(ri), level(gi), level(bi))
+    ? 232 + grayIndex
+    : 16 + 36 * ri + 6 * gi + bi
 }
 
 export function colorStyle(color: RoleColor): ChalkInstance
 {
-  if (!('ansi' in color)) return chalk.rgb(color.r, color.g, color.b)
+  if (!('ansi' in color))
+  {
+    // chalk's own rounding lightens dark inks until they fail on white
+    return chalk.level === 2
+      ? chalk.ansi256(closestAnsi256(color))
+      : chalk.rgb(color.r, color.g, color.b)
+  }
   const base = color.ansi === 'default' ? chalk : chalk[color.ansi]
   return color.dim ? base.dim : base
 }
@@ -134,10 +162,13 @@ export function codeSpanStyle(): ChalkInstance
   return style('code').bgRgb(r, g, b)
 }
 
+// inverse is not a color, so cursors & picked rows keep it when color is off
+export const inverse: ChalkInstance = new Chalk({ level: 1 }).inverse
+
 // the picked row in lists; inverse always stays legible w/o fills
 export function selectionStyle(): ChalkInstance
 {
-  return fillStyle('panel') ?? chalk.inverse
+  return fillStyle('panel') ?? inverse
 }
 
 // color value for Ink <Text> props: hex string or ansi name
@@ -174,9 +205,9 @@ export function lerpRgb(a: RGB, b: RGB, t: number): RGB
   }
 }
 
-// bold heading style for markdown; depths past h4 fall back to bold white
+// bold heading style for markdown; depths past h4 are plain bold
 export function headingStyle(depth: number): ChalkInstance
 {
   const role = active.headings[depth - 1]
-  return role ? style(role).bold : chalk.bold.whiteBright
+  return role ? style(role).bold : chalk.bold
 }

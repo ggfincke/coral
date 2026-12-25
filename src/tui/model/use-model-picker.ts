@@ -3,12 +3,17 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { Agent } from '../../agent/agent.js'
+import {
+  isOllamaCloudModel,
+  resolvePreferredLocalModel,
+} from '../../config/model-controls.js'
 import { modelLookupKey } from '../../ollama/model-name.js'
 import { createInferenceClient } from '../../providers/router.js'
 import type { SessionData } from '../../session/types.js'
 import type { Model } from '../../types/inference.js'
 import { clamp } from '../../utils/clamp.js'
 import { toErrorMessage } from '../../utils/errors.js'
+import { useLiveState } from '../input/use-live-state.js'
 import { sortModels } from './model-picker.js'
 import type { InteractiveSession } from '../session/use-interactive-session.js'
 
@@ -62,7 +67,7 @@ export function useModelPicker(
   const [errorTitle, setErrorTitle] = useState('Failed to load models')
   const [error, setError] = useState('')
   const [models, setModels] = useState<Model[]>([])
-  const [selectedIndex, setSelectedIndex] = useState(0)
+  const [selectedIndex, selectedIndexRef, setSelectedIndex] = useLiveState(0)
   const loadAbortRef = useRef<AbortController | null>(null)
   const loadGenerationRef = useRef(0)
   const initialLoadStartedRef = useRef(false)
@@ -136,14 +141,17 @@ export function useModelPicker(
       if (!isReopening)
       {
         // a resumed session never moves to another model w/o being asked, even
-        // when only one is listed
+        // when only one is listed. an Ollama cloud model starts on its own only
+        // when it is the configured default
         const sessionKey =
           initialSession && modelLookupKey(initialSession.meta.model)
         const startModel = initialSession
           ? loadedModels.find(
               (loadedModel) => modelLookupKey(loadedModel.name) === sessionKey
             )
-          : loadedModels.length === 1
+          : loadedModels.length === 1 &&
+              (!isOllamaCloudModel(loadedModels[0]!) ||
+                resolvePreferredLocalModel(loadedModels))
             ? loadedModels[0]
             : undefined
         if (startModel)
@@ -183,7 +191,14 @@ export function useModelPicker(
         loadAbortRef.current = null
       }
     }
-  }, [agent, chooseModel, host, initialSession, isAcceptingTransitions])
+  }, [
+    agent,
+    chooseModel,
+    host,
+    initialSession,
+    isAcceptingTransitions,
+    setSelectedIndex,
+  ])
 
   useEffect(() =>
   {
@@ -221,18 +236,18 @@ export function useModelPicker(
     (offset: number) =>
     {
       setSelectedIndex((current) =>
-        clamp(current + offset, 0, models.length - 1)
+        clamp(current + offset, 0, Math.max(models.length - 1, 0))
       )
     },
-    [models.length]
+    [models.length, setSelectedIndex]
   )
 
   const selectCurrent = useCallback(() =>
   {
-    const selected = models[selectedIndex]
+    const selected = models[selectedIndexRef.current]
     if (!selected) return
     chooseModel(selected.name, agent ? null : initialSession)
-  }, [agent, chooseModel, initialSession, models, selectedIndex])
+  }, [agent, chooseModel, initialSession, models, selectedIndexRef])
 
   const shutdown = useCallback(() =>
   {

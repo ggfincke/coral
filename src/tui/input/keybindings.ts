@@ -114,7 +114,7 @@ export const KEYBINDINGS: readonly KeybindingSummary[] = [
   },
   {
     keys: 'ctrl+_',
-    description: 'Undo prompt edit',
+    description: 'Undo prompt edit (meta+z redoes)',
   },
   {
     keys: 'ctrl+o',

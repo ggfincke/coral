@@ -227,7 +227,7 @@ const CORAL_LIGHT: Theme = {
   headings: DEFAULT_HEADINGS,
 }
 
-const ADAPTIVE: Theme = {
+export const ADAPTIVE: Theme = {
   name: 'adaptive',
   label: 'Adaptive',
   description: "inherits your terminal's ANSI palette",
@@ -266,6 +266,8 @@ export const THEMES: readonly Theme[] = [
 ]
 
 export const DEFAULT_THEME = CORAL_REEF
+// the default on a terminal w/ a light background
+export const DEFAULT_LIGHT_THEME = CORAL_LIGHT
 
 // case-insensitive lookup by id or label
 export function findTheme(name: string): Theme | undefined

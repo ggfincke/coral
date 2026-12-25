@@ -10,7 +10,10 @@ import {
   type IndexStore,
 } from '../../retrieval/types.js'
 import { runGitCommand, type GitCommandResult } from '../../utils/git.js'
-import { flattenUntrustedText } from '../../utils/untrusted-text.js'
+import {
+  flattenUntrustedText,
+  sanitizeUntrustedText,
+} from '../../utils/untrusted-text.js'
 import { style } from '../theme.js'
 import type { Command } from './contracts.js'
 import {
@@ -26,13 +29,35 @@ import { systemBlock } from './output.js'
 // untracked paths listed before the rest collapse into a count
 const MAX_UNTRACKED_LISTED = 50
 
+// /diff takes no path argument, so give a buffer overflow its own advice
+function formatDiffError(error: string): string
+{
+  return error.replace(
+    /git output exceeded (\d+) bytes and was cut off; narrow the request/,
+    'diff exceeded $1 bytes and was cut off; run git diff in a terminal to view it'
+  )
+}
+
 // staged & unstaged changes to tracked files; an unborn HEAD has nothing to
 // diff against, so it shows the index and worktree diffs one after another
-async function trackedChanges(cwd: string): Promise<GitCommandResult>
+async function trackedChanges(
+  cwd: string,
+  signal?: AbortSignal
+): Promise<GitCommandResult>
 {
+  // outside a repo `git diff` compares two paths and fails with its usage text,
+  // so ask for the repo first
+  const repo = await runGitCommand(['rev-parse', '--git-dir'], cwd, { signal })
+  if (repo.error)
+  {
+    return /not a git repository|ENOENT/i.test(repo.error)
+      ? { output: '', error: 'Not a git repository, or git is not installed' }
+      : { output: '', error: `Could not read changes: ${repo.error}` }
+  }
   const head = await runGitCommand(
     ['rev-parse', '--verify', '--quiet', 'HEAD'],
-    cwd
+    cwd,
+    { signal }
   )
   const diffs = head.error
     ? [['diff', '--cached'], ['diff']]
@@ -40,8 +65,17 @@ async function trackedChanges(cwd: string): Promise<GitCommandResult>
   const outputs: string[] = []
   for (const args of diffs)
   {
-    const result = await runGitCommand(args, cwd, { allowStdoutOnError: true })
-    if (result.error) return result
+    const result = await runGitCommand(args, cwd, {
+      allowStdoutOnError: true,
+      signal,
+    })
+    if (result.error)
+    {
+      return {
+        output: '',
+        error: `Could not show the diff: ${formatDiffError(result.error)}`,
+      }
+    }
     if (result.output.trim()) outputs.push(result.output)
   }
   return { output: outputs.join('\n') }
@@ -50,7 +84,10 @@ async function trackedChanges(cwd: string): Promise<GitCommandResult>
 // untracked, non-ignored paths across the whole repo, relative to its root;
 // untracked directories collapse to one entry & empty ones are skipped,
 // like git status does
-async function untrackedPaths(cwd: string): Promise<string[] | undefined>
+async function untrackedPaths(
+  cwd: string,
+  signal?: AbortSignal
+): Promise<string[] | undefined>
 {
   const result = await runGitCommand(
     [
@@ -64,7 +101,8 @@ async function untrackedPaths(cwd: string): Promise<string[] | undefined>
       '--',
       ':/',
     ],
-    cwd
+    cwd,
+    { signal }
   )
   if (result.error) return undefined
   return result.output.split('\0').filter(Boolean)
@@ -89,15 +127,17 @@ const diffCommand: Command = {
     const cwd = ctx.getCwd()
 
     const [tracked, untracked] = await Promise.all([
-      trackedChanges(cwd),
-      untrackedPaths(cwd),
+      trackedChanges(cwd, ctx.signal),
+      untrackedPaths(cwd, ctx.signal),
     ])
 
     if (tracked.error)
     {
-      ctx.pushOutput(
-        systemBlock('Not a git repository, or git is not installed')
-      )
+      ctx.pushOutput(systemBlock(sanitizeUntrustedText(tracked.error)))
+      if (untracked?.length)
+      {
+        ctx.pushOutput(systemBlock(formatUntracked(untracked)))
+      }
       return
     }
 

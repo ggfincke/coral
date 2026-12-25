@@ -2,7 +2,7 @@
 // command palette entries, ranking, and terminal-line rendering
 
 import chalk from 'chalk'
-import { style } from '../theme.js'
+import { getThemeGeneration, inverse, style } from '../theme.js'
 import {
   band,
   chip,
@@ -12,9 +12,16 @@ import {
   panelTop,
   type Panel,
 } from '../paint.js'
-import { sanitizeUntrustedLine } from '../../utils/untrusted-text.js'
+import {
+  sanitizeUntrustedLine,
+  sanitizeUntrustedText,
+} from '../../utils/untrusted-text.js'
 import { padEnd, physicalLines, truncateLine, visibleWidth } from '../wrap.js'
-import { appendDraftInput, deleteDraftGrapheme } from '../prompt/grapheme.js'
+import {
+  appendDraftInput,
+  deleteDraftGrapheme,
+  graphemeOffsets,
+} from '../prompt/grapheme.js'
 import { COMMAND_SECTIONS, type CommandInfo } from '../commands/contracts.js'
 import type {
   KeybindingAction,
@@ -237,26 +244,40 @@ function entrySection(
   return undefined
 }
 
+// a typed filter on one row; its spaces stay, since backspace has to remove them
+function filterRowText(query: string): string
+{
+  return sanitizeUntrustedText(query).replace(/[\r\n\t]+/g, ' ')
+}
+
+// the newest text that fits after a leading …, cut between graphemes
+function filterTail(text: string, width: number): string
+{
+  const offsets = graphemeOffsets(text)
+  let start = text.length
+  for (let index = offsets.length - 2; index >= 0; index--)
+  {
+    if (visibleWidth(`…${text.slice(offsets[index])}`) > width) break
+    start = offsets[index]!
+  }
+  return truncateLine(`…${text.slice(start)}`, width)
+}
+
 function formatFilterContent(query: string, budget: number): string
 {
-  const clean = sanitizeUntrustedLine(query)
+  const clean = filterRowText(query)
   const prompt = `${style('user')('›')} `
   const fieldBudget = Math.max(budget - 2, 1)
   if (!clean)
   {
     const shown = truncateLine('type to filter', fieldBudget)
-    return `${prompt}${chalk.inverse(shown[0] ?? ' ')}${style('muted')(shown.slice(1))}`
+    return `${prompt}${inverse(shown[0] ?? ' ')}${style('muted')(shown.slice(1))}`
   }
   const textBudget = Math.max(fieldBudget - 1, 0)
-  if (textBudget === 0) return `${prompt}${chalk.inverse(' ')}`
+  if (textBudget === 0) return `${prompt}${inverse(' ')}`
   if (visibleWidth(clean) <= textBudget)
-    return `${prompt}${clean}${chalk.inverse(' ')}`
-  const tail = Array.from(clean).slice(-textBudget)
-  while (tail.length > 0 && visibleWidth(`…${tail.join('')}`) > textBudget)
-  {
-    tail.shift()
-  }
-  return `${prompt}${truncateLine(`…${tail.join('')}`, textBudget)}${chalk.inverse(' ')}`
+    return `${prompt}${clean}${inverse(' ')}`
+  return `${prompt}${filterTail(clean, textBudget)}${inverse(' ')}`
 }
 
 function buildFilterBox(
@@ -302,16 +323,13 @@ export function formatPickerQuery(
   placeholder: string
 ): string
 {
-  const clean = sanitizeUntrustedLine(query)
+  const clean = filterRowText(query)
   if (!clean) return style('muted')(truncateLine(placeholder, width))
-  const full = `query: ${clean}`
+  const label = 'query: '
+  const full = label + clean
   if (visibleWidth(full) <= width) return style('muted')(full)
-  const tail = Array.from(clean).slice(-Math.max(width, 1))
-  while (tail.length > 0 && visibleWidth(`query: …${tail.join('')}`) > width)
-  {
-    tail.shift()
-  }
-  return style('muted')(truncateLine(`query: …${tail.join('')}`, width))
+  const tail = filterTail(clean, Math.max(width - label.length, 1))
+  return style('muted')(truncateLine(label + tail, width))
 }
 
 interface FormattedEntry
@@ -398,6 +416,42 @@ function blankRows(count: number): string[]
   return Array<string>(Math.max(count, 0)).fill('')
 }
 
+interface UnselectedRows
+{
+  key: string
+  rows: FormattedEntry[]
+  // rows the longest cut text needs in the detail area
+  longestDetail: number
+}
+
+const unselectedRowsCache = new WeakMap<PaletteEntry[], UnselectedRows>()
+
+function detailHeight(row: FormattedEntry, width: number): number
+{
+  return row.cut ? wrapDetail(row.detailText, width).length : 0
+}
+
+// formatting every entry on each arrow key is slow w/ many skills, so a list
+// keeps its unselected rows until the width, sections or colors change
+function unselectedRows(
+  entries: PaletteEntry[],
+  query: string,
+  width: number
+): UnselectedRows
+{
+  const sections = query.trim() === ''
+  const key = `${width}:${sections}:${getThemeGeneration()}:${chalk.level}`
+  const cached = unselectedRowsCache.get(entries)
+  if (cached?.key === key) return cached
+  const rows = entries.map((entry, index) =>
+    formatEntryRow(entry, false, width, entrySection(entries, index, query))
+  )
+  const longestDetail = Math.max(...rows.map((row) => detailHeight(row, width)))
+  const built = { key, rows, longestDetail }
+  unselectedRowsCache.set(entries, built)
+  return built
+}
+
 export function buildPaletteLines(opts: PaletteLinesOptions): string[]
 {
   const width = Math.max(Math.floor(opts.width), 0)
@@ -426,22 +480,21 @@ export function buildPaletteLines(opts: PaletteLinesOptions): string[]
     return lines.slice(0, height).map((line) => truncateLine(line, width))
   }
 
-  const rows = opts.entries.map((entry, index) =>
-    formatEntryRow(
-      entry,
-      index === selectedIndex,
-      width,
-      entrySection(opts.entries, index, opts.query)
-    )
+  const { rows, longestDetail } = unselectedRows(
+    opts.entries,
+    opts.query,
+    width
+  )
+  const picked = formatEntryRow(
+    opts.entries[selectedIndex]!,
+    true,
+    width,
+    entrySection(opts.entries, selectedIndex, opts.query)
   )
   // room for the longest cut text in the list, so moving the selection never
   // resizes the list; short windows keep the rows for entries
   const detailRows = Math.min(
-    Math.max(
-      ...rows.map((row) =>
-        row.cut ? wrapDetail(row.detailText, width).length : 0
-      )
-    ),
+    Math.max(longestDetail, detailHeight(picked, width)),
     Math.max(above - 5, 0)
   )
   const gapRows = above >= 2 ? 1 : 0
@@ -451,7 +504,7 @@ export function buildPaletteLines(opts: PaletteLinesOptions): string[]
     Math.max(rows.length - listRows, 0)
   )
   const listLines = rows.slice(start, start + listRows).map((row) => row.line)
-  const picked = rows[selectedIndex]!
+  listLines[selectedIndex - start] = picked.line
   const detailLines = picked.cut
     ? detailBlock(picked.detailText, width, detailRows)
     : []
