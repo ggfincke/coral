@@ -7,7 +7,11 @@ import {
   describeEditMiss,
   type EditRefusalReason,
 } from './edit-operation.js'
-import { formatNotUtf8Refusal, readFileGuarded } from './file-utils.js'
+import {
+  formatNotUtf8Refusal,
+  previewMismatchError,
+  readFileGuarded,
+} from './file-utils.js'
 import { checkWorkspacePath } from '../shared/workspace-path.js'
 import { getCwd } from '../cwd.js'
 import { formatBytes } from '../utils/bytes.js'
@@ -30,7 +34,8 @@ function formatEditRefusal(
   count: number,
   path: string,
   content: string,
-  oldString: string
+  oldString: string,
+  bashAvailable?: boolean
 ): string
 {
   const normalized = `old_string matches ${path} only after normalizing whitespace`
@@ -47,7 +52,7 @@ function formatEditRefusal(
     case 'indent_mismatch':
       return `${normalized}, & its indentation doesn't map to that file region one way (tabs meet spaces, or a level could mean two things), so changed lines can't be re-indented safely. Re-read that region & resend both strings w/ the file's exact indentation.`
     case 'line_endings':
-      return `${path} uses CRLF line endings, which edit_file keeps, so this edit changes nothing. Use write_file or bash to convert them.`
+      return `${path} uses CRLF line endings, which edit_file keeps, so this edit changes nothing. Use write_file${bashAvailable === false ? '' : ' or bash'} to convert them.`
     case 'multiple':
       return `Found ${count} matches in ${path} — provide more context to uniquely identify the target, or set replace_all to true`
     case 'empty':
@@ -104,13 +109,32 @@ export const editTool: Tool = {
     if (!allowed.ok) return { output: '', error: allowed.error }
 
     const path = allowed.path
-    const readResult = await readFileGuarded(path, { root: allowed.root })
-    if (!readResult.ok) return readResult.result
+    const readResult = await readFileGuarded(path, {
+      root: allowed.root,
+      action: 'edit',
+      bashAvailable: context?.bashAvailable,
+    })
+    if (!readResult.ok)
+    {
+      if (readResult.reason === 'missing') context?.forgetFile?.(path)
+      return readResult.result
+    }
     if (readResult.lossy)
     {
-      return { output: '', error: formatNotUtf8Refusal('edit', path) }
+      return {
+        output: '',
+        error: formatNotUtf8Refusal('edit', path, context?.bashAvailable),
+      }
     }
     const content = readResult.content
+    const stalePreview = previewMismatchError(
+      'edit',
+      path,
+      true,
+      content,
+      context?.previewHash
+    )
+    if (stalePreview) return { output: '', error: stalePreview }
 
     const result = applyEdit(content, oldString, newString, replaceAll)
     if (!result.ok)
@@ -122,12 +146,14 @@ export const editTool: Tool = {
           result.count,
           path,
           content,
-          oldString
+          oldString,
+          context?.bashAvailable
         ),
       }
     }
     // half a surrogate pair is written as U+FFFD; keep the text undo will find
     const updated = result.after.toWellFormed()
+    const changedSince = context?.matchesSeen?.(path, content) === false
     const updatedBytes = Buffer.byteLength(updated, 'utf-8')
     // fail closed for in-workspace edits; outside-workspace skips undo capture
     if (!allowOutside && updatedBytes > TEXT_FILE_READ_LIMIT_BYTES)
@@ -147,7 +173,7 @@ export const editTool: Tool = {
         root: allowed.root,
         original: content,
       })
-      context?.observeFile?.(path, updated)
+      context?.observeFile?.(path, updated, !changedSince)
     }
     catch (err)
     {
@@ -164,13 +190,16 @@ export const editTool: Tool = {
     const note = fuzzy
       ? ' (old_string matched on normalized whitespace, not verbatim — copy exact text next time)'
       : ''
+    const changedNote = changedSince
+      ? ' (the file had other changes since you last read it; read it again before relying on earlier contents)'
+      : ''
     const outsideNote = allowOutside
       ? ' (not undoable (outside workspace))'
       : ''
     return {
       output:
         `Edited ${path}: replaced ${pluralize(replaced, 'occurrence')} ` +
-        `(${oldString.length} chars → ${newString.length} chars)${note}${outsideNote}`,
+        `(${oldString.length} chars → ${newString.length} chars)${note}${changedNote}${outsideNote}`,
       diff: computeDiff(content, updated) ?? undefined,
       // approved outside-workspace edits are never undo-captured
       ...(allowOutside

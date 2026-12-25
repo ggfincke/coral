@@ -1,18 +1,29 @@
 // src/tools/path-policy.ts
 // classify tool arguments that require workspace-path approval or touch protected paths
 
-import type { BigIntStats } from 'node:fs'
+import { existsSync, realpathSync, type BigIntStats } from 'node:fs'
 import { lstat, readlink, realpath, stat } from 'node:fs/promises'
-import { homedir } from 'node:os'
-import { basename, dirname, join, relative, resolve, sep } from 'node:path'
+import {
+  basename,
+  dirname,
+  isAbsolute,
+  join,
+  relative,
+  resolve,
+  sep,
+} from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { resolveMcpConfig } from '../config/mcp.js'
 import { resolveWorkspacePath } from '../shared/workspace-path.js'
 import { agentsHomePath } from '../utils/agents-home.js'
-import { coralHomePath } from '../utils/coral-home.js'
+import { coralHomePath, userHome } from '../utils/coral-home.js'
+import { revisionPaths } from '../utils/git.js'
 import { tryParseJson } from '../utils/json.js'
 import { isPathInsideProject } from '../utils/path-containment.js'
 import { getBuiltInToolRegistration } from './catalog.js'
 
 const POLICY_FILE = '.coral.json'
+const URL_SCHEME_PATTERN = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//
 
 // more links in a row than any system follows
 const MAX_LINK_HOPS = 40
@@ -53,13 +64,52 @@ function pathArgText(value: unknown): string[]
   return []
 }
 
+// the workspace inside its repo, as git's own --show-prefix gives it, found w/o
+// a git process; a wrong guess only fails closed, since the tool asks git
+function workspacePrefix(cwd: string): string
+{
+  let real: string
+  try
+  {
+    real = realpathSync.native(cwd)
+  }
+  catch
+  {
+    return ''
+  }
+  for (let dir = real; ; dir = dirname(dir))
+  {
+    if (existsSync(join(dir, '.git')))
+      return relative(dir, real).split(sep).join('/')
+    if (dirname(dir) === dir) return ''
+  }
+}
+
+// paths a git revision names, such as 'HEAD:../other/a.ts'
+function toolRevisionPaths(
+  toolName: string,
+  args: Record<string, unknown>,
+  cwd: string
+): string[]
+{
+  const rule = getBuiltInToolRegistration(toolName)?.workspacePath
+  const ref = rule?.revisionArgument ? args[rule.revisionArgument] : undefined
+  return typeof ref === 'string' && ref.includes(':')
+    ? revisionPaths(ref, workspacePrefix(cwd)).paths
+    : []
+}
+
 export function requiresWorkspacePathApproval(
   toolName: string,
   args: Record<string, unknown>,
   cwd: string
 ): boolean
 {
-  return toolPathArgs(toolName, args).some(
+  const paths = [
+    ...toolPathArgs(toolName, args),
+    ...toolRevisionPaths(toolName, args, cwd),
+  ]
+  return paths.some(
     (rawPath) => !resolveWorkspacePath(cwd, rawPath).isInsideWorkspace
   )
 }
@@ -68,7 +118,7 @@ export function requiresWorkspacePathApproval(
 // CORAL_HOME stays first for isInsideProtectedRoot
 function protectedRoots(): string[]
 {
-  return [coralHomePath(), agentsHomePath(), join(homedir(), '.coral.json')]
+  return [coralHomePath(), agentsHomePath(), join(userHome(), '.coral.json')]
 }
 
 // win32 drops trailing dots and spaces from each name, so `.coral.json.`
@@ -93,13 +143,14 @@ function hasProtectedSegment(path: string): boolean
     )
 }
 
-// darwin and win32 volumes match names case-insensitively by default, so a
-// case variant of a root that does not exist yet must still match it
+// darwin and win32 volumes ignore case by default, so a case variant of a root
+// that does not exist yet must still match it. upper case first, since such a
+// disk also reads the long s (U+017F) as an 's'
 function foldPathCase(path: string): string
 {
   const folds = process.platform === 'darwin' || process.platform === 'win32'
   const trimmed = path.split(sep).map(foldWin32Segment).join(sep)
-  return folds ? trimmed.toLowerCase() : trimmed
+  return folds ? trimmed.toUpperCase().toLowerCase() : trimmed
 }
 
 // a task worktree sits at CORAL_HOME/jobs/<id>/worktree (jobDirectory in
@@ -266,6 +317,51 @@ async function canonicalPolicyTarget(
   return null
 }
 
+// extract a file path from an MCP argument (including --flag=value), resolved
+// against the server's launchCwd; bare flags and non-file URLs are skipped
+function mcpArgPath(rawArg: string, launchCwd: string): string | undefined
+{
+  let token = rawArg
+  if (token.startsWith('-'))
+  {
+    const equals = token.indexOf('=')
+    if (equals === -1) return undefined
+    token = token.slice(equals + 1)
+  }
+  if (!token || token === '.' || token === '..') return undefined
+  if (token.startsWith('file://'))
+  {
+    try
+    {
+      return resolve(fileURLToPath(token))
+    }
+    catch
+    {
+      return undefined
+    }
+  }
+  // `bash start` runs a file too, so a bare word counts; a word that is not a
+  // file, such as a subcommand, names a path that nobody writes
+  return URL_SCHEME_PATTERN.test(token) ? undefined : resolve(launchCwd, token)
+}
+
+// collect configured MCP server commands and script/config arguments from
+// ~/.coral.json without launching servers or failing on a broken config file
+function configuredMcpFiles(): string[]
+{
+  const files = new Set<string>()
+  for (const server of resolveMcpConfig().servers)
+  {
+    if (isAbsolute(server.command)) files.add(resolve(server.command))
+    for (const arg of server.args)
+    {
+      const file = mcpArgPath(arg, server.launchCwd)
+      if (file) files.add(file)
+    }
+  }
+  return [...files]
+}
+
 // lexical and canonical views both count, so a symlink to .git/config is
 // judged by its real target and a root that does not exist yet still matches
 // through a linked or firmlinked ancestor; an unresolvable path fails closed
@@ -275,33 +371,48 @@ async function isProtectedPath(path: string, cwd: string): Promise<boolean>
   if (hasProtectedSegment(path) || isInsideProtectedRoot(path, cwd, roots))
     return true
 
-  const [target, realCwd, realPolicy, realRoots] = await Promise.all([
-    canonicalPath(path),
-    canonicalPath(cwd),
-    canonicalPolicyTarget(join(cwd, POLICY_FILE)),
-    Promise.all(roots.map(canonicalPath)),
-  ])
+  const mcpFiles = configuredMcpFiles()
+  const foldedPath = foldPathCase(path)
+  if (mcpFiles.some((file) => foldPathCase(file) === foldedPath)) return true
+
+  const [target, realCwd, realPolicy, realRoots, realMcpFiles] =
+    await Promise.all([
+      canonicalPath(path),
+      canonicalPath(cwd),
+      canonicalPolicyTarget(join(cwd, POLICY_FILE)),
+      Promise.all(roots.map(canonicalPath)),
+      Promise.all(mcpFiles.map(canonicalPolicyTarget)),
+    ])
   if (target === null || hasProtectedSegment(target.path)) return true
   if (await isInsideGitDir(target.path)) return true
 
   const rootPaths = realRoots.map((root, index) => root?.path ?? roots[index]!)
   const cwdPath = realCwd?.path ?? cwd
-  // include the workspace & policy anchors so macOS firmlinks match them too
+  const protectedFiles = [realPolicy, ...realMcpFiles].filter(
+    (file): file is CanonicalPath => file !== null
+  )
+  const foldedFiles = new Set(
+    protectedFiles.map((file) => foldPathCase(file.path))
+  )
+  // include workspace, policy & MCP script anchors so macOS firmlinks match too
   const spellings = [
     target.path,
-    ...(await aliasSpellings(target, [...realRoots, realCwd, realPolicy])),
+    ...(await aliasSpellings(target, [
+      ...realRoots,
+      realCwd,
+      ...protectedFiles,
+    ])),
   ]
   return spellings.some(
     (spelling) =>
-      (realPolicy !== null &&
-        foldPathCase(spelling) === foldPathCase(realPolicy.path)) ||
+      foldedFiles.has(foldPathCase(spelling)) ||
       isInsideProtectedRoot(spelling, cwdPath, rootPaths)
   )
 }
 
 // true when a file-tool write targets a git dir of any name, CORAL_HOME,
-// AGENTS_HOME, or a .coral.json; such calls always prompt & no grant or auto
-// mode covers them
+// AGENTS_HOME, a .coral.json, or a configured MCP server file; such calls
+// always prompt & no grant or auto mode covers them
 export async function touchesProtectedPath(
   toolName: string,
   args: Record<string, unknown>,

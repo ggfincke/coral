@@ -13,6 +13,8 @@ import {
 const MAX_RESULTS = 200
 // longer lines (minified bundles, one-line JSON) show only their start
 const MAX_LINE_BYTES = 2000
+// a pattern that names CR itself already says how to treat it
+const NAMES_CR_RE = /\r|\\r|\\(?:x|u|U)(?:0*d(?![\da-f])|\{0*d\})/i
 
 function normalizeProjectGrepOutput(output: string): string
 {
@@ -31,7 +33,8 @@ export const grepTool: Tool = {
     {
       const pattern = String(args.pattern ?? '')
       const path = args.path ? ` ${String(args.path)}` : ''
-      return `${pattern}${path}`
+      const include = args.include ? ` (${String(args.include)})` : ''
+      return `${pattern}${path}${include}`
     },
   },
   parameters: {
@@ -53,6 +56,14 @@ export const grepTool: Tool = {
   async execute(args, context?: ToolExecutionContext): Promise<ToolResult>
   {
     const pattern = args.pattern as string
+    const include = args.include as string | undefined
+    if (include !== undefined && !include.trim())
+    {
+      return {
+        output: '',
+        error: 'grep include must be a non-empty glob pattern',
+      }
+    }
     const target = await resolveRgSearchTarget(
       args.path as string | undefined,
       context?.cwd,
@@ -62,33 +73,42 @@ export const grepTool: Tool = {
     {
       return { output: '', error: target.error }
     }
-    const include = args.include as string | undefined
     const plan = include ? planGlob(include, target) : undefined
     const overridesIgnore = plan?.overridesIgnore === true
 
-    const rgArgs = [
-      '-n',
-      '-H',
-      `--max-columns=${MAX_LINE_BYTES}`,
-      '--max-columns-preview',
-      '--regexp',
-      pattern,
-      ...(plan?.args ?? []),
-      ...rgScopeArgs(target),
-    ]
-    // a NUL after the path lets the ignore check read it safely
-    if (overridesIgnore) rgArgs.push('--null')
-
-    // '--' ends rg options so a model-supplied path can never act as a flag
-    rgArgs.push('--', target.searchPath)
-
-    const result = await execRipgrep(rgArgs, NO_MATCHES_MESSAGE, {
-      target,
-      overridesIgnore,
-      signal: context?.signal,
-      maxItems: MAX_RESULTS,
-      label: 'matches',
-    })
+    const search = (regex: string) =>
+      execRipgrep(
+        [
+          '-n',
+          '-H',
+          '--sort=path',
+          `--max-columns=${MAX_LINE_BYTES}`,
+          '--max-columns-preview',
+          '--regexp',
+          regex,
+          ...(plan?.args ?? []),
+          ...rgScopeArgs(target),
+          // a NUL after the path lets the ignore check read it safely
+          ...(overridesIgnore ? ['--null'] : []),
+          // '--' ends rg options so a model-supplied path is never a flag
+          '--',
+          target.searchPath,
+        ],
+        NO_MATCHES_MESSAGE,
+        {
+          target,
+          overridesIgnore,
+          signal: context?.signal,
+          maxItems: MAX_RESULTS,
+          label: 'matches',
+        }
+      )
+    // (?R) lets '$' match before CRLF. rg 13 does not know the flag, and a
+    // broken pattern should be quoted w/o it, so a regex error runs again
+    const crlf = pattern.includes('$') && !NAMES_CR_RE.test(pattern)
+    let result = await search(crlf ? `(?R)${pattern}` : pattern)
+    if (crlf && /regex/i.test(result.error ?? ''))
+      result = await search(pattern)
     if (result.error || !target.isProjectPath) return result
 
     return { output: normalizeProjectGrepOutput(result.output) }

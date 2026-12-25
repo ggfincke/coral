@@ -20,7 +20,7 @@ const DEFAULT_DEPTH = 2
 const MAX_DEPTH = 5
 const INDENT = '  '
 
-// directories to always skip
+// noise names to always skip
 const IGNORED = createIgnoredEntrySet()
 
 // entry collected during traversal
@@ -37,7 +37,12 @@ interface Entry
 async function readEntries(dir: string, depth: number): Promise<Entry[]>
 {
   const dirents = (await readdir(dir, { withFileTypes: true }))
-    .filter((d) => shouldIncludeProjectTreeEntry(d.name, IGNORED))
+    .filter((d) =>
+      shouldIncludeProjectTreeEntry(
+        { name: d.name, isDir: d.isDirectory(), isSymlink: d.isSymbolicLink() },
+        IGNORED
+      )
+    )
     .sort((a, b) => a.name.localeCompare(b.name))
     .slice(0, MAX_ENTRIES + 1)
   const entries: Entry[] = []

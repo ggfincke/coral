@@ -9,7 +9,7 @@ import { getCwd } from '../cwd.js'
 import { formatBytes } from '../utils/bytes.js'
 import { computeDiff } from '../utils/diff.js'
 import { toErrorMessage } from '../utils/errors.js'
-import { formatNotUtf8Refusal } from './file-utils.js'
+import { formatNotUtf8Refusal, previewMismatchError } from './file-utils.js'
 import {
   createRegularFile,
   overwriteRegularFile,
@@ -67,7 +67,28 @@ export const writeTool: Tool = {
         }
         if (existing.lossy)
         {
-          return { output: '', error: formatNotUtf8Refusal('write', path) }
+          return {
+            output: '',
+            error: formatNotUtf8Refusal('write', path, context?.bashAvailable),
+          }
+        }
+        const stalePreview = previewMismatchError(
+          'write',
+          path,
+          existing.existed,
+          existing.content,
+          context?.previewHash
+        )
+        if (stalePreview) return { output: '', error: stalePreview }
+        if (
+          existing.existed &&
+          context?.matchesSeen?.(path, existing.content) === false
+        )
+        {
+          return {
+            output: '',
+            error: `Refusing to write ${path}: it changed since you last read it. Read all of it again, then write.`,
+          }
         }
         if (existing.existed)
         {
@@ -117,7 +138,29 @@ export const writeTool: Tool = {
       // undo would restore lossy text, not the original bytes
       if (before.lossy)
       {
-        return { output: '', error: formatNotUtf8Refusal('write', path) }
+        return {
+          output: '',
+          error: formatNotUtf8Refusal('write', path, context?.bashAvailable),
+        }
+      }
+      const stalePreview = previewMismatchError(
+        'write',
+        path,
+        before.existed,
+        before.content,
+        context?.previewHash
+      )
+      if (stalePreview) return { output: '', error: stalePreview }
+      // the user or a command changed it after the model last saw it
+      if (
+        before.existed &&
+        context?.matchesSeen?.(path, before.content) === false
+      )
+      {
+        return {
+          output: '',
+          error: `Refusing to write ${path}: it changed since you last read it. Read all of it again, then write.`,
+        }
       }
 
       if (before.existed)

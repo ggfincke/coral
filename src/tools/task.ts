@@ -2,6 +2,7 @@
 // delegate a bounded read-only research job to a fresh-context subagent
 
 import type { Tool, ToolResult } from './tool.js'
+import { excerpt } from '../utils/ellipsize.js'
 import { getSubagentRunner } from './subagent.js'
 
 export const taskTool: Tool = {
@@ -14,7 +15,9 @@ export const taskTool: Tool = {
     "the subagent's final report.",
   display: {
     label: 'Task',
-    summarize: (args) => String(args.description ?? ''),
+    summarize: (args) =>
+      String(args.description ?? '').trim() ||
+      excerpt(String(args.prompt ?? ''), 60),
   },
   parameters: {
     type: 'object',

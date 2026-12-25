@@ -73,7 +73,7 @@ export function createSkillTool(skills: SkillIndex = EMPTY_SKILL_INDEX): Tool
       }
 
       const record = skills.get(name)
-      if (!record) return { output: formatUnknownSkill(skills) }
+      if (!record) return { output: '', error: formatUnknownSkill(skills) }
 
       const file =
         typeof args.file === 'string' && args.file.trim()

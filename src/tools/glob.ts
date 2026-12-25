@@ -46,6 +46,10 @@ export const globTool: Tool = {
   async execute(args, context?: ToolExecutionContext): Promise<ToolResult>
   {
     const pattern = args.pattern as string
+    if (typeof pattern !== 'string' || !pattern.trim())
+    {
+      return { output: '', error: 'glob requires a non-empty pattern' }
+    }
     const target = await resolveRgSearchTarget(
       args.path as string | undefined,
       context?.cwd,

@@ -83,7 +83,9 @@ export function validateToolArgs(
     if (!result.ok)
     {
       problems.push(
-        `parameter '${key}' must be ${article(schema.type)} (got ${describe(value)})`
+        result.badItem
+          ? `each item of '${key}' must be ${article(result.badItem.type)} (got ${describe(result.badItem.value)})`
+          : `parameter '${key}' must be ${article(schema.type)} (got ${describe(value)})`
       )
       continue
     }
@@ -121,7 +123,10 @@ function summarizeProblems(problems: string[]): string
   return `${shown}; plus ${problems.length - MAX_VALIDATION_PROBLEMS} more`
 }
 
-type CoerceResult = { ok: true; value: unknown } | { ok: false }
+type CoerceResult =
+  | { ok: true; value: unknown }
+  // badItem: the list itself is fine, but this item is not of the item type
+  | { ok: false; badItem?: { value: unknown; type: string } }
 
 // coerce a value toward the schema type and reject ambiguous forms
 function coerceValue(
@@ -170,7 +175,10 @@ function coerceValue(
         for (const item of arr)
         {
           const result = coerceValue(item, itemType)
-          if (!result.ok) return { ok: false }
+          if (!result.ok)
+          {
+            return { ok: false, badItem: { value: item, type: itemType } }
+          }
           items.push(result.value)
         }
         return { ok: true, value: items }

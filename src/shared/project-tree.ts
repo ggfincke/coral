@@ -3,6 +3,7 @@
 
 import { relative, sep } from 'node:path'
 import { isPathInsideProject } from '../utils/path-containment.js'
+import { isIgnoredFileName } from './ignored-entries.js'
 
 export interface ProjectTreeEntry
 {
@@ -11,12 +12,14 @@ export interface ProjectTreeEntry
   isSymlink?: boolean
 }
 
+// a link counts as the folder it may lead to, such as a linked node_modules
 export function shouldIncludeProjectTreeEntry(
-  name: string,
+  entry: ProjectTreeEntry,
   ignored: Set<string>
 ): boolean
 {
-  return !ignored.has(name)
+  const isFile = !entry.isDir && !entry.isSymlink
+  return isFile ? !isIgnoredFileName(entry.name) : !ignored.has(entry.name)
 }
 
 export function compareProjectTreeEntries(

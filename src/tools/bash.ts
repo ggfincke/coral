@@ -89,7 +89,15 @@ export const bashTool: Tool = {
   name: 'bash',
   description:
     'Execute a bash command and return its output. Every call starts in the workspace root, so a cd or export does not carry over. What a background process prints after the command returns is lost unless redirected to a file.',
-  display: { label: 'Shell', summarize: (args) => String(args.command ?? '') },
+  display: {
+    label: 'Shell',
+    // join lines w/ a visible mark so a one-row header never hides later lines
+    // behind a leading '#' comment
+    summarize: (args) =>
+      String(args.command ?? '')
+        .replace(/^\n+|\n+$/g, '')
+        .replace(/\n/g, '⏎'),
+  },
   parameters: {
     type: 'object',
     properties: {
@@ -131,15 +139,22 @@ export const bashTool: Tool = {
       maxOutput: DEFAULT_CHILD_PROCESS_MAX_BUFFER,
       signal: context?.signal,
     })
+    const omittedChars =
+      (result.stdoutOmitted ?? 0) + (result.stderrOmitted ?? 0)
+    const omitted = omittedChars > 0 ? { omittedChars } : {}
     if (result.exitCode !== 0 || result.stopped || result.launchError)
     {
       return {
         output: withBackgroundNote(result.stdout, result),
         error: failureError(result, timeout),
+        ...omitted,
       }
     }
 
     const output = result.stdout + (result.stderr ? `\n${result.stderr}` : '')
-    return { output: withBackgroundNote(output, result) || '(no output)' }
+    return {
+      output: withBackgroundNote(output, result) || '(no output)',
+      ...omitted,
+    }
   },
 }

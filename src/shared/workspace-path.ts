@@ -1,8 +1,9 @@
 // src/shared/workspace-path.ts
 // workspace containment and symlink checks
 
-import { lstat, realpath } from 'node:fs/promises'
-import { dirname } from 'node:path'
+import { realpathSync } from 'node:fs'
+import { lstat, realpath, stat } from 'node:fs/promises'
+import { dirname, join, relative } from 'node:path'
 import { resolvePath } from '../cwd.js'
 import { isPathInsideProject } from '../utils/path-containment.js'
 
@@ -70,12 +71,39 @@ export async function realpathNearestEntry(
   }
 }
 
+// a workspace opened through a link, or in another case on a disk that ignores
+// case, has a second name: the one on disk. a path spelled that way is inside
+// too, so give it the workspace's own spelling
+function workspaceSpelling(cwd: string, path: string): string
+{
+  if (isPathInsideProject(cwd, path)) return path
+  try
+  {
+    const real = realpathSync.native(cwd)
+    return isPathInsideProject(real, path)
+      ? join(cwd, relative(real, path))
+      : path
+  }
+  catch
+  {
+    return path
+  }
+}
+
+async function isGone(path: string): Promise<boolean>
+{
+  return stat(path).then(
+    () => false,
+    (err: unknown) => isAbsentEntry(err)
+  )
+}
+
 export function resolveWorkspacePath(
   cwd: string,
   rawPath: string | undefined
 ): ResolvedWorkspacePath
 {
-  const path = resolvePath(rawPath ?? '.', cwd)
+  const path = workspaceSpelling(cwd, resolvePath(rawPath ?? '.', cwd))
   return {
     path,
     isInsideWorkspace: isPathInsideProject(cwd, path),
@@ -121,10 +149,13 @@ export async function checkWorkspacePath(
   // workspace, including a dangling link whose target a write would create
   if (!realCwd || !realTarget)
   {
+    const gone = !realCwd && (await isGone(cwd))
     return {
       ok: false,
       path: resolved.path,
-      error: `Cannot resolve ${resolved.path} inside the workspace (dangling symlink or unreadable path)`,
+      error: gone
+        ? `workspace no longer exists: ${cwd}`
+        : `Cannot resolve ${resolved.path} inside the workspace (dangling symlink or unreadable path)`,
     }
   }
   if (!isPathInsideProject(realCwd, realTarget))
