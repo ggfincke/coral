@@ -3,7 +3,6 @@
 
 import chalk from 'chalk'
 import { basename } from 'node:path'
-import { homedir } from 'node:os'
 import wrapAnsi from 'wrap-ansi'
 import { rule, sprig } from '../paint.js'
 import { buildStatusLine } from '../run/status-line.js'
@@ -11,6 +10,7 @@ import { style, type Role } from '../theme.js'
 import { sanitizeUntrustedText } from '../transcript/sanitize.js'
 import { padEnd, truncateLine, visibleWidth } from '../wrap.js'
 import { buildStats, type MetricValues } from './metrics.js'
+import { userHome } from '../../utils/coral-home.js'
 
 export interface HeaderOptions
 {
@@ -38,7 +38,7 @@ export function buildHeaderLine(opts: HeaderOptions): string
   const right = model ? `${style('output')(model)}  ${permission}` : permission
   const leftBudget = Math.max(width - visibleWidth(right) - 2, 0)
   const cwd = sanitizeUntrustedText(opts.cwd).replace(/\s+/gu, ' ')
-  const home = homedir()
+  const home = userHome()
   const shortened =
     cwd === home
       ? '~'

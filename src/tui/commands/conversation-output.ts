@@ -8,23 +8,57 @@ import { formatTokenCount } from '../shell/metrics.js'
 import { strikeIfDone, todoRowText } from '../transcript/todo-panel.js'
 import { coralHeader } from './output.js'
 
+// result counts include the system prompt, which /status leaves out
+function messageCounts(result: CompactionResult): {
+  before: number
+  after: number
+}
+{
+  return {
+    before: Math.max(result.beforeMessages - 1, 0),
+    after: Math.max(result.afterMessages - 1, 0),
+  }
+}
+
+// a summary can be longer than what it replaced, & then nothing was freed
+function tokenLine(result: CompactionResult, sign = ''): string
+{
+  const freed = result.beforeTokens - result.afterTokens
+  const change = `  ~${formatTokenCount(result.beforeTokens)} -> ~${formatTokenCount(result.afterTokens)} tokens`
+  return freed > 0
+    ? `${change} (${sign}${formatTokenCount(freed)} freed)`
+    : change
+}
+
+// a prune, a count trim, & a change inside the active turn keep undo for the
+// turns that are still in history
+function clearsUndo(result: CompactionResult): boolean
+{
+  return (
+    result.type !== 'pruned' &&
+    result.trimReason !== 'message_limit' &&
+    result.cause !== 'in_turn'
+  )
+}
+
 export function formatManualCompactionResult(result: CompactionResult): string
 {
-  const savedTokens = result.beforeTokens - result.afterTokens
-  const savedMessages = result.beforeMessages - result.afterMessages
+  const { before, after } = messageCounts(result)
+  // the summary itself is one of the messages left
+  const summarized = before - after + 1
   return [
     'Context compacted',
-    `  ${result.beforeMessages} messages -> ${result.afterMessages} messages (${savedMessages} summarized)`,
-    `  ~${formatTokenCount(result.beforeTokens)} -> ~${formatTokenCount(result.afterTokens)} tokens (${formatTokenCount(savedTokens)} freed)`,
+    `  ${before} messages -> ${after} messages (${summarized} summarized)`,
+    tokenLine(result),
     '  Undo history cleared',
   ].join('\n')
 }
 
 export function formatAutoCompactionResult(result: CompactionResult): string
 {
-  const savedTokens = result.beforeTokens - result.afterTokens
   if (result.type === 'pruned')
   {
+    const savedTokens = result.beforeTokens - result.afterTokens
     const toolResults = result.prunedResults ?? 0
     const reasoning = result.prunedThinking ?? 0
     const details = [
@@ -33,21 +67,25 @@ export function formatAutoCompactionResult(result: CompactionResult): string
         : []),
       ...(reasoning > 0 ? [pluralize(reasoning, 'old reasoning field')] : []),
     ]
-    return `Auto-pruned ${details.join(' and ')} (~${formatTokenCount(savedTokens)} tokens freed)`
+    const freed =
+      savedTokens > 0 ? ` (~${formatTokenCount(savedTokens)} tokens freed)` : ''
+    return `Auto-pruned ${details.join(' and ')}${freed}`
   }
 
-  // a trim keeps undo for the turns it did not drop
   const header =
     result.type !== 'trimmed'
       ? 'Context auto-compacted'
       : result.trimReason === 'message_limit'
         ? 'Context trimmed to recent history (message limit reached)'
-        : 'Context trimmed to recent history (summarization unavailable)'
+        : result.trimReason === 'summary_too_large'
+          ? 'Context trimmed to recent history (summary would not fit)'
+          : 'Context trimmed to recent history (summarization unavailable)'
+  const { before, after } = messageCounts(result)
   return [
     header,
-    `  ${result.beforeMessages} -> ${result.afterMessages} messages`,
-    `  ~${formatTokenCount(result.beforeTokens)} -> ~${formatTokenCount(result.afterTokens)} tokens (~${formatTokenCount(savedTokens)} freed)`,
-    ...(result.type === 'trimmed' ? [] : ['  Undo history cleared']),
+    `  ${before} -> ${after} messages`,
+    tokenLine(result, '~'),
+    ...(clearsUndo(result) ? ['  Undo history cleared'] : []),
   ].join('\n')
 }
 

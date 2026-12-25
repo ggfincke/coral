@@ -5,11 +5,12 @@ import chalk from 'chalk'
 import type { ContextCap } from '../../agent/contracts.js'
 import { isEmbeddingOnlyModel } from '../../config/model-controls.js'
 import { loadPrefs, savePrefs } from '../../config/prefs.js'
+import { parseModelRef } from '../../providers/model-ref.js'
 import { createInferenceClient } from '../../providers/router.js'
 import { getBuiltInToolRegistration } from '../../tools/catalog.js'
 import { formatTelemetry, loadTelemetry } from '../../telemetry/store.js'
 import { toErrorMessage } from '../../utils/errors.js'
-import { runGitCommand } from '../../utils/git.js'
+import { currentBranchLabel } from '../../utils/git.js'
 import {
   computeTokensPerSecond,
   formatDurationNs,
@@ -22,6 +23,8 @@ import { findTheme } from '../themes.js'
 import type { Command, CommandContext } from './contracts.js'
 import { committedSaveWarning, coralHeader, systemBlock } from './output.js'
 import {
+  chordLookupsEqual,
+  effectiveOverridesByAction,
   keybindingInfos,
   resolveKeybindingConfig,
 } from '../input/keybindings.js'
@@ -30,6 +33,7 @@ import { sessionCostStatusLines } from '../shell/session-cost.js'
 import {
   describePermissionMode,
   formatMcpStatus,
+  formatPermissionsExtraWords,
   formatPermissionsHelp,
   formatToolGrantRevoked,
   formatToolGrantUnknown,
@@ -54,7 +58,7 @@ const statusCommand: Command = {
     const messages = ctx.agent.getMessageCount()
     const session = ctx.sessionLabelId ?? '(unsaved)'
     const permissions = describePermissionMode(ctx.yolo)
-    const gitBranch = await getGitBranch(cwd)
+    const gitBranch = await currentBranchLabel(cwd, { signal: ctx.signal })
     const usage = ctx.agent.getTokenUsage()
 
     const lines: string[] = [
@@ -198,7 +202,8 @@ const statusCommand: Command = {
       lines.push(`  Notice:       ${style('warning')(notice)}`)
     }
 
-    if (gitBranch)
+    // the label reads this outside a repo
+    if (gitBranch !== 'unknown')
     {
       lines.push(`  Git branch:   ${style('muted')(gitBranch)}`)
     }
@@ -245,20 +250,6 @@ const skillsCommand: Command = {
   },
 }
 
-// get the current git branch, or null if not in a repo
-async function getGitBranch(cwd: string): Promise<string | null>
-{
-  const result = await runGitCommand(
-    ['rev-parse', '--abbrev-ref', 'HEAD'],
-    cwd,
-    {
-      timeout: 3000,
-    }
-  )
-
-  return result.error || !result.output ? null : result.output
-}
-
 // /model command
 
 const modelCommand: Command = {
@@ -278,11 +269,11 @@ const modelCommand: Command = {
     // validate the model against every reachable backend
     ctx.pushOutput(systemBlock(`Looking up model: ${requestedModel}...`))
 
+    const client = createInferenceClient(ctx.host)
     let availableModels: string[]
     let embeddingModels: string[]
     try
     {
-      const client = createInferenceClient(ctx.host)
       const models = await client.listModels(ctx.signal)
       if (ctx.signal?.aborted)
       {
@@ -345,6 +336,31 @@ const modelCommand: Command = {
       }
       else
       {
+        if (parseModelRef(requestedModel).provider === 'ollama')
+        {
+          // surface an Ollama outage instead of calling a local model missing
+          try
+          {
+            await client.listModels(ctx.signal, { localOnly: true })
+            if (ctx.signal?.aborted)
+            {
+              ctx.pushTerminalOutput(systemBlock('Model switch interrupted'))
+              return
+            }
+          }
+          catch (err)
+          {
+            if (ctx.signal?.aborted)
+            {
+              ctx.pushTerminalOutput(systemBlock('Model switch interrupted'))
+              return
+            }
+            ctx.pushOutput(
+              systemBlock(`Failed to fetch models: ${toErrorMessage(err)}`)
+            )
+            return
+          }
+        }
         ctx.pushOutput(
           systemBlock(
             `Model "${requestedModel}" not found.\n` +
@@ -441,6 +457,12 @@ const permissionsCommand: Command = {
     const [verb = '', ...rest] = args.trim().split(/\s+/)
     const mode = verb.toLowerCase()
 
+    if (rest.length > 0 && ['ask', 'yolo', 'grants'].includes(mode))
+    {
+      ctx.pushOutput(systemBlock(formatPermissionsExtraWords(mode)))
+      return
+    }
+
     if (mode === 'grants')
     {
       ctx.pushOutput(
@@ -451,8 +473,8 @@ const permissionsCommand: Command = {
 
     if (mode === 'revoke')
     {
-      const target = rest.join(' ')
-      if (!target)
+      const [target] = rest
+      if (!target || rest.length > 1)
       {
         ctx.pushOutput(systemBlock(formatToolGrantRevokeUsage()))
         return
@@ -598,21 +620,16 @@ const keybindingsCommand: Command = {
   {
     const parsed = resolveKeybindingConfig(loadPrefs().keybindings)
     const { conflicts } = parsed
-    const overrideByAction = new Map<string, string>()
-    for (const { action, chord } of parsed.overrides)
-    {
-      overrideByAction.set(action, chord)
-    }
+    const overrideByAction = effectiveOverridesByAction(parsed.lookup)
+    const infos = keybindingInfos(parsed.lookup, { showDefaults: true })
+    const keyWidth = Math.max(30, ...infos.map((info) => info.keys.length + 2))
 
     const lines = [coralHeader('keybindings'), '']
-    for (const info of keybindingInfos())
+    for (const info of infos)
     {
-      const canonical = info.action
-        ? overrideByAction.get(info.action)
-        : undefined
-      const shown =
-        info.action && canonical ? `${canonical} (was ${info.keys})` : info.keys
-      lines.push(`  ${style('code')(padEnd(shown, 30))}${info.description}`)
+      lines.push(
+        `  ${style('code')(padEnd(info.keys, keyWidth))}${info.description}`
+      )
     }
 
     lines.push('', style('muted')(`overrides — ${PREFS_HINT}`))
@@ -622,9 +639,12 @@ const keybindingsCommand: Command = {
     }
     else
     {
-      for (const [action, chord] of overrideByAction)
+      for (const [action, chords] of overrideByAction)
       {
-        lines.push(`  ${chord} -> ${action}`)
+        for (const chord of chords)
+        {
+          lines.push(`  ${chord} -> ${action}`)
+        }
       }
     }
     if (conflicts.length > 0)
@@ -637,9 +657,23 @@ const keybindingsCommand: Command = {
       lines.push('', style('warning')('parse errors:'))
       for (const error of parsed.errors) lines.push(`  ! ${error}`)
     }
+    if (
+      ctx.chordOverrides &&
+      !chordLookupsEqual(ctx.chordOverrides, parsed.lookup)
+    )
+    {
+      lines.push(
+        '',
+        style('warning')(
+          'prefs.json changed since startup — restart Coral to apply updated keybindings'
+        )
+      )
+    }
     lines.push(
       '',
-      style('muted')('defaults stay active unless a chord replaces them')
+      style('muted')(
+        'defaults stay active unless a chord replaces them; edits take effect after restart'
+      )
     )
     ctx.pushOutput(systemBlock(lines.join('\n')))
   },

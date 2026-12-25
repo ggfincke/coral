@@ -48,6 +48,8 @@ export interface PaletteLinesOptions
   selectedIndex: number
   width: number
   height: number
+  // effective close chord; null hides the hint when unbound
+  closeChord?: string | null
 }
 
 export interface PaletteInputState
@@ -193,23 +195,13 @@ export function reducePaletteInput(
     }
   }
 
-  if (key.backspace || key.delete)
-  {
-    return {
-      handled: true,
-      state: {
-        query: deleteDraftGrapheme(state.query),
-        selectedIndex: 0,
-      },
-    }
-  }
-
   // a lone control byte (tab, ctrl keys) never types into the filter
   const control = input.length === 1 && input < ' '
-  const query =
-    key.ctrl || key.meta || key.tab || control
-      ? state.query
-      : appendDraftInput(state.query, input)
+  let query = state.query
+  if (key.backspace || key.delete) query = deleteDraftGrapheme(query)
+  else if (!key.ctrl && !key.meta && !key.tab && !control)
+    query = appendDraftInput(query, input)
+  // an unchanged filter keeps the picked row
   if (query !== state.query)
   {
     return { handled: true, state: { query, selectedIndex: 0 } }
@@ -285,7 +277,8 @@ function buildFilterBox(
   selectedIndex: number,
   total: number,
   width: number,
-  height: number
+  height: number,
+  closeChord?: string | null
 ): string[]
 {
   if (height < 2) return []
@@ -295,7 +288,10 @@ function buildFilterBox(
   }
   const count = `${total > 0 ? selectedIndex + 1 : 0}/${total}`
   const tabBudget = Math.max(width - 6, 0)
-  const fullTab = `command palette · ${count} · ctrl+p`
+  const chord = closeChord === undefined ? 'ctrl+p' : closeChord
+  const fullTab = chord
+    ? `command palette · ${count} · ${chord}`
+    : `command palette · ${count}`
   const shortTab = `palette · ${count}`
   const tabText =
     visibleWidth(fullTab) <= tabBudget
@@ -384,7 +380,7 @@ function formatEntryRow(
   }
   const bounded = truncateLine(row, width)
   return {
-    line: selected ? band('panel', bounded, width) : bounded,
+    line: selected ? band('panel', bounded, width, true) : bounded,
     cut,
     detailText: titleCut ? `${cleanTitle}: ${fullDetail}` : fullDetail,
   }
@@ -466,7 +462,8 @@ export function buildPaletteLines(opts: PaletteLinesOptions): string[]
     selectedIndex,
     opts.entries.length,
     width,
-    height
+    height,
+    opts.closeChord
   )
   const above = height - boxLines.length
 

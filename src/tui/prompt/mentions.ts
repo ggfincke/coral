@@ -2,6 +2,7 @@
 // parse @-file mention syntax and format transcript notices
 
 import type { AttachmentReport } from '../../types/attachments.js'
+import { flattenUntrustedText } from '../../utils/untrusted-text.js'
 import {
   decodeMentionPath,
   MENTION_BOUNDARY,
@@ -51,7 +52,7 @@ export function formatMentionNotice(
 
   const truncated = expansion.attached
     .filter((a) => a.truncated)
-    .map((a) => a.path)
+    .map((a) => flattenUntrustedText(a.path))
   if (truncated.length > 0)
   {
     parts.push(`truncated to fit context: ${truncated.join(', ')}`)
@@ -61,7 +62,7 @@ export function formatMentionNotice(
   {
     const plural = expansion.skipped.length === 1 ? '' : 's'
     const list = expansion.skipped
-      .map((s) => `${s.path} (${s.reason})`)
+      .map((s) => `${flattenUntrustedText(s.path)} (${s.reason})`)
       .join(', ')
     parts.push(`skipped @-mention${plural}: ${list}`)
   }

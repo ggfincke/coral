@@ -38,6 +38,13 @@ export interface KeybindingSummary
   keys: string
   description: string
   action?: KeybindingAction
+  bindingActions?: readonly PromptKeybinding[]
+}
+
+export interface KeybindingDisplayOptions
+{
+  showDefaults?: boolean
+  platform?: NodeJS.Platform
 }
 
 // minimal key shape so this module stays free of CoralKey
@@ -62,22 +69,63 @@ export interface KeybindingKey
   functionKey?: string
 }
 
-// bindings advertised in help & the palette; matchPromptKeybinding owns the
-// default chords
-export const KEYBINDINGS: readonly KeybindingSummary[] = [
+const DEFAULT_ACTION_CHORDS: Record<PromptKeybinding, string> = {
+  'open-palette': 'ctrl+p',
+  'toggle-permissions': 'ctrl+y',
+  'toggle-thinking': 'ctrl+t',
+  'toggle-tool-output': 'ctrl+o',
+  'open-editor': 'ctrl+g',
+  'open-transcript': 'ctrl+l',
+  'page-up': 'pageup',
+  'page-down': 'pagedown',
+  'half-page-up': 'meta+up',
+  'half-page-down': 'meta+down',
+  'jump-top': 'ctrl+home',
+  'jump-bottom': 'ctrl+end',
+}
+
+const DEFAULT_CHORD_LABELS: Partial<Record<PromptKeybinding, string>> = {
+  'page-up': 'pgup',
+  'page-down': 'pgdn',
+  'half-page-up': 'meta+↑',
+  'half-page-down': 'meta+↓',
+}
+
+export function metaKeyLabel(
+  platform: NodeJS.Platform = process.platform
+): 'option' | 'alt'
+{
+  return platform === 'darwin' ? 'option' : 'alt'
+}
+
+// render canonical 'meta+' chords as option+ on macOS and alt+ elsewhere
+export function formatChordForDisplay(
+  chord: string,
+  platform: NodeJS.Platform = process.platform
+): string
+{
+  return chord.replace(/\bmeta\+/g, `${metaKeyLabel(platform)}+`)
+}
+
+// canonical rows advertised in help & the palette; every overridable action
+// names its row via bindingActions while matchPromptKeybinding owns defaults
+const RAW_KEYBINDINGS: readonly KeybindingSummary[] = [
   {
     keys: 'ctrl+p',
     description: 'Open command palette',
+    bindingActions: ['open-palette'],
   },
   {
     keys: 'ctrl+y',
     description: 'Toggle permission mode (ask / yolo)',
     action: 'toggle-permissions',
+    bindingActions: ['toggle-permissions'],
   },
   {
     keys: 'ctrl+t',
     description: 'Toggle thinking/reasoning visibility',
     action: 'toggle-thinking',
+    bindingActions: ['toggle-thinking'],
   },
   {
     keys: 'ctrl+c',
@@ -119,15 +167,18 @@ export const KEYBINDINGS: readonly KeybindingSummary[] = [
   {
     keys: 'ctrl+o',
     description: 'Expand/collapse the targeted visible tool output',
+    bindingActions: ['toggle-tool-output'],
   },
   {
     keys: 'ctrl+g',
     description: 'Compose the draft in $EDITOR',
+    bindingActions: ['open-editor'],
   },
   {
     keys: 'ctrl+l',
     description: 'Open the full-screen transcript pager (/ searches)',
     action: 'open-transcript',
+    bindingActions: ['open-transcript'],
   },
   {
     keys: 'meta+backspace',
@@ -136,17 +187,131 @@ export const KEYBINDINGS: readonly KeybindingSummary[] = [
   {
     keys: 'pgup/dn',
     description: 'Page through transcript',
+    bindingActions: ['page-up', 'page-down'],
   },
   {
     keys: 'meta+↑↓ / ctrl+home·end',
     description: 'Half-page / jump transcript',
+    bindingActions: [
+      'half-page-up',
+      'half-page-down',
+      'jump-top',
+      'jump-bottom',
+    ],
   },
 ]
 
-export function keybindingInfos(): KeybindingSummary[]
+// group conflict-resolved chord -> action entries into effective action -> chords
+export function effectiveOverridesByAction(
+  lookup?: ReadonlyMap<string, string>
+): Map<PromptKeybinding, string[]>
 {
-  return KEYBINDINGS.map((binding) => ({ ...binding }))
+  const byAction = new Map<PromptKeybinding, string[]>()
+  if (!lookup) return byAction
+  for (const [chord, action] of lookup)
+  {
+    if (!OVERRIDABLE_ACTIONS.has(action)) continue
+    const key = action as PromptKeybinding
+    const list = byAction.get(key)
+    if (list) list.push(chord)
+    else byAction.set(key, [chord])
+  }
+  return byAction
 }
+
+// the chords that run an action now, or undefined once another action has taken
+// its default
+export function effectiveChordFor(
+  action: PromptKeybinding,
+  lookup?: ReadonlyMap<string, string>,
+  platform: NodeJS.Platform = process.platform
+): string | undefined
+{
+  const chords = effectiveOverridesByAction(lookup).get(action)
+  if (chords)
+    return chords
+      .map((chord) => formatChordForDisplay(chord, platform))
+      .join(', ')
+  const holder = lookup?.get(DEFAULT_ACTION_CHORDS[action])
+  if (holder !== undefined && OVERRIDABLE_ACTIONS.has(holder)) return undefined
+  return defaultChordLabel(action, platform)
+}
+
+function defaultChordLabel(
+  action: PromptKeybinding,
+  platform: NodeJS.Platform
+): string
+{
+  return formatChordForDisplay(
+    DEFAULT_CHORD_LABELS[action] ?? DEFAULT_ACTION_CHORDS[action],
+    platform
+  )
+}
+
+export function chordLookupsEqual(
+  left: ReadonlyMap<string, string>,
+  right: ReadonlyMap<string, string>
+): boolean
+{
+  if (left.size !== right.size) return false
+  for (const [chord, action] of left)
+  {
+    if (right.get(chord) !== action) return false
+  }
+  return true
+}
+
+function formatBindingRowKeys(
+  binding: KeybindingSummary,
+  lookup: ReadonlyMap<string, string> | undefined,
+  showDefaults: boolean,
+  platform: NodeJS.Platform
+): string
+{
+  const defaultKeys = formatChordForDisplay(binding.keys, platform)
+  const actions = binding.bindingActions ?? []
+  const label = (action: PromptKeybinding) =>
+    effectiveChordFor(action, lookup, platform) ?? 'unbound'
+  const changed = (action: PromptKeybinding) =>
+    label(action) !== defaultChordLabel(action, platform)
+  if (!actions.some(changed)) return defaultKeys
+
+  let effective: string
+  if (actions.length <= 2)
+  {
+    effective = actions.map(label).join(' / ')
+  }
+  else
+  {
+    const half =
+      changed('half-page-up') || changed('half-page-down')
+        ? `${label('half-page-up')}·${label('half-page-down')}`
+        : formatChordForDisplay('meta+↑↓', platform)
+    const jump =
+      changed('jump-top') || changed('jump-bottom')
+        ? `${label('jump-top')}·${label('jump-bottom')}`
+        : 'ctrl+home·end'
+    effective = `${half} / ${jump}`
+  }
+
+  return showDefaults ? `${effective} (was ${defaultKeys})` : effective
+}
+
+export function keybindingInfos(
+  overrides?: ReadonlyMap<string, string>,
+  options: KeybindingDisplayOptions = {}
+): KeybindingSummary[]
+{
+  const platform = options.platform ?? process.platform
+  const showDefaults = options.showDefaults === true
+  return RAW_KEYBINDINGS.map((binding) => ({
+    ...binding,
+    keys: formatBindingRowKeys(binding, overrides, showDefaults, platform),
+    description: formatChordForDisplay(binding.description, platform),
+  }))
+}
+
+export const KEYBINDINGS: readonly KeybindingSummary[] = keybindingInfos()
 
 export function matchPromptKeybinding(
   input: string,
@@ -160,7 +325,8 @@ export function matchPromptKeybinding(
   if (key.ctrl && key.end) return 'jump-bottom'
   if (key.meta && key.upArrow) return 'half-page-up'
   if (key.meta && key.downArrow) return 'half-page-down'
-  if (!key.ctrl) return undefined
+  // ctrl+meta chords run only what an override gives them
+  if (!key.ctrl || key.meta) return undefined
 
   const letter = input.toLowerCase()
   if (letter === 't') return 'toggle-thinking'
@@ -185,9 +351,38 @@ const NAVIGABLE_KEYS: ReadonlySet<string> = new Set([
   'right',
 ])
 
+const FUNCTION_KEY_RE = /^f(?:[1-9]|1[0-2])$/
+
 // actions an override may target; anything else in prefs is ignored here so a
 // typo can never hijack composer input
 const OVERRIDABLE_ACTIONS: ReadonlySet<string> = new Set(PROMPT_ACTIONS)
+
+function parseCanonicalChord(chord: string): {
+  ctrl: boolean
+  meta: boolean
+  shift: boolean
+  key: string
+}
+{
+  let rest = chord
+  const ctrl = rest.startsWith('ctrl+')
+  if (ctrl) rest = rest.slice(5)
+  const meta = rest.startsWith('meta+')
+  if (meta) rest = rest.slice(5)
+  const shift = rest.startsWith('shift+')
+  if (shift) rest = rest.slice(6)
+  return { ctrl, meta, shift, key: rest }
+}
+
+// unmodified and shift-only printable keys stay reserved for typing & vi NORMAL
+function isSupportedOverrideChord(chord: string): boolean
+{
+  const { ctrl, meta, shift, key } = parseCanonicalChord(chord)
+  if (ctrl || meta) return true
+  if (NAVIGABLE_KEYS.has(key) || FUNCTION_KEY_RE.test(key)) return true
+  if (shift && key.length > 1 && key !== 'space') return true
+  return false
+}
 
 // raw chord from the live event; normalizeChord canonicalizes the result, so
 // '+' as final key rides the trailing-separator form ('ctrl++')
@@ -221,9 +416,11 @@ export function chordFromEvent(
 
   if (base === null) return null
 
-  // unmodified printable keys stay reserved for typing
-  if (mods.length === 0 && !NAVIGABLE_KEYS.has(base) && !key.functionKey)
-    return null
+  // unmodified and shift-only printable keys stay reserved for typing & vi NORMAL
+  if (!key.ctrl && !key.meta && !NAVIGABLE_KEYS.has(base) && !key.functionKey)
+  {
+    if (!key.shift || base.length === 1 || base === 'space') return null
+  }
 
   return [...mods, base].join('+')
 }
@@ -252,6 +449,19 @@ export function resolveOverrideAction(
   return undefined
 }
 
+export function isActionMatch(
+  action: PromptKeybinding,
+  input: string,
+  key: KeybindingKey,
+  overrides?: ReadonlyMap<string, string>
+): boolean
+{
+  return (
+    (resolveOverrideAction(input, key, overrides) ??
+      matchPromptKeybinding(input, key)) === action
+  )
+}
+
 // keep structural parsing reusable; runtime consumption additionally rejects
 // actions and chords the composer cannot honor
 export function resolveKeybindingConfig(raw: unknown): {
@@ -272,12 +482,7 @@ export function resolveKeybindingConfig(raw: unknown): {
       errors.push(`unknown keybinding action: ${entry.action}`)
       continue
     }
-    if (
-      chord === null ||
-      (!chord.includes('+') &&
-        !NAVIGABLE_KEYS.has(chord) &&
-        !/^f(?:[1-9]|1[0-2])$/.test(chord))
-    )
+    if (chord === null || !isSupportedOverrideChord(chord))
     {
       errors.push(`unsupported keybinding chord: ${entry.chord}`)
       continue

@@ -63,8 +63,40 @@ function prefixLines(
   })
 }
 
+const ENTITIES: Record<string, string> = {
+  lt: '<',
+  gt: '>',
+  amp: '&',
+  quot: '"',
+  nbsp: '\u00a0',
+}
+
 // marked decodes numeric character references (`&#27;`) after the source was
-// sanitized, so decoded leaves are sanitized again before they are styled
+// sanitized, so decoded leaves are sanitized again before they are styled; it
+// leaves named ones to an html renderer
+function proseText(text: string): string
+{
+  return sanitizeUntrustedText(
+    text.replace(
+      /&(lt|gt|amp|quot|nbsp);/g,
+      (_, name: string) => ENTITIES[name]!
+    )
+  )
+}
+
+// w/o any styles the source marks are all that sets a span apart
+function strikethrough(text: string): string
+{
+  return chalk.level === 0 ? `~~${text}~~` : chalk.strikethrough(text)
+}
+
+function codeSpan(text: string): string
+{
+  return chalk.level === 0
+    ? `\`${text}\``
+    : codeSpanStyle()(`${SPAN_PAD}${text}${SPAN_PAD}`)
+}
+
 function renderInline(tokens: Token[] | undefined): string
 {
   if (!tokens?.length) return ''
@@ -78,7 +110,7 @@ function renderInline(tokens: Token[] | undefined): string
       case 'text':
         output += token.tokens?.length
           ? renderInline(token.tokens)
-          : sanitizeUntrustedText(token.text)
+          : proseText(token.text)
         break
       case 'escape':
         output += sanitizeUntrustedText(token.text)
@@ -90,14 +122,14 @@ function renderInline(tokens: Token[] | undefined): string
         output += chalk.italic(renderInline(token.tokens))
         break
       case 'del':
-        output += chalk.strikethrough(renderInline(token.tokens))
+        output += strikethrough(renderInline(token.tokens))
         break
       case 'codespan':
-        output += codeSpanStyle()(`${SPAN_PAD}${token.text}${SPAN_PAD}`)
+        output += codeSpan(token.text)
         break
       case 'link':
       {
-        const href = sanitizeUntrustedText(token.href)
+        const href = proseText(token.href)
         const label = renderInline(token.tokens) || href
         const renderedLabel = style('user').underline(label)
         output +=
@@ -108,7 +140,7 @@ function renderInline(tokens: Token[] | undefined): string
       }
       case 'image':
         output += style('accent')(
-          `[image: ${sanitizeUntrustedText(token.text || token.href)}]`
+          `[image: ${proseText(token.text || token.href)}]`
         )
         break
       case 'br':
@@ -161,11 +193,16 @@ function renderCode(token: Tokens.Code, width: number): string[]
 {
   const line = style('muted')
   const inner = Math.max(width - 4, 1)
-  const lang = truncateLine(token.lang || 'code', Math.max(width - 6, 1))
+  const lang = truncateLine(
+    expandTabs(token.lang || 'code'),
+    Math.max(width - 6, 1)
+  )
+  // a title or options may follow the language
+  const language = /\S+/.exec(token.lang ?? '')?.[0]
   const fill = '─'.repeat(Math.max(width - 5 - visibleWidth(lang), 0))
   return [
     `${line('╭─')} ${style('code')(lang)} ${line(`${fill}╮`)}`,
-    ...highlightCode(expandTabs(token.text), token.lang)
+    ...highlightCode(expandTabs(token.text), language)
       .split('\n')
       .flatMap((row) => foldExact(row, inner))
       .map((row) => `${line('│')} ${padEnd(row, inner)} ${line('│')}`),
@@ -194,7 +231,7 @@ function renderWideTable(
 function renderTable(token: Tokens.Table, width: number): string[]
 {
   const cellText = (cell: Tokens.TableCell): string =>
-    padSpans(renderInline(cell.tokens))
+    expandTabs(padSpans(renderInline(cell.tokens)))
   const header = token.header.map((cell) => chalk.bold(cellText(cell)))
   const rows = token.rows.map((row) => row.map(cellText))
   const widths = header.map((cell, index) =>
@@ -213,8 +250,14 @@ function renderTable(token: Tokens.Table, width: number): string[]
   if (gap === undefined) return renderWideTable(header, rows, width)
 
   const span = total(gap)
-  const renderRow = (cells: string[]): string =>
-    ` ${cells.map((cell, index) => padEnd(cell, widths[index]! + gap)).join('')}`
+  const pad = (cell: string, index: number): string =>
+  {
+    const column = widths[index]!
+    const lead =
+      token.align[index] === 'right' ? column - visibleWidth(cell) : 0
+    return padEnd(' '.repeat(Math.max(lead, 0)) + cell, column + gap)
+  }
+  const renderRow = (cells: string[]): string => ` ${cells.map(pad).join('')}`
   const fills = activeFills()
   // as many rows as the raw table it streams in as; w/o a fill the one rule
   // goes under the header, which nothing else would set apart
@@ -291,7 +334,7 @@ function renderBlock(token: Token, width: number): string[]
         (token as Tokens.Blockquote).tokens,
         Math.max(width - 2, MIN_WIDTH)
       )
-      return prefixLines(quoted, style('line')('│ '))
+      return prefixLines(quoted, style('muted')('│ '))
     }
     case 'list':
       return renderList(token as Tokens.List, width)

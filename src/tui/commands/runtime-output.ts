@@ -106,7 +106,12 @@ export function formatToolGrantsRevoked(revoked: {
 
 export function formatToolGrantRevokeUsage(): string
 {
-  return `Usage: ${style('user')('/permissions revoke <tool>')} or ${style('user')('/permissions revoke all')}`
+  return `Usage: ${style('user')('/permissions revoke <tool>')} (one tool at a time) or ${style('user')('/permissions revoke all')}`
+}
+
+export function formatPermissionsExtraWords(mode: string): string
+{
+  return `Nothing changed. Usage: ${style('user')(`/permissions ${mode}`)} with nothing after it`
 }
 
 export function formatPermissionModeChange(yolo: boolean): string
@@ -132,7 +137,7 @@ export function formatUnknownPermissionMode(mode: string): string
 {
   return (
     `Unknown permission mode: "${mode}"\n` +
-    `Valid modes: ${style('user')('ask')}, ${style('user')('yolo')}`
+    `Valid: ${['ask', 'yolo', 'grants', 'revoke'].map((name) => style('user')(name)).join(', ')}`
   )
 }
 

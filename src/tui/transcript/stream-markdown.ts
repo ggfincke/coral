@@ -17,12 +17,14 @@ export interface StreamingSplit
   unstableTail: string
 }
 
-// any indent opens so fences nested in list items are tracked too
 const FENCE_LINE = /^([ \t]*)(`{3,}|~{3,})(.*)$/
 // an opener may also follow list markers; five spaces make it indented code
 const FENCE_OPENER =
   /^([ \t]*(?:(?:[-*+]|\d{1,9}[.)])(?: {1,4}|\t))*)(`{3,}|~{3,})(.*)$/
-const LIST_ITEM = /^[ \t]*(?:[-*+]|(\d{1,9})[.)])[ \t]/
+// a marker alone on its line starts an item too
+const LIST_ITEM = /^[ \t]*(?:[-*+]|(\d{1,9})[.)])(?:[ \t]|$)/
+// one marker & the space up to its text; wider gaps start indented code
+const LIST_MARKER = /(?:[-*+]|\d{1,9}[.)])(?: {1,4}(?! )|[ \t]|$)/y
 const LEADING_WS = /^[ \t]*/
 const TABLE_ROW = /^\s*\|/
 
@@ -31,14 +33,12 @@ function isTableRow(line: string): boolean
   return TABLE_ROW.test(line)
 }
 
-// open fence: marker char, run length, leading columns, & list item column
 interface OpenFence
 {
   marker: string
   length: number
-  indent: number
-  // text column of the list item it opened on; 0 on a line of its own
-  item: number
+  // text column of the list item around it; 0 outside of lists
+  container: number
 }
 
 // leading prefix in columns, tabs advancing to the next 4-column stop
@@ -52,32 +52,73 @@ function indentColumns(prefix: string): number
   return columns
 }
 
-// commonmark closes on the same char, at least the opening length, nothing
-// but spaces after, and 0-3 columns of indent inside the fence's container;
-// the container is unknown mid-stream, so the opening indent stands in for it
-function closesFence(
-  fence: OpenFence,
-  indent: number,
-  marker: string,
-  suffix: string
-): boolean
+const leadingColumns = (line: string): number =>
+  indentColumns(LEADING_WS.exec(line)![0])
+
+// text column of the innermost item a line at this indent can belong to
+const containerAt = (indent: number, items: readonly number[]): number =>
+  items.findLast((column) => column <= indent) ?? 0
+
+// commonmark opens a fence at 0-3 columns of indent inside its container; any
+// deeper is indented code
+function openFence(line: string, items: readonly number[]): OpenFence | null
 {
+  const match = (items.length > 0 ? FENCE_OPENER : FENCE_LINE).exec(line)
+  if (!match) return null
+  const [, prefix = '', marker = '', suffix = ''] = match
+  if (marker.startsWith('`') && suffix.includes('`')) return null
+  const indent = indentColumns(prefix)
+  const container = containerAt(indent, items)
+  if (indent >= container + 4) return null
+  return { marker: marker[0]!, length: marker.length, container }
+}
+
+// closes on the same char, at least the opening length, nothing but spaces
+// after, and the same 0-3 columns of indent
+function closesFence(fence: OpenFence, line: string): boolean
+{
+  const match = FENCE_LINE.exec(line)
+  if (!match) return false
+  const [, prefix = '', marker = '', suffix = ''] = match
   return (
     marker[0] === fence.marker &&
     marker.length >= fence.length &&
-    indent < fence.indent + 4 &&
+    indentColumns(prefix) < fence.container + 4 &&
     !suffix.trim()
   )
 }
 
-// whether the text up to this line sits in a list. right under a paragraph only
-// a bullet or a 1 starts one, so there "2. ```" is prose & opens no fence
-function continuesList(line: string, above: string, inList: boolean): boolean
+// text columns of the list items open on this line, outermost first. right
+// under a paragraph only a bullet or a 1 starts a list, so "2. ```" is prose
+function openItems(
+  line: string,
+  above: string,
+  items: readonly number[]
+): readonly number[]
 {
+  if (!line.trim()) return items
+  const indent = leadingColumns(line)
+  const around = items.filter((column) => column <= indent)
   const item = LIST_ITEM.exec(line)
-  if (item) return inList || !above.trim() || (item[1] ?? '1') === '1'
-  // a paragraph at the margin after a blank line ends the list
-  return inList && (!line.trim() || !!above.trim() || /^[ \t]/.test(line))
+  const starts =
+    item &&
+    indent < (around.at(-1) ?? 0) + 4 &&
+    (items.length > 0 || !above.trim() || (item[1] ?? '1') === '1')
+  // text right under an item's paragraph still belongs to it at any indent
+  if (!starts) return above.trim() ? items : around
+
+  let end = LEADING_WS.exec(line)![0].length
+  for (;;)
+  {
+    LIST_MARKER.lastIndex = end
+    const marker = LIST_MARKER.exec(line)
+    if (!marker?.[0]) return around
+    // text of a bare marker starts one column after it, whatever space follows
+    const bare = !line.slice(end + marker[0].length).trim()
+    const width = bare ? marker[0].trimEnd().length : marker[0].length
+    around.push(indentColumns(line.slice(0, end + width)) + (bare ? 1 : 0))
+    end += marker[0].length
+  }
 }
 
 // walk paragraph boundaries keeping only provably settled prefixes: a
@@ -89,39 +130,29 @@ export function splitStableMarkdown(text: string): StreamingSplit
 
   const lines = text.split('\n')
   let fence = null as OpenFence | null
-  let inList = false
+  let items: readonly number[] = []
+  // the line above when text can run on from it; a fence line never can
+  let above = ''
   let stableEnd = 0
 
   for (let i = 0; i < lines.length; i++)
   {
     const line = lines[i]!
     // a line left of the item's text ends the item & the fence w/ it
-    if (
-      fence &&
-      line.trim() &&
-      indentColumns(LEADING_WS.exec(line)![0]) < fence.item
-    )
-    {
+    if (fence && line.trim() && leadingColumns(line) < fence.container)
       fence = null
-    }
-    if (!fence) inList = continuesList(line, lines[i - 1] ?? '', inList)
-    const match: RegExpExecArray | null = (
-      !fence && inList ? FENCE_OPENER : FENCE_LINE
-    ).exec(line)
-    if (match)
+    if (fence)
     {
-      const indent = indentColumns(match[1]!)
-      const marker = match[2]!
-      const suffix = match[3]!
-      if (fence)
-      {
-        if (closesFence(fence, indent, marker, suffix)) fence = null
-      }
-      else if (marker[0] !== '`' || !suffix.includes('`'))
-      {
-        const item = match[1]!.trim() ? indent : 0
-        fence = { marker: marker[0]!, length: marker.length, indent, item }
-      }
+      // the parser lets text run on from code that is indented like a paragraph
+      const closed = closesFence(fence, line)
+      above = closed || leadingColumns(line) >= fence.container + 4 ? '' : line
+      if (closed) fence = null
+    }
+    else
+    {
+      items = openItems(line, above, items)
+      fence = openFence(line, items)
+      above = fence ? '' : line
     }
 
     // text after the last newline is an unfinished line, so it is blank only

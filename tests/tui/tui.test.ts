@@ -582,28 +582,29 @@ test('code highlighting bounds retention and invalidates presentation without ca
     (text: string) => text
   )
   setTheme(getTheme())
-  for (let index = 0; index < 32; index++) highlightCode(`entry ${index}`, 'ts')
+  for (let index = 0; index < 256; index++)
+    highlightCode(`entry ${index}`, 'ts')
   highlightCode('entry 0', 'ts')
-  highlightCode('entry 32', 'ts')
+  highlightCode('entry 256', 'ts')
   highlightCode('entry 0', 'ts')
-  assert.equal(highlighted.mock.callCount(), 33)
+  assert.equal(highlighted.mock.callCount(), 257)
   highlightCode('entry 1', 'ts')
-  assert.equal(highlighted.mock.callCount(), 34)
+  assert.equal(highlighted.mock.callCount(), 258)
   chalk.level = previousLevel === 0 ? 1 : 0
   highlightCode('entry 1', 'ts')
   setTheme(getTheme())
   highlightCode('entry 1', 'ts')
-  assert.equal(highlighted.mock.callCount(), 36)
+  assert.equal(highlighted.mock.callCount(), 260)
 
   const large = 'a'.repeat(550_000)
   highlightCode(large, 'ts')
   highlightCode('b'.repeat(550_000), 'ts')
   highlightCode(large, 'ts')
-  assert.equal(highlighted.mock.callCount(), 39)
+  assert.equal(highlighted.mock.callCount(), 263)
   const oversized = 'z'.repeat(2_200_000)
   highlightCode(oversized, 'ts')
   highlightCode(oversized, 'ts')
-  assert.equal(highlighted.mock.callCount(), 41)
+  assert.equal(highlighted.mock.callCount(), 265)
 
   highlighted.mock.mockImplementationOnce(() =>
   {
@@ -611,7 +612,7 @@ test('code highlighting bounds retention and invalidates presentation without ca
   })
   assert.equal(highlightCode('retry this code', 'ts'), 'retry this code')
   highlightCode('retry this code', 'ts')
-  assert.equal(highlighted.mock.callCount(), 43)
+  assert.equal(highlighted.mock.callCount(), 267)
 })
 
 test('finalized blocks retain only four recent width variants and refresh presentation', (t) =>

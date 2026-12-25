@@ -19,6 +19,8 @@ const DISABLE_MODES = '\x1b[?1004l\x1b[?1006l\x1b[?1000l'
 const ENABLE_EXTENDED_KEYS = '\x1b[>4;1m'
 const DISABLE_EXTENDED_KEYS = '\x1b[>4;0m'
 
+const KEEP_ALIVE_MS = 60_000
+
 const nextMacrotask = () =>
   new Promise<void>((resolve) => setImmediate(resolve))
 
@@ -131,7 +133,14 @@ export function useTerminalModes({
         () =>
           new Promise<void>((resolve, reject) =>
           {
-            const resume = () => resolve()
+            // stdin is paused & signal handlers don't hold the event loop open,
+            // so w/o a timer Node exits before it sees SIGCONT
+            const keepAlive = setInterval(() => undefined, KEEP_ALIVE_MS)
+            const resume = () =>
+            {
+              clearInterval(keepAlive)
+              resolve()
+            }
             process.once('SIGCONT', resume)
             try
             {
@@ -139,6 +148,7 @@ export function useTerminalModes({
             }
             catch (error)
             {
+              clearInterval(keepAlive)
               process.removeListener('SIGCONT', resume)
               reject(error)
             }
@@ -158,7 +168,8 @@ export function useTerminalModes({
       for (const token of parsed.tokens)
       {
         const event = toInputEvent(token)
-        if (event?.key.ctrl && event.input === 'z') suspendJob()
+        if (event?.key.ctrl && !event.key.meta && event.input === 'z')
+          suspendJob()
       }
     }
     // focus reports arrive from the stdin tap, not Ink's input event

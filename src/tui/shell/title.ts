@@ -20,6 +20,10 @@ export const BRAILLE_FRAMES: readonly string[] = [
 
 const TITLE_MAX = 120
 
+// xterm title-stack push/pop so the outer terminal title returns on exit
+export const SAVE_TERMINAL_TITLE = '\u001b[22;0t'
+export const RESTORE_TERMINAL_TITLE = '\u001b[23;0t'
+
 // OSC 0 title w/ the same sanitization as notifications, capped at 120 chars
 export function buildTerminalTitle(text: string): string
 {

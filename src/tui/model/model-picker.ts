@@ -31,7 +31,8 @@ export function buildModelPickerLines(
   selectedIndex: number,
   width: number,
   height: number,
-  hasSession = false
+  hasSession = false,
+  notice = ''
 ): string[]
 {
   const columns = Math.max(Math.floor(width), 0)
@@ -42,6 +43,7 @@ export function buildModelPickerLines(
   {
     return [
       style('error').bold('No models found'),
+      ...(notice ? [style('warning')(sanitizeUntrustedLine(notice))] : []),
       style('muted')(
         'Pull an Ollama model, set ANTHROPIC_API_KEY or OPENAI_API_KEY, or pass --model.'
       ),
@@ -62,6 +64,8 @@ export function buildModelPickerLines(
       )
     )
   }
+  if (notice && rows >= 4)
+    lines.push(style('warning')(sanitizeUntrustedLine(notice)))
   if (rows >= 8) lines.push('')
 
   const detailRows = rows >= 8 ? 3 : rows >= 5 ? 1 : 0

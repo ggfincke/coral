@@ -19,13 +19,24 @@ export function buildCompletionMenuRows(
   selectedIndex: number,
   kind: CompletionKind,
   width: number,
-  maxRows: number
+  maxRows: number,
+  footer?: string
 ): CompletionMenuRow[]
 {
   const budget = Math.max(0, Math.floor(maxRows))
-  if (budget === 0 || items.length === 0) return []
+  if (budget === 0 || (items.length === 0 && !footer)) return []
+  if (items.length === 0)
+  {
+    return [
+      {
+        text: fitPromptLine(`  ${footer}`, width),
+        selected: false,
+        detail: true,
+      },
+    ]
+  }
   const selected = Math.max(0, Math.min(selectedIndex, items.length - 1))
-  const detail = items[selected]?.detail
+  const detail = items[selected]?.detail ?? footer
   const detailRows = detail && budget > 1 ? 1 : 0
   const resultRows = Math.min(items.length, budget - detailRows)
   const start = Math.max(

@@ -40,6 +40,7 @@ function sessionFor(
     activePrompt: null,
     acceptsEvent: (handle) => runtime.acceptsEvent(handle),
     beginOperation: (kind) => runtime.beginOperation(kind),
+    checkpointTurn: (handle) => runtime.checkpointTurn(handle),
     completeTurn: (handle) => ({
       ...runtime.completeTurn(handle),
       saveRefused: false,

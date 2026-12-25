@@ -4,6 +4,7 @@
 import { style } from '../theme.js'
 import { MAX_PROJECT_FILES, type IndexStats } from '../../retrieval/types.js'
 import { withPullHint } from '../../utils/errors.js'
+import { flattenUntrustedText } from '../../utils/untrusted-text.js'
 
 const MAX_SKIPPED_PATHS_SHOWN = 3
 
@@ -19,11 +20,15 @@ export function formatIndexProgress(processed: number, total: number): string
   return style('muted')(`  embedded ${processed}/${total} files`)
 }
 
-// name a few skipped paths so a file missing from the index stays diagnosable
+// name a few skipped paths so a file missing from the index stays diagnosable;
+// flattened, so a crafted name cannot add styled lines of its own
 function formatSkippedFiles(paths: string[]): string
 {
   if (paths.length === 0) return ''
-  const shown = paths.slice(0, MAX_SKIPPED_PATHS_SHOWN).join(', ')
+  const shown = paths
+    .slice(0, MAX_SKIPPED_PATHS_SHOWN)
+    .map(flattenUntrustedText)
+    .join(', ')
   const more =
     paths.length > MAX_SKIPPED_PATHS_SHOWN
       ? `, +${paths.length - MAX_SKIPPED_PATHS_SHOWN} more`

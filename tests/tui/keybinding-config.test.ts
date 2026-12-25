@@ -8,6 +8,7 @@ import {
   normalizeChord,
   parseKeybindingOverrides,
 } from '../../src/tui/input/keybinding-config.js'
+import { resolveKeybindingConfig } from '../../src/tui/input/keybindings.js'
 
 test('parse accepts arrays of well-formed overrides', () =>
 {
@@ -119,8 +120,23 @@ test('literal + is a valid final via trailing separator handling', () =>
   assert.equal(normalizeChord('ctrl++'), 'ctrl++')
   assert.equal(normalizeChord('ctrl-+'), 'ctrl++')
   assert.equal(normalizeChord('+'), '+')
-  // three separators in a row are ambiguous garbage
+  // three separators or truncated trailing separators are malformed
   assert.equal(normalizeChord('ctrl+++'), null)
+  assert.equal(normalizeChord('ctrl+'), null)
+  assert.equal(normalizeChord('ctrl-'), null)
+  assert.equal(normalizeChord('ctrl+ '), null)
+  assert.equal(
+    resolveKeybindingConfig([{ action: 'open-palette', chord: '+' }]).errors
+      .length,
+    1
+  )
+  assert.equal(
+    resolveKeybindingConfig([
+      { action: 'open-palette', chord: 'shift+a' },
+      { action: 'open-palette', chord: 'shift+g' },
+    ]).errors.length,
+    2
+  )
 })
 
 test('lookup maps canonical chords to actions and skips invalid chords', () =>

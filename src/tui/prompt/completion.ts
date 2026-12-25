@@ -103,13 +103,14 @@ export function detectCompletion(
   return null
 }
 
-// rank slash commands by a query token; prefix matches first, then substring
+// rank slash commands by a query token; exact name/alias, prefix, then substring
 export function rankCommands(
   token: string,
   commands: CommandSummary[]
 ): CompletionItem[]
 {
   const query = token.toLowerCase()
+  const exact: CompletionItem[] = []
   const prefix: CompletionItem[] = []
   const substring: CompletionItem[] = []
 
@@ -122,7 +123,15 @@ export function rankCommands(
       detail: command.description,
     }
 
-    if (!query || name.startsWith(query))
+    if (
+      query &&
+      (name === query ||
+        command.aliases?.some((alias) => alias.toLowerCase() === query))
+    )
+    {
+      exact.push(item)
+    }
+    else if (!query || name.startsWith(query))
     {
       prefix.push(item)
     }
@@ -135,7 +144,7 @@ export function rankCommands(
     }
   }
 
-  return [...prefix, ...substring].slice(0, MAX_RESULTS)
+  return [...exact, ...prefix, ...substring].slice(0, MAX_RESULTS)
 }
 
 // score a path against a query: lower is better, -1 means no match
