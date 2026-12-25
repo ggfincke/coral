@@ -1082,7 +1082,10 @@ describe('turn-context', () =>
     assert.match(outcome.error.message, /No tools ran in this round/)
     assert.deepEqual(executions, [])
     assert.equal(requests.length, 1)
-    assert.equal(agent.getMessages().at(-1)?.role, 'user')
+    const last = agent.getMessages().at(-1)
+    assert.equal(last?.role, 'assistant')
+    assert.equal(last?.content, 'Searching.')
+    assert.equal(last?.tool_calls, undefined)
   })
 
   test('parallel ASCII and emoji tool results share one exact continuation budget', async () =>

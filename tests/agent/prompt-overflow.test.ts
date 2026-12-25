@@ -41,7 +41,7 @@ test('a refused prompt is compacted to its true size and retried', async () =>
 {
   const dir = await tempDir('coral-prompt-overflow-')
   // dense enough that a request the estimate accepts is over the window
-  const ratio = 1.5
+  const ratio = 1.7
   let rounds = 0
   let refused = 0
   let oversized = 0
@@ -101,7 +101,7 @@ test('a reply cut by the window is replanned instead of failing the turn', async
         return
       }
       // the first nearly full prompt leaves the reply no room
-      if (cuts === 0 && promptTokens > 5_800)
+      if (cuts === 0 && promptTokens > 4_800)
       {
         cuts++
         yield {

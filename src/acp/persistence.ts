@@ -3,9 +3,12 @@
 
 import type { Agent } from '../agent/agent.js'
 import type { SessionLeaseOwnership } from '../session/lease.js'
-import type { ProviderSessionSaveInput } from '../session/store.js'
+import {
+  derivedSessionTitle,
+  keptSessionTitle,
+  type ProviderSessionSaveInput,
+} from '../session/store.js'
 import type { SessionData } from '../session/types.js'
-import { derivedSessionTitle } from '../session/store.js'
 
 export type ProviderTurnSnapshotAgent = Pick<
   Agent,
@@ -33,9 +36,7 @@ export function buildProviderTurnSaveInput(
       model: agent.getModel(),
       cwd: agent.getCwd(),
       title:
-        previous.meta.messageCount === 0
-          ? derivedSessionTitle(messages)
-          : previous.meta.title,
+        keptSessionTitle(previous.meta.title) ?? derivedSessionTitle(messages),
       updatedAt: new Date().toISOString(),
       messageCount: messages.filter((message) => message.role !== 'system')
         .length,

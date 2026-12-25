@@ -40,7 +40,11 @@ function retainedLineKey(line: string): string
 }
 
 // use prefix fallback to scan repetitive blocks without rescanning their lines
-function findBlockStarts(beforeKeys: string[], oldKeys: string[]): number[]
+function findBlockStarts(
+  beforeKeys: string[],
+  oldKeys: string[],
+  allowOverlap: boolean
+): number[]
 {
   const prefixes = new Array<number>(oldKeys.length).fill(0)
   for (let i = 1, matched = 0; i < oldKeys.length; i++)
@@ -64,8 +68,9 @@ function findBlockStarts(beforeKeys: string[], oldKeys: string[]): number[]
     if (matched === oldKeys.length)
     {
       starts.push(i - oldKeys.length + 1)
-      // restart after accepted blocks to preserve leftmost non-overlap
-      matched = 0
+      // replacing every block needs leftmost non-overlap; a unique match has to
+      // see the overlapping ones too
+      matched = allowOverlap ? prefixes[matched - 1] : 0
     }
   }
   return starts
@@ -252,7 +257,12 @@ function applyFuzzyEdit(
   // reject an all-blank old_string because it can match any blank-line run
   if (oldKeys.every((key) => key === '')) return refuse('not_found')
 
-  const starts = findBlockStarts(beforeLines.map(editLineKey), oldKeys)
+  // the file's final newline is a boundary, so a blank old line can't match it
+  const starts = findBlockStarts(
+    contentLines(fileBefore).map(editLineKey),
+    oldKeys,
+    !replaceAll
+  )
   if (starts.length === 0) return refuse('not_found')
   if (starts.length > 1 && !replaceAll)
   {
@@ -351,6 +361,13 @@ function applyTextEdit(
   // count non-overlapping occurrences
   const count = before.split(oldString).length - 1
   if (count > 1 && !replaceAll) return { ok: false, reason: 'multiple', count }
+  // a second place can start inside the first one; look once, since counting
+  // them all is quadratic on a long run
+  if (count === 1 && !replaceAll)
+  {
+    const second = before.indexOf(oldString, before.indexOf(oldString) + 1)
+    if (second !== -1) return { ok: false, reason: 'multiple', count: 2 }
+  }
   if (count >= 1)
   {
     const after = replaceAll

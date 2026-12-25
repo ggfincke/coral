@@ -7,6 +7,8 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
+  readdirSync,
+  readFileSync,
   realpathSync,
 } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
@@ -142,12 +144,45 @@ export function awakeTicker(): () => number
   }
 }
 
-export function coralJobProcessArgs(...args: string[]): string[]
+function resolvedJobEntrypoint(): { source: boolean; entry: string }
 {
   const source = import.meta.url.endsWith('.ts')
   const entry = fileURLToPath(
     new URL(source ? '../cli/main.tsx' : '../cli/main.js', import.meta.url)
   )
+  return { source, entry }
+}
+
+// fingerprint of the task code on disk, which a supervisor launched now would
+// run; undefined when it cannot be read, as after the install was removed.
+// always read fresh, so a Coral left open during an upgrade gets the new one
+export function supervisorBuild(): string | undefined
+{
+  try
+  {
+    const { entry } = resolvedJobEntrypoint()
+    const folder = dirname(fileURLToPath(import.meta.url))
+    const files = [
+      entry,
+      fileURLToPath(new URL('../../package.json', import.meta.url)),
+      ...readdirSync(folder)
+        .sort()
+        .map((name) => join(folder, name)),
+    ]
+    const hash = createHash('sha256')
+    for (const file of files)
+      hash.update(file).update('\0').update(readFileSync(file)).update('\0')
+    return hash.digest('hex').slice(0, 16)
+  }
+  catch
+  {
+    return undefined
+  }
+}
+
+export function coralJobProcessArgs(...args: string[]): string[]
+{
+  const { source, entry } = resolvedJobEntrypoint()
   return source
     ? ['--import', import.meta.resolve('tsx'), entry, 'jobs', ...args]
     : [entry, 'jobs', ...args]

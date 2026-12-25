@@ -5,6 +5,7 @@ import { existsSync, rmSync } from 'node:fs'
 import { lstat, readFile, readlink, realpath } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { truncateUtf8 } from '../utils/ellipsize.js'
+import { toErrorMessage } from '../utils/errors.js'
 import { gitEnv, gitLimitHint, READ_ONLY_GIT_CONFIG } from '../utils/git.js'
 import { execFileCommand, formatProcessError } from '../utils/process.js'
 import { revealUntrustedText } from '../utils/untrusted-text.js'
@@ -20,7 +21,8 @@ interface TaskGitOptions
   signal?: AbortSignal
   // only the approved checkout may fetch what a partial clone is missing
   mayFetch?: boolean
-  timeout?: number
+  // null disables the fixed deadline for long worktree checkouts & removals
+  timeout?: number | null
   maxBuffer?: number
   // output past maxBuffer is cut & ends w/ this instead of failing
   cutMarker?: string
@@ -30,37 +32,62 @@ interface TaskGitOptions
 
 // task git runs no fsmonitor & no hooks for index, checkout, or ref events.
 // filter drivers stay on, since a checkout w/o them breaks LFS repos
-async function git(
+async function gitOutput(
   cwd: string,
   args: string[],
-  options: TaskGitOptions = {}
-): Promise<string>
+  options: TaskGitOptions & { allowTruncated?: boolean } = {}
+): Promise<{ stdout: string; truncated: boolean }>
 {
   const {
     signal,
     mayFetch = false,
     timeout = 60_000,
     maxBuffer = MAX_GIT_BYTES,
-    cutMarker,
+    allowTruncated = false,
     failure = 'Task Git operation failed',
   } = options
   const result = await execFileCommand(
     'git',
     [...READ_ONLY_GIT_CONFIG, '-C', cwd, ...args],
-    { env: gitEnv(mayFetch), timeout, maxBuffer, signal }
+    {
+      env: gitEnv(mayFetch),
+      ...(timeout === null ? {} : { timeout }),
+      maxBuffer,
+      signal,
+    }
   )
   signal?.throwIfAborted()
-  if (result.ok) return result.stdout
-  if (
-    cutMarker !== undefined &&
-    result.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER'
-  )
-  {
-    return result.stdout + cutMarker
-  }
+  if (result.ok) return { stdout: result.stdout, truncated: false }
+  if (allowTruncated && result.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER')
+    return { stdout: result.stdout, truncated: true }
+  const timedOut =
+    timeout !== null &&
+    result.killed === true &&
+    result.signal === 'SIGTERM' &&
+    result.code == null
+  const lead = timedOut
+    ? failure === 'Task Git operation failed'
+      ? `Task Git operation timed out after ${timeout} ms`
+      : `${failure} (timed out after ${timeout} ms)`
+    : failure
   throw new Error(
-    `${failure}: ${formatProcessError(result)}${gitLimitHint(result.stderr)}`
+    `${lead}: ${formatProcessError(result)}${gitLimitHint(result.stderr)}`
   )
+}
+
+async function git(
+  cwd: string,
+  args: string[],
+  options: TaskGitOptions = {}
+): Promise<string>
+{
+  const { stdout, truncated } = await gitOutput(cwd, args, {
+    ...options,
+    allowTruncated: options.cutMarker !== undefined,
+  })
+  return truncated && options.cutMarker !== undefined
+    ? stdout + options.cutMarker
+    : stdout
 }
 
 export async function resolveJobRepository(
@@ -129,7 +156,7 @@ async function discardPendingWorktree(
     await git(
       source,
       ['worktree', 'remove', '--force', '--force', '--', path],
-      { signal }
+      { signal, timeout: null }
     )
   if (existsSync(path)) rmSync(path, { recursive: true, force: true })
 }
@@ -213,7 +240,7 @@ export async function ensureJobWorktree(
       path,
       existing ? branch : job.spec.repository.commit,
     ],
-    { signal, mayFetch: true }
+    { signal, mayFetch: true, timeout: null }
   )
   await assertJobWorktree(job, signal)
   delete job.worktree.pending
@@ -222,10 +249,11 @@ export async function ensureJobWorktree(
   return job
 }
 
-export async function assertJobWorktree(
+async function verifyJobWorktree(
   job: JobRecord,
-  signal?: AbortSignal
-): Promise<void>
+  signal: AbortSignal | undefined,
+  allowMovedHead: boolean
+): Promise<{ head: string }>
 {
   signal?.throwIfAborted()
   if (!job.worktree) throw new Error('Task has no worktree identity')
@@ -252,7 +280,6 @@ export async function assertJobWorktree(
   if (
     (await realpath(topLevel.trim())) !== expected ||
     (await realpath(commonDir.trim())) !== job.spec.repository.commonDir ||
-    head.trim() !== job.spec.repository.commit ||
     branch.trim() !== `refs/heads/${job.worktree.branch}` ||
     !gitFile.isFile() ||
     gitFile.isSymbolicLink()
@@ -277,6 +304,23 @@ export async function assertJobWorktree(
       'Task worktree is no longer registered in its approved repository'
     )
   }
+  const currentHead = head.trim()
+  if (!allowMovedHead && currentHead !== job.spec.repository.commit)
+  {
+    const quotedPath = `'${path.replace(/'/g, `'\\''`)}'`
+    throw new Error(
+      `Task HEAD moved from approved commit ${job.spec.repository.commit} to ${currentHead}. To keep those changes as staged edits and resume, run: git -C ${quotedPath} reset --soft ${job.spec.repository.commit}`
+    )
+  }
+  return { head: currentHead }
+}
+
+export async function assertJobWorktree(
+  job: JobRecord,
+  signal?: AbortSignal
+): Promise<void>
+{
+  await verifyJobWorktree(job, signal, false)
 }
 
 function diffPart(
@@ -313,6 +357,31 @@ function addedFileHunk(content: string): string
   )
 }
 
+async function describeUntrackedFile(
+  filePath: string,
+  signal?: AbortSignal
+): Promise<string>
+{
+  try
+  {
+    const info = await lstat(filePath)
+    if (info.isSymbolicLink())
+      return `[symbolic link -> ${await readlink(filePath)}]\n`
+    if (!info.isFile()) return '[non-regular file]\n'
+    if (info.size > 64 * 1024)
+      return `[file content omitted: ${info.size} bytes]\n`
+    const buffer = await readFile(filePath)
+    return buffer.includes(0)
+      ? '[binary file]\n'
+      : addedFileHunk(buffer.toString('utf8'))
+  }
+  catch (error)
+  {
+    signal?.throwIfAborted()
+    return `[unreadable file: ${toErrorMessage(error)}]\n`
+  }
+}
+
 export async function getJobDiff(
   job: JobRecord,
   signal?: AbortSignal
@@ -320,51 +389,56 @@ export async function getJobDiff(
 {
   signal?.throwIfAborted()
   if (!job.worktree) return 'Task worktree has not been created.\n'
-  await assertJobWorktree(job, signal)
+  const { head } = await verifyJobWorktree(job, signal, true)
   const path = job.worktree.path
+  const headMoved = head !== job.spec.repository.commit
   const parts = [
-    'Staged changes\n',
+    ...(headMoved
+      ? [
+          `Note: HEAD moved from approved commit ${job.spec.repository.commit} to ${head}; showing changes since the approved commit.\n\n`,
+        ]
+      : []),
+    headMoved ? 'Committed and staged changes\n' : 'Staged changes\n',
     await diffPart(path, ['--cached', job.spec.repository.commit], signal),
     '\nUnstaged changes\n',
     await diffPart(path, [], signal),
     '\nUntracked files\n',
   ]
   let bytes = parts.reduce((total, part) => total + Buffer.byteLength(part), 0)
-  const files = (
-    await git(path, ['ls-files', '--others', '--exclude-standard', '-z'], {
-      signal,
-    })
+  const listed = await gitOutput(
+    path,
+    ['ls-files', '--others', '--exclude-standard', '-z'],
+    { signal, allowTruncated: true }
   )
-    .split('\0')
-    .filter(Boolean)
+  const listTruncated = listed.truncated
+  // drop a partial trailing filename if maxBuffer cut the list mid-entry
+  const rawList =
+    listTruncated && !listed.stdout.endsWith('\0')
+      ? listed.stdout.slice(0, Math.max(0, listed.stdout.lastIndexOf('\0')))
+      : listed.stdout
+  const files = rawList.split('\0').filter(Boolean)
+  let omittedNoted = false
   for (const [index, file] of files.entries())
   {
     signal?.throwIfAborted()
     if (index >= 1000 || bytes >= MAX_DIFF_BYTES)
     {
       parts.push(
-        `\n[${files.length - index} untracked files omitted; inspect the preserved worktree]\n`
+        `\n[${files.length - index}${listTruncated ? '+' : ''} untracked files omitted; inspect the preserved worktree]\n`
       )
+      omittedNoted = true
       break
     }
-    const filePath = join(path, file)
-    const info = await lstat(filePath)
-    let body: string
-    if (info.isSymbolicLink())
-      body = `[symbolic link -> ${await readlink(filePath)}]\n`
-    else if (!info.isFile()) body = '[non-regular file]\n'
-    else if (info.size > 64 * 1024)
-      body = `[file content omitted: ${info.size} bytes]\n`
-    else
-    {
-      const buffer = await readFile(filePath)
-      body = buffer.includes(0)
-        ? '[binary file]\n'
-        : addedFileHunk(buffer.toString('utf8'))
-    }
+    const body = await describeUntrackedFile(join(path, file), signal)
     const shown = `\n--- /dev/null\n+++ b/${file}\n${body}`
     parts.push(shown)
     bytes += Buffer.byteLength(shown)
+  }
+  if (listTruncated && !omittedNoted)
+  {
+    parts.push(
+      '\n[additional untracked files omitted; inspect the preserved worktree]\n'
+    )
   }
   // control characters show as text, so a reviewer sees every added line
   const output = revealUntrustedText(parts.join(''))

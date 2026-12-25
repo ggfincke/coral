@@ -4,7 +4,10 @@
 import chalk, { type ChalkInstance } from 'chalk'
 import wrapAnsi from 'wrap-ansi'
 import type { McpLaunchApprovalRequest } from '../../mcp/types.js'
-import { getBuiltInToolRegistration } from '../../tools/catalog.js'
+import {
+  getBuiltInToolRegistration,
+  PRESENTATION_SUMMARY_TRUNCATION,
+} from '../../tools/catalog.js'
 import type { ToolCallPresentation } from '../../tools/tool.js'
 import { ellipsize, trimTrailingHighSurrogate } from '../../utils/ellipsize.js'
 import { renderUnifiedDiff } from '../transcript/diff.js'
@@ -33,7 +36,6 @@ import type { CoralKey } from '../input/terminal-input.js'
 import { appendDraftInput, deleteDraftGrapheme } from '../prompt/grapheme.js'
 import { REJECTION_REASON_MAX_CHARS } from '../../utils/limits.js'
 
-const MAX_MCP_APPROVAL_ARG_CHARS = 8_000
 const MAX_APPROVAL_TOOL_NAME_CHARS = 256
 
 // a wide list puts every grant in one column once that column is this wide
@@ -149,6 +151,23 @@ export interface PromptBoxContent
   hint: string
 }
 
+// the transcript caps a summary; whoever approves the call has to see all of it
+function uncutSummary(
+  toolName: string,
+  args: Record<string, unknown>,
+  summary: string
+): string
+{
+  if (!summary.endsWith(PRESENTATION_SUMMARY_TRUNCATION)) return summary
+  const whole =
+    toolName === 'bash'
+      ? args.command
+      : toolName === 'git_commit'
+        ? args.message
+        : undefined
+  return typeof whole === 'string' ? whole : stringifyForDisplay(args, 2)
+}
+
 // hidden controls are shown escaped so every byte that will run is on screen
 function formatApprovalArgs(
   toolName: string,
@@ -159,14 +178,10 @@ function formatApprovalArgs(
   // preserve the manager's dynamic-tool decision; do not infer it from a name
   // prefix
   if (presentation?.mcp)
-  {
-    const json = revealUntrustedText(stringifyForDisplay(args, 2))
-    if (json.length <= MAX_MCP_APPROVAL_ARG_CHARS) return json
-    return `${trimTrailingHighSurrogate(json.slice(0, MAX_MCP_APPROVAL_ARG_CHARS))}\n… [MCP arguments truncated]`
-  }
+    return revealUntrustedText(stringifyForDisplay(args, 2))
   const summary =
     presentation?.summary !== undefined
-      ? revealUntrustedText(presentation.summary)
+      ? revealUntrustedText(uncutSummary(toolName, args, presentation.summary))
       : summarizeToolArgs(args, presentation)
   return toolName === 'bash' ? `$ ${summary}` : summary
 }
@@ -201,6 +216,8 @@ export interface ApprovalScope
   promoted?: boolean
   // a write to git internals or Coral control files; no grant is offered
   protectedPath?: boolean
+  // the preview message names content that is not shown, so it stays pinned
+  previewOmitted?: boolean
 }
 
 // each (a) covers only its own scope, so the text says which one is granted;
@@ -315,13 +332,15 @@ export function buildApprovalContent(
   {
     titleLines.push(hiddenTextWarning('this call'))
   }
+  if (scope.previewOmitted && previewMessage)
+    titleLines.push(style('warning')(flattenUntrustedText(previewMessage)))
 
   const details = summary
     ? ''
     : formatApprovalArgs(toolName, args, presentation)
   const extra = diff
     ? renderUnifiedDiff(diff, innerWidth)
-    : previewMessage
+    : previewMessage && !scope.previewOmitted
       ? revealUntrustedText(previewMessage)
           .split('\n')
           .map((line) => style('muted')(line))
@@ -357,6 +376,17 @@ export function buildMcpApprovalContent(
     `Resolved executable: ${revealUntrustedText(request.executable)}`,
     `Arguments: ${revealUntrustedText(JSON.stringify(request.args))}`,
     `Working directory: ${revealUntrustedText(request.launchCwd)}`,
+    ...(request.env && Object.keys(request.env).length > 0
+      ? [
+          `Literal environment values: ${formatLaunchList(
+            Object.entries(request.env)
+              .sort(([left], [right]) =>
+                left < right ? -1 : left > right ? 1 : 0
+              )
+              .map(([key, value]) => `${key}=${value}`)
+          )}`,
+        ]
+      : []),
     `Forwarded environment names: ${formatLaunchList(request.passEnv)}`,
     `Enabled tools: ${formatLaunchList(request.enabledTools)}`,
     `Yolo-eligible tools: ${formatLaunchList(request.yoloTools)}`,

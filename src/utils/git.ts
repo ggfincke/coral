@@ -78,11 +78,19 @@ export const READ_ONLY_GIT_CONFIG: readonly string[] = Object.freeze([
   // --no-ext-diff & --no-textconv never reach
   '-c',
   'diff.submodule=short',
+  // read-only diffs must not rewrite .git/index while the user stages or commits
+  '-c',
+  'diff.autoRefreshIndex=false',
 ])
 
 // a promisor remote names a command to fetch missing objects with, so reads
-// never fetch; the protocol list covers git older than GIT_NO_LAZY_FETCH
-const NO_FETCH_ENV = { GIT_NO_LAZY_FETCH: '1', GIT_ALLOW_PROTOCOL: 'none' }
+// never fetch; the protocol list covers git older than GIT_NO_LAZY_FETCH.
+// skipping optional locks keeps background reads off .git/index.lock
+const NO_FETCH_ENV = {
+  GIT_NO_LAZY_FETCH: '1',
+  GIT_ALLOW_PROTOCOL: 'none',
+  GIT_OPTIONAL_LOCKS: '0',
+}
 
 // child env for any git coral runs: git never prompts on the terminal, & an
 // empty GPG_TTY keeps a signing gpg from pointing pinentry at it. only an
@@ -328,6 +336,8 @@ function withReadOnlyGitPolicy(args: string[], overrides: string[]): string[]
     case 'diff':
       return [
         ...config,
+        '-c',
+        'diff.relative=false',
         'diff',
         '--no-ext-diff',
         '--no-textconv',

@@ -94,6 +94,13 @@ export interface IndexedFileStatus
   embeddingsCurrent: boolean
 }
 
+export interface UpsertFileOptions
+{
+  // allow a forced rebuild to clear old-dimension vectors in this project
+  // and rebind the space when no other project holds embeddings
+  resetDimensions?: boolean
+}
+
 export interface IndexStore
 {
   space: EmbeddingSpace
@@ -113,7 +120,8 @@ export interface IndexStore
   upsertFile(
     projectId: number,
     file: IndexedFile,
-    expected: IndexedFileStatus | undefined
+    expected: IndexedFileStatus | undefined,
+    options?: UpsertFileOptions
   ): boolean
   deleteFile(
     projectId: number,

@@ -20,13 +20,18 @@ import type {
 } from '../agent/state/compaction.js'
 import { sessionToolGrantFingerprint } from '../runtime/interactive-session.js'
 import { getBuiltInToolRegistration } from '../tools/catalog.js'
-import { describePush } from '../tools/git.js'
+import { describeCommit, describePush } from '../tools/git.js'
 import type { ToolCallPresentation } from '../tools/tool.js'
 import type { SessionCostSnapshot } from '../types/session-cost.js'
 import type { TodoItem } from '../types/todo.js'
-import { truncateToLineBoundary } from '../utils/truncate-output.js'
+import { ellipsize } from '../utils/ellipsize.js'
+import {
+  capStoredOutput,
+  truncateToLineBoundary,
+} from '../utils/truncate-output.js'
 import {
   flattenUntrustedText,
+  revealUntrustedText,
   sanitizeUntrustedText,
   stringifyForDisplay,
 } from '../utils/untrusted-text.js'
@@ -37,6 +42,8 @@ import {
 } from './session-policy.js'
 
 const MAX_TOOL_OUTPUT_CHARS = 32_768
+const MAX_TOOL_INPUT_CHARS = MAX_TOOL_OUTPUT_CHARS
+const MAX_TOOL_INPUT_FIELD_CHARS = 4_000
 const MAX_TOOL_TITLE_CHARS = 240
 
 interface ActiveToolCall
@@ -107,13 +114,32 @@ function toolKind(name: string): ToolKind
 }
 
 // controls show escaped so the title never hides part of what will run
-function toolTitle(name: string, presentation?: ToolCallPresentation): string
+function fullToolTitle(
+  name: string,
+  presentation?: ToolCallPresentation
+): string
 {
   const label = presentation?.label || name
   const title = presentation?.summary
     ? `${label}: ${presentation.summary}`
     : label
-  return flattenUntrustedText(title).slice(0, MAX_TOOL_TITLE_CHARS)
+  return flattenUntrustedText(title)
+}
+
+function toolTitle(name: string, presentation?: ToolCallPresentation): string
+{
+  return ellipsize(fullToolTitle(name, presentation), MAX_TOOL_TITLE_CHARS)
+}
+
+// the whole call as text when the title could not hold it; a command comes from
+// the raw argument because the summary has its own cap
+function permissionDetails(call: ActiveToolCall): string | undefined
+{
+  const title = fullToolTitle(call.name, call.presentation)
+  if (title.length <= MAX_TOOL_TITLE_CHARS) return undefined
+  return call.name === 'bash' && typeof call.args.command === 'string'
+    ? revealUntrustedText(call.args.command)
+    : title
 }
 
 function toolLocation(
@@ -128,11 +154,28 @@ function toolLocation(
   return [{ path: isAbsolute(candidate) ? candidate : resolve(cwd, candidate) }]
 }
 
+// room for truncation markers so bounded tool text stays within its cap
+const TRUNCATION_MARKER_RESERVE = 64
+
 function boundedToolOutput(output: string): string
 {
   const sanitized = sanitizeUntrustedText(output)
-  const truncated = truncateToLineBoundary(sanitized, MAX_TOOL_OUTPUT_CHARS)
-  if (!truncated.truncated) return truncated.head
+  if (sanitized.length <= MAX_TOOL_OUTPUT_CHARS) return sanitized
+  return capStoredOutput(
+    sanitized,
+    MAX_TOOL_OUTPUT_CHARS - TRUNCATION_MARKER_RESERVE
+  ).text
+}
+
+// a patch is only readable from its start, so it keeps the head
+function boundedDiff(diff: string): string
+{
+  const sanitized = sanitizeUntrustedText(diff)
+  if (sanitized.length <= MAX_TOOL_OUTPUT_CHARS) return sanitized
+  const truncated = truncateToLineBoundary(
+    sanitized,
+    MAX_TOOL_OUTPUT_CHARS - TRUNCATION_MARKER_RESERVE
+  )
   return `${truncated.head}\n\n[${truncated.omitted} characters omitted]`
 }
 
@@ -148,6 +191,44 @@ function toolInput(call: ActiveToolCall): Record<string, unknown>
   }
 }
 
+// bound tool_call notifications so large writes stay small; approvals stay whole
+function boundedToolInput(call: ActiveToolCall): Record<string, unknown>
+{
+  const raw = toolInput(call)
+  const text = stringifyForDisplay(raw)
+  if (text.length <= MAX_TOOL_INPUT_CHARS) return raw
+  const shortened = JSON.parse(text, (_key, value: unknown) =>
+    typeof value === 'string'
+      ? capStoredOutput(value, MAX_TOOL_INPUT_FIELD_CHARS).text
+      : value
+  ) as Record<string, unknown>
+  const bounded = { ...shortened, truncated: true }
+  if (stringifyForDisplay(bounded).length <= MAX_TOOL_INPUT_CHARS)
+    return bounded
+  // many short values: show how the arguments start instead
+  return {
+    toolName: call.name,
+    truncated: true,
+    argumentsPreview: ellipsize(
+      stringifyForDisplay(call.args),
+      MAX_TOOL_INPUT_FIELD_CHARS,
+      '… [truncated]'
+    ),
+  }
+}
+
+export function buildPlanUpdate(todos: readonly TodoItem[]): SessionUpdate
+{
+  return {
+    sessionUpdate: 'plan',
+    entries: todos.map((todo) => ({
+      content: flattenUntrustedText(todo.content),
+      priority: 'medium',
+      status: todo.status,
+    })),
+  }
+}
+
 // a protected write is labelled in the title, as the TUI approval box does
 function permissionToolCall(
   call: ActiveToolCall,
@@ -156,15 +237,16 @@ function permissionToolCall(
 ): ToolCallUpdate
 {
   const title = toolTitle(call.name, call.presentation)
+  const text = [permissionDetails(call), note].filter(Boolean).join('\n\n')
   return {
     toolCallId: call.acpId,
     kind: toolKind(call.name),
     status: 'pending',
     title: protectedPath ? `Protected path: ${title}` : title,
     rawInput: toolInput(call),
-    ...(note
+    ...(text
       ? {
-          content: [{ type: 'content', content: { type: 'text', text: note } }],
+          content: [{ type: 'content', content: { type: 'text', text } }],
         }
       : {}),
   }
@@ -359,11 +441,16 @@ export class AcpEventProjection
     {
       return true
     }
-    // the arguments alone may not say which branch a push lands on
+    // the arguments alone may not say which branch a push lands on,
+    // what is staged for a commit, or which repo hooks will run
     const note =
       name === 'git_push'
         ? await describePush(args, this.options.cwd)
-        : undefined
+        : name === 'git_commit'
+          ? boundedToolOutput(
+              revealUntrustedText(await describeCommit(this.options.cwd))
+            )
+          : undefined
     await this.drain()
     if (!this.options.isCurrent()) return false
 
@@ -414,14 +501,7 @@ export class AcpEventProjection
 
   private emitPlan(): void
   {
-    this.enqueue({
-      sessionUpdate: 'plan',
-      entries: this.options.getTodos().map((todo) => ({
-        content: flattenUntrustedText(todo.content),
-        priority: 'medium',
-        status: todo.status,
-      })),
-    })
+    this.enqueue(buildPlanUpdate(this.options.getTodos()))
   }
 
   events(): AgentEvents
@@ -465,7 +545,17 @@ export class AcpEventProjection
           kind: toolKind(name),
           status: 'pending',
           locations: toolLocation(this.options.cwd, args),
-          rawInput: toolInput(call),
+          rawInput: boundedToolInput(call),
+        })
+      },
+      onToolStart: (callId) =>
+      {
+        const call = this.tools.get(callId)
+        if (!call) return
+        this.enqueue({
+          sessionUpdate: 'tool_call_update',
+          toolCallId: call.acpId,
+          status: 'in_progress',
         })
       },
       onToolResult: (name, result, error, callId, diff) =>
@@ -484,7 +574,7 @@ export class AcpEventProjection
           rawOutput: {
             output,
             ...(error ? { error: boundedToolOutput(error) } : {}),
-            ...(diff ? { diff: boundedToolOutput(diff) } : {}),
+            ...(diff ? { diff: boundedDiff(diff) } : {}),
           },
         })
         this.tools.delete(callId)

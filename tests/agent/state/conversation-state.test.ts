@@ -551,20 +551,21 @@ describe('ConversationState', () =>
       mode: 'automatic',
       config: compactConfig,
     })!
-    thresholdState.recordAutomaticSummaryFailure(firstFailure.plan, 999)
+    thresholdState.recordAutomaticSummaryFailure(firstFailure.plan)
+    assert.equal(thresholdState.automaticSummariesPaused(100), false)
     const secondFailure = thresholdState.prepareSummary({
       mode: 'automatic',
       config: compactConfig,
     })!
     const threshold = thresholdState.recordAutomaticSummaryFailure(
-      secondFailure.plan,
-      999
+      secondFailure.plan
     )
-    assert.deepEqual(threshold, { status: 'recorded', failureCount: 0 })
+    assert.deepEqual(threshold, { status: 'recorded', failureCount: 2 })
+    assert.equal(thresholdState.automaticSummariesPaused(100), true)
     assert.equal(thresholdState.getMessages().length, beforeNoDrop)
     assert.equal(thresholdState.getUndoStack().length, 1)
     assert.deepEqual(thresholdState.getCompactionMetrics(), {
-      failureCount: 0,
+      failureCount: 2,
       successfulCount: 0,
       lastCompactedAt: null,
     })
@@ -658,7 +659,11 @@ describe('ConversationState', () =>
         thinking: 'old reasoning with an answer and a tool call',
         tool_calls: preservedToolCalls,
       },
-      { role: 'tool', tool_name: 'read_file', content: 'old file contents' },
+      {
+        role: 'tool',
+        tool_name: 'read_file',
+        content: `old file contents ${'x'.repeat(200)}`,
+      },
       {
         role: 'assistant',
         content: '   ',
@@ -670,7 +675,11 @@ describe('ConversationState', () =>
         tool_name: 'grep',
         content: `[tool result pruned but real]${'x'.repeat(1_000)}`,
       },
-      { role: 'tool', tool_name: 'bash', content: 'old command output' },
+      {
+        role: 'tool',
+        tool_name: 'bash',
+        content: `old command output ${'y'.repeat(200)}`,
+      },
       {
         role: 'assistant',
         content: 'Most recent answer.',

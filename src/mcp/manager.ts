@@ -4,7 +4,17 @@
 import { createRequire } from 'node:module'
 import { StringDecoder } from 'node:string_decoder'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
-import type { Tool as McpSdkTool } from '@modelcontextprotocol/sdk/types.js'
+import {
+  AudioContentSchema,
+  EmbeddedResourceSchema,
+  ImageContentSchema,
+  PaginatedResultSchema,
+  ResourceLinkSchema,
+  ResultSchema,
+  TextContentSchema,
+  ToolSchema,
+  type Tool as McpSdkTool,
+} from '@modelcontextprotocol/sdk/types.js'
 import type { McpConfigResolution, McpServerConfig } from '../config/mcp.js'
 import { getToolPolicy, type ToolPermissions } from '../config/permissions.js'
 import type { JsonSchema } from '../types/inference.js'
@@ -14,8 +24,9 @@ import {
   type ToolResult,
 } from '../tools/tool.js'
 import { isAbortError, raceAbort } from '../utils/abort.js'
-import { trimLeadingLowSurrogate } from '../utils/ellipsize.js'
+import { ellipsize, trimLeadingLowSurrogate } from '../utils/ellipsize.js'
 import { toErrorMessage } from '../utils/errors.js'
+import { isPlainObject } from '../utils/guards.js'
 import { normalizeToolName } from '../utils/tool-name.js'
 import {
   formatMcpStatusMessage,
@@ -38,9 +49,11 @@ import {
 } from './types.js'
 import { CoralStdioClientTransport } from './stdio-transport.js'
 import {
+  createMcpSchemaCompilers,
   createMcpTool,
   permissiveSdkValidator,
   type McpResultBridge,
+  type McpSchemaCompilers,
 } from './tool-adapter.js'
 
 const require = createRequire(import.meta.url)
@@ -53,6 +66,8 @@ const MAX_DISCOVERED_TOOLS = 512
 const MAX_SCHEMA_CHARS = 25_000
 const MAX_TOTAL_SCHEMA_CHARS = 100_000
 const MAX_STDERR_CHARS = 4_000
+// one tool's reason, so a long one cannot push the next tool out of the status
+const MAX_SKIP_REASON_CHARS = 300
 const MAX_CONCURRENT_STARTUPS = 2
 // keeps the SDK's own call limit behind the one this manager enforces
 const SDK_TIMEOUT_MARGIN_MS = 60_000
@@ -93,6 +108,7 @@ interface ConnectedServer
   client: Client
   transport: CoralStdioClientTransport
   tools: McpSdkTool[]
+  invalidTools: Map<string, string>
 }
 
 interface LaunchCandidate
@@ -130,8 +146,168 @@ function cloneStatus(status: McpServerStatus): McpServerStatus
     configuredTools: [...status.configuredTools],
     yoloTools: [...status.yoloTools],
     availableTools: [...status.availableTools],
+    ...(status.env ? { env: { ...status.env } } : {}),
     passEnv: [...status.passEnv],
   }
+}
+
+interface ZodIssueLike
+{
+  path: ReadonlyArray<PropertyKey>
+  message: string
+}
+
+function formatSchemaIssues(error: {
+  issues: ReadonlyArray<ZodIssueLike>
+}): string
+{
+  if (error.issues.length === 0) return 'invalid structure'
+  return error.issues
+    .map((issue) =>
+    {
+      const path = issue.path
+        .map((part, index) =>
+          typeof part === 'number'
+            ? `[${part}]`
+            : index === 0
+              ? String(part)
+              : `.${String(part)}`
+        )
+        .join('')
+      return path ? `${path}: ${issue.message}` : issue.message
+    })
+    .join(', ')
+}
+
+const KNOWN_CONTENT_SCHEMAS = {
+  text: TextContentSchema,
+  image: ImageContentSchema,
+  audio: AudioContentSchema,
+  resource: EmbeddedResourceSchema,
+  resource_link: ResourceLinkSchema,
+} as const
+
+// keep strict checks on the five known MCP content types while letting unknown
+// future block types reach output formatting's placeholder
+function parseCallToolResult(
+  raw: Record<string, unknown>
+): Record<string, unknown>
+{
+  if (raw.isError !== undefined && typeof raw.isError !== 'boolean')
+  {
+    throw new Error('MCP tool result has an invalid isError flag')
+  }
+  if (
+    raw.structuredContent !== undefined &&
+    !isPlainObject(raw.structuredContent)
+  )
+  {
+    throw new Error('MCP tool result structuredContent must be an object')
+  }
+  if (raw.content !== undefined && !Array.isArray(raw.content))
+  {
+    throw new Error('MCP tool result content must be an array')
+  }
+
+  const content: unknown[] = []
+  for (const [index, item] of (raw.content ?? []).entries())
+  {
+    if (!isPlainObject(item) || typeof item.type !== 'string' || !item.type)
+    {
+      throw new Error(
+        `MCP tool result content[${index}] must be an object with a nonempty type`
+      )
+    }
+    const schema = Object.hasOwn(KNOWN_CONTENT_SCHEMAS, item.type)
+      ? KNOWN_CONTENT_SCHEMAS[item.type as keyof typeof KNOWN_CONTENT_SCHEMAS]
+      : undefined
+    if (!schema)
+    {
+      content.push(item)
+      continue
+    }
+    const parsed = schema.safeParse(item)
+    if (!parsed.success)
+    {
+      throw new Error(
+        `invalid MCP ${item.type} content at content[${index}]: ${formatSchemaIssues(parsed.error)}`
+      )
+    }
+    content.push(parsed.data)
+  }
+
+  return { ...raw, content }
+}
+
+// request raw tool pages so one malformed or duplicate unlisted tool never
+// disables a server; validate only allowlisted tools & fail only their duplicates
+async function discoverAllowedTools(
+  client: Client,
+  allowedTools: readonly string[],
+  startupTimeoutMs: number,
+  startupSignal: AbortSignal
+): Promise<{ tools: McpSdkTool[]; invalidTools: Map<string, string> }>
+{
+  const allowedSet = new Set(allowedTools)
+  const tools: McpSdkTool[] = []
+  const invalidTools = new Map<string, string>()
+  const seenAllowed = new Set<string>()
+  const cursors = new Set<string>()
+  let discoveredCount = 0
+  let cursor: string | undefined
+
+  for (let page = 0; page < MAX_DISCOVERY_PAGES; page++)
+  {
+    const result = await client.request(
+      { method: 'tools/list', params: cursor ? { cursor } : undefined },
+      PaginatedResultSchema,
+      {
+        signal: startupSignal,
+        timeout: startupTimeoutMs,
+        maxTotalTimeout: startupTimeoutMs,
+      }
+    )
+    if (!Array.isArray(result.tools))
+    {
+      throw new Error('server returned an invalid tools/list response')
+    }
+    discoveredCount += result.tools.length
+    if (discoveredCount > MAX_DISCOVERED_TOOLS)
+    {
+      throw new Error('server exposed too many tools')
+    }
+
+    for (const rawTool of result.tools)
+    {
+      const name =
+        isPlainObject(rawTool) && typeof rawTool.name === 'string'
+          ? rawTool.name
+          : undefined
+      if (!name || !allowedSet.has(name)) continue
+      if (seenAllowed.has(name))
+      {
+        throw new Error(`server returned duplicate tool name: ${name}`)
+      }
+      seenAllowed.add(name)
+      const parsed = ToolSchema.safeParse(rawTool)
+      if (parsed.success) tools.push(parsed.data)
+      else invalidTools.set(name, formatSchemaIssues(parsed.error))
+    }
+
+    if (allowedTools.every((name) => seenAllowed.has(name)))
+    {
+      return { tools, invalidTools }
+    }
+    cursor = result.nextCursor
+    if (!cursor) return { tools, invalidTools }
+    if (cursors.has(cursor))
+    {
+      throw new Error('server repeated a tool discovery cursor')
+    }
+    cursors.add(cursor)
+  }
+
+  throw new Error('tool discovery exceeded the page limit')
 }
 
 function canonicalToolName(alias: string, toolName: string): string
@@ -245,6 +421,7 @@ export class McpManager
       this.baseTools.map((tool) => normalizeToolName(tool.name))
     )
     const schemaBudget = { chars: 0 }
+    const schemaCompilers = createMcpSchemaCompilers()
     let aborted = false
     for (const result of results)
     {
@@ -271,7 +448,8 @@ export class McpManager
           candidate,
           connected,
           occupiedNormalizedNames,
-          schemaBudget
+          schemaBudget,
+          schemaCompilers
         )
       }
       catch (installError)
@@ -363,6 +541,9 @@ export class McpManager
           executable,
           args: server.args,
           launchCwd: server.launchCwd,
+          ...(server.env && Object.keys(server.env).length > 0
+            ? { env: { ...server.env } }
+            : {}),
           passEnv: server.passEnv,
           enabledTools: server.enabledTools,
           yoloTools: server.yoloTools,
@@ -475,7 +656,8 @@ export class McpManager
     candidate: LaunchCandidate,
     connected: ConnectedServer,
     occupiedNormalizedNames: Set<string>,
-    schemaBudget: { chars: number }
+    schemaBudget: { chars: number },
+    schemaCompilers: McpSchemaCompilers
   ): void
   {
     const { server, status, allowedTools, secretValues } = candidate
@@ -487,6 +669,12 @@ export class McpManager
     }
     const discovered = new Map(connected.tools.map((tool) => [tool.name, tool]))
     const serverTools: Tool[] = []
+    const advisories: string[] = []
+    const skipReason = (error: unknown): string =>
+      ellipsize(
+        formatMcpStatusMessage(error, secretValues),
+        MAX_SKIP_REASON_CHARS
+      )
     // charged to the shared budget only once this server is installed
     const serverNames = new Set<string>()
     let serverSchemaChars = 0
@@ -500,15 +688,23 @@ export class McpManager
 
     for (const rawName of allowedTools)
     {
+      const invalidReason = connected.invalidTools.get(rawName)
+      if (invalidReason)
+      {
+        advisories.push(
+          `invalid tool definition for ${rawName}: ${skipReason(invalidReason)}`
+        )
+        continue
+      }
       const definition = discovered.get(rawName)
       if (!definition)
       {
-        status.message = `configured tool not exposed by server: ${rawName}`
+        advisories.push(`configured tool not exposed by server: ${rawName}`)
         continue
       }
       if (definition.execution?.taskSupport === 'required')
       {
-        status.message = `task-based MCP tools are unsupported: ${rawName}`
+        advisories.push(`task-based MCP tools are unsupported: ${rawName}`)
         continue
       }
 
@@ -519,7 +715,7 @@ export class McpManager
         serverNames.has(normalized)
       )
       {
-        status.message = `tool name collides after normalization: ${name}`
+        advisories.push(`tool name collides after normalization: ${name}`)
         continue
       }
 
@@ -532,7 +728,7 @@ export class McpManager
         schemaBudget.chars + serverSchemaChars + chars > MAX_TOTAL_SCHEMA_CHARS
       )
       {
-        status.message = `tool schema exceeds the MCP schema budget: ${rawName}`
+        advisories.push(`tool schema exceeds the MCP schema budget: ${rawName}`)
         continue
       }
 
@@ -546,6 +742,7 @@ export class McpManager
           inputSchema: schema,
           outputSchema,
           secretValues,
+          schemaCompilers,
           invoke: (args, signal, bridgeResult) =>
             this.callTool(session, {
               name: rawName,
@@ -558,7 +755,7 @@ export class McpManager
       }
       catch (error)
       {
-        status.message = `invalid schema for ${rawName}: ${formatMcpStatusMessage(error, secretValues)}`
+        advisories.push(`invalid schema for ${rawName}: ${skipReason(error)}`)
         continue
       }
 
@@ -568,13 +765,23 @@ export class McpManager
         this.maxDynamicToolTokens
       )
       {
-        status.message = `tool definition exceeds this session's context budget: ${rawName}`
+        advisories.push(
+          `tool definition exceeds this session's context budget: ${rawName}`
+        )
         continue
       }
 
       serverNames.add(normalized)
       serverSchemaChars += chars
       serverTools.push(tool)
+    }
+
+    if (advisories.length > 0)
+    {
+      status.message = formatMcpStatusMessage(
+        advisories.join('; '),
+        secretValues
+      )
     }
 
     if (serverTools.length === 0)
@@ -667,45 +874,13 @@ export class McpManager
         timeout: server.startupTimeoutMs,
         maxTotalTimeout: server.startupTimeoutMs,
       })
-      const tools: McpSdkTool[] = []
-      const names = new Set<string>()
-      const cursors = new Set<string>()
-      let cursor: string | undefined
-
-      for (let page = 0; page < MAX_DISCOVERY_PAGES; page++)
-      {
-        const result = await client.listTools(cursor ? { cursor } : undefined, {
-          signal: startupSignal,
-          timeout: server.startupTimeoutMs,
-          maxTotalTimeout: server.startupTimeoutMs,
-        })
-        for (const tool of result.tools)
-        {
-          if (names.has(tool.name))
-          {
-            throw new Error(`server returned duplicate tool name: ${tool.name}`)
-          }
-          names.add(tool.name)
-          tools.push(tool)
-        }
-        if (tools.length > MAX_DISCOVERED_TOOLS)
-        {
-          throw new Error('server exposed too many tools')
-        }
-        if (candidate.allowedTools.every((name) => names.has(name)))
-        {
-          return { client, transport, tools }
-        }
-        cursor = result.nextCursor
-        if (!cursor) return { client, transport, tools }
-        if (cursors.has(cursor))
-        {
-          throw new Error('server repeated a tool discovery cursor')
-        }
-        cursors.add(cursor)
-      }
-
-      throw new Error('tool discovery exceeded the page limit')
+      const { tools, invalidTools } = await discoverAllowedTools(
+        client,
+        candidate.allowedTools,
+        server.startupTimeoutMs,
+        startupSignal
+      )
+      return { client, transport, tools, invalidTools }
     }
 
     try
@@ -718,7 +893,7 @@ export class McpManager
       if (deadline.aborted && !signal?.aborted)
       {
         throw new Error(
-          `startup timed out after ${server.startupTimeoutMs} ms`,
+          `startup timed out after ${server.startupTimeoutMs} ms; not retried until the model or the MCP mode changes`,
           { cause: error }
         )
       }
@@ -773,16 +948,16 @@ export class McpManager
     const timer = setTimeout(() => controller.abort(timeoutError), timeout)
     try
     {
-      const result = await session.client.callTool(
-        { name, arguments: args },
-        undefined,
+      const rawResult = await session.client.request(
+        { method: 'tools/call', params: { name, arguments: args } },
+        ResultSchema,
         {
           signal: controller.signal,
           timeout: timeout + SDK_TIMEOUT_MARGIN_MS,
           maxTotalTimeout: timeout + SDK_TIMEOUT_MARGIN_MS,
         }
       )
-      return bridgeResult(result)
+      return bridgeResult(parseCallToolResult(rawResult))
     }
     catch (error)
     {
@@ -849,6 +1024,8 @@ export class McpManager
     await Promise.allSettled(
       [...this.transports].map((transport) => transport.close())
     )
+    this.transports.clear()
     this.sessions = []
+    this.tools = []
   }
 }

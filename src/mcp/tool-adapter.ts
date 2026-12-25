@@ -32,6 +32,7 @@ export interface CreateMcpToolOptions
   inputSchema: JsonSchema
   outputSchema?: JsonSchema
   secretValues: readonly string[]
+  schemaCompilers?: McpSchemaCompilers
   invoke: (
     args: Record<string, unknown>,
     signal: AbortSignal | undefined,
@@ -159,11 +160,26 @@ const createAjv: Record<SchemaDialect, (options?: AjvOptions) => Ajv> = {
     addFormats(new Ajv2020({ ...ajvOptions, ...options })),
 }
 
-// anonymous input schemas share one compiler per dialect
-const sharedAjv: Record<SchemaDialect, Ajv> = {
-  'draft-07': createAjv['draft-07'](),
-  '2019-09': createAjv['2019-09'](),
-  '2020-12': createAjv['2020-12'](),
+// per-manager compiler map so retiring a manager releases Ajv's ValueScope
+export type McpSchemaCompilers = Partial<Record<SchemaDialect, Ajv>>
+
+export function createMcpSchemaCompilers(): McpSchemaCompilers
+{
+  return {}
+}
+
+function getScopedAjv(
+  compilers: McpSchemaCompilers,
+  dialect: SchemaDialect
+): Ajv
+{
+  let ajv = compilers[dialect]
+  if (!ajv)
+  {
+    ajv = createAjv[dialect]()
+    compilers[dialect] = ajv
+  }
+  return ajv
 }
 
 // older drafts compile w/ draft-07 rules, which accept their array-form items;
@@ -182,19 +198,38 @@ function schemaDialect(schema: JsonSchema): SchemaDialect
 // first: a large array of bad items would block Coral for seconds
 function schemaValidator<T>(
   schema: JsonSchema,
-  source: 'arguments' | 'result'
+  source: 'arguments' | 'result',
+  compilers?: McpSchemaCompilers
 ): JsonSchemaValidator<T>
 {
+  // reject async schemas before compilation so Ajv neither caches them nor
+  // returns a Promise that skips validation or rejects unhandled
+  if (
+    typeof schema === 'object' &&
+    schema !== null &&
+    (schema as { $async?: unknown }).$async
+  )
+  {
+    throw new Error('async JSON schemas are unsupported')
+  }
   const dialect = schemaDialect(schema)
   // any $id gets a private registry so reused IDs never collide across tools
   const identified = JSON.stringify(schema).includes('"$id"')
-  const shared = source === 'arguments' && !identified
+  const shared =
+    source === 'arguments' && !identified && compilers !== undefined
   const ajv = shared
-    ? sharedAjv[dialect]
+    ? getScopedAjv(compilers, dialect)
     : createAjv[dialect]({ allErrors: source === 'arguments' })
-  const validate = ajv.compile(schema as Record<string, unknown>)
-  // drop the shared cache entry so retired tool contracts can be collected
-  if (shared) ajv.removeSchema(schema as Record<string, unknown>)
+  let validate: ReturnType<Ajv['compile']>
+  try
+  {
+    validate = ajv.compile(schema as Record<string, unknown>)
+  }
+  finally
+  {
+    // clear anonymous cache & anchor entries between tools sharing this compiler
+    if (shared) ajv.removeSchema(schema as Record<string, unknown>)
+  }
   return (input) =>
     validate(input)
       ? { valid: true, data: input as T, errorMessage: undefined }
@@ -208,10 +243,15 @@ function schemaValidator<T>(
 function inputValidator(
   toolName: string,
   schema: JsonSchema,
-  secretValues: readonly string[]
+  secretValues: readonly string[],
+  compilers?: McpSchemaCompilers
 ): (args: Record<string, unknown>) => ToolArgumentValidation
 {
-  const validate = schemaValidator<Record<string, unknown>>(schema, 'arguments')
+  const validate = schemaValidator<Record<string, unknown>>(
+    schema,
+    'arguments',
+    compilers
+  )
 
   return (args) =>
   {
@@ -240,7 +280,8 @@ export function createMcpTool(options: CreateMcpToolOptions): Tool
   const validateArgs = inputValidator(
     options.name,
     options.inputSchema,
-    options.secretValues
+    options.secretValues,
+    options.schemaCompilers
   )
   const validateOutput: McpOutputValidator | undefined = options.outputSchema
     ? schemaValidator<Record<string, unknown>>(options.outputSchema, 'result')

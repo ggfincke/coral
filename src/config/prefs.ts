@@ -1,8 +1,14 @@
 // src/config/prefs.ts
 // mutable user preference persistence
 
+import { readFileSync } from 'node:fs'
 import { coralHomePath } from '../utils/coral-home.js'
-import { readJsonObjectFile, writeJsonFile } from '../utils/json.js'
+import { isPlainObject } from '../utils/guards.js'
+import {
+  readJsonObjectFile,
+  tryParseJson,
+  writeJsonFile,
+} from '../utils/json.js'
 
 export interface Prefs
 {
@@ -22,11 +28,8 @@ const PREF_FIELD_TYPES = {
   notifications: 'boolean',
 } as const
 
-// load preferences, treating a missing or corrupt file as empty and dropping
-// hand-edited fields of the wrong type
-export function loadPrefs(): Prefs
+function stripInvalidPrefFields(prefs: Record<string, unknown>): Prefs
 {
-  const prefs = readJsonObjectFile(coralHomePath('prefs.json')) ?? {}
   for (const [key, type] of Object.entries(PREF_FIELD_TYPES))
   {
     if (Object.hasOwn(prefs, key) && typeof prefs[key] !== type)
@@ -35,10 +38,45 @@ export function loadPrefs(): Prefs
   return prefs as Prefs
 }
 
+// read prefs.json for writing; the file is hand-edited, so a syntax error or
+// non-object JSON must throw instead of silently overwriting user bindings
+function readExistingPrefsForSave(path: string): Record<string, unknown>
+{
+  let text: string
+  try
+  {
+    text = readFileSync(path, 'utf-8')
+  }
+  catch (error)
+  {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return {}
+    throw error
+  }
+  const parsed = tryParseJson(text)
+  if (!isPlainObject(parsed))
+  {
+    throw new Error(
+      `${path} is not a valid JSON object; fix or remove it first`
+    )
+  }
+  return parsed
+}
+
+// load preferences, treating a missing or corrupt file as empty and dropping
+// hand-edited fields of the wrong type
+export function loadPrefs(): Prefs
+{
+  return stripInvalidPrefFields(
+    readJsonObjectFile(coralHomePath('prefs.json')) ?? {}
+  )
+}
+
 // merge a patch into disk preferences and return the result
 export function savePrefs(patch: Partial<Prefs>): Prefs
 {
-  const next = { ...loadPrefs(), ...patch }
-  writeJsonFile(coralHomePath('prefs.json'), next)
+  const path = coralHomePath('prefs.json')
+  const existing = stripInvalidPrefFields(readExistingPrefsForSave(path))
+  const next = { ...existing, ...patch }
+  writeJsonFile(path, next)
   return next
 }

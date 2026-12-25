@@ -136,7 +136,8 @@ function statePrint(state: AgentSessionState): string
 export function persistAgentSession(
   agent: Agent,
   target: SessionMeta | null,
-  onError?: (error: unknown) => void
+  onError?: (error: unknown) => void,
+  onNotice?: (notice: string) => void
 ): SessionMeta | null
 {
   try
@@ -152,8 +153,8 @@ export function persistAgentSession(
     )
       return target
     const saved = target
-      ? saveOrCopySession(state, target)
-      : createFromState(state)
+      ? saveOrCopySession(state, target, onNotice)
+      : createFromState(state, undefined, onNotice)
     savedStates.set(agent, { id: saved.id, print })
     return saved
   }
@@ -169,7 +170,8 @@ export function persistAgentSession(
 // the file stays as it is & this conversation goes on under a new id
 function saveOrCopySession(
   state: AgentSessionState,
-  target: SessionMeta
+  target: SessionMeta,
+  onNotice?: (notice: string) => void
 ): SessionMeta
 {
   try
@@ -189,7 +191,8 @@ function saveOrCopySession(
       state.undo,
       state.redo,
       state.sessionCost,
-      target.updatedAt
+      target.updatedAt,
+      onNotice
     )
   }
   catch (error)
@@ -198,14 +201,15 @@ function saveOrCopySession(
       error instanceof SessionPersistenceError &&
       error.code === 'session_changed'
     )
-      return createFromState(state, target.title)
+      return createFromState(state, target.title, onNotice)
     throw error
   }
 }
 
 function createFromState(
   state: AgentSessionState,
-  title?: string
+  title?: string,
+  onNotice?: (notice: string) => void
 ): SessionMeta
 {
   return createSession(
@@ -217,7 +221,8 @@ function createFromState(
     state.redo,
     title,
     state,
-    state.sessionCost
+    state.sessionCost,
+    onNotice
   )
 }
 

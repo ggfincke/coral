@@ -1,8 +1,8 @@
 // src/tui/prompt/prompt-render.ts
 // multi-line prompt cursor rendering w/ a bounded scroll window
 
-import chalk from 'chalk'
 import stringWidth from 'string-width'
+import { inverse } from '../theme.js'
 import {
   isUnsafeTerminalControl,
   sanitizeUntrustedText,
@@ -236,7 +236,7 @@ export function buildPromptRenderModel(
       return row
         .map((segment) =>
           showCursor && segment.highlighted
-            ? chalk.inverse(segment.text)
+            ? inverse(segment.text)
             : segment.virtual
               ? ''
               : segment.text

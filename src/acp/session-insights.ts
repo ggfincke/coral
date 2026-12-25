@@ -41,7 +41,6 @@ type InsightAgent = Pick<Agent, 'getModel'> &
       Agent,
       | 'getModelControls'
       | 'getIdleBudget'
-      | 'fetchContextWindow'
       | 'getSessionCost'
       | 'getEstimatedTokens'
       | 'getContextCap'
@@ -148,6 +147,7 @@ export class SessionInsights
 {
   private readonly generation = randomUUID()
   private revision = 0
+  private changeSequence = 0
   private model = ''
   private lastReply?: ReturnType<typeof replyDetails>
   private candidate?: ReturnType<typeof replyDetails>
@@ -171,7 +171,7 @@ export class SessionInsights
   record(kind: ChangeKind, result?: CompactionResult, manual = false): void
   {
     this.changes.push({
-      sequence: (this.changes.at(-1)?.sequence ?? 0) + 1,
+      sequence: ++this.changeSequence,
       kind,
       cause: manual
         ? 'manual'
@@ -281,24 +281,13 @@ export class SessionInsights
   }
 
   // optional diagnostics cannot invalidate a binding or a saved turn
-  async publish(
-    client: AgentContext,
-    sessionId: string,
-    signal?: AbortSignal
-  ): Promise<void>
+  async publish(client: AgentContext, sessionId: string): Promise<void>
   {
-    await this.send(client, sessionId, signal).catch(() => undefined)
+    await this.send(client, sessionId).catch(() => undefined)
   }
 
-  private async send(
-    client: AgentContext,
-    sessionId: string,
-    signal?: AbortSignal
-  ): Promise<void>
+  private async send(client: AgentContext, sessionId: string): Promise<void>
   {
-    // sizing can fail independently of binding a resumable session
-    if (signal && !signal.aborted)
-      await this.agent.fetchContextWindow?.(signal).catch(() => undefined)
     const plan = this.agent.getIdleBudget?.()
     if (!plan) return
     const snapshot = this.snapshot()

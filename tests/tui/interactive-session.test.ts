@@ -668,7 +668,7 @@ test('persistent workspace grants approve eligible built-ins and never MCP or pr
   assert.equal(await promoted, true)
   assert.deepEqual(trusted, [])
 
-  // persisting an eligible tool writes the store and seeds the session set
+  // persisting an eligible tool writes the store, which then answers alone
   const write = runtime.requestToolApproval(run, {
     toolName: 'write_file',
     args: { path: 'a.txt' },
@@ -698,10 +698,8 @@ test('persistent workspace grants approve eligible built-ins and never MCP or pr
   assert.equal(await mcp, true)
   assert.deepEqual(trusted, ['write_file'])
 
-  // forgetting a session grant makes the tool prompt again once the store
-  // no longer vouches for it
+  // the tool prompts again as soon as the store no longer vouches for it
   persisted.delete('write_file')
-  runtime.forgetSessionToolGrant('write_file')
   const again = runtime.requestToolApproval(run, {
     toolName: 'write_file',
     args: { path: 'c.txt' },

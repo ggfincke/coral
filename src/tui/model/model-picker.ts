@@ -2,7 +2,10 @@
 // format startup model selection for the TUI
 
 import chalk from 'chalk'
-import { resolveStartupModel } from '../../config/startup-model.js'
+import {
+  isOllamaCloudModel,
+  sortChatModels,
+} from '../../config/model-controls.js'
 import type { Model } from '../../types/inference.js'
 import { formatBytes } from '../../utils/bytes.js'
 import { clamp } from '../../utils/clamp.js'
@@ -10,33 +13,17 @@ import { selectionStyle, style } from '../theme.js'
 import { sanitizeUntrustedLine } from '../../utils/untrusted-text.js'
 import { padEnd, truncateLine, visibleWidth } from '../wrap.js'
 
-function parseModifiedAt(value: string | undefined): number
-{
-  const timestamp = Date.parse(value ?? '')
-  return Number.isNaN(timestamp) ? 0 : timestamp
-}
-
-// hosted models have no local weights to size
+// hosted & Ollama cloud models have no local weights to size
 function modelSizeLabel(model: Model): string
 {
-  return model.size === undefined ? 'cloud' : formatBytes(model.size)
+  return model.size === undefined || isOllamaCloudModel(model)
+    ? 'cloud'
+    : formatBytes(model.size)
 }
 
-export function sortModels(models: Model[]): Model[]
+export function sortModels(models: readonly Model[]): Model[]
 {
-  const startupModel = resolveStartupModel()
-  return [...models].sort((left, right) =>
-  {
-    // pin the startup model to the top, which also selects it
-    const leftDefault = left.name === startupModel
-    const rightDefault = right.name === startupModel
-    if (leftDefault !== rightDefault) return leftDefault ? -1 : 1
-
-    const dateDiff =
-      parseModifiedAt(right.modified_at) - parseModifiedAt(left.modified_at)
-    if (dateDiff !== 0) return dateDiff
-    return left.name.localeCompare(right.name)
-  })
+  return sortChatModels(models)
 }
 
 export function buildModelPickerLines(
@@ -124,7 +111,9 @@ export function buildModelPickerLines(
       style('muted')(
         selected.size === undefined
           ? 'Hosted API · billed per token'
-          : `Size: ${formatBytes(selected.size)} · Modified: ${sanitizeUntrustedLine(selected.modified_at ?? '')}`
+          : isOllamaCloudModel(selected)
+            ? 'Ollama cloud · runs on remote servers'
+            : `Size: ${formatBytes(selected.size)} · Modified: ${sanitizeUntrustedLine(selected.modified_at ?? '')}`
       )
     )
   }

@@ -78,7 +78,9 @@ export interface SessionPickerInputResult
 // compact relative age for row display
 export function formatRelativeAge(updatedAt: string, now = Date.now()): string
 {
-  const elapsed = Math.max(now - Date.parse(updatedAt), 0)
+  const parsed = Date.parse(updatedAt)
+  if (!Number.isFinite(parsed) || !Number.isFinite(now)) return '?'
+  const elapsed = Math.max(now - parsed, 0)
   const minutes = Math.floor(elapsed / 60_000)
   if (minutes < 1) return 'now'
   if (minutes < 60) return `${minutes}m`

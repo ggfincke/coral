@@ -10,6 +10,8 @@ import {
   formatProjectTreeEntryName,
   shouldIncludeProjectTreeEntry,
 } from '../../shared/project-tree.js'
+import { formatBytes } from '../../utils/bytes.js'
+import { trimTrailingHighSurrogate } from '../../utils/ellipsize.js'
 import {
   isOutsideRootError,
   readRegularFileSync,
@@ -19,13 +21,15 @@ import { CHARS_PER_TOKEN } from '../../utils/limits.js'
 // cap the bytes read from any single context file
 const MAX_CONTEXT_FILE_BYTES = 8_192
 
-// cap injected context before num_ctx is known
-const DEFAULT_TOTAL_CHARS = 16_384
+// room for one 8 KiB file plus its heading, fence, and truncation marker
+const MAX_TOTAL_CHARS = MAX_CONTEXT_FILE_BYTES + 256
 
-// reserve about one eighth of the pinned context window for project context
+// cap injected context before num_ctx is known
+const DEFAULT_TOTAL_CHARS = MAX_TOTAL_CHARS
+
+// reserve about one eighth of small windows; never exceed one read file
 const PROJECT_CONTEXT_FRACTION = 0.125
 const MIN_TOTAL_CHARS = 4_096
-const MAX_TOTAL_CHARS = 32_768
 
 // standing project instructions in priority order; only the first present
 // file loads, since manifests & READMEs are one read_file away
@@ -53,6 +57,8 @@ interface ContextFile
 {
   readonly label: string
   readonly name: string
+  // as the model would open it with read_file
+  readonly path: string
   readonly content: string
 }
 
@@ -68,14 +74,16 @@ export interface ProjectContextSnapshot
 {
   readonly rootSummary: string
   readonly files: readonly ContextFile[]
-  // user-facing lines about instruction files that were not loaded; never sent
-  // to the model
+  // user-facing lines about instruction files that were not loaded or were
+  // truncated; never sent to the model
   readonly notices: readonly string[]
 }
 
 export interface ProjectContextOptions
 {
   maxTotalChars?: number
+  // where cwd sits below the folder read_file works from, if it is not that one
+  folder?: string
 }
 
 export function projectContextBudgetForWindow(contextWindow: number): number
@@ -91,16 +99,25 @@ export function projectContextBudgetForWindow(contextWindow: number): number
   return Math.min(Math.max(chars, MIN_TOTAL_CHARS), MAX_TOTAL_CHARS)
 }
 
+function totalCharBudget(options: ProjectContextOptions): number
+{
+  return Math.max(0, Math.floor(options.maxTotalChars ?? DEFAULT_TOTAL_CHARS))
+}
+
 // a context file's body, or why it was not loaded
 type ContextFileRead =
-  | { status: 'loaded'; content: string }
+  | { status: 'loaded'; content: string; truncated: boolean }
   | { status: 'absent' }
   | { status: 'outside' }
   | { status: 'unreadable' }
 
 // read one context file within the byte limit; only a missing or blank file
 // counts as absent, so the caller can skip anything else visibly
-function readContextFile(cwd: string, name: string): ContextFileRead
+function readContextFile(
+  cwd: string,
+  name: string,
+  shownPath: string
+): ContextFileRead
 {
   try
   {
@@ -113,11 +130,14 @@ function readContextFile(cwd: string, name: string): ContextFileRead
     {
       // leave a partial trailing UTF-8 code point out of the retained prefix
       const content =
-        new StringDecoder('utf8').write(read.bytes) + '\n… (truncated)'
-      return { status: 'loaded', content }
+        new StringDecoder('utf8').write(read.bytes) +
+        `\n… (truncated; read ${shownPath} for the rest)`
+      return { status: 'loaded', content, truncated: true }
     }
     const content = read.bytes.toString('utf8')
-    return content.trim() ? { status: 'loaded', content } : { status: 'absent' }
+    return content.trim()
+      ? { status: 'loaded', content, truncated: false }
+      : { status: 'absent' }
   }
   catch (err)
   {
@@ -212,6 +232,74 @@ function detectProjectType(root: readonly RootEntry[]): string | null
   )
 }
 
+interface RenderedContextFile
+{
+  text: string
+  truncated: boolean
+  keptChars: number
+}
+
+// longer than any backtick run in the body, so the body cannot close it
+function fenceFor(body: string): string
+{
+  const runs = body.match(/`+/g) ?? []
+  const longest = runs.reduce((max, run) => Math.max(max, run.length), 0)
+  return '`'.repeat(Math.max(3, longest + 1))
+}
+
+// render one loaded file inside maxTotalChars; the truncation notice uses the
+// same cut, so it names what the model really gets
+function renderContextFile(
+  file: ContextFile,
+  maxTotalChars: number
+): RenderedContextFile
+{
+  const body = file.content.trim()
+  const fence = fenceFor(body)
+  const prefix = `### ${file.label}\n\n${fence}\n`
+  const suffix = `\n${fence}`
+  const full = `${prefix}${body}${suffix}`
+  if (full.length <= maxTotalChars)
+  {
+    return { text: full, truncated: false, keptChars: body.length }
+  }
+
+  const marker = `\n… (truncated to fit budget; read ${file.path} for the rest)`
+  const bodyBudget =
+    maxTotalChars - prefix.length - suffix.length - marker.length
+  const kept =
+    bodyBudget > 0 ? trimTrailingHighSurrogate(body.slice(0, bodyBudget)) : ''
+  if (kept.length === 0)
+  {
+    return { text: '', truncated: true, keptChars: 0 }
+  }
+  return {
+    text: `${prefix}${kept}${marker}${suffix}`,
+    truncated: true,
+    keptChars: kept.length,
+  }
+}
+
+// one user-facing line for a file whose end the model does not get
+function truncationNotice(
+  file: ContextFile,
+  readTruncated: boolean,
+  maxTotalChars: number
+): string | null
+{
+  const { truncated, keptChars } = renderContextFile(file, maxTotalChars)
+  if (truncated)
+  {
+    return keptChars === 0
+      ? `${file.name} does not fit this context window; not loaded`
+      : `${file.name} is too long for this context window; only the first ${keptChars.toLocaleString('en-US')} characters are loaded`
+  }
+  const limit = formatBytes(MAX_CONTEXT_FILE_BYTES)
+  return readTruncated
+    ? `${file.name} is over ${limit}; only the first ${limit} is loaded`
+    : null
+}
+
 // capture filesystem state once; rendering different budgets never rereads it
 export function captureProjectContext(
   cwd: string,
@@ -221,11 +309,13 @@ export function captureProjectContext(
   const root = readDirectory(cwd)
   const loaded: ContextFile[] = []
   const notices: string[] = []
-  if (Math.floor(options.maxTotalChars ?? DEFAULT_TOTAL_CHARS) > 0)
+  const maxTotalChars = totalCharBudget(options)
+  if (maxTotalChars > 0)
   {
     for (const { name, label } of INSTRUCTION_FILES)
     {
-      const read = readContextFile(cwd, name)
+      const path = options.folder ? join(options.folder, name) : name
+      const read = readContextFile(cwd, name, path)
       if (read.status === 'outside')
       {
         notices.push(`${name} links outside the workspace; not loaded`)
@@ -235,7 +325,10 @@ export function captureProjectContext(
         notices.push(`${name} could not be read; not loaded`)
       }
       if (read.status !== 'loaded') continue
-      loaded.push(Object.freeze({ label, name, content: read.content }))
+      const file = Object.freeze({ label, name, path, content: read.content })
+      const notice = truncationNotice(file, read.truncated, maxTotalChars)
+      if (notice) notices.push(notice)
+      loaded.push(file)
       break
     }
     const parentFile = findParentInstructionFile(cwd)
@@ -253,71 +346,27 @@ export function captureProjectContext(
   })
 }
 
-// longer than any backtick run in the body, so the body cannot close it
-function fenceFor(body: string): string
-{
-  const runs = body.match(/`+/g) ?? []
-  const longest = runs.reduce((max, run) => Math.max(max, run.length), 0)
-  return '`'.repeat(Math.max(3, longest + 1))
-}
-
 export function renderProjectContext(
   snapshot: ProjectContextSnapshot,
   options: ProjectContextOptions = {}
 ): string
 {
-  const maxTotalChars = Math.max(
-    0,
-    Math.floor(options.maxTotalChars ?? DEFAULT_TOTAL_CHARS)
-  )
-  if (maxTotalChars === 0) return ''
-
-  const loaded = snapshot.files
-  if (loaded.length === 0)
-  {
-    return ''
-  }
+  const maxTotalChars = totalCharBudget(options)
+  if (maxTotalChars === 0 || snapshot.files.length === 0) return ''
 
   const sections: string[] = []
-  const appendIfFits = (section: string): boolean =>
-  {
-    const separator = sections.length > 0 ? '\n\n' : ''
-    if (
-      sections.join('\n\n').length + separator.length + section.length >
-      maxTotalChars
-    )
-    {
-      return false
-    }
-    sections.push(section)
-    return true
-  }
-
+  let used = 0
   // charge formatting and truncation markers against the same cap
-  for (const file of loaded)
+  for (const file of snapshot.files)
   {
-    const body = file.content.trim()
-    const fence = fenceFor(body)
-    const prefix = `### ${file.label}\n\n${fence}\n`
-    const suffix = `\n${fence}`
-    const full = `${prefix}${body}${suffix}`
-    if (appendIfFits(full)) continue
-
-    const separator = sections.length > 0 ? '\n\n' : ''
-    const marker = '\n… (truncated to fit budget)'
-    const used = sections.join('\n\n').length
-    const bodyBudget =
-      maxTotalChars -
-      used -
-      separator.length -
-      prefix.length -
-      suffix.length -
-      marker.length
-    if (bodyBudget > 0)
-    {
-      sections.push(`${prefix}${body.slice(0, bodyBudget)}${marker}${suffix}`)
-    }
-    break
+    const separator = sections.length > 0 ? 2 : 0
+    const remaining = maxTotalChars - used - separator
+    if (remaining <= 0) break
+    const rendered = renderContextFile(file, remaining)
+    if (!rendered.text) break
+    sections.push(rendered.text)
+    used += separator + rendered.text.length
+    if (rendered.truncated) break
   }
 
   return sections.join('\n\n')
@@ -329,6 +378,6 @@ export function gatherProjectContext(
   options: ProjectContextOptions = {}
 ): string
 {
-  if (Math.floor(options.maxTotalChars ?? DEFAULT_TOTAL_CHARS) <= 0) return ''
+  if (totalCharBudget(options) === 0) return ''
   return renderProjectContext(captureProjectContext(cwd, options), options)
 }

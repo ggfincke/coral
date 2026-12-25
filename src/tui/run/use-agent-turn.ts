@@ -29,6 +29,7 @@ import { style } from '../theme.js'
 import { buildRestoredBlocks } from '../transcript/restored-blocks.js'
 import { failPendingToolCalls } from '../transcript/transcript.js'
 import { capStoredOutput } from '../../utils/truncate-output.js'
+import { sanitizeUntrustedText } from '../transcript/sanitize.js'
 import type {
   DiffBlock,
   OutputBlock,
@@ -127,26 +128,30 @@ function formatVerification(result: VerificationResult): string
 // failure names its cause, & a move to a new session names both
 function persistenceBlocks(completion: TurnCompletion): OutputBlock[]
 {
+  const blocks: OutputBlock[] = []
   if (completion.copiedFrom && completion.session)
   {
-    return [
-      {
-        type: 'system',
-        content: `Another Coral process changed session ${completion.copiedFrom}, so this conversation continues as session ${completion.session.id}. Both are saved.`,
-      },
-    ]
+    blocks.push({
+      type: 'system',
+      content: `Another Coral process changed session ${completion.copiedFrom}, so this conversation continues as session ${completion.session.id}. Both are saved.`,
+    })
   }
-  if (completion.persistence !== 'error') return []
-  return [
-    {
+  for (const notice of completion.saveNotices ?? [])
+  {
+    blocks.push({ type: 'system', content: notice })
+  }
+  if (completion.persistence === 'error')
+  {
+    blocks.push({
       type: 'error',
       content: completion.saveRefused
         ? 'Session save refused: the conversation would not load back from disk, so the last good save is kept.'
         : completion.saveFailure
           ? `Session save failed: ${completion.saveFailure}. This turn may not be available after exit.`
           : 'Session save failed; this turn may not be available after exit.',
-    },
-  ]
+    })
+  }
+  return blocks
 }
 
 export interface TokenUsageView
@@ -238,6 +243,7 @@ export function useAgentTurn(
     beginOperation,
     completeTurn,
     getSessionId,
+    isCurrentOperation,
     isYolo,
     requestPrompt,
     requestToolApproval,
@@ -343,27 +349,34 @@ export function useAgentTurn(
     [clearSession, resetTokenUsage, restoreSession]
   )
 
+  // the scroll position is left alone, so an automatic compaction does not
+  // move someone who is reading further up
+  const replaceTranscript = useCallback((target: Agent | null) =>
+  {
+    setOutput(
+      target
+        ? buildRestoredBlocks(
+            target.getMessages(),
+            target.getUndoStack(),
+            target
+          )
+        : []
+    )
+    setTranscriptEpoch((epoch) => epoch + 1)
+    setTokenUsage((previous) => ({
+      ...previous,
+      context: target?.getEstimatedTokens() ?? 0,
+      contextEstimated: true,
+    }))
+  }, [])
+
   const rebuildTranscript = useCallback(
     (target: Agent | null = agent) =>
     {
-      setOutput(
-        target
-          ? buildRestoredBlocks(
-              target.getMessages(),
-              target.getUndoStack(),
-              target
-            )
-          : []
-      )
-      setTranscriptEpoch((epoch) => epoch + 1)
-      setTokenUsage((previous) => ({
-        ...previous,
-        context: target?.getEstimatedTokens() ?? 0,
-        contextEstimated: true,
-      }))
+      replaceTranscript(target)
       scrollToLatest()
     },
-    [agent, scrollToLatest]
+    [agent, replaceTranscript, scrollToLatest]
   )
 
   useEffect(() =>
@@ -437,6 +450,8 @@ export function useAgentTurn(
         return
       }
       const turn = acceptedTurn
+      // the loop the user declined to continue; the run then ends w/o an abort
+      let declinedLoop: string | null = null
 
       // a settled launch or doom prompt hands a live turn back to prefill
       // (a declined doom prompt ends it right after), so the wait indicator
@@ -554,10 +569,20 @@ export function useAgentTurn(
                 diff: preview?.kind === 'diff' ? preview.diff : undefined,
                 previewMessage:
                   preview?.kind === 'message' ? preview.message : undefined,
+                previewOmitted:
+                  preview?.kind === 'message' && preview.omitted === true,
                 presentation,
                 promoted: promoted === true,
                 protectedPath: protectedPath === true,
               })
+            },
+            onMcpNotice(notices)
+            {
+              if (!acceptsEvent(operation) || notices.length === 0) return
+              setOutput((previous) => [
+                ...previous,
+                { type: 'system', content: notices.join('\n') },
+              ])
             },
             onMcpLaunchApproval(request)
             {
@@ -574,7 +599,13 @@ export function useAgentTurn(
               if (!acceptsEvent(operation)) return Promise.resolve(false)
               stopWaiting()
               return requestPrompt(operation, { kind: 'doom', message }).then(
-                resumeWaiting
+                (settlement) =>
+                {
+                  const approved = resumeWaiting(settlement)
+                  if (!approved && acceptsEvent(operation))
+                    declinedLoop = message
+                  return approved
+                }
               )
             },
             onVerification(result)
@@ -587,13 +618,17 @@ export function useAgentTurn(
             },
             onToolResult(name, result, error, callId, diff)
             {
-              if (!acceptsEvent(operation)) return
+              // an interrupted tool still reports what it did before it stopped
+              if (!isCurrentOperation(operation)) return
               const startedAt = toolStartTimesRef.current.get(callId)
               const duration =
                 startedAt != null ? Date.now() - startedAt : undefined
               toolStartTimesRef.current.delete(callId)
-              setRunStage('waiting')
-              beginWait()
+              if (acceptsEvent(operation))
+              {
+                setRunStage('waiting')
+                beginWait()
+              }
               setOutput((previous) =>
               {
                 const next = [...previous]
@@ -677,7 +712,7 @@ export function useAgentTurn(
             onCompaction(result)
             {
               if (!acceptsEvent(operation)) return
-              rebuildTranscript(runAgent)
+              replaceTranscript(runAgent)
               setOutput((previous) => [
                 ...previous,
                 { type: 'system', content: formatAutoCompactionResult(result) },
@@ -716,9 +751,19 @@ export function useAgentTurn(
               }
               else
               {
+                const stopNotice: OutputBlock[] = []
+                if (declinedLoop !== null)
+                {
+                  onInterrupted()
+                  stopNotice.push({
+                    type: 'system',
+                    content: `Stopped by the doom-loop guard: ${sanitizeUntrustedText(declinedLoop)}`,
+                  })
+                }
                 setOutput((previous) => [
                   ...previous,
                   ...pendingBlocks,
+                  ...stopNotice,
                   ...savedBlocks,
                 ])
               }
@@ -749,9 +794,10 @@ export function useAgentTurn(
       completeTurn,
       consumeBufferedBlocks,
       getSessionId,
+      isCurrentOperation,
       isYolo,
       onInterrupted,
-      rebuildTranscript,
+      replaceTranscript,
       requestPrompt,
       requestToolApproval,
       resetRunState,

@@ -30,6 +30,7 @@ export interface McpServerConfig
   args: string[]
   enabledTools: string[]
   yoloTools: string[]
+  env?: Record<string, string>
   passEnv: string[]
   startupTimeoutMs: number
   toolTimeoutMs: number
@@ -103,6 +104,36 @@ function parseStringArray(
   }
 
   return { value: result }
+}
+
+function parseEnvMap(value: unknown): ParseResult<Record<string, string>>
+{
+  if (value === undefined) return { value: {} }
+  if (!isPlainObject(value))
+  {
+    return { error: 'env must be an object of string values' }
+  }
+  const entries = Object.entries(value)
+  if (entries.length > MAX_ENV_NAMES)
+  {
+    return { error: `env exceeds the ${MAX_ENV_NAMES}-item limit` }
+  }
+  const validated: Array<[string, string]> = []
+  for (const [key, raw] of entries)
+  {
+    if (
+      !ENV_NAME_PATTERN.test(key) ||
+      key.length > 128 ||
+      typeof raw !== 'string' ||
+      raw.length > MAX_ARG_CHARS ||
+      raw.includes('\0')
+    )
+    {
+      return { error: 'env contains an invalid entry' }
+    }
+    validated.push([key, raw])
+  }
+  return { value: Object.fromEntries(validated) }
 }
 
 function parseTimeout(
@@ -186,6 +217,9 @@ function parseServer(
     return { error: 'yoloTools must be a subset of enabledTools' }
   }
 
+  const env = parseEnvMap(value.env)
+  if (env.error) return { error: env.error }
+
   const passEnv = parseStringArray(value.passEnv, {
     field: 'passEnv',
     required: false,
@@ -194,6 +228,10 @@ function parseServer(
     pattern: ENV_NAME_PATTERN,
   })
   if (passEnv.error) return { error: passEnv.error }
+  if (passEnv.value!.some((name) => Object.hasOwn(env.value!, name)))
+  {
+    return { error: 'env and passEnv cannot share variable names' }
+  }
 
   const startupTimeout = parseTimeout(
     value.startupTimeoutMs,
@@ -218,6 +256,7 @@ function parseServer(
       args: args.value!,
       enabledTools: enabledTools.value!,
       yoloTools: yoloTools.value!,
+      ...(Object.keys(env.value!).length > 0 ? { env: env.value! } : {}),
       passEnv: passEnv.value!,
       startupTimeoutMs: startupTimeout.value!,
       toolTimeoutMs: toolTimeout.value!,

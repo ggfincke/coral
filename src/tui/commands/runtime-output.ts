@@ -22,6 +22,7 @@ import {
   type RoleColor,
 } from '../theme.js'
 import { THEMES } from '../themes.js'
+import { pluralize } from '../../utils/pluralize.js'
 import { sanitizeUntrustedText } from '../transcript/sanitize.js'
 import { coralHeader } from './output.js'
 
@@ -90,11 +91,17 @@ export function formatToolGrantUnknown(toolName: string): string
   return `No tool is named ${chalk.bold(name)}. Check the spelling: names are case-sensitive.`
 }
 
-export function formatToolGrantsRevoked(count: number): string
+export function formatToolGrantsRevoked(revoked: {
+  workspace: number
+  session: number
+}): string
 {
-  return count === 0
-    ? 'No persistent tool grants to revoke for this workspace.'
-    : `Revoked ${count} workspace grant${count === 1 ? '' : 's'}; those tools prompt again on their next call.`
+  const kinds = (['workspace', 'session'] as const)
+    .filter((kind) => revoked[kind] > 0)
+    .map((kind) => pluralize(revoked[kind], `${kind} grant`))
+  return kinds.length === 0
+    ? 'No workspace or session tool grants to revoke.'
+    : `Revoked ${kinds.join(' & ')}; those tools prompt again on their next call.`
 }
 
 export function formatToolGrantRevokeUsage(): string
@@ -146,6 +153,16 @@ function formatMcpServer(status: McpServerStatus): string[]
     `  ${style('user')(clean(status.alias))}  ${state}`,
     `    Executable: ${status.executable ? clean(status.executable) : '(not resolved)'}`,
     `    Working dir: ${clean(status.launchCwd)}`,
+    ...(status.env && Object.keys(status.env).length > 0
+      ? [
+          `    Env values:  ${Object.entries(status.env)
+            .sort(([left], [right]) =>
+              left < right ? -1 : left > right ? 1 : 0
+            )
+            .map(([key, value]) => `${clean(key)}=${clean(value)}`)
+            .join(', ')}`,
+        ]
+      : []),
     `    Env names:   ${envNames}`,
     `    Ask tools:   ${configured}`,
     `    Yolo tools:  ${yolo}`,

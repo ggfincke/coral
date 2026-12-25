@@ -71,6 +71,8 @@ interface JsonRun
   // first character after the run & its trailing separators
   end: number
   values: unknown[]
+  // start offset of each value in the original text
+  starts: number[]
   // characters read after the run in search of one more value
   failedChars: number
   // a template token stands around or between the values
@@ -102,14 +104,38 @@ export function parseToolCallsFromContent(
   toolNames: readonly string[]
 ): OllamaToolCall[] | null
 {
+  return findTrailingToolCalls(content, toolNames)?.calls ?? null
+}
+
+// remove a trailing text tool call that parseToolCallsFromContent recovered,
+// keeping any prose or findings written ahead of it
+export function stripTrailingToolCallsFromContent(
+  content: string,
+  toolNames: readonly string[]
+): string
+{
+  const found = findTrailingToolCalls(content, toolNames)
+  if (!found) return content
+  // also drop an opening code fence that belonged only to the call block
+  return content
+    .slice(0, found.start)
+    .replace(/(?:^|\n)```[\w-]*[ \t]*\n?\s*$/, '')
+    .trimEnd()
+}
+
+function findTrailingToolCalls(
+  content: string,
+  toolNames: readonly string[]
+): { calls: OllamaToolCall[]; start: number } | null
+{
   const known = knownNames(toolNames)
   const run = readJsonRuns(content).at(-1)
   if (!run || run.end < content.length) return null
 
-  const calls = runCalls(run, known)
+  const found = runCallsWithStart(run, known)
   // an earlier call w/ text after it may be an example or a real one
-  if (!calls || attemptsCall(content.slice(0, run.start), known)) return null
-  return calls
+  if (!found || attemptsCall(content.slice(0, run.start), known)) return null
+  return found
 }
 
 function knownNames(toolNames: readonly string[]): ReadonlySet<string>
@@ -184,6 +210,7 @@ function readJsonRun(text: string, start: number): JsonRun
     start,
     end: start,
     values: [],
+    starts: [],
     failedChars: 0,
     tagged: false,
   }
@@ -194,14 +221,16 @@ function readJsonRun(text: string, start: number): JsonRun
     run.end += separator.length
     run.tagged ||= WRAPPER_TOKEN_PROBE.test(separator)
 
-    const { end, closed } = jsonEnd(text, run.end)
-    const value = closed ? tryParseJson(text.slice(run.end, end)) : undefined
+    const valueStart = run.end
+    const { end, closed } = jsonEnd(text, valueStart)
+    const value = closed ? tryParseJson(text.slice(valueStart, end)) : undefined
     if (value === undefined)
     {
-      run.failedChars = end - run.end
+      run.failedChars = end - valueStart
       return run
     }
     run.values.push(value)
+    run.starts.push(valueStart)
     run.end = end
   }
 }
@@ -237,17 +266,23 @@ function jsonEnd(
 }
 
 // read a whole run as calls, or null when any part of it is something else
-function runCalls(
+function runCallsWithStart(
   run: JsonRun,
   known: ReadonlySet<string>
-): OllamaToolCall[] | null
+): { calls: OllamaToolCall[]; start: number } | null
 {
-  if (run.tagged) return normalizeCalls(run.values, known)
+  if (run.tagged)
+  {
+    const calls = normalizeCalls(run.values, known)
+    return calls ? { calls, start: run.start } : null
+  }
   if (isNameList(run.values)) return null
 
   // plain data may stand right before the first call
   const first = run.values.findIndex((value) => holdsCall(value, known))
-  return first === -1 ? null : normalizeCalls(run.values.slice(first), known)
+  if (first === -1) return null
+  const calls = normalizeCalls(run.values.slice(first), known)
+  return calls ? { calls, start: run.starts[first] ?? run.start } : null
 }
 
 // a list of bare names is a list of tools, not of calls

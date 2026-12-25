@@ -33,7 +33,8 @@ import {
   decodeSessionData,
   decodeSessionPreview,
   decodeSessionPreviewWithUndo,
-  encodeSessionData,
+  encodeSessionSnapshot,
+  type EncodedSessionSnapshot,
 } from './codec.js'
 import {
   isValidSessionId,
@@ -47,6 +48,8 @@ const SESSION_FILE_PATTERN = /^([0-9a-f]{8})\.json$/
 const EMPTY_TITLE = '(empty session)'
 const MAX_CACHED_SESSION_COUNT = 1024
 const MAX_CACHED_SESSION_BYTES = 1024 * 1024
+const SESSION_HEAD_BYTES = 16 * 1024
+const HEAD_META_PREFIX = /^\s*\{\s*"meta"\s*:\s*\{/
 
 interface CachedSessionMeta
 {
@@ -136,7 +139,9 @@ function extractTitle(messages: OllamaMessage[]): string
 }
 
 // the placeholder of a session that had no prompt yet is not a title to keep
-function keptTitle(title: string | undefined): string | undefined
+export function keptSessionTitle(
+  title: string | undefined
+): string | undefined
 {
   return title === EMPTY_TITLE ? undefined : title
 }
@@ -275,14 +280,16 @@ interface SessionWriteOptions
   lease?: SessionLeaseOwnership
   // throws under the lock when the file on disk must not be replaced
   check?: () => void
+  // non-fatal notices from encoding, delivered only after the commit succeeds
+  onNotice?: (notice: string) => void
 }
 
 // refuse a snapshot the codec would not load back, so a bad turn fails loudly
 // and the previous file stays loadable
-function encodeLoadableSession(session: SessionData): object
+function encodeLoadableSession(session: SessionData): EncodedSessionSnapshot
 {
-  const encoded = encodeSessionData(session)
-  if (!decodeSessionPreview(encoded))
+  const encoded = encodeSessionSnapshot(session)
+  if (!decodeSessionPreview(encoded.data))
     throw new SessionPersistenceError(
       'invalid_snapshot',
       'Session snapshot would not load back',
@@ -295,12 +302,13 @@ function encodeLoadableSession(session: SessionData): object
 // * lease and the caller's check pass under the write lock
 function writeSessionData(
   session: SessionData,
-  { lease, check }: SessionWriteOptions = {}
+  { lease, check, onNotice }: SessionWriteOptions = {}
 ): void
 {
   const { id } = session.meta
   const path = sessionPath(id)
-  const staged = stageSession(id, path, encodeLoadableSession(session))
+  const encoded = encodeLoadableSession(session)
+  const staged = stageSession(id, path, encoded.data)
   try
   {
     withSessionWriteLock(
@@ -326,6 +334,7 @@ function writeSessionData(
   {
     staged.discard()
   }
+  for (const notice of encoded.notices) onNotice?.(notice)
 }
 
 // the slow part of a save, done before the lock that all sessions share
@@ -383,7 +392,8 @@ export function createSession(
   redo: UndoTurn[] = [],
   title?: string,
   compaction?: Pick<SessionMetaHint, 'compactionCount' | 'lastCompactedAt'>,
-  sessionCost?: SessionCostSnapshot
+  sessionCost?: SessionCostSnapshot,
+  onNotice?: (notice: string) => void
 ): SessionMeta
 {
   const now = new Date().toISOString()
@@ -393,7 +403,7 @@ export function createSession(
     cwd,
     createdAt: now,
     updatedAt: now,
-    title: keptTitle(title?.trim()) || extractTitle(messages),
+    title: keptSessionTitle(title?.trim()) || extractTitle(messages),
     messageCount: countConversationMessages(messages),
     ...(compaction
       ? {
@@ -406,7 +416,10 @@ export function createSession(
   // ids are 32 random bits, so an id that is already saved or leased by a
   // live session is drawn again rather than replaced
   while (
-    !tryCreateSessionFile({ meta, messages, todos, undo, redo, sessionCost })
+    !tryCreateSessionFile(
+      { meta, messages, todos, undo, redo, sessionCost },
+      onNotice
+    )
   )
   {
     meta.id = generateId()
@@ -415,11 +428,17 @@ export function createSession(
 }
 
 // write a new session under its id's write lock unless that id is taken
-function tryCreateSessionFile(session: SessionData): boolean
+function tryCreateSessionFile(
+  session: SessionData,
+  onNotice?: (notice: string) => void
+): boolean
 {
   try
   {
-    writeSessionData(session, { check: () => assertUnusedId(session.meta.id) })
+    writeSessionData(session, {
+      check: () => assertUnusedId(session.meta.id),
+      onNotice,
+    })
     return true
   }
   catch (error)
@@ -445,7 +464,8 @@ export function saveSession(
   undo: UndoTurn[] = [],
   redo: UndoTurn[] = [],
   sessionCost?: SessionCostSnapshot,
-  expectedUpdatedAt?: string
+  expectedUpdatedAt?: string,
+  onNotice?: (notice: string) => void
 ): SessionMeta
 {
   if (!isValidSessionId(id))
@@ -466,8 +486,8 @@ export function saveSession(
     createdAt: metaHint?.createdAt ?? storedMeta?.createdAt ?? now,
     updatedAt: now,
     title:
-      keptTitle(metaHint?.title) ??
-      keptTitle(storedMeta?.title) ??
+      keptSessionTitle(metaHint?.title) ??
+      keptSessionTitle(storedMeta?.title) ??
       extractTitle(messages),
     messageCount: countConversationMessages(messages),
     compactionCount: metaHint?.compactionCount ?? storedMeta?.compactionCount,
@@ -488,6 +508,7 @@ export function saveSession(
         expectedUpdatedAt === undefined
           ? undefined
           : unchangedSince(id, expectedUpdatedAt),
+      onNotice,
     }
   )
 
@@ -580,6 +601,146 @@ export async function listSessions({
   return sessions.map((session) => session.meta)
 }
 
+// read meta.updatedAt from the opening JSON object w/o parsing the message
+// body; anything unusual falls back to full validation in readPreview
+function extractHeadUpdatedAt(head: string): string | undefined
+{
+  const match = HEAD_META_PREFIX.exec(head)
+  if (!match) return undefined
+  const start = match.index + match[0].length - 1
+  let depth = 0
+  let inString = false
+  let escaped = false
+  for (let i = start; i < head.length; i++)
+  {
+    const ch = head[i]
+    if (inString)
+    {
+      if (escaped) escaped = false
+      else if (ch === '\\') escaped = true
+      else if (ch === '"') inString = false
+      continue
+    }
+    if (ch === '"') inString = true
+    else if (ch === '{') depth++
+    else if (ch === '}')
+    {
+      depth--
+      if (depth === 0)
+      {
+        const meta = tryParseJson(head.slice(start, i + 1))
+        return isPlainObject(meta) && typeof meta.updatedAt === 'string'
+          ? meta.updatedAt
+          : undefined
+      }
+    }
+  }
+  return undefined
+}
+
+async function readCandidateHeader(
+  path: string,
+  id: string,
+  headBuffer: Buffer,
+  signal?: AbortSignal
+): Promise<{ updatedAt: string; meta?: SessionMeta } | undefined>
+{
+  try
+  {
+    signal?.throwIfAborted()
+    const file = await fs.open(path, 'r')
+    try
+    {
+      signal?.throwIfAborted()
+      const { bytesRead } = await file.read(headBuffer, 0, headBuffer.length, 0)
+      signal?.throwIfAborted()
+      const updatedAt = extractHeadUpdatedAt(
+        headBuffer.toString('utf-8', 0, bytesRead)
+      )
+      if (updatedAt !== undefined) return { updatedAt }
+    }
+    finally
+    {
+      await file.close()
+      signal?.throwIfAborted()
+    }
+  }
+  catch
+  {
+    signal?.throwIfAborted()
+    return undefined
+  }
+  const preview = await readPreview(path, id, signal)
+  return preview
+    ? {
+        updatedAt: preview.data.meta.updatedAt,
+        meta: copyMetadata(preview.data.meta),
+      }
+    : undefined
+}
+
+// newest accepted session; bodies are validated newest first until one fits
+export async function findNewestSession(
+  accept: (session: SessionMeta) => boolean,
+  signal?: AbortSignal
+): Promise<SessionMeta | undefined>
+{
+  signal?.throwIfAborted()
+  const dir = sessionsDir()
+  const cache = cacheForDirectory(dir)
+  const files = await fs.readdir(dir).catch((error: NodeJS.ErrnoException) =>
+  {
+    if (error.code === 'ENOENT') return []
+    throw error
+  })
+  signal?.throwIfAborted()
+  removeStaleTemps(dir, files)
+  const headBuffer = Buffer.allocUnsafe(SESSION_HEAD_BYTES)
+  const candidates: {
+    id: string
+    path: string
+    updatedAt: string
+    meta?: SessionMeta
+  }[] = []
+  for (const file of files)
+  {
+    signal?.throwIfAborted()
+    const id = SESSION_FILE_PATTERN.exec(file)?.[1]
+    if (!id) continue
+    const path = join(dir, file)
+    // stat before opening so directories, pipes, & broken links are skipped
+    const revision = await readRevision(path, signal)
+    if (!revision) continue
+    const cached = cache.entries.get(path)
+    if (cached?.revision === revision)
+    {
+      candidates.push({
+        id,
+        path,
+        updatedAt: cached.meta.updatedAt,
+        meta: copyMetadata(cached.meta),
+      })
+      continue
+    }
+    const header = await readCandidateHeader(path, id, headBuffer, signal)
+    if (header) candidates.push({ id, path, ...header })
+  }
+  candidates.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+  for (const candidate of candidates)
+  {
+    signal?.throwIfAborted()
+    const meta =
+      candidate.meta ??
+      (await readPreview(candidate.path, candidate.id, signal))?.data.meta
+    if (meta)
+    {
+      const copy = copyMetadata(meta)
+      if (accept(copy)) return copy
+    }
+  }
+  return undefined
+}
+
 // callers retain display tails; the store retains no message or undo payloads
 export async function loadSessionPreview(
   id: string,
@@ -633,11 +794,47 @@ export function renameSession(
   return session.meta
 }
 
+// move a saved session to a new workspace only when its stored folder is gone
+export function rebindSessionCwd(
+  id: string,
+  cwd: string,
+  expectedUpdatedAt?: string
+): SessionMeta | undefined
+{
+  const session = loadSession(id)
+  if (!session) return undefined
+  if (!statSync(cwd, { throwIfNoEntry: false })?.isDirectory())
+  {
+    throw new SessionPersistenceError(
+      'invalid_session',
+      `Target working directory does not exist: ${cwd}`,
+      { sessionId: id }
+    )
+  }
+  if (statSync(session.meta.cwd, { throwIfNoEntry: false })?.isDirectory())
+  {
+    throw new SessionPersistenceError(
+      'invalid_session',
+      `Session ${id} working directory still exists: ${session.meta.cwd}`,
+      { sessionId: id }
+    )
+  }
+  const check = unchangedSince(id, expectedUpdatedAt ?? session.meta.updatedAt)
+
+  session.meta.cwd = cwd
+  session.meta.updatedAt = new Date().toISOString()
+
+  writeSessionData(session, { check })
+
+  return session.meta
+}
+
 export interface ProviderSessionSaveInput
 {
   sessionId: string
   lease: SessionLeaseOwnership
   snapshot: SessionData
+  onNotice?: (notice: string) => void
 }
 
 export interface ProviderSessionMetadataSaveInput
@@ -715,6 +912,7 @@ export function saveProviderSession(
           'Session disappeared before save'
         )
     },
+    onNotice: input.onNotice,
   })
   return input.snapshot
 }

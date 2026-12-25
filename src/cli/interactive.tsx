@@ -5,12 +5,16 @@ import { resolve } from 'node:path'
 import { isSessionDirectory, sameWorkspace } from '../session/resume.js'
 import type { CliOptions } from './args.js'
 import { loadPrefs } from '../config/prefs.js'
-import { listSessions } from '../session/store.js'
+import { assertCoralConfigReadable } from '../config/project-config.js'
+import { listSessions, rebindSessionCwd } from '../session/store.js'
 import { resolveResumeSession } from '../session/resume.js'
 import { setTheme } from '../tui/theme.js'
+import { toErrorMessage } from '../utils/errors.js'
+import { sanitizeUntrustedText } from '../utils/untrusted-text.js'
 import { tapTerminalControls } from '../tui/input/control-tap.js'
-import { findTheme, THEMES } from '../tui/themes.js'
+import { DEFAULT_LIGHT_THEME, findTheme, THEMES } from '../tui/themes.js'
 import {
+  askLightBackground,
   kittyKeyboardOptIn,
   noColorRequested,
 } from '../tui/shell/terminal-prefs.js'
@@ -32,7 +36,8 @@ export async function runInteractiveCli(
     process.exitCode = 1
     return
   }
-  // resolve theme: --theme flag > saved prefs > default
+  // resolve theme: --theme flag > saved prefs > default for the background
+  let themeChosen = true
   if (opts.theme)
   {
     const theme = findTheme(opts.theme)
@@ -47,9 +52,10 @@ export async function runInteractiveCli(
   else
   {
     const saved = loadPrefs().theme
+    const theme = saved ? findTheme(saved) : undefined
+    themeChosen = theme !== undefined || noColorRequested()
     if (saved)
     {
-      const theme = findTheme(saved)
       if (theme) setTheme(theme)
       else console.error(`Ignoring unknown theme in prefs.json: ${saved}`)
     }
@@ -78,6 +84,8 @@ export async function runInteractiveCli(
 
   // resolve session to resume (if any)
   let resumeSessionId: string | undefined
+  let workspace = cwd
+  let rebindSession: { from: string; updatedAt: string } | undefined
 
   if (opts.session)
   {
@@ -85,6 +93,7 @@ export async function runInteractiveCli(
       requestedId: opts.session,
       allowPrefix: true,
       requireExistingCwd: true,
+      rebindMissingCwd: opts.cwd ? cwd : undefined,
     })
 
     if (resolution.type !== 'target')
@@ -102,6 +111,14 @@ export async function runInteractiveCli(
       return
     }
     resumeSessionId = resolution.session.id
+    workspace = resolution.session.cwd
+    if (resolution.reboundFrom)
+    {
+      rebindSession = {
+        from: resolution.reboundFrom,
+        updatedAt: resolution.session.updatedAt,
+      }
+    }
   }
   else if (opts.resume)
   {
@@ -117,6 +134,21 @@ export async function runInteractiveCli(
     }
 
     resumeSessionId = resolution.session.id
+    workspace = resolution.session.cwd
+  }
+
+  // a deny in a file nobody can parse is unknown, so do not start w/o it
+  try
+  {
+    assertCoralConfigReadable(workspace)
+  }
+  catch (error)
+  {
+    console.error(
+      `Cannot start Coral: ${sanitizeUntrustedText(toErrorMessage(error))}`
+    )
+    process.exitCode = 1
+    return
   }
 
   // a dumb terminal cannot perform the cursor movement a redrawn screen needs
@@ -132,12 +164,49 @@ export async function runInteractiveCli(
     process.exitCode = 1
     return
   }
+  if (rebindSession && resumeSessionId)
+  {
+    try
+    {
+      const moved = rebindSessionCwd(
+        resumeSessionId,
+        cwd,
+        rebindSession.updatedAt
+      )
+      if (!moved)
+      {
+        console.error(
+          `Cannot move session ${resumeSessionId} to ${cwd}: session not found.`
+        )
+        process.exitCode = 1
+        return
+      }
+    }
+    catch (error)
+    {
+      console.error(
+        `Cannot move session ${resumeSessionId} to ${cwd}: ${sanitizeUntrustedText(toErrorMessage(error))}`
+      )
+      process.exitCode = 1
+      return
+    }
+    console.error(
+      `Moved session ${resumeSessionId} from missing directory ${sanitizeUntrustedText(rebindSession.from)} to ${sanitizeUntrustedText(cwd)}.`
+    )
+  }
   // loaded last, since session listing & resume errors need none of them
   const [{ createElement }, { render }, { default: App }] = await Promise.all([
     import('react'),
     import('ink'),
     import('../tui/App.js'),
   ])
+  let stdin: NodeJS.ReadStream = process.stdin
+  if (!themeChosen)
+  {
+    const background = await askLightBackground(stdin, process.stdout)
+    if (background.light) setTheme(DEFAULT_LIGHT_THEME)
+    stdin = background.stdin
+  }
   releaseClosedOutput?.()
   const exitCode = launchCliApp(
     {
@@ -152,7 +221,7 @@ export async function runInteractiveCli(
     (props) =>
     {
       render(createElement(App, props), {
-        stdin: tapTerminalControls(process.stdin),
+        stdin: tapTerminalControls(stdin),
         exitOnCtrlC: false,
         // kitty keyboard protocol is opt-in; the tokenizer learns CSI-u
         // shapes independently (src/tui/input/keypress.ts)

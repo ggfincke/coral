@@ -13,7 +13,8 @@ import { isTodoStatus, type TodoItem } from '../types/todo.js'
 import { isPlainObject } from '../utils/guards.js'
 import {
   hydrateUndoState,
-  serializeUndoState,
+  serializeUndoStateWithReport,
+  UNDO_CAP_DROPPED_NOTICE,
   type PersistedUndoTurn,
 } from './undo-state.js'
 import {
@@ -380,9 +381,17 @@ export function decodeSessionPreviewWithUndo(
   }
 }
 
-export function encodeSessionData(session: SessionData): object
+export interface EncodedSessionSnapshot
 {
-  const undoState = serializeUndoState(
+  data: object
+  notices: string[]
+}
+
+export function encodeSessionSnapshot(
+  session: SessionData
+): EncodedSessionSnapshot
+{
+  const { state: undoState, droppedNewestUndo } = serializeUndoStateWithReport(
     session.messages,
     session.undo ?? [],
     session.redo ?? []
@@ -395,5 +404,16 @@ export function encodeSessionData(session: SessionData): object
     undo: session.undo === undefined ? undefined : undoState.undo,
     redo: session.redo === undefined ? undefined : undoState.redo,
   }
-  return file
+  return {
+    data: file,
+    notices:
+      session.undo !== undefined && droppedNewestUndo
+        ? [UNDO_CAP_DROPPED_NOTICE]
+        : [],
+  }
+}
+
+export function encodeSessionData(session: SessionData): object
+{
+  return encodeSessionSnapshot(session).data
 }

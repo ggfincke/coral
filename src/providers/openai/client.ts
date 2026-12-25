@@ -10,17 +10,19 @@ import {
   type Model,
   type ModelInfo,
 } from '../../types/inference.js'
-import type { HostedProviderSettings } from '../config.js'
+import { assertValidApiKey, type HostedProviderSettings } from '../config.js'
 import {
   isBillingRejectedStatus,
   RejectedKeyError,
   SDK_LOGGER,
+  StreamTextChannel,
 } from '../hosted-wire.js'
 import {
   billingUsageFrom,
   finalChunkFrom,
   isOpenAIChatModel,
   openAIModelLimits,
+  outputTextFrom,
   ResponseCollector,
   toOpenAIModel,
   toOpenAIRequest,
@@ -28,6 +30,83 @@ import {
 
 // always passed, or OPENAI_BASE_URL would send the key & prompts elsewhere
 const OFFICIAL_BASE_URL = 'https://api.openai.com/v1'
+
+function contentChunk(content: string): ChatResponse | undefined
+{
+  return content
+    ? { message: { role: 'assistant', content }, done: false }
+    : undefined
+}
+
+function thinkingChunk(thinking: string): ChatResponse | undefined
+{
+  return thinking
+    ? { message: { role: 'assistant', content: '', thinking }, done: false }
+    : undefined
+}
+
+// map one streaming Responses event to a text or thinking chunk across blocks
+function streamChunkFrom(
+  event: OpenAI.Responses.ResponseStreamEvent,
+  textChannel: StreamTextChannel,
+  thinkingChannel: StreamTextChannel
+): ChatResponse | undefined
+{
+  if (
+    event.type === 'response.content_part.added' &&
+    event.part.type === 'output_text'
+  )
+  {
+    const key = `${event.output_index}:${event.content_index}`
+    textChannel.startBlock(key)
+    return contentChunk(textChannel.push(key, event.part.text))
+  }
+  if (event.type === 'response.output_text.delta')
+  {
+    return contentChunk(
+      textChannel.push(
+        `${event.output_index}:${event.content_index}`,
+        event.delta
+      )
+    )
+  }
+  if (event.type === 'response.output_text.done')
+  {
+    const key = `${event.output_index}:${event.content_index}`
+    return textChannel.hasEmitted(key)
+      ? undefined
+      : contentChunk(textChannel.push(key, event.text))
+  }
+  if (event.type === 'response.reasoning_summary_part.added')
+  {
+    const key = `${event.output_index}:${event.summary_index}`
+    thinkingChannel.startBlock(key)
+    return thinkingChunk(thinkingChannel.push(key, event.part.text))
+  }
+  if (event.type === 'response.reasoning_summary_text.delta')
+  {
+    return thinkingChunk(
+      thinkingChannel.push(
+        `${event.output_index}:${event.summary_index}`,
+        event.delta
+      )
+    )
+  }
+  if (
+    event.type === 'response.reasoning_summary_text.done' ||
+    event.type === 'response.reasoning_summary_part.done'
+  )
+  {
+    const key = `${event.output_index}:${event.summary_index}`
+    if (thinkingChannel.hasEmitted(key)) return undefined
+    const raw =
+      event.type === 'response.reasoning_summary_text.done'
+        ? event.text
+        : event.part.text
+    return thinkingChunk(thinkingChannel.push(key, raw))
+  }
+  return undefined
+}
 
 // translate SDK failures into short actionable text without request bodies
 function describeError(err: unknown, keySource: string, model?: string): Error
@@ -66,7 +145,7 @@ function describeError(err: unknown, keySource: string, model?: string): Error
   }
   if (err instanceof OpenAI.APIError)
   {
-    return new Error(`OpenAI API error ${err.status ?? ''}: ${err.message}`)
+    return new Error(`OpenAI API error: ${err.message}`)
   }
   return err instanceof Error ? err : new Error(String(err))
 }
@@ -83,6 +162,7 @@ export class OpenAIClient implements AgentInferenceClient
 
   constructor(settings: HostedProviderSettings)
   {
+    assertValidApiKey(settings.apiKey, settings.apiKeySource)
     this.settings = settings
     this.sdk = new OpenAI({
       apiKey: settings.apiKey,
@@ -146,27 +226,14 @@ export class OpenAIClient implements AgentInferenceClient
         { signal }
       )
       const collector = new ResponseCollector()
+      const textChannel = new StreamTextChannel()
+      const thinkingChannel = new StreamTextChannel()
       for await (const event of stream)
       {
         if (signal?.aborted) return
         collector.add(event)
-        if (event.type === 'response.output_text.delta' && event.delta)
-        {
-          yield {
-            message: { role: 'assistant', content: event.delta },
-            done: false,
-          }
-        }
-        else if (
-          event.type === 'response.reasoning_summary_text.delta' &&
-          event.delta
-        )
-        {
-          yield {
-            message: { role: 'assistant', content: '', thinking: event.delta },
-            done: false,
-          }
-        }
+        const chunk = streamChunkFrom(event, textChannel, thinkingChannel)
+        if (chunk) yield chunk
       }
       const final = collector.finish()
       const billingUsage = billingUsageFrom(final)
@@ -179,7 +246,19 @@ export class OpenAIClient implements AgentInferenceClient
         }
       }
       if (signal?.aborted) return
-      yield finalChunkFrom(final, request.model)
+      const terminal = finalChunkFrom(final, request.model)
+      if (!textChannel.emitted)
+      {
+        const fallback = outputTextFrom(final)
+        if (fallback)
+        {
+          yield {
+            message: { role: 'assistant', content: fallback },
+            done: false,
+          }
+        }
+      }
+      yield terminal
     }
     catch (err)
     {

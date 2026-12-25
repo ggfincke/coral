@@ -9,6 +9,7 @@ import {
   statSync,
 } from 'node:fs'
 import { isAbsolute, join, resolve } from 'node:path'
+import { StringDecoder } from 'node:string_decoder'
 import { ellipsize, excerpt, truncateUtf8 } from '../utils/ellipsize.js'
 import { readRegularFileSync } from '../utils/file-read.js'
 import { isPathInsideProject } from '../utils/path-containment.js'
@@ -33,7 +34,9 @@ export type {
 } from './types.js'
 
 // local prompts trim further; hosted prompts carry the whole loaded body
-const USER_INSTRUCTIONS_READ_LIMIT_BYTES = 32_768
+export const USER_INSTRUCTIONS_READ_LIMIT_BYTES = 32_768
+export const USER_INSTRUCTIONS_TRUNCATED_MARKER =
+  '\n... (AGENTS_HOME/AGENTS.md truncated)'
 const CATALOG_DESCRIPTION_MAX_CHARS = 400
 const SKILL_FILE_READ_LIMIT_BYTES = 1_048_576
 
@@ -370,9 +373,14 @@ export function loadUserInstructions(agentsHome: string): string
   try
   {
     const read = readRegularFileSync(path, USER_INSTRUCTIONS_READ_LIMIT_BYTES)
-    const content = read.bytes.toString('utf-8')
+    // leave a partial trailing UTF-8 code point out of the retained prefix
+    const content = read.truncated
+      ? new StringDecoder('utf8').write(read.bytes)
+      : read.bytes.toString('utf-8')
     if (!content.trim()) return ''
-    return read.truncated ? `${content}\n... (truncated)` : content
+    return read.truncated
+      ? `${content}${USER_INSTRUCTIONS_TRUNCATED_MARKER}`
+      : content
   }
   catch
   {

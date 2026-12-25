@@ -53,6 +53,7 @@ export interface ChildProcessFailure
   message: string
   code?: string | number
   signal?: NodeJS.Signals | string | null
+  killed?: boolean
 }
 
 export type ChildProcessResult = ChildProcessSuccess | ChildProcessFailure
@@ -343,6 +344,7 @@ function processFailure(
     stdout?: unknown
     stderr?: unknown
     signal?: NodeJS.Signals | string | null
+    killed?: boolean
   }
 
   return {
@@ -352,6 +354,7 @@ function processFailure(
     message: toErrorMessage(err),
     code: processErr.code,
     signal: processErr.signal,
+    ...(processErr.killed ? { killed: true } : {}),
   }
 }
 

@@ -1,8 +1,10 @@
 // src/tui/commands/session-output.ts
 // format saved-session lists and resume outcomes for CLI and TUI
 
-import chalk from 'chalk'
-import type { ResumeSessionResolution } from '../../session/resume.js'
+import {
+  isSessionDirectoryGone,
+  type ResumeSessionResolution,
+} from '../../session/resume.js'
 import type { SessionMeta } from '../../session/types.js'
 import { sanitizeUntrustedText } from '../transcript/sanitize.js'
 import { style } from '../theme.js'
@@ -58,7 +60,7 @@ export function formatTuiSessionList(
     const isCurrent = session.id === currentSessionId
     const marker = isCurrent ? style('success')(' ●') : '  '
     lines.push(
-      `${marker} ${style('user')(cleanSessionId(session))}  ${chalk.white(cleanSessionModel(session))}  ${style('muted')(formatSessionDate(session))}  ${style('muted')(`(${formatSessionCount(session)})`)}`
+      `${marker} ${style('user')(cleanSessionId(session))}  ${style('output')(cleanSessionModel(session))}  ${style('muted')(formatSessionDate(session))}  ${style('muted')(`(${formatSessionCount(session)})`)}`
     )
     lines.push(`     ${style('muted')(sanitizeUntrustedText(session.title))}`)
   }
@@ -81,6 +83,16 @@ function formatResumeMatches(matches: SessionMeta[]): string
         `  ${style('user')(cleanSessionId(session))}  ${style('muted')(sanitizeUntrustedText(session.title))}`
     )
     .join('\n')
+}
+
+// only a folder that is gone for certain can be swapped for another
+function formatUnavailableFolder(session: SessionMeta): string
+{
+  const cwd = sanitizeUntrustedText(session.cwd)
+  return isSessionDirectoryGone(session.cwd)
+    ? `Working directory no longer exists: ${cwd}\n` +
+        `To move it to a new directory, run: coral --session ${cleanSessionId(session)} -C <dir>`
+    : `Working directory cannot be read: ${cwd}`
 }
 
 function formatDamagedSession(
@@ -106,7 +118,7 @@ export function formatTuiResumeResolution(
     case 'unavailable':
       return (
         `Session unavailable: ${style('user')(cleanSessionId(resolution.session))}\n` +
-        `Working directory no longer exists: ${sanitizeUntrustedText(resolution.session.cwd)}`
+        formatUnavailableFolder(resolution.session)
       )
     case 'in_use':
       return `Session ${style('user')(cleanSessionId(resolution.session))} is in use by another Coral process. Close it there, then try again.`
@@ -138,7 +150,7 @@ export function formatCliResumeError(
     case 'unavailable':
       return (
         `Cannot resume session ${cleanSessionId(resolution.session)}.\n` +
-        `Working directory no longer exists: ${sanitizeUntrustedText(resolution.session.cwd)}`
+        formatUnavailableFolder(resolution.session)
       )
     case 'in_use':
       return `Session ${cleanSessionId(resolution.session)} is in use by another Coral process. Close it there, then try again.`

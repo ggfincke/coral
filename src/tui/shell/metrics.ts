@@ -222,6 +222,8 @@ export function formatElapsed(ms: number): string
 
 export function formatTokenCount(tokens: number): string
 {
+  // everything that rounds to 1000.0k already reads as a million
+  if (tokens >= 999_950) return `${(tokens / 1_000_000).toFixed(1)}M`
   if (tokens >= 1000) return `${(tokens / 1000).toFixed(1)}k`
   return String(tokens)
 }

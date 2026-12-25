@@ -18,6 +18,7 @@ export interface McpLaunchDescriptor
   executable: string
   args: string[]
   launchCwd: string
+  env?: Record<string, string>
   passEnv: string[]
   enabledTools: string[]
   yoloTools: string[]
@@ -84,6 +85,12 @@ function sidecarApproves(
 
 export function fingerprintMcpLaunch(descriptor: McpLaunchDescriptor): string
 {
+  // omit empty env so existing trusted launches keep their hash
+  const envEntries = descriptor.env
+    ? Object.entries(descriptor.env).sort(([left], [right]) =>
+        left < right ? -1 : left > right ? 1 : 0
+      )
+    : []
   const payload = {
     version: TRUST_FILE_VERSION,
     alias: descriptor.alias,
@@ -91,6 +98,7 @@ export function fingerprintMcpLaunch(descriptor: McpLaunchDescriptor): string
     executable: descriptor.executable,
     args: descriptor.args,
     launchCwd: descriptor.launchCwd,
+    ...(envEntries.length > 0 ? { env: Object.fromEntries(envEntries) } : {}),
     passEnv: [...descriptor.passEnv].sort(),
     enabledTools: [...descriptor.enabledTools].sort(),
     ...(descriptor.yoloTools.length > 0

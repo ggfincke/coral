@@ -29,6 +29,7 @@ import { modelLookupKey } from '../ollama/model-name.js'
 import { resolveRetrievalConfig } from '../retrieval/config.js'
 import {
   buildSystemPrompt,
+  personalInstructionsNotice,
   supplementalBudgetForWindow,
 } from './request/system-prompt.js'
 import {
@@ -79,7 +80,13 @@ export type {
 import { toError } from '../utils/errors.js'
 import { raceAbort } from '../utils/abort.js'
 import {
+  CHARS_PER_TOKEN,
+  MAX_LOCAL_TOOL_OUTPUT_CHARS,
+  MAX_TOOL_OUTPUT_CHARS,
+} from '../utils/limits.js'
+import {
   parseToolCallsFromContent,
+  stripTrailingToolCallsFromContent,
   STALL_NUDGE_MESSAGE,
   MAX_STALL_NUDGES,
   looksLikeAttemptedToolCall,
@@ -148,7 +155,11 @@ import {
 import { TypeScriptCodeIntel } from '../lsp/client.js'
 import type { CodeIntelService } from '../lsp/contracts.js'
 import { AgentTodoState } from './state/todos.js'
-import type { McpMode, McpStatus } from '../mcp/types.js'
+import {
+  summarizeMcpNotices,
+  type McpMode,
+  type McpStatus,
+} from '../mcp/types.js'
 import {
   assertRequestBudget,
   calibratePromptScale,
@@ -276,6 +287,42 @@ function finalizedTodoChange(
   return cloneUndoTodoChange({ before: change.before, after: change.after })
 }
 
+// collect a subagent's findings in order while leaving out reprompted broken
+// calls & trailing text tool calls, keeping prose written beside a call
+function collectSubagentText(
+  messages: readonly OllamaMessage[],
+  toolNames: readonly string[],
+  localModel: boolean
+): string
+{
+  let out = ''
+  const append = (chunk: string) =>
+  {
+    if (!chunk) return
+    if (out && !/\s$/.test(out) && !/^\s/.test(chunk)) out += '\n'
+    out += chunk
+  }
+  for (let i = 0; i < messages.length; i++)
+  {
+    const message = messages[i]!
+    if (message.role !== 'assistant') continue
+    if (
+      messages[i + 1]?.role === 'user' &&
+      messages[i + 1]?.content === REPROMPT_MESSAGE
+    )
+    {
+      continue
+    }
+    if (message.content === INTERRUPTED_REPLY_PLACEHOLDER) continue
+    const content =
+      localModel && message.tool_calls?.length
+        ? stripTrailingToolCallsFromContent(message.content, toolNames)
+        : message.content
+    append(content)
+  }
+  return out.trim()
+}
+
 interface ActiveAcceptedTurn
 {
   handle: AcceptedTurn
@@ -369,7 +416,11 @@ export class Agent
   private codeIntel: CodeIntelService
   private ownsCodeIntel: boolean
   private readonly lifecycleAbort = new AbortController()
+  // a subagent's messages as stored, since compaction may replace them later
+  private transcript?: OllamaMessage[]
   private readonly mcpScope: McpToolScope
+  // the MCP notices already reported, so each set is told once
+  private lastMcpNotices = ''
   private readonly skills: SkillIndex
   private readonly userInstructions: string
   private readonly projectContext: boolean
@@ -412,7 +463,7 @@ export class Agent
     this.skills = options.skills ?? EMPTY_SKILL_INDEX
     this.userInstructions = options.userInstructions ?? ''
     this.projectContext = options.projectContext ?? true
-    this.toolsConfig = resolveToolsConfig(this.cwd)
+    this.toolsConfig = options.toolsConfig ?? resolveToolsConfig(this.cwd)
     // bind skill to this Agent's index; with nothing installed it is omitted
     // rather than advertised as a tool that can only fail
     // code_intel only works against a TypeScript/JavaScript project, so its
@@ -505,6 +556,9 @@ export class Agent
   {
     return new Agent(this.model, this.baseUrl, this.cwd, {
       inferenceClient: this.client,
+      // the parent's policy decides, not a config file edited since it started
+      permissions: this.permissions,
+      toolsConfig: this.toolsConfig,
       think: this.thinkMode,
       effort: this.effort,
       // the child inherits the pinned window, so it never probes for itself
@@ -538,18 +592,17 @@ export class Agent
   ): Promise<SubagentResult>
   {
     const sub = this.createReadOnlySubagent()
+    const transcript: OllamaMessage[] = []
+    sub.transcript = transcript
 
-    let text = ''
     let error: string | undefined
     try
     {
-      await sub.run(
+      const outcome = await sub.run(
         prompt,
         {
-          onToken: (token) =>
-          {
-            text += token
-          },
+          onToken: () =>
+          {},
           onToolCall: () =>
           {},
           onToolResult: () =>
@@ -558,6 +611,7 @@ export class Agent
           onToolApproval: async () => false,
           onDone: () =>
           {},
+          onDoomLoop: async () => false,
           onError: (err) =>
           {
             error = err.message
@@ -565,11 +619,31 @@ export class Agent
         },
         signal
       )
+      if (outcome.status === 'iteration_limit')
+      {
+        error = `stopped at the ${SUBAGENT_MAX_ITERATIONS}-round limit; findings may be incomplete`
+      }
+      else if (outcome.status === 'doom_loop_stopped')
+      {
+        error =
+          'stopped after repeating the same call; findings may be incomplete'
+      }
+      else if (outcome.status === 'failed')
+      {
+        error ??= outcome.error.message
+      }
 
       return {
-        text: text.trim(),
+        text: collectSubagentText(
+          transcript,
+          sub.toolCatalog.names,
+          !sub.isHostedModel()
+        ),
         error,
-        aborted: signal?.aborted === true,
+        aborted:
+          signal?.aborted === true ||
+          outcome.status === 'cancelled' ||
+          outcome.status === 'stopped',
       }
     }
     finally
@@ -682,13 +756,22 @@ export class Agent
     return this.skills
   }
 
-  // instruction files that were not loaded & why, for the TUI & /status; the
-  // prompt never carries these
+  // instruction files that were cut or not loaded & why, for the TUI & /status;
+  // the prompt never carries these
   getProjectContextNotices(): readonly string[]
   {
-    return captureProjectContext(this.cwd, {
+    const { notices } = captureProjectContext(this.cwd, {
       maxTotalChars: this.projectContextBudget(this.contextWindowSize),
-    }).notices
+    })
+    const personal = personalInstructionsNotice({
+      userInstructions: this.userInstructions,
+      model: this.model,
+      skills: this.toolCatalog.has('skill') ? this.skills : undefined,
+      supplementalBudget: supplementalBudgetForWindow(
+        this.effectiveContextWindow
+      ),
+    })
+    return personal ? [...notices, personal] : notices
   }
 
   private dynamicToolTokenBudget(): number
@@ -709,6 +792,7 @@ export class Agent
   setMcpMode(mode: McpMode, signal?: AbortSignal): Promise<void>
   {
     // create a fresh mode-specific manager lazily at the next run bootstrap
+    this.lastMcpNotices = ''
     return this.mcpScope.transitionMode(mode, () => this.refreshTools(), signal)
   }
 
@@ -889,6 +973,7 @@ export class Agent
     this.lifecycleAbort.signal.throwIfAborted()
 
     // re-admit dynamic tools against the next model's context budget
+    this.lastMcpNotices = ''
     await this.mcpScope.retireCurrent(() => this.refreshTools())
     signal?.throwIfAborted()
     this.lifecycleAbort.signal.throwIfAborted()
@@ -1459,11 +1544,17 @@ export class Agent
             : `providers.${parseModelRef(this.model).provider}.maxContextTokens`,
       }
     }
-    const { capSource, staleMeasurement, ignoredMeasurement } = resolved
+    const {
+      capSource,
+      staleMeasurement,
+      ignoredMeasurement,
+      memoryProbeFailure: probeFailure,
+    } = resolved
     if (
       contextWindow >= resolved.nativeContext &&
       !capSource &&
-      !ignoredMeasurement
+      !ignoredMeasurement &&
+      !probeFailure
     )
       return undefined
     const native = resolved.nativeContext
@@ -1478,6 +1569,7 @@ export class Agent
             : 'context.maxPromptTokens',
         stale: staleMeasurement,
         ignored: ignoredMeasurement,
+        probeFailure,
       }
     }
     return {
@@ -1485,6 +1577,7 @@ export class Agent
       source: capSource ?? 'memory estimate',
       stale: staleMeasurement,
       ignored: ignoredMeasurement,
+      probeFailure,
     }
   }
 
@@ -1498,12 +1591,13 @@ export class Agent
   // append through the conversation invariant owner
   private pushMessage(message: OllamaMessage): void
   {
-    this.state.appendMessage(message)
+    this.pushMessages([message])
   }
 
   private pushMessages(messages: readonly OllamaMessage[]): void
   {
     this.state.appendMessages(messages)
+    this.transcript?.push(...messages)
   }
 
   // pinned window, or the request-budget fallback before it resolves
@@ -1668,12 +1762,12 @@ export class Agent
     this.replaceSystemPrompt(nextSystem.content)
   }
 
-  private initializeMcp(
+  private async initializeMcp(
     events: AgentEvents,
     signal?: AbortSignal
   ): Promise<void>
   {
-    return this.mcpScope.bootstrap({
+    await this.mcpScope.bootstrap({
       maxDynamicToolTokens: this.dynamicToolTokenBudget(),
       signal,
       onLaunchApproval:
@@ -1682,6 +1776,12 @@ export class Agent
           : undefined,
       admit: (tools) => this.admitMcpTools(tools),
     })
+    if (signal?.aborted) return
+    const notices = summarizeMcpNotices(this.mcpScope.getStatus())
+    const text = notices.join('\n')
+    if (!text || text === this.lastMcpNotices) return
+    this.lastMcpNotices = text
+    events.onMcpNotice?.(notices)
   }
 
   // commit one discovered tool catalog and its matching prompt atomically
@@ -1886,16 +1986,27 @@ export class Agent
   }
 
   // reserve protocol replies before executing a tool round
-  private async prepareToolResultRoundAllowance(
-    assistantMessage: OllamaMessage,
-    minimumMessages: readonly OllamaMessage[],
-    anchor: ConversationMessageAnchor,
-    cleanContent: string,
-    fileChanges: OllamaMessage | null,
-    callbacks: CompactionCallbacks,
+  private async prepareToolResultRoundAllowance(input: {
+    assistantMessage: OllamaMessage
+    minimumMessages: readonly OllamaMessage[]
+    anchor: ConversationMessageAnchor
+    cleanContent: string
+    fileChanges: OllamaMessage | null
+    callbacks: CompactionCallbacks
+    earlyCompaction: { blocked: boolean }
     signal?: AbortSignal
-  ): Promise<ToolResultRoundAllowance>
+  }): Promise<ToolResultRoundAllowance>
   {
+    const {
+      assistantMessage,
+      minimumMessages,
+      anchor,
+      cleanContent,
+      fileChanges,
+      callbacks,
+      earlyCompaction,
+      signal,
+    } = input
     let historyCompactionAvailable = true
     while (true)
     {
@@ -1952,7 +2063,36 @@ export class Agent
 
       if (plan.kind === 'prepared')
       {
-        return plan.reservation.allowance
+        const { allowance, budget } = plan.reservation
+        const freeTokens = allowance.remainingTokens
+        const wantedTokens = this.compactor.wantedResultTokens(
+          budget,
+          minimumMessages.length,
+          (this.isHostedModel()
+            ? MAX_TOOL_OUTPUT_CHARS
+            : MAX_LOCAL_TOOL_OUTPUT_CHARS) / CHARS_PER_TOKEN
+        )
+        if (
+          !earlyCompaction.blocked &&
+          historyCompactionAvailable &&
+          freeTokens < wantedTokens
+        )
+        {
+          const early = await this.compactor.makeResultRoom({
+            runtime: this.compactionRuntime(),
+            anchor,
+            budget,
+            wantedTokens,
+            freeTokens,
+            signal,
+            callbacks,
+          })
+          signal?.throwIfAborted()
+          if (early.summaryFailed) earlyCompaction.blocked = true
+          historyCompactionAvailable = false
+          if (early.changed) continue
+        }
+        return allowance
       }
 
       await this.compactor.compactHistoryForHardFit({
@@ -2253,6 +2393,8 @@ export class Agent
       let overflowRetried = false
       // refusals since the last request the server accepted
       let refusals = 0
+      // one failed early summary stops further early attempts this turn
+      const earlyCompaction = { blocked: false }
       let verifyReprompts = 0
       let attachmentsCommitted = false
       while (true)
@@ -2745,6 +2887,8 @@ export class Agent
         overflowRetried = false
         lengthRetried = false
 
+        // what the reply said apart from a call written as text
+        let spoken = fullContent
         // recover tool calls emitted as text content; hosted models call
         // tools natively, so JSON in their answers is never executed
         if (
@@ -2761,8 +2905,22 @@ export class Agent
           if (repaired)
           {
             toolCalls = repaired
+            spoken = stripTrailingToolCallsFromContent(
+              fullContent,
+              this.toolCatalog.names
+            )
             this.reliabilityStats.repairedToolCalls += repaired.length
           }
+        }
+
+        // keep what the user saw when the round is not stored; its calls are not
+        // part of it, since the model would read them as done
+        const saveSpoken = () =>
+        {
+          const held = reply.content.length - fullContent.length
+          const content = reply.content.slice(0, held) + spoken
+          cutReply.clear()
+          if (content) savePartial({ ...reply, content })
         }
 
         const preparedToolRound =
@@ -2793,22 +2951,36 @@ export class Agent
         }
 
         let toolResultAllowance: ToolResultRoundAllowance | undefined
+        // defer doomLoop.noteCompaction during pre-execution reservation so
+        // calls the model just emitted are judged against what it actually saw
+        let compactedDuringReserve = false
         if (preparedToolRound)
         {
+          const reserveCallbacks: CompactionCallbacks = {
+            onStart: events.onCompactionStart,
+            onResult: (result) =>
+            {
+              compactedDuringReserve = true
+              events.onCompaction?.(result)
+            },
+            onStop: events.onCompactionStop,
+          }
           try
           {
-            toolResultAllowance = await this.prepareToolResultRoundAllowance(
+            toolResultAllowance = await this.prepareToolResultRoundAllowance({
               assistantMessage,
-              preparedToolRound.minimumResultMessages,
-              runAnchor,
-              userMessage,
-              fileChangeContext,
-              compactionCallbacks,
-              signal
-            )
+              minimumMessages: preparedToolRound.minimumResultMessages,
+              anchor: runAnchor,
+              cleanContent: userMessage,
+              fileChanges: fileChangeContext,
+              callbacks: reserveCallbacks,
+              earlyCompaction,
+              signal,
+            })
           }
           catch (err)
           {
+            saveSpoken()
             if (signal?.aborted)
             {
               return finish()
@@ -2962,6 +3134,7 @@ export class Agent
           {
             cutReply.clear()
           }
+          else saveSpoken()
           if (signal.aborted || this.lifecycleAbort.signal.aborted)
           {
             return finish()
@@ -2973,6 +3146,7 @@ export class Agent
         const projectedRound = projectRound()
         if (!projectedRound.fits)
         {
+          saveSpoken()
           this.lastRequestBudget = projectedRound
           try
           {
@@ -2985,6 +3159,10 @@ export class Agent
           return fail(new Error('Tool result exceeded its request budget'))
         }
         this.pushMessages([assistantMessage, ...toolResults])
+        if (compactedDuringReserve)
+        {
+          doomLoop.noteCompaction(this.state.getMessages())
+        }
         cutReply.clear()
         // tool progress ends any prior stall/reprompt episode
         stallNudges = 0

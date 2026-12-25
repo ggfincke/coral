@@ -74,6 +74,16 @@ function nextWordOffset(value: string, offset: number): number
   return value.length
 }
 
+// end of the word under or after the cursor; kills stop here, so the line break
+// after a line's last word stays
+function wordEndOffset(value: string, offset: number): number
+{
+  const word = getWordBoundaries(value).find(
+    ({ isWordLike, end }) => isWordLike && end > offset
+  )
+  return word?.end ?? value.length
+}
+
 function previousWordOffset(value: string, offset: number): number
 {
   if (offset <= 0) return 0
@@ -206,7 +216,7 @@ function deleteWordAfter(
   cursorOffset: number
 ): PromptEditResult
 {
-  const targetOffset = nextWordOffset(value, cursorOffset)
+  const targetOffset = wordEndOffset(value, cursorOffset)
   return {
     ...updateCursor(
       value.slice(0, cursorOffset) + value.slice(targetOffset),

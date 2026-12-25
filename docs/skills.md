@@ -13,7 +13,8 @@ to 6 KiB. For Ollama models, standing rules and the discovered skill catalog
 (`name` and bounded `description`) share a prompt allowance of one eighth of the
 context window, between 4 KiB and 10 KiB. While skills are available, standing
 rules take at most half of it (and never more than 4 KiB); the catalog gets the
-rest, up to 6 KiB. Catalog entries from project roots are marked `(project)` so
+rest, up to 6 KiB. When your `AGENTS.md` is cut, the TUI and `/status` say how
+much was loaded. Catalog entries from project roots are marked `(project)` so
 the model can tell repository-supplied packages from personal ones. Personal
 skills come first. A catalog that does not fit ends with an omitted-count line,
 and calling `skill` with an unknown name lists every winner, by name only when

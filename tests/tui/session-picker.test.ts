@@ -669,7 +669,11 @@ function makeCommandContext(
     saveCurrentSession: () => ({ status: 'saved', id: 'abcd1234' }),
     renameCurrentSession: () => false,
     manageQueue: async () => undefined,
-    toolGrants: { list: () => [], revoke: () => false },
+    toolGrants: {
+      list: () => [],
+      revoke: () => false,
+      revokeAll: () => ({ workspace: 0, session: 0 }),
+    },
     notifyThemeChanged()
     {},
     setRawMode: () => false,

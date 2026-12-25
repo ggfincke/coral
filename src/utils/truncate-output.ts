@@ -1,7 +1,10 @@
 // src/utils/truncate-output.ts
 // shared output truncation: item-count caps and char-budget line-boundary cuts
 
-import { trimTrailingHighSurrogate } from './ellipsize.js'
+import {
+  trimLeadingLowSurrogate,
+  trimTrailingHighSurrogate,
+} from './ellipsize.js'
 
 /**
  * Keeps the first `maxItems` non-empty lines of streamed text and counts the
@@ -155,12 +158,14 @@ export function capStoredOutput(
 
   const headChars = Math.floor(maxChars * 0.6)
   const tailChars = maxChars - headChars
-  const omittedChars = text.length - maxChars
+  const head = trimTrailingHighSurrogate(text.slice(0, headChars))
+  const tail =
+    tailChars > 0
+      ? trimLeadingLowSurrogate(text.slice(text.length - tailChars))
+      : ''
+  const omittedChars = text.length - head.length - tail.length
   return {
-    text:
-      text.slice(0, headChars) +
-      `\n…[${omittedChars} chars not retained]…\n` +
-      text.slice(text.length - tailChars),
+    text: `${head}\n…[${omittedChars} chars not retained]…\n${tail}`,
     omittedChars,
   }
 }

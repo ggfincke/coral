@@ -24,6 +24,8 @@ export type ActivePrompt =
       args: Record<string, unknown>
       diff?: string
       previewMessage?: string
+      // the message stands in for content the user cannot read here
+      previewOmitted?: boolean
       presentation?: ToolCallPresentation
       // the path leaves the workspace; grants for it stay per session & scope
       promoted?: boolean
@@ -519,9 +521,9 @@ export class InteractiveSessionRuntime<A extends InteractiveLifetimeAgent>
     })
   }
 
-  // a session grant for the call's scope, or a persisted workspace grant on
-  // first use, approves w/o a prompt; protected calls skip every grant. an
-  // always-approve settlement records its grant for the rest of the binding
+  // a session grant for the call's scope or a saved workspace grant approves
+  // w/o a prompt; protected calls skip every grant. a saved grant is read on
+  // each call & never copied here, so a revoke in another process counts too
   async requestToolApproval(
     handle: OperationHandle<A>,
     request: ToolApprovalRequest
@@ -544,7 +546,6 @@ export class InteractiveSessionRuntime<A extends InteractiveLifetimeAgent>
           .isTrusted(request.toolName) === true
       )
       {
-        this.sessionToolGrants.add(fingerprint)
         return true
       }
     }
@@ -568,17 +569,21 @@ export class InteractiveSessionRuntime<A extends InteractiveLifetimeAgent>
     )
     {
       const prompt = this.prompt.prompt
-      this.sessionToolGrants.add(
-        sessionToolGrantFingerprint(
-          prompt.toolName,
-          prompt.presentation,
-          prompt.promoted === true
-        )
-      )
-      // a persist request on an ineligible prompt degrades to a session grant
-      if (settlement.persist === true && isPersistentGrantEligible(prompt))
+      const store =
+        settlement.persist === true && isPersistentGrantEligible(prompt)
+          ? this.dependencies.toolGrants?.(this.prompt.agent)
+          : undefined
+      store?.trust(prompt.toolName)
+      // an ineligible prompt or a failed save falls back to a session grant
+      if (store?.isTrusted(prompt.toolName) !== true)
       {
-        this.dependencies.toolGrants?.(this.prompt.agent).trust(prompt.toolName)
+        this.sessionToolGrants.add(
+          sessionToolGrantFingerprint(
+            prompt.toolName,
+            prompt.presentation,
+            prompt.promoted === true
+          )
+        )
       }
     }
     return this.settlePromptInternal(settlement)
@@ -594,14 +599,34 @@ export class InteractiveSessionRuntime<A extends InteractiveLifetimeAgent>
     )
   }
 
+  // drop every session grant in both scopes; returns how many there were
+  clearSessionToolGrants(): number
+  {
+    const count = this.sessionToolGrants.size
+    this.sessionToolGrants.clear()
+    return count
+  }
+
   abortActive(): boolean
   {
     const active = this.operation
-    if (!active || active.phase === 'aborting') return false
+    if (!active) return this.abortTransition()
+    if (active.phase === 'aborting') return false
 
     active.phase = 'aborting'
     active.controller.abort()
     this.settlePromptInternal(false)
+    return true
+  }
+
+  // a model switch from the picker runs w/o an operation; once committed there
+  // is nothing left to stop. one that is still stopping counts, so a second
+  // press does nothing more
+  private abortTransition(): boolean
+  {
+    const active = this.transition
+    if (active?.phase !== 'precommit') return false
+    active.controller.abort()
     return true
   }
 
@@ -782,11 +807,6 @@ export class InteractiveSessionRuntime<A extends InteractiveLifetimeAgent>
     this.dependencies.onPromptChange(null)
     pending.resolve(settlement)
     return true
-  }
-
-  private clearSessionToolGrants(): void
-  {
-    this.sessionToolGrants.clear()
   }
 
   private retireOperation(preserveCommand: boolean): void

@@ -34,6 +34,7 @@ import {
 } from './transcript/expansion.js'
 import { runInExternalEditor } from './prompt/editor-handoff.js'
 import { loadPrefs, savePrefs } from '../config/prefs.js'
+import { coralConfigIssues } from '../config/permissions.js'
 import { workspaceToolGrants } from '../config/tool-grants.js'
 import {
   buildBell,
@@ -66,6 +67,7 @@ import {
   type Hint,
 } from './shell/layout.js'
 import { toErrorMessage } from '../utils/errors.js'
+import { sanitizeUntrustedText } from '../utils/untrusted-text.js'
 import {
   commandCompletions,
   commandInfos,
@@ -125,11 +127,15 @@ import {
 } from './session/interactive-runtime.js'
 import { useAgentTurn } from './run/use-agent-turn.js'
 import {
+  clearQueuedMessages,
   dequeueOldestMessage,
   emptyMessageQueue,
   enqueueMessage,
   editQueuedMessage,
+  holdWaitingMessages,
+  pauseMessageQueue,
   removeQueuedMessage,
+  resumeMessageQueue,
   formatQueueLines,
   promoteNewestForEdit,
 } from './run/message-queue.js'
@@ -150,6 +156,9 @@ const SCROLL_LINES = 3
 const CTX_LOW_RATIO = 0.8
 // second escape inside this window opens the backtrack selector
 const BACKTRACK_DOUBLE_ESC_MS = 700
+// how long the first ctrl+c of a guarded exit waits for its second, & how long
+// after a run a press still counts as meant for that run
+const EXIT_CONFIRM_MS = 1000
 // quiet period after the last resize event before the transcript re-wraps
 const RESIZE_SETTLE_MS = 80
 // how long typing must stop before a letter can answer a prompt
@@ -186,30 +195,28 @@ export default function App({
   const [jobsOpen, setJobsOpen] = useState(false)
   // esc-esc fork selector over prior user prompts; idle-only
   const [backtrackOpen, setBacktrackOpen] = useState(false)
+  // the composer's text when the selector opened, w/ its pastes written out
+  const backtrackDraftRef = useRef('')
   const [backtrackArmed, setBacktrackArmed] = useState(false)
   const lastEscapeAtRef = useRef(0)
   const backtrackHintTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
     null
   )
-  const [input, setInput] = useState('')
+  const [input, inputRef, setInput] = useLiveState('')
+  const [exitArmed, exitArmedRef, setExitArmed] = useLiveState(false)
   const [promptReset, setPromptReset] = useState<PromptReset>({
     epoch: 0,
     kind: 'external',
   })
   const composerSubmissionRef = useRef<{ kind: PromptSubmitKind } | null>(null)
   const [promptHeight, setPromptHeight] = useState(1)
-  // prompts typed while a run is active; drained as autosends at the boundary
-  const [queued, setQueued] = useState(emptyMessageQueue)
-  const queuePausedRef = useRef(false)
-  const pauseQueue = useCallback(() =>
-  {
-    queuePausedRef.current = true
-    setQueued((current) => ({ ...current, paused: true }))
-  }, [])
-  useEffect(() =>
-  {
-    queuePausedRef.current = queued.paused
-  }, [queued.paused])
+  // prompts typed while a run is active; drained as autosends at the boundary.
+  // keys & autosend read the ref, since a message can leave before a redraw
+  const [queued, queuedRef, setQueued] = useLiveState(emptyMessageQueue)
+  const holdQueue = useCallback(
+    () => setQueued(holdWaitingMessages),
+    [setQueued]
+  )
   const [showThinking, setShowThinking] = useState(true)
   // raw scrollback: styled transcript replaced by a plain full-history dump
   const [rawMode, setRawModeState] = useState(false)
@@ -228,8 +235,8 @@ export default function App({
   const [viMode, setViModeState] = useState(() => loadPrefs().vim === true)
   const setVimMode = useCallback((enabled: boolean) =>
   {
-    savePrefs({ vim: enabled })
     setViModeState(enabled)
+    savePrefs({ vim: enabled })
   }, [])
   // chord overrides resolve once per mount; /keybindings re-reads prefs live
   const chordOverrides = useMemo(() =>
@@ -287,7 +294,7 @@ export default function App({
     setInput('')
     resetNavigation()
     setPromptReset((current) => ({ epoch: current.epoch + 1, kind }))
-  }, [resetNavigation])
+  }, [resetNavigation, setInput])
   const scrollToLatest = useCallback(() => setScrollOffset(0), [])
   const interactiveViewRef = useRef<InteractiveSessionView>({
     restoreSession()
@@ -372,6 +379,7 @@ export default function App({
     acceptsCommandTerminal,
     settlePrompt,
     forgetSessionToolGrant,
+    clearSessionToolGrants,
     finishCommand,
     runOperation,
     abortActive,
@@ -385,9 +393,9 @@ export default function App({
 
   const abortRun = useCallback(() =>
   {
-    pauseQueue()
+    holdQueue()
     abortActive()
-  }, [abortActive, pauseQueue])
+  }, [abortActive, holdQueue])
 
   // a queued prompt belongs to the conversation it was typed into; a session
   // switch invalidates the backlog instead of firing it at the new session
@@ -431,7 +439,7 @@ export default function App({
     addHistoryEntry,
     clearInput,
     scrollToLatest,
-    onInterrupted: pauseQueue,
+    onInterrupted: holdQueue,
   })
   useEffect(() =>
   {
@@ -482,25 +490,89 @@ export default function App({
   })
   const transitioningSession = sessionTransition !== null
 
+  const busy = runStage !== 'idle' || commandRunning || transitioningSession
+  const busyRef = useRef(busy)
+  const busyEndedAtRef = useRef(-Infinity)
+  useLayoutEffect(() =>
+  {
+    if (busyRef.current && !busy) busyEndedAtRef.current = performance.now()
+    busyRef.current = busy
+  }, [busy])
+  useEffect(() =>
+  {
+    if (!exitArmed) return
+    const timer = setTimeout(() => setExitArmed(false), EXIT_CONFIRM_MS)
+    return () => clearTimeout(timer)
+  }, [exitArmed, setExitArmed])
+
+  // ctrl+c interrupts what is running, else it exits; it asks for a second
+  // press when text would be lost or the key was likely meant for a run
+  const abortOrExit = useCallback(() =>
+  {
+    if (hasActiveOperation())
+    {
+      setExitArmed(false)
+      abortRun()
+      return
+    }
+    // a model switch stops no turn, so the queue keeps going
+    if (abortActive())
+    {
+      setExitArmed(false)
+      return
+    }
+    const guarded =
+      inputRef.current.trim() !== '' ||
+      queuedRef.current.entries.length > 0 ||
+      busyRef.current ||
+      performance.now() - busyEndedAtRef.current < EXIT_CONFIRM_MS
+    if (guarded && !exitArmedRef.current)
+    {
+      setExitArmed(true)
+      return
+    }
+    void shutdown()
+  }, [
+    abortActive,
+    abortRun,
+    exitArmedRef,
+    hasActiveOperation,
+    inputRef,
+    queuedRef,
+    setExitArmed,
+    shutdown,
+  ])
+
   const maxOffsetRef = useRef(0)
   const chatViewportHeightRef = useRef(6)
   // prompt viewport geometry for the modal scroll keys
   const promptViewportRef = useRef({ maxOffset: 0, pageSize: 1 })
   const currentCwd = agent?.getCwd() ?? cwd ?? getCwd()
 
-  // say once per working dir and transcript when an instruction file was
-  // not loaded (/resume, /clear, /undo, and compaction replace the
-  // transcript); /status repeats the notice
-  const contextNoticeKey = useRef<string | null>(null)
+  // say once per working dir and transcript which settings were ignored & which
+  // instruction files were cut or not loaded (/resume, /clear, /undo, and
+  // compaction replace the transcript); /status repeats the files
+  const noticeKeys = useRef({ config: '', context: '' })
   useEffect(() =>
   {
+    if (!agent) return
     const key = `${transcriptEpoch}:${currentCwd}`
-    if (!agent || contextNoticeKey.current === key) return
-    contextNoticeKey.current = key
-    const notices = agent.getProjectContextNotices()
+    const shown = noticeKeys.current
+    const notices: string[] = []
+    if (shown.config !== key)
+    {
+      shown.config = key
+      notices.push(...coralConfigIssues(currentCwd).map(sanitizeUntrustedText))
+    }
+    // how much of a file fits depends on the window
+    if (contextWindow > 0 && shown.context !== key)
+    {
+      shown.context = key
+      notices.push(...agent.getProjectContextNotices())
+    }
     if (notices.length === 0) return
     setOutput((previous) => [...previous, systemBlock(notices.join('\n'))])
-  }, [agent, currentCwd, setOutput, transcriptEpoch])
+  }, [agent, contextWindow, currentCwd, setOutput, transcriptEpoch])
 
   // the measurement is read only once the window resolves; one line per launch
   // is enough, since /status keeps the reason
@@ -560,6 +632,7 @@ export default function App({
           persistable: isPersistentGrantEligible(activePrompt),
           promoted: activePrompt.promoted === true,
           protectedPath: activePrompt.protectedPath === true,
+          previewOmitted: activePrompt.previewOmitted === true,
         }
       )
     }
@@ -680,11 +753,12 @@ export default function App({
   {
     activityHint = 'esc again -> fork from an earlier prompt'
   }
+  // outranks the other hints, or the first press looks ignored
+  if (exitArmed && showComposer) activityHint = 'ctrl+c again quits'
   const notices = [
     ...(stalled && isRunning ? ['no tokens'] : []),
     ...(ctxLow ? ['ctx low — /compact'] : []),
   ]
-  const busy = isRunning || commandRunning || transitioningSession
   const activityMark: Role = promptActive ? 'warning' : busy ? 'mark' : 'stem'
   const approvalPinnedRows = activePromptContent
     ? promptBoxMinRows(activePromptContent, transcriptWidth)
@@ -741,16 +815,18 @@ export default function App({
     if (activityHint)
       hints.push({ text: activityHint, columns: visibleWidth(activityHint) })
     const locked = promptActive && lockedPromptId === activePrompt?.id
-    const composerKeys = isRunning
-      ? `${viMode ? ':wq' : 'enter'} queues · ${
-          queued.entries.length > 0 && !showQueue
-            ? 'meta+backspace edits queued'
-            : 'ctrl+g editor'
-        }`
-      : `${viMode ? ':wq' : 'enter'} sends · ctrl+g editor · ctrl+p commands · ctrl+c quit`
+    const pausedKeys = `${queued.entries.length} queued · paused · /queue resume`
     const queueKeys = queued.paused
-      ? `${queued.entries.length} queued · paused · /queue resume`
+      ? pausedKeys
       : 'meta+backspace edits newest · /queue controls'
+    const submitKey = `${viMode ? ':wq' : 'enter'} ${isRunning ? 'queues' : 'sends'}`
+    const hidden = queued.entries.length > 0 && !showQueue
+    const composerKeys =
+      hidden && queued.paused
+        ? `${pausedKeys} · ${submitKey}`
+        : isRunning
+          ? `${submitKey} · ${hidden ? 'meta+backspace edits queued' : 'ctrl+g editor'}`
+          : `${submitKey} · ctrl+g editor · ctrl+p commands · ctrl+c quit`
     return buildFrame({
       width: transcriptWidth,
       rows: terminalSize.rows,
@@ -914,16 +990,22 @@ export default function App({
   const transcriptLines = transcriptLayout.lines
   // keep a scrolled-up view on the same rows; correcting it while rendering
   // means no frame is drawn w/ the old offset
-  const [anchoredLineCount, setAnchoredLineCount] = useState(
-    transcriptLines.length
+  const [anchor, setAnchor] = useState({
+    lineCount: transcriptLines.length,
+    epoch: transcriptEpoch,
+  })
+  if (
+    anchor.lineCount !== transcriptLines.length ||
+    anchor.epoch !== transcriptEpoch
   )
-  if (anchoredLineCount !== transcriptLines.length)
   {
-    setAnchoredLineCount(transcriptLines.length)
-    if (scrollOffset > 0)
+    setAnchor({ lineCount: transcriptLines.length, epoch: transcriptEpoch })
+    // a compaction replaces rows above the view, so there the distance to the
+    // newest row is what stays
+    if (scrollOffset > 0 && anchor.epoch === transcriptEpoch)
     {
       setScrollOffset(
-        Math.max(scrollOffset + transcriptLines.length - anchoredLineCount, 1)
+        Math.max(scrollOffset + transcriptLines.length - anchor.lineCount, 1)
       )
     }
   }
@@ -1168,11 +1250,7 @@ export default function App({
     {
       if (terminalTooSmall)
       {
-        if (key.ctrl && ch.toLowerCase() === 'c')
-        {
-          if (hasActiveOperation()) abortRun()
-          else void shutdown()
-        }
+        if (key.ctrl && ch.toLowerCase() === 'c') abortOrExit()
         return
       }
       // scroll keys work inside every modal prompt viewport
@@ -1310,13 +1388,12 @@ export default function App({
           return
         }
 
-        if (key.upArrow || ch === 'k')
+        if (key.upArrow) moveModelSelection(-1)
+        else if (key.downArrow) moveModelSelection(1)
+        else if (/^[jk]+$/.test(ch) && !key.ctrl && !key.meta)
         {
-          moveModelSelection(-1)
-        }
-        else if (key.downArrow || ch === 'j')
-        {
-          moveModelSelection(1)
+          // letters typed in one read arrive as one run
+          for (const letter of ch) moveModelSelection(letter === 'k' ? -1 : 1)
         }
         else if (key.return)
         {
@@ -1447,16 +1524,27 @@ export default function App({
   const manageQueue = useCallback(
     async (args: string): Promise<void> =>
     {
-      const [action, rawId, ...extra] = args.trim().split(/\s+/)
+      const [verb = '', rawId, ...extra] = args.trim().split(/\s+/)
+      const action = verb.toLowerCase()
       const print = (message: string) =>
         setOutput((previous) => [...previous, systemBlock(message)])
+      // the rows that show a pause are hidden while nothing waits
+      const printEmptyPause = () =>
+      {
+        const { entries, paused } = queuedRef.current
+        if (paused && entries.length === 0)
+          print(
+            'No queued messages. The queue is paused: the next one waits for /queue resume.'
+          )
+      }
       if (!action)
       {
-        print(
-          queued.entries.length
-            ? `${queued.paused ? 'Queue paused' : 'Queue running'}\n${formatQueueLines(queued.entries).join('\n')}`
-            : 'No queued messages.'
-        )
+        if (queued.entries.length)
+          print(
+            `${queued.paused ? 'Queue paused' : 'Queue running'}\n${formatQueueLines(queued.entries).join('\n')}`
+          )
+        else if (queued.paused) printEmptyPause()
+        else print('No queued messages.')
         return
       }
       const id = Number(rawId)
@@ -1483,18 +1571,14 @@ export default function App({
         )
         return
       }
-      if (action === 'pause' || action === 'edit') pauseQueue()
-      if (action === 'resume')
-      {
-        queuePausedRef.current = false
-        setQueued((current) => ({ ...current, paused: false }))
-      }
-      else if (action === 'clear')
-        setQueued((current) => ({ ...current, entries: [] }))
+      if (action === 'pause') setQueued(pauseMessageQueue)
+      else if (action === 'resume') setQueued(resumeMessageQueue)
+      else if (action === 'clear') setQueued(clearQueuedMessages)
       else if (action === 'remove')
         setQueued((current) => removeQueuedMessage(current, id))
       else if (action === 'edit')
       {
+        holdQueue()
         const entry = queued.entries.find((item) => item.id === id)!
         setCommandRunning(true)
         try
@@ -1519,13 +1603,16 @@ export default function App({
           setCommandRunning(false)
         }
       }
+      if (action !== 'resume') printEmptyPause()
     },
     [
       hasActiveOperation,
-      pauseQueue,
+      holdQueue,
       queued,
+      queuedRef,
       runStage,
       setOutput,
+      setQueued,
       suspendTerminal,
       transitioningSession,
     ]
@@ -1662,6 +1749,17 @@ export default function App({
                   toolName
                 )
               },
+              // session grants go first: a file that cannot be deleted must
+              // not keep them alive
+              revokeAll: () =>
+              {
+                const session = clearSessionToolGrants()
+                const saved = workspaceToolGrants(commandAgent.getCwd())
+                const workspace = saved
+                  .list()
+                  .filter((record) => saved.revoke(record.toolName)).length
+                return { workspace, session }
+              },
             },
           }
 
@@ -1706,6 +1804,7 @@ export default function App({
       addHistoryEntry,
       openTranscript,
       forgetSessionToolGrant,
+      clearSessionToolGrants,
       beginOperation,
       clearInput,
       clearSession,
@@ -1735,6 +1834,26 @@ export default function App({
     ]
   )
 
+  // for text that starts no turn or command of its own; a full or read-only
+  // disk only costs the entry
+  const recordHistory = useCallback(
+    (text: string) =>
+    {
+      try
+      {
+        addHistoryEntry(text, getSessionId())
+      }
+      catch (error)
+      {
+        setOutput((previous) => [
+          ...previous,
+          systemBlock(`Prompt history not saved: ${toErrorMessage(error)}`),
+        ])
+      }
+    },
+    [addHistoryEntry, getSessionId, setOutput]
+  )
+
   // the runtime adopts a new child; the original command binding stays retired
   const backtrackToTurn = useCallback(
     async (turn: BacktrackTurn) =>
@@ -1762,6 +1881,9 @@ export default function App({
           }
           if (result.status === 'forked')
           {
+            // up brings back a draft the picked prompt replaces
+            const draft = backtrackDraftRef.current.trim()
+            if (draft) recordHistory(draft)
             resetNavigation()
             setInput(turn.content)
           }
@@ -1777,9 +1899,12 @@ export default function App({
       beginOperation,
       finishCommand,
       forkSessionAtTurn,
+      inputRef,
       queueHistoryWarning,
+      recordHistory,
       resetNavigation,
       runOperation,
+      setInput,
       setOutput,
     ]
   )
@@ -1801,14 +1926,20 @@ export default function App({
 
       if (/^\/queue(?:\s|$)/i.test(trimmed))
       {
+        recordHistory(trimmed)
         if (!preserveInput) clearInput()
         await manageQueue(trimmed.slice(6).trim())
         return
       }
 
       // while a run is active, plain messages & skill invocations queue for
-      // autosend at the turn boundary; built-in commands are dropped
-      if (runStage !== 'idle')
+      // autosend at the turn boundary; built-in commands are dropped. right
+      // after a turn they queue too, behind messages about to be sent
+      const waiting = queuedRef.current
+      const running = runStage !== 'idle'
+      const behindQueue =
+        waiting.entries.length > 0 && !waiting.paused && !hasActiveOperation()
+      if (running || behindQueue)
       {
         const queuesAsTurn =
           !trimmed.startsWith('/') ||
@@ -1816,8 +1947,8 @@ export default function App({
             resolveSlashSkill(trimmed, agent.getSkills())?.kind === 'skill')
         if (queuesAsTurn)
         {
-          const next = enqueueMessage(queued, trimmed)
-          if (next === queued)
+          const next = enqueueMessage(waiting, trimmed)
+          if (next === waiting)
           {
             setOutput((prev) => [
               ...prev,
@@ -1831,7 +1962,7 @@ export default function App({
           resetNavigation()
           if (!preserveInput) clearInput()
         }
-        return
+        if (running || queuesAsTurn) return
       }
 
       // skill names are semantic turns; built-ins stay local commands
@@ -1867,13 +1998,16 @@ export default function App({
       commandRunning,
       jobsOpen,
       promptActive,
-      queued,
+      queuedRef,
       manageQueue,
+      hasActiveOperation,
+      recordHistory,
       resetNavigation,
       runAgentTurn,
       runStage,
       runSlashCommand,
       setOutput,
+      setQueued,
       transitioningSession,
     ]
   )
@@ -1935,14 +2069,8 @@ export default function App({
     let canceled = false
     queueMicrotask(() =>
     {
-      if (
-        canceled ||
-        queuePausedRef.current ||
-        hasActiveOperation() ||
-        !isAcceptingTransitions()
-      )
-        return
-      const next = dequeueOldestMessage(queued)
+      if (canceled || hasActiveOperation() || !isAcceptingTransitions()) return
+      const next = dequeueOldestMessage(queuedRef.current)
       if (!next) return
       setQueued(next.state)
       const text = next.message.text
@@ -1969,8 +2097,10 @@ export default function App({
     pickerOverlay,
     promptActive,
     queued,
+    queuedRef,
     runAgentTurn,
     runStage,
+    setQueued,
     transitioningSession,
   ])
 
@@ -1978,15 +2108,14 @@ export default function App({
   // for editing; returning false lets the normal word-kill proceed
   const handleQueueEdit = useCallback(() =>
   {
-    const promoted = promoteNewestForEdit(queued)
+    const promoted = promoteNewestForEdit(queuedRef.current)
     if (!promoted) return false
 
-    queuePausedRef.current = true
     setQueued(promoted.state)
     resetNavigation()
     setInput(promoted.message.text)
     return true
-  }, [queued, resetNavigation])
+  }, [queuedRef, resetNavigation, setInput, setQueued])
 
   // terminal title mirrors activity state; written on stage changes only so
   // the braille frame stays static (animation would spam escape writes)
@@ -2294,14 +2423,19 @@ export default function App({
     [handleSubmit, runKeybindingAction]
   )
 
-  const onHistoryUp = useCallback(() =>
-  {
-    const entry = navigateUp(input)
-    if (entry !== null)
+  // both hand the recalled text back, for keys that share the read
+  const onHistoryUp = useCallback(
+    (draft: string) =>
     {
-      setInput(entry)
-    }
-  }, [input, navigateUp])
+      const entry = navigateUp(draft)
+      if (entry !== null)
+      {
+        setInput(entry)
+      }
+      return entry
+    },
+    [navigateUp, setInput]
+  )
 
   const onHistoryDown = useCallback(() =>
   {
@@ -2310,7 +2444,8 @@ export default function App({
     {
       setInput(entry)
     }
-  }, [navigateDown])
+    return entry
+  }, [navigateDown, setInput])
 
   // wrap setInput to reset history navigation on manual edits
   const handleInputChange = useCallback(
@@ -2319,72 +2454,65 @@ export default function App({
       resetNavigation()
       setInput(value)
     },
-    [resetNavigation]
+    [resetNavigation, setInput]
   )
-
-  // Ctrl+C aborts a running turn; when idle it exits
-  const abortOrExit = useCallback(() =>
-  {
-    if (hasActiveOperation())
-    {
-      abortRun()
-    }
-    else
-    {
-      void shutdown()
-    }
-  }, [abortRun, hasActiveOperation, shutdown])
 
   // composer escape keeps interrupt priority during runs; when idle the first
   // press arms esc-esc backtrack and a second press opens the fork selector
-  const handleComposerEscape = useCallback(() =>
-  {
-    if (hasActiveOperation())
+  const handleComposerEscape = useCallback(
+    (draft: string) =>
     {
-      abortRun()
-      return
-    }
+      if (hasActiveOperation())
+      {
+        abortRun()
+        return
+      }
+      if (abortActive()) return
 
-    if (queueHistoryWarning('backtrack')) return
-    const now = Date.now()
-    if (
-      !agent ||
-      rawModeRef.current ||
-      commandRunning ||
-      transitioningSession ||
-      now - lastEscapeAtRef.current > BACKTRACK_DOUBLE_ESC_MS
-    )
-    {
-      lastEscapeAtRef.current = now
-      setBacktrackArmed(true)
+      const now = Date.now()
+      if (
+        !agent ||
+        rawModeRef.current ||
+        commandRunning ||
+        transitioningSession ||
+        now - lastEscapeAtRef.current > BACKTRACK_DOUBLE_ESC_MS
+      )
+      {
+        lastEscapeAtRef.current = now
+        setBacktrackArmed(true)
+        if (backtrackHintTimerRef.current)
+        {
+          clearTimeout(backtrackHintTimerRef.current)
+        }
+        backtrackHintTimerRef.current = setTimeout(() =>
+        {
+          backtrackHintTimerRef.current = null
+          setBacktrackArmed(false)
+        }, BACKTRACK_DOUBLE_ESC_MS)
+        return
+      }
+
+      lastEscapeAtRef.current = 0
       if (backtrackHintTimerRef.current)
       {
         clearTimeout(backtrackHintTimerRef.current)
-      }
-      backtrackHintTimerRef.current = setTimeout(() =>
-      {
         backtrackHintTimerRef.current = null
-        setBacktrackArmed(false)
-      }, BACKTRACK_DOUBLE_ESC_MS)
-      return
-    }
-
-    lastEscapeAtRef.current = 0
-    if (backtrackHintTimerRef.current)
-    {
-      clearTimeout(backtrackHintTimerRef.current)
-      backtrackHintTimerRef.current = null
-    }
-    setBacktrackArmed(false)
-    setBacktrackOpen(true)
-  }, [
-    abortRun,
-    agent,
-    commandRunning,
-    hasActiveOperation,
-    queueHistoryWarning,
-    transitioningSession,
-  ])
+      }
+      setBacktrackArmed(false)
+      if (queueHistoryWarning('backtrack')) return
+      backtrackDraftRef.current = draft
+      setBacktrackOpen(true)
+    },
+    [
+      abortActive,
+      abortRun,
+      agent,
+      commandRunning,
+      hasActiveOperation,
+      queueHistoryWarning,
+      transitioningSession,
+    ]
+  )
 
   return (
     <Box
@@ -2402,7 +2530,11 @@ export default function App({
       )}
       {terminalTooSmall && terminalSize.rows > 1 && (
         <Text wrap="truncate-end" color={inkColor('warning')}>
-          {hasActiveOperation() ? 'ctrl+c interrupts' : 'ctrl+c quits'}
+          {exitArmed
+            ? 'ctrl+c again quits'
+            : hasActiveOperation() || sessionTransition?.phase === 'precommit'
+              ? 'ctrl+c interrupts'
+              : 'ctrl+c quits'}
         </Text>
       )}
       {pagerVisible && !terminalTooSmall && (
@@ -2489,7 +2621,8 @@ export default function App({
                 // confirm routes through the /resume command so the transition
                 // machinery (save -> resumeSessionById) stays the only path
                 setSessionPickerOpen(false)
-                void runSlashCommand(`/resume ${id}`)
+                // a draft outlives the picker, as it does the palette
+                void runSlashCommand(`/resume ${id}`, true)
               }}
               onClose={() => setSessionPickerOpen(false)}
             />

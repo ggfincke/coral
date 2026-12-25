@@ -48,10 +48,12 @@ export const taskTool: Tool = {
 
     // forward the run's abort signal so Escape interrupts the subagent
     const result = await runner(prompt, context?.signal)
-    if (result.error)
-    {
-      return { output: result.text, error: result.error }
-    }
+    const error =
+      result.error ??
+      (result.aborted || context?.signal?.aborted
+        ? 'Subagent task interrupted'
+        : undefined)
+    if (error) return { output: result.text, error }
     return { output: result.text || '(subagent returned no output)' }
   },
 }

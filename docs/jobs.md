@@ -17,16 +17,16 @@ plan -> draft -> start (approve) -> queued -> running -> ready_for_review
                                                       \-> failed / cancelled
 ```
 
-| Status             | Meaning                                                                                                                                                                    |
-| ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `draft`            | Proposal saved; nothing has run. Its `spec` can still be edited.                                                                                                           |
-| `queued`           | Approved and waiting for the single worker slot.                                                                                                                           |
-| `running`          | A worker owns the task.                                                                                                                                                    |
-| `ready_for_review` | The Agent finished, every agreed check passed, and the supervisor confirmed that execution stopped and the worktree is intact.                                             |
-| `needs_input`      | The task stopped for something only you can resolve, such as checks still failing after the repair budget or the time budget running out. `coral jobs show` explains what. |
-| `interrupted`      | Execution stopped without a settled result, for example after a crash or restart.                                                                                          |
-| `failed`           | The task hit an error it could not settle, for example a failed Git or tool operation.                                                                                     |
-| `cancelled`        | Cancelled before or during execution; owned processes were stopped first.                                                                                                  |
+| Status             | Meaning                                                                                                                                                                                                                         |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `draft`            | Proposal saved; nothing has run. Its `spec` can still be edited.                                                                                                                                                                |
+| `queued`           | Approved and waiting for the single worker slot.                                                                                                                                                                                |
+| `running`          | A worker owns the task.                                                                                                                                                                                                         |
+| `ready_for_review` | The Agent finished, every agreed check passed, and the supervisor confirmed that execution stopped and the worktree is intact.                                                                                                  |
+| `needs_input`      | The task stopped for something only you can resolve, such as checks still failing after the repair budget, the time budget running out, the 100-round limit of a turn, or the doom-loop guard. `coral jobs show` explains what. |
+| `interrupted`      | Execution stopped without a settled result, for example after a crash or restart.                                                                                                                                               |
+| `failed`           | The task hit an error it could not settle, for example a failed Git or tool operation.                                                                                                                                          |
+| `cancelled`        | Cancelled before or during execution; owned processes were stopped first.                                                                                                                                                       |
 
 ## Plan and approve
 
@@ -61,7 +61,9 @@ reviewed. Once started, the specification and approval can no longer change.
 One background supervisor per `CORAL_HOME` runs a FIFO queue with **one active
 worker**. `start`, `cancel`, `resume`, and the `/jobs` panel's actions launch it
 on demand; `list`, `show`, `logs`, and `diff` only read task files. It exits
-after 60 seconds with an empty queue.
+after 60 seconds with an empty queue. After an upgrade, an idle older supervisor
+is replaced on the next `start` or `resume`. One that still runs a task finishes
+it first; `cancel` works meanwhile.
 
 A worker:
 
@@ -107,7 +109,7 @@ coral jobs list                 # all tasks; unreadable records are named on std
 coral jobs logs <id> --follow   # Ctrl+C stops following, not the task
 coral jobs show <id>            # status, budgets, checks, worktree, next steps
 coral jobs show <id> --transcript
-coral jobs diff <id>            # staged, unstaged, and untracked changes
+coral jobs diff <id>            # committed, staged, unstaged, and untracked changes
 ```
 
 Every `coral jobs` subcommand accepts `--json`.
@@ -141,8 +143,10 @@ Coral never silently repeats a command whose outcome is unknown:
 
 ## Recovery
 
-- **Crash or restart.** A running task becomes `interrupted` with its worktree,
-  events, and last checkpoint kept. Nothing restarts automatically; resume it.
+- **Crash or restart.** `list`, `show`, `logs --follow`, and `/jobs` say when no
+  live supervisor owns a task, and `--follow` ends. The next `resume` or `cancel`
+  marks the task `interrupted` with its worktree, events, and last checkpoint
+  kept. Nothing restarts automatically.
 - **One bad task does not stop the queue.** An unreadable task record or event
   log, or a deleted task folder, is skipped; unreadable records are reported. A
   missing source checkout, a worker that cannot start, or a worktree that fails

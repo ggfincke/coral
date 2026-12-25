@@ -48,9 +48,9 @@ npm run dev -- --host http://localhost:11434
 1. Start Ollama and confirm `ollama list` shows a model.
 2. From a project directory, run `npm run dev` (or `npm start` after build).
 3. If you did not pass `--model`, Coral opens a **model picker** of tags already installed in Ollama.
-   - User [`ollama.defaultModel`](configuration.md#default-model), or `orcarouter/Qwen4-35B-A3B-abliterated:latest` when unset, is pinned to the top and pre-selected **when that tag is installed**.
-   - If it is not installed, the first row is the newest model by `modified_at`.
-   - Exactly one listed model skips the picker for a new session. A resumed session skips it only when its own model is listed.
+   - User [`ollama.defaultModel`](configuration.md#default-model), or `orcarouter/Qwen4-35B-A3B-abliterated:latest` when unset, is pinned to the top and pre-selected **when that model is installed**. A name without a tag means its `:latest` tag.
+   - Below it come local models, then Ollama cloud models (marked `cloud`), then hosted ones, each newest first. Embedding models are not listed.
+   - Exactly one listed model skips the picker for a new session, unless it is an Ollama cloud model that is not your `ollama.defaultModel`. A resumed session skips it only when its own model is listed.
 4. Type a normal prompt and press Enter. `/` autocompletes slash commands. `@` picks a project file.
 5. `/help` lists built-in commands, discovered skill names, and keybindings.
    Built-ins stay local; choosing a skill name starts an Agent turn.

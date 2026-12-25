@@ -177,6 +177,7 @@ test('each change since measuring is ignored, marked stale, or harmless', () =>
     ['GPU', linux, onMachine(linux, { gpu: 'RTX 4090' }), 'ignored'],
     ['VRAM', linux, onMachine(linux, { memoryBytes: 1 }), 'ignored'],
     ['Mac chip', mac, onMachine(mac, { gpu: 'Apple M5' }), 'ignored'],
+    ['Mac chip unknown', mac, onMachine(mac, { gpu: '' }), 'stale'],
     ['RAM', mac, onMachine(mac, { memoryBytes: 1 }), 'ignored'],
     ['KV cache type', linux, { ...linux, kvCacheType: 'f16' }, 'ignored'],
     ['Ollama version', linux, { ...linux, ollamaVersion: '0.41.0' }, 'stale'],

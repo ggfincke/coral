@@ -35,11 +35,24 @@ export const HOSTED_EFFORTS: readonly HostedEffort[] = [
 ]
 
 const EFFORTS = new Set<string>(HOSTED_EFFORTS)
+// printable ASCII without whitespace; headers reject newlines and non-ASCII
+const INVALID_API_KEY_CHAR = /[^\x21-\x7e]/
 
 interface ResolvedApiKey
 {
   key: string
   source: string
+}
+
+// reject keys that cannot sit in an HTTP header without quoting their text
+export function assertValidApiKey(key: string, source: string): void
+{
+  if (INVALID_API_KEY_CHAR.test(key))
+  {
+    throw new Error(
+      `API key from ${source} contains whitespace or invalid characters`
+    )
+  }
 }
 
 // environment keys take precedence; linux desktop keys use the user's keyring
@@ -49,7 +62,11 @@ async function resolveApiKey(
 {
   const envName = API_KEY_ENV[provider]
   const envKey = process.env[envName]?.trim()
-  if (envKey) return { key: envKey, source: envName }
+  if (envKey)
+  {
+    assertValidApiKey(envKey, envName)
+    return { key: envKey, source: envName }
+  }
   if (process.platform !== 'linux') return undefined
 
   const result = await execFileCommand(
@@ -58,9 +75,10 @@ async function resolveApiKey(
     { timeout: 2_000, maxBuffer: 16_384 }
   )
   const key = result.ok ? result.stdout.trim() : ''
-  return key
-    ? { key, source: `the keyring (application coral, provider ${provider})` }
-    : undefined
+  if (!key) return undefined
+  const source = `the keyring (application coral, provider ${provider})`
+  assertValidApiKey(key, source)
+  return { key, source }
 }
 
 // no key is set up, so a model list skips the provider instead of failing it
@@ -79,8 +97,10 @@ function providerSection(provider: HostedProvider): Record<string, unknown>
 export function configuredHostedEffort(provider: HostedProvider): HostedEffort
 {
   const { effort } = providerSection(provider)
-  return typeof effort === 'string' && EFFORTS.has(effort)
-    ? (effort as HostedEffort)
+  const normalized =
+    typeof effort === 'string' ? effort.trim().toLowerCase() : ''
+  return EFFORTS.has(normalized)
+    ? (normalized as HostedEffort)
     : DEFAULT_HOSTED_EFFORT
 }
 
@@ -92,9 +112,11 @@ export async function resolveHostedSettings(
   const credential = await resolveApiKey(provider)
   if (!credential)
   {
-    throw new MissingKeyError(
-      `${API_KEY_ENV[provider]} is not set and no keyring credential was found for ${provider}/ models`
-    )
+    const detail =
+      process.platform === 'linux'
+        ? `${API_KEY_ENV[provider]} is not set and no keyring credential was found`
+        : `${API_KEY_ENV[provider]} is not set`
+    throw new MissingKeyError(`${detail} for ${provider}/ models`)
   }
 
   const section = providerSection(provider)

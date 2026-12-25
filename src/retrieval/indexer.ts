@@ -33,6 +33,17 @@ interface RefreshOptions
   onProgress?: (progress: IndexProgress) => void
 }
 
+interface RefreshRetryState
+{
+  attempt: number
+  // chunk count of each file this refresh has stored, across retries
+  committed: Map<string, number>
+  // paths stale in the previous round; a second miss skips them this refresh
+  previousStale: Set<string>
+  // paths skipped after repeating stale, kept out of further rounds
+  skippedStale: Set<string>
+}
+
 interface InFlightRefresh
 {
   force: boolean
@@ -165,23 +176,28 @@ export class ProjectIndexer
   private async refresh(
     projectId: number,
     options: RefreshOptions = {},
-    staleRetry = 0,
-    // chunk count of each file this refresh has stored, across retries
-    committed = new Map<string, number>()
+    retry?: RefreshRetryState
   ): Promise<IndexStats>
   {
     const { force = false, onProgress } = options
+    const state: RefreshRetryState = retry ?? {
+      attempt: 0,
+      committed: new Map(),
+      previousStale: new Set(),
+      skippedStale: new Set(),
+    }
 
     const snapshot = this.store.listFiles(projectId, CHUNKER_VERSION)
     // force bypasses cached state, except for files an earlier try just stored
     const known = force
-      ? new Map([...snapshot].filter(([path]) => committed.has(path)))
+      ? new Map([...snapshot].filter(([path]) => state.committed.has(path)))
       : snapshot
 
     // use metadata as the fast path and hash only after a mismatch
     const { changed, unchangedPaths, skippedPaths, truncated } =
       await collectIndexableFiles(this.cwd, (file) =>
       {
+        if (state.skippedStale.has(file.path)) return true
         const row = known.get(file.path)
         return (
           row !== undefined &&
@@ -280,12 +296,15 @@ export class ProjectIndexer
             })),
           }
 
+          // only a forced rebuild before its first commit may rebind dimensions
+          const resetDimensions = force && state.committed.size === 0
           stored = this.store.upsertFile(
             projectId,
             indexedFile,
-            snapshot.get(source.path)
+            snapshot.get(source.path),
+            resetDimensions ? { resetDimensions: true } : undefined
           )
-          if (stored) committed.set(source.path, action.chunks.length)
+          if (stored) state.committed.set(source.path, action.chunks.length)
         }
         if (!stored) storeConflict = true
         report(source.path)
@@ -341,13 +360,25 @@ export class ProjectIndexer
     }
     await flushBatch()
 
+    const retryStale: string[] = []
+    for (const path of staleSourcePaths)
+    {
+      if (state.previousStale.has(path)) state.skippedStale.add(path)
+      else retryStale.push(path)
+    }
+
     // after the retry budget, files still changing keep their old rows (if any)
     // and are skipped this round; only store conflicts still fail the refresh
-    if (staleSourcePaths.length > 0 || storeConflict)
+    if (retryStale.length > 0 || storeConflict)
     {
-      if (staleRetry < MAX_STALE_SOURCE_RETRIES)
+      if (state.attempt < MAX_STALE_SOURCE_RETRIES)
       {
-        return this.refresh(projectId, options, staleRetry + 1, committed)
+        return this.refresh(projectId, options, {
+          attempt: state.attempt + 1,
+          committed: state.committed,
+          previousStale: new Set(retryStale),
+          skippedStale: state.skippedStale,
+        })
       }
       if (storeConflict)
       {
@@ -364,29 +395,37 @@ export class ProjectIndexer
     )
     if (!deletedMissing)
     {
-      if (staleRetry >= MAX_STALE_SOURCE_RETRIES)
+      if (state.attempt >= MAX_STALE_SOURCE_RETRIES)
       {
         throw new Error(
           'Project index changed concurrently during cleanup; retry after the active indexers settle'
         )
       }
-      return this.refresh(projectId, options, staleRetry + 1, committed)
+      return this.refresh(projectId, options, {
+        attempt: state.attempt + 1,
+        committed: state.committed,
+        previousStale: new Set(retryStale),
+        skippedStale: state.skippedStale,
+      })
     }
 
     // a file stored by an earlier try may since have gone or changed again
-    const stale = new Set(staleSourcePaths)
-    const counted = [...committed].filter(
+    const stale = new Set([
+      ...retryStale,
+      ...[...state.skippedStale].filter((path) => currentPaths.has(path)),
+    ])
+    const counted = [...state.committed].filter(
       ([path]) => currentPaths.has(path) && !stale.has(path)
     )
     return {
       totalFiles:
         changed.length +
         unchangedPaths.length -
-        staleSourcePaths.length -
+        stale.size -
         refusedPaths.length,
       embeddedFiles: counted.length,
       chunks: counted.reduce((sum, [, chunks]) => sum + chunks, 0),
-      skippedFiles: [...skippedPaths, ...staleSourcePaths, ...refusedPaths],
+      skippedFiles: [...skippedPaths, ...stale, ...refusedPaths],
       ...(truncated ? { truncated } : {}),
     }
   }

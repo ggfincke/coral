@@ -6,6 +6,7 @@ import { spawn, type ChildProcess } from 'node:child_process'
 import { chmodSync, existsSync, statSync, readFileSync, rmSync } from 'node:fs'
 import { createServer, type Socket } from 'node:net'
 import { hostname } from 'node:os'
+import { join } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 import { writeJsonFile } from '../utils/json.js'
 import { toErrorMessage } from '../utils/errors.js'
@@ -14,6 +15,7 @@ import {
   assertVisibleJobCommands,
   isValidJobRecord,
   jobRecordPath,
+  jobsDirectory,
   jobSpecDigest,
   listJobs,
   parseJobSpec,
@@ -36,6 +38,7 @@ import {
   jobProcessEnvironment,
   jobRuntimePaths,
   takeJobLock,
+  supervisorBuild,
   waitForJobLock,
   type JobLock,
 } from './runtime.js'
@@ -57,6 +60,8 @@ export interface SupervisorOwner
   identity: string
   // names the holder for someone in another container
   host: string
+  // supervisorBuild() at launch, so a newer Coral can tell it is outdated
+  build?: string
 }
 
 interface ActiveWorker
@@ -78,7 +83,17 @@ export function readSupervisorOwner(): SupervisorOwner | undefined
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
     throw error
   }
-  const owner = JSON.parse(serialized) as SupervisorOwner | null
+  let owner: SupervisorOwner | null
+  try
+  {
+    owner = JSON.parse(serialized) as SupervisorOwner | null
+  }
+  catch
+  {
+    throw new Error(
+      `Invalid supervisor ownership record (${path}); task execution is blocked.`
+    )
+  }
   if (
     !owner ||
     owner.version !== 1 ||
@@ -88,11 +103,12 @@ export function readSupervisorOwner(): SupervisorOwner | undefined
     !/^[0-9a-f-]{36}$/.test(owner.token) ||
     typeof owner.identity !== 'string' ||
     !owner.identity ||
-    typeof owner.host !== 'string'
+    typeof owner.host !== 'string' ||
+    (owner.build !== undefined && typeof owner.build !== 'string')
   )
   {
     throw new Error(
-      'Invalid supervisor ownership record; task execution is blocked.'
+      `Invalid supervisor ownership record (${path}); task execution is blocked.`
     )
   }
   return owner
@@ -105,6 +121,23 @@ export function isSupervisorOwnerGone(): boolean
   const lock = takeJobLock(jobRuntimePaths().lock)
   lock?.release()
   return lock !== undefined
+}
+
+// true only when the supervisor lock can be taken; a missing, damaged, or
+// unreadable one proves nothing, since Coral 0.18 kept its lock elsewhere
+export function isSupervisorProvenGone(): boolean
+{
+  try
+  {
+    return (
+      existsSync(join(jobsDirectory(), 'control', 'supervisor.sqlite')) &&
+      isSupervisorOwnerGone()
+    )
+  }
+  catch
+  {
+    return false
+  }
 }
 
 // a damaged event log must not keep a task's status from being saved, & a task
@@ -250,6 +283,7 @@ async function acquireSupervisor(): Promise<
       token: randomUUID(),
       identity,
       host: hostname(),
+      build: supervisorBuild(),
     }
     writeJsonFile(paths.owner, owner)
     return { owner, lock }
@@ -286,7 +320,8 @@ function validateRequest(value: unknown): JobRequest
   const request = value as JobRequest
   if (!request || typeof request !== 'object')
     throw new Error('Invalid task request.')
-  if (request.action === 'ping') return request
+  if (request.action === 'ping' || request.action === 'retire_if_idle')
+    return request
   if (
     !['start', 'cancel', 'resume', 'edit'].includes(request.action) ||
     !('id' in request) ||
@@ -346,6 +381,7 @@ export async function runJobSupervisor(signal?: AbortSignal): Promise<void>
   let activeOwner: OwnedJobProcess | undefined
   let cancelRequested = false
   let stopping = false
+  let retiring = false
   let blocked: string | undefined
   let queueRun: Promise<void> | undefined
   let serial = Promise.resolve()
@@ -625,7 +661,7 @@ export async function runJobSupervisor(signal?: AbortSignal): Promise<void>
         ok: false,
         error: `${blocked} The task supervisor is restarting; retry shortly.`,
       }
-    if (stopping)
+    if (stopping || retiring)
       return { ok: false, error: 'Task supervisor is stopping. Retry shortly.' }
     if (request.action === 'ping')
     {
@@ -636,6 +672,26 @@ export async function runJobSupervisor(signal?: AbortSignal): Promise<void>
         clearTimeout(idle)
         idle = setTimeout(shutdown, 60_000)
       }
+      return { ok: true }
+    }
+    if (request.action === 'retire_if_idle')
+    {
+      const busy =
+        Boolean(queueRun) ||
+        Boolean(active) ||
+        listJobs().some((entry) => entry.status === 'queued')
+      if (busy)
+      {
+        return {
+          ok: false,
+          error:
+            'An older task supervisor is still finishing a task. Wait for it to finish and retry.',
+        }
+      }
+      retiring = true
+      if (idle) clearTimeout(idle)
+      // let this reply flush before closing client sockets
+      idle = setTimeout(shutdown, 50)
       return { ok: true }
     }
     const job = readJob(request.id)

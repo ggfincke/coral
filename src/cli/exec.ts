@@ -20,6 +20,7 @@ import {
 } from '../agent/contracts.js'
 import { resolveMcpConfig } from '../config/mcp.js'
 import {
+  coralConfigIssues,
   resolvePermissions,
   type ToolPermissions,
 } from '../config/permissions.js'
@@ -230,11 +231,14 @@ export async function runCoralExec(
   const runId = dependencies.createRunId?.() ?? randomUUID()
   const profile = resolveHeadlessProfile(options.permissionProfile)
   const mcp = options.mcp && options.permissionProfile !== 'none'
+  const permissions = resolveHeadlessPermissions(profile, options.cwd, mcp)
+  for (const issue of coralConfigIssues(options.cwd))
+    writeStderr(`${terminalText(issue, stderrIsTTY)}\n`)
   const agentsHome = agentsHomePath()
   const skills = discoverSkills({ cwd: options.cwd, agentsHome })
   const agent = new Agent(options.model, options.host, options.cwd, {
     tools: profile.tools,
-    permissions: resolveHeadlessPermissions(profile, options.cwd, mcp),
+    permissions,
     maxIterations: SURFACE_MAX_ITERATIONS,
     mcpMode: mcp ? 'ask' : 'off',
     mcpConfig: mcp ? resolveMcpConfig() : { servers: [], issues: [] },
@@ -292,6 +296,17 @@ export async function runCoralExec(
         {
           emit({ type: 'approval_rejected', name, args, run_id: runId })
           return false
+        },
+        onMcpNotice(notices)
+        {
+          for (const message of notices)
+          {
+            emit({ type: 'mcp_warning', message, run_id: runId })
+            if (options.outputFormat !== 'stream-json')
+            {
+              writeStderr(`Warning: ${terminalText(message, stderrIsTTY)}\n`)
+            }
+          }
         },
         async onMcpLaunchApproval(request)
         {

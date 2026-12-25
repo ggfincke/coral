@@ -3,6 +3,7 @@
 
 import chalk from 'chalk'
 import type { ContextCap } from '../../agent/contracts.js'
+import { isEmbeddingOnlyModel } from '../../config/model-controls.js'
 import { loadPrefs, savePrefs } from '../../config/prefs.js'
 import { createInferenceClient } from '../../providers/router.js'
 import { getBuiltInToolRegistration } from '../../tools/catalog.js'
@@ -59,7 +60,7 @@ const statusCommand: Command = {
     const lines: string[] = [
       coralHeader('status'),
       '',
-      `  Model:        ${chalk.white(model)}`,
+      `  Model:        ${style('output')(model)}`,
       `  Permissions:  ${ctx.yolo ? style('warning')(permissions) : style('muted')(permissions)}`,
       `  Session:      ${style('muted')(session)}`,
       `  Messages:     ${style('muted')(String(messages))}`,
@@ -216,6 +217,9 @@ function describeCap(cap: ContextCap): string
     cap.source,
     cap.stale && `stale: ${cap.stale}`,
     cap.ignored && `measurement ignored: ${cap.ignored}`,
+    cap.probeFailure &&
+      cap.probeFailure !== cap.ignored &&
+      `sized from system RAM: ${cap.probeFailure}`,
   ].filter(Boolean)
   return `${window}${cap.window < cap.native ? ' cap' : ''} (${reasons.join('; ')})`
 }
@@ -275,6 +279,7 @@ const modelCommand: Command = {
     ctx.pushOutput(systemBlock(`Looking up model: ${requestedModel}...`))
 
     let availableModels: string[]
+    let embeddingModels: string[]
     try
     {
       const client = createInferenceClient(ctx.host)
@@ -284,7 +289,9 @@ const modelCommand: Command = {
         ctx.pushTerminalOutput(systemBlock('Model switch interrupted'))
         return
       }
-      availableModels = models.map((m) => m.name)
+      const names = models.map((m) => m.name.trim()).filter(Boolean)
+      embeddingModels = names.filter((name) => isEmbeddingOnlyModel(name))
+      availableModels = names.filter((name) => !isEmbeddingOnlyModel(name))
     }
     catch (err)
     {
@@ -319,6 +326,20 @@ const modelCommand: Command = {
         ctx.pushOutput(
           systemBlock(
             `Ambiguous model name "${requestedModel}" — multiple matches:\n${matchList}\n\nBe more specific or use /model to open the picker.`
+          )
+        )
+      }
+      else if (
+        isEmbeddingOnlyModel(requestedModel) ||
+        embeddingModels.some(
+          (name) => name === requestedModel || name.startsWith(requestedModel)
+        )
+      )
+      {
+        ctx.pushOutput(
+          systemBlock(
+            `Model "${requestedModel}" is an embedding model and cannot be used for chat.\n` +
+              `Use ${style('user')('/model')} to pick a chat model.`
           )
         )
       }
@@ -438,12 +459,9 @@ const permissionsCommand: Command = {
       }
       if (target.toLowerCase() === 'all')
       {
-        let revoked = 0
-        for (const record of ctx.toolGrants.list())
-        {
-          if (ctx.toolGrants.revoke(record.toolName)) revoked += 1
-        }
-        ctx.pushOutput(systemBlock(formatToolGrantsRevoked(revoked)))
+        ctx.pushOutput(
+          systemBlock(formatToolGrantsRevoked(ctx.toolGrants.revokeAll()))
+        )
         return
       }
       // revoke first: a saved grant can outlive the tool it names
@@ -539,15 +557,18 @@ const themeCommand: Command = {
       return
     }
 
-    if (theme === getTheme())
+    if (theme === getTheme() && loadPrefs().theme === theme.name)
     {
       ctx.pushOutput(systemBlock(`Already using ${theme.label}`))
       return
     }
 
     // notify right after applying so cached rows repaint even if the save fails
-    setTheme(theme)
-    ctx.notifyThemeChanged()
+    if (theme !== getTheme())
+    {
+      setTheme(theme)
+      ctx.notifyThemeChanged()
+    }
     try
     {
       savePrefs({ theme: theme.name })
