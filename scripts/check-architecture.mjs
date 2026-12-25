@@ -852,6 +852,84 @@ function externalDependencyErrors(external)
   return errors
 }
 
+// runtime-loaded modules reachable from a starting module, with shortest trails
+function runtimeClosure(root, runtimeEdges)
+{
+  const trails = new Map([[root, [root]]])
+  const queue = [root]
+  while (queue.length > 0)
+  {
+    const current = queue.shift()
+    const trail = trails.get(current)
+    for (const next of runtimeEdges.get(current) ?? [])
+    {
+      if (trails.has(next)) continue
+      trails.set(next, [...trail, next])
+      queue.push(next)
+    }
+  }
+  return trails
+}
+
+// I/O-free Agent state must not reach builtins, packages, effects, or loop
+// modules through helper imports (direct edges are reported above)
+function agentStateTransitiveErrors(files, edges, external)
+{
+  const runtimeEdges = new Map()
+  for (const edge of edges)
+  {
+    if (!edge.runtime) continue
+    let targets = runtimeEdges.get(edge.source)
+    if (!targets)
+    {
+      targets = new Set()
+      runtimeEdges.set(edge.source, targets)
+    }
+    targets.add(edge.target)
+  }
+
+  const externalRuntime = new Map()
+  for (const edge of external)
+  {
+    if (!edge.runtime) continue
+    let specs = externalRuntime.get(edge.source)
+    if (!specs)
+    {
+      specs = new Set()
+      externalRuntime.set(edge.source, specs)
+    }
+    specs.add(edge.specifier)
+  }
+
+  const errors = []
+  for (const file of files)
+  {
+    const root = toRepoPath(file)
+    if (!root.startsWith('src/agent/state/')) continue
+    for (const [node, trail] of runtimeClosure(root, runtimeEdges))
+    {
+      if (node === root) continue
+      if (
+        trail.length > 2 &&
+        (node.startsWith('src/agent/effects/') ||
+          node.startsWith('src/agent/loop/'))
+      )
+      {
+        errors.push(
+          `Agent state cannot transitively depend on effects or loop coordination: ${trail.join(' -> ')}`
+        )
+      }
+      for (const specifier of externalRuntime.get(node) ?? [])
+      {
+        errors.push(
+          `Agent state cannot transitively load external runtime dependencies: ${trail.join(' -> ')} -> ${specifier}`
+        )
+      }
+    }
+  }
+  return errors
+}
+
 function directoryErrors(sourceRoot)
 {
   const errors = []
@@ -887,6 +965,7 @@ const errors = [
   ...directoryErrors(SOURCE_ROOT),
   ...dependencyErrors(edges),
   ...externalDependencyErrors(external),
+  ...agentStateTransitiveErrors(files, edges, external),
 ]
 
 for (const item of unresolved)

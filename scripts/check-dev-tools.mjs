@@ -2,7 +2,7 @@
 // run dev-tool syntax, tests, and runtime drift checks
 
 import { execFileSync } from 'node:child_process'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 
 const errors = []
 
@@ -157,15 +157,32 @@ function checkCommentCheckerDrift()
   }
 }
 
-run('uv', [
-  'run',
-  'python',
-  '-m',
-  'compileall',
-  '-q',
-  'scripts',
-  'tests/scripts',
-])
+function trackedPythonFiles()
+{
+  const output = execFileSync(
+    'git',
+    [
+      'ls-files',
+      '-z',
+      '--cached',
+      '--others',
+      '--exclude-standard',
+      '--',
+      '*.py',
+    ],
+    { encoding: 'utf8' }
+  )
+  const files = output
+    .split('\0')
+    .filter((file) => file.length > 0 && existsSync(file))
+  if (files.length === 0)
+  {
+    throw new Error('No Python files found to compile.')
+  }
+  return files
+}
+
+run('uv', ['run', 'python', '-m', 'compileall', '-q', ...trackedPythonFiles()])
 run('uv', ['run', 'python', '-m', 'unittest', 'discover', 'tests/scripts'])
 checkRuntimeDrift()
 checkCommentCheckerDrift()

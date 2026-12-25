@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 # scripts/check-comment-style.py
-# validate Python headers, class docs, comments, & tags
+# validate Python & shell headers, class docs, comments, & tags
 
 from __future__ import annotations
 
 import argparse
 import ast
 import io
+import os
 import re
 import subprocess
 import sys
@@ -28,7 +29,18 @@ VALID_TAG_RE = re.compile(r"^# [*!?] \S")
 LEGACY_TAG_RE = re.compile(r"^#\s*(?:FOOTGUN|HACK|NOTE|WARN(?:ING)?|FIXME|XXX):\s*", re.IGNORECASE)
 PLAIN_COMMENT_RE = re.compile(r"^#\s+([A-Z][^\s]*)")
 KNOWN_PATH_EXT_RE = re.compile(r"\.(?:py|[cm]?[jt]sx?|sh)$", re.IGNORECASE)
-SKIP_PARTS = {".venv", "__pycache__", "migrations", "node_modules"}
+CHECKED_SUFFIXES = {".py", ".sh"}
+SKIP_PARTS = {
+	".claude",
+	".git",
+	".venv",
+	"__pycache__",
+	"dev-docs",
+	"dist",
+	"migrations",
+	"node_modules",
+	"reference",
+}
 # product names keep canonical casing; twin of PROPER_NAMES in eslint-rules/plain-comment-case.js
 PROPER_NAMES = {
 	"Anthropic",
@@ -80,9 +92,9 @@ def is_within(path: Path, parent: Path) -> bool:
 	return resolved == root or root in resolved.parents
 
 
-def python_prelude_len(lines: list[str]) -> int:
+def prelude_len(lines: list[str], *, allow_encoding: bool = True) -> int:
 	count = 1 if lines and lines[0].startswith("#!") else 0
-	if count < len(lines):
+	if allow_encoding and count < len(lines):
 		candidate = lines[count]
 		if candidate.lstrip().startswith("#") and PYTHON_ENCODING_RE.search(candidate):
 			count += 1
@@ -168,9 +180,14 @@ def docstring_violations(path: Path, tree: ast.Module) -> list[Violation]:
 	return violations
 
 
-def header_violations(path: Path, lines: list[str]) -> list[Violation]:
+def header_violations(
+	path: Path,
+	lines: list[str],
+	*,
+	allow_encoding: bool = True,
+) -> list[Violation]:
 	violations: list[Violation] = []
-	header_index = python_prelude_len(lines)
+	header_index = prelude_len(lines, allow_encoding=allow_encoding)
 	expected = f"# {path.relative_to(ROOT).as_posix()}"
 	if len(lines) <= header_index or lines[header_index].rstrip("\r\n") != expected:
 		violations.append(Violation(path, header_index + 1, f'file header must be "{expected}"'))
@@ -217,7 +234,7 @@ def header_violations(path: Path, lines: list[str]) -> list[Violation]:
 def comment_violations(path: Path, text: str, header_lines: set[int]) -> list[Violation]:
 	violations: list[Violation] = []
 	try:
-		tokens = tokenize.generate_tokens(io.StringIO(text).readline)
+		tokens = tokenize.generate_tokens(io.StringIO(text, newline="\n").readline)
 		comments = [token for token in tokens if token.type == tokenize.COMMENT]
 	except tokenize.TokenError as exc:
 		return [Violation(path, exc.args[1][0], "could not tokenize Python file")]
@@ -277,11 +294,21 @@ def comment_violations(path: Path, text: str, header_lines: set[int]) -> list[Vi
 	return violations
 
 
+def read_raw_text(path: Path) -> str:
+	with path.open("r", encoding="utf-8", newline="") as handle:
+		return handle.read()
+
+
+def write_raw_text(path: Path, text: str) -> None:
+	with path.open("w", encoding="utf-8", newline="") as handle:
+		handle.write(text)
+
+
 # === file validation ===
 def check_python_file(path: Path) -> list[Violation]:
-	text = path.read_text()
-	lines = io.StringIO(text).readlines()
-	header_index = python_prelude_len(lines)
+	text = read_raw_text(path)
+	lines = io.StringIO(text, newline="\n").readlines()
+	header_index = prelude_len(lines)
 	violations = header_violations(path, lines)
 	try:
 		tree = ast.parse(text)
@@ -292,30 +319,54 @@ def check_python_file(path: Path) -> list[Violation]:
 	return violations
 
 
+def check_shell_file(path: Path) -> list[Violation]:
+	lines = io.StringIO(read_raw_text(path), newline="\n").readlines()
+	return header_violations(path, lines, allow_encoding=False)
+
+
+def check_file(path: Path) -> list[Violation]:
+	if path.suffix == ".sh":
+		return check_shell_file(path)
+	return check_python_file(path)
+
+
 # === optional fixes and CLI discovery ===
-def fix_python_file(path: Path) -> bool:
-	text = path.read_text()
-	# match tokenize's newline-only line counting; splitlines breaks on \x0c and U+2028
-	lines = io.StringIO(text).readlines()
-	header_index = python_prelude_len(lines)
+def fix_header_path(path: Path, lines: list[str], header_index: int) -> bool:
 	expected = f"# {path.relative_to(ROOT).as_posix()}"
-	changed = False
 	if (
-		len(lines) > header_index + 1
-		and lines[header_index].lstrip().startswith("# ")
-		and lines[header_index + 1].lstrip().startswith("# ")
-		and lines[header_index].rstrip("\r\n") != expected
-		and looks_like_path(lines[header_index].lstrip()[2:].strip())
+		len(lines) <= header_index + 1
+		or not lines[header_index].lstrip().startswith("# ")
+		or not lines[header_index + 1].lstrip().startswith("# ")
+		or lines[header_index].rstrip("\r\n") == expected
+		or not looks_like_path(lines[header_index].lstrip()[2:].strip())
 	):
-		ending = "\r\n" if lines[header_index].endswith("\r\n") else "\n"
-		lines[header_index] = f"{expected}{ending}"
-		changed = True
+		return False
+	ending = "\r\n" if lines[header_index].endswith("\r\n") else "\n"
+	lines[header_index] = f"{expected}{ending}"
+	return True
+
+
+def fix_shell_file(path: Path) -> bool:
+	lines = io.StringIO(read_raw_text(path), newline="\n").readlines()
+	header_index = prelude_len(lines, allow_encoding=False)
+	if not fix_header_path(path, lines, header_index):
+		return False
+	write_raw_text(path, "".join(lines))
+	return True
+
+
+def fix_python_file(path: Path) -> bool:
+	text = read_raw_text(path)
+	# match tokenize's newline-only line counting; splitlines breaks on \x0c and U+2028
+	lines = io.StringIO(text, newline="\n").readlines()
+	header_index = prelude_len(lines)
+	changed = fix_header_path(path, lines, header_index)
 
 	text = "".join(lines)
 	try:
 		comments = [
 			token
-			for token in tokenize.generate_tokens(io.StringIO(text).readline)
+			for token in tokenize.generate_tokens(io.StringIO(text, newline="\n").readline)
 			if token.type == tokenize.COMMENT
 		]
 	except tokenize.TokenError:
@@ -350,15 +401,78 @@ def fix_python_file(path: Path) -> bool:
 		changed = True
 
 	if changed:
-		path.write_text("".join(lines))
+		write_raw_text(path, "".join(lines))
 	return changed
 
 
-def python_paths(roots: tuple[Path, ...], supplied: list[Path]) -> list[Path]:
+def fix_file(path: Path) -> bool:
+	if path.suffix == ".sh":
+		return fix_shell_file(path)
+	return fix_python_file(path)
+
+
+# use Git when --root is a repo root so ignored & excluded trees stay out
+def git_candidate_paths(root: Path) -> list[Path] | None:
+	try:
+		top = subprocess.run(
+			["git", "-C", str(root), "rev-parse", "--show-toplevel"],
+			capture_output=True,
+			text=True,
+			check=True,
+		)
+	except (OSError, subprocess.CalledProcessError):
+		return None
+	if Path(top.stdout.strip()).resolve() != root.resolve():
+		return None
+	try:
+		listed = subprocess.run(
+			[
+				"git",
+				"-C",
+				str(root),
+				"ls-files",
+				"-z",
+				"--cached",
+				"--others",
+				"--exclude-standard",
+				"--",
+				"*.py",
+				"*.sh",
+			],
+			capture_output=True,
+			check=True,
+		)
+	except (OSError, subprocess.CalledProcessError):
+		return None
+	paths: list[Path] = []
+	for raw in listed.stdout.split(b"\0"):
+		if not raw:
+			continue
+		candidate = (root / os.fsdecode(raw)).resolve()
+		if candidate.is_file():
+			paths.append(candidate)
+	return paths
+
+
+def scan_paths(roots: tuple[Path, ...], supplied: list[Path]) -> list[Path]:
 	if supplied:
-		candidates = [path.resolve() for path in supplied if path.suffix == ".py" and path.exists()]
+		candidates = [
+			path.resolve()
+			for path in supplied
+			if path.suffix in CHECKED_SUFFIXES and path.is_file()
+		]
 	else:
-		candidates = [path for root in roots for path in root.rglob("*.py")]
+		git_paths = git_candidate_paths(ROOT)
+		if git_paths is not None:
+			candidates = git_paths
+		else:
+			candidates = [
+				path.resolve()
+				for root in roots
+				for suffix in CHECKED_SUFFIXES
+				for path in root.rglob(f"*{suffix}")
+				if path.is_file()
+			]
 	return sorted(
 		{
 			path
@@ -371,13 +485,32 @@ def python_paths(roots: tuple[Path, ...], supplied: list[Path]) -> list[Path]:
 
 
 def parse_args() -> argparse.Namespace:
-	parser = argparse.ArgumentParser(description="check Coral Python comment style")
+	parser = argparse.ArgumentParser(description="check Coral Python and shell comment style")
 	parser.add_argument("--check", action="store_true", help="check only")
 	parser.add_argument("--root", type=Path, default=None, help="repository root")
 	parser.add_argument("--python-root", action="append", type=Path, default=[])
 	parser.add_argument("--fix", action="store_true", help="apply safe mechanical fixes")
-	parser.add_argument("paths", nargs="*", type=Path, help="optional Python files to check")
+	parser.add_argument("paths", nargs="*", type=Path, help="optional Python or shell files")
 	return parser.parse_args()
+
+
+def validate_inputs(roots: tuple[Path, ...], supplied: list[Path]) -> int:
+	if not ROOT.is_dir():
+		print(f"error: --root {ROOT} is not a directory", file=sys.stderr)
+		return 2
+	missing_roots = [root for root in roots if not root.is_dir()]
+	missing_paths = [path for path in supplied if not path.exists()]
+	if missing_roots or missing_paths:
+		for path in [*missing_roots, *missing_paths]:
+			print(f"error: {path} does not exist", file=sys.stderr)
+		return 2
+	bad_roots = [root for root in roots if not is_within(root, ROOT)]
+	bad_paths = [path for path in supplied if not is_within(path, ROOT)]
+	if bad_roots or bad_paths:
+		for path in [*bad_roots, *bad_paths]:
+			print(f"error: {path} is outside --root {ROOT}", file=sys.stderr)
+		return 2
+	return 0
 
 
 def main() -> int:
@@ -385,19 +518,25 @@ def main() -> int:
 	global ROOT
 	ROOT = resolve_root(args.root)
 	roots = tuple(path.resolve() for path in args.python_root) or (ROOT,)
-	bad_roots = [root for root in roots if not is_within(root, ROOT)]
-	bad_paths = [path for path in args.paths if path.exists() and not is_within(path, ROOT)]
-	if bad_roots or bad_paths:
-		for path in [*bad_roots, *bad_paths]:
-			print(f"error: {path} is outside --root {ROOT}", file=sys.stderr)
+	if validate_inputs(roots, args.paths) != 0:
 		return 2
 
-	paths = python_paths(roots, args.paths)
+	paths = scan_paths(roots, args.paths)
+	if not paths:
+		print("error: no Python or shell files found to check", file=sys.stderr)
+		return 2
+	if not args.paths and args.python_root:
+		empty_roots = [root for root in roots if not any(is_within(path, root) for path in paths)]
+		if empty_roots:
+			for root in empty_roots:
+				print(f"error: scan root {root} matched no Python or shell files", file=sys.stderr)
+			return 2
+
 	if args.fix:
 		for path in paths:
-			fix_python_file(path)
+			fix_file(path)
 
-	violations = [violation for path in paths for violation in check_python_file(path)]
+	violations = [violation for path in paths for violation in check_file(path)]
 	for violation in violations:
 		print(violation.render())
 	return 1 if violations else 0

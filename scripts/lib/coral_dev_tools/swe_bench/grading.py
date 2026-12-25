@@ -68,7 +68,7 @@ def grade(issue: Issue, patch: str, out: Path) -> Grade:
         )
     )
     result = _judge(issue, out, timed_out=code is None)
-    save_json(out / "grade.json", result.__dict__)
+    save_json(out / "grade.json", {**result.__dict__, "image": issue.image})
     return result
 
 
@@ -87,17 +87,24 @@ def _write_commands(issue: Issue, inputs: Path) -> None:
 
 
 def _judge(issue: Issue, out: Path, *, timed_out: bool) -> Grade:
-    if timed_out:
-        return Grade("failed", "the tests ran past 30 minutes")
     try:
-        if _exit_code(out / "out" / "test-patch.code") != 0:
+        test_code = _exit_code(out / "out" / "test-patch.code")
+        if test_code not in (0, None):
             return Grade("ungraded", "the hidden tests did not apply")
-        if _exit_code(out / "out" / "model-patch.code") not in (0, None):
+        model_code = _exit_code(out / "out" / "model-patch.code")
+        if model_code not in (0, None):
             return Grade("failed", "the change did not apply")
+        if timed_out:
+            return Grade("failed", "the tests ran past 30 minutes")
+        if test_code != 0:
+            return Grade("ungraded", "the hidden tests did not apply")
+        rebuild_code = _exit_code(out / "out" / "rebuild.code")
         statuses = _statuses(issue, out)
     except (OSError, ValueError, RuntimeError) as error:
         return Grade("ungraded", f"the test log could not be read: {error}")
     if not statuses:
+        if rebuild_code not in (0, None):
+            return Grade("ungraded", f"the rebuild exited with {rebuild_code}")
         return Grade("failed", "the tests printed no results")
     fixed = [_status(name, statuses) for name in issue.lines("FAIL_TO_PASS")]
     kept = [_status(name, statuses) for name in issue.lines("PASS_TO_PASS")]

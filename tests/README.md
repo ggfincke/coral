@@ -47,7 +47,7 @@ npm test
 # compile-check Python dev tools and run focused dev-tool checks
 npm run check:dev-tools
 
-# typecheck every test file, including eval and benchmark scripts
+# typecheck every test file, including eval scripts
 npm run typecheck:tests
 
 # run in watch mode

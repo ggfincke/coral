@@ -35,4 +35,8 @@ done
 echo $? > /out/exit-code
 
 cd /testbed && git add -A
-git diff --cached --binary "$baseline" > /out/model.patch
+# pin diff format so repo config cannot hide test-file edits from grading
+git -c diff.noprefix=false -c diff.mnemonicPrefix=false \
+  -c core.quotepath=false -c color.diff=never \
+  diff --no-ext-diff --no-textconv --src-prefix=a/ --dst-prefix=b/ \
+  --cached --binary "$baseline" > /out/model.patch

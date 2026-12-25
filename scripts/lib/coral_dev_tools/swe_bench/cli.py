@@ -83,7 +83,7 @@ def render_report(root: Path) -> str:
     lines += ["| --- | --- | --- | ---: | ---: | --- |"]
     groups: dict[str, list[str]] = {}
     shown: list[str] = []
-    pending = 0
+    pending = ungraded = 0
     for entry in read_issue_list()["issues"]:
         outcome = outcomes.get(entry["id"])
         if not outcome:
@@ -91,13 +91,15 @@ def render_report(root: Path) -> str:
             continue
         shown.append(entry["id"])
         verdict = outcome["verdict"]
-        if verdict != "ungraded":
+        if verdict == "ungraded":
+            ungraded += 1
+        else:
             groups.setdefault(entry["language"], []).append(verdict)
         stop = "" if outcome["status"] == "completed" else f" ({outcome['status']})"
         lines.append(
-            f"| {entry['id']} | {entry['created']} | {verdict}{stop} "
+            f"| {entry['id']} | {entry['created']} | {_cell(f'{verdict}{stop}')} "
             f"| {outcome['rounds']} | {outcome['seconds'] / 60:.0f} "
-            f"| {outcome['detail']} |"
+            f"| {_cell(outcome['detail'])} |"
         )
     lines.append("")
     verdicts = [verdict for group in groups.values() for verdict in group]
@@ -108,11 +110,14 @@ def render_report(root: Path) -> str:
             f"- {language}: {solved}/{len(group)} resolved "
             f"(95% interval {low:.0%} to {high:.0%})"
         )
-    ungraded = len(outcomes) - len(verdicts)
     if pending or ungraded:
         lines.append(f"- INCOMPLETE: {pending} not run, {ungraded} ungraded")
     lines += _few_tests(root, shown)
     return "\n".join(lines)
+
+
+def _cell(value: object) -> str:
+    return " ".join(str(value).split()).replace("|", r"\|")
 
 
 # warn about gradings that saw far fewer tests than the real fix did, since a
@@ -157,7 +162,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "report":
         print(render_report(work / "runs" / args.name))
         return 0
-    issues = [i for i in load_issues(work) if not args.ids or i.id in args.ids]
+    issues = _select_issues(work, args.ids)
     try:
         if args.command == "run":
             settings = make_settings(args.model, args.window)
@@ -170,6 +175,25 @@ def main(argv: list[str] | None = None) -> int:
     except Stopped as stop:
         print("Stopped. The same command goes on from here.", file=sys.stderr)
         return 128 + stop.args[0]
+
+
+def _select_issues(work: Path, ids: list[str]) -> list[Issue]:
+    try:
+        loaded = load_issues(work)
+    except FileNotFoundError:
+        known = {entry["id"] for entry in read_issue_list()["issues"]}
+        unknown = sorted(set(ids) - known)
+        if unknown:
+            raise SystemExit(f"Unknown issue id(s): {', '.join(unknown)}") from None
+        raise
+    if not ids:
+        return loaded
+    known = {issue.id for issue in loaded}
+    unknown = sorted(set(ids) - known)
+    if unknown:
+        raise SystemExit(f"Unknown issue id(s): {', '.join(unknown)}")
+    wanted = set(ids)
+    return [issue for issue in loaded if issue.id in wanted]
 
 
 def _check(issues: list[Issue], work: Path, workers: int) -> int:
