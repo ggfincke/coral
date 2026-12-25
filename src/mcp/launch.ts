@@ -109,6 +109,13 @@ export function resolveMcpLaunchEnvironment(
     return { missingEnvironmentNames: missing }
   }
 
+  if (server.env)
+  {
+    for (const [name, value] of Object.entries(server.env))
+    {
+      environment[name] = value
+    }
+  }
   for (const name of server.passEnv)
   {
     environment[name] = process.env[name]!

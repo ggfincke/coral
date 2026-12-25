@@ -73,8 +73,10 @@ describe('project-context', () =>
 
   test('projectContextBudgetForWindow scales and clamps the injected budget', () =>
   {
-    assert.equal(projectContextBudgetForWindow(32_768), 16_384)
-    assert.equal(projectContextBudgetForWindow(262_144), 32_768)
+    assert.equal(projectContextBudgetForWindow(8_192), 4_096)
+    assert.equal(projectContextBudgetForWindow(12_288), 6_144)
+    assert.equal(projectContextBudgetForWindow(32_768), 8_448)
+    assert.equal(projectContextBudgetForWindow(262_144), 8_448)
   })
 
   test('gatherProjectContext respects an explicit total budget', async () =>
@@ -124,7 +126,7 @@ describe('project-context', () =>
     )
     assert.equal(
       snapshot.files[0]!.content,
-      'i'.repeat(8_191) + '\n… (truncated)'
+      'i'.repeat(8_191) + '\n… (truncated; read .coral.md for the rest)'
     )
     assert.match(snapshot.rootSummary, /\.hidden\//)
     assert.ok(Object.isFrozen(snapshot) && Object.isFrozen(snapshot.files))

@@ -6,6 +6,7 @@ import type { JsonSchemaValidator } from '@modelcontextprotocol/sdk/validation'
 import stripAnsi from 'strip-ansi'
 import type { ToolResult } from '../tools/tool.js'
 import { ellipsize, trimTrailingHighSurrogate } from '../utils/ellipsize.js'
+import { isPlainObject } from '../utils/guards.js'
 import { MAX_TOOL_OUTPUT_CHARS } from '../utils/limits.js'
 import { truncationFooter } from '../utils/truncate-output.js'
 import { isUnsafeTerminalControl } from '../utils/untrusted-text.js'
@@ -158,16 +159,19 @@ function stringSequenceEnd(text: string, from: number): number
   return -1
 }
 
-// end (exclusive) of a CSI or two-character escape, or -1 when it is incomplete
+// end (exclusive) of a CSI, two-character, or nF escape, or -1 if incomplete
 function shortSequenceEnd(text: string, start: number): number
 {
   const isEscape = text.charCodeAt(start) === ESC
   if (!isEscape && text.charCodeAt(start) !== C1_CSI) return -1
-  let index = isEscape ? start + 2 : start + 1
   if (isEscape && text[start + 1] !== '[')
   {
-    return isCodeInRange(text.charCodeAt(start + 1), 0x20, 0x7e) ? index : -1
+    // skip ECMA-48 intermediate bytes (e.g. ESC ( B) before the final byte
+    let index = start + 1
+    while (isCodeInRange(text.charCodeAt(index), 0x20, 0x2f)) index++
+    return isCodeInRange(text.charCodeAt(index), 0x30, 0x7e) ? index + 1 : -1
   }
+  let index = isEscape ? start + 2 : start + 1
   while (isCodeInRange(text.charCodeAt(index), 0x20, 0x3f)) index++
   return isCodeInRange(text.charCodeAt(index), 0x40, 0x7e) ? index + 1 : -1
 }
@@ -216,7 +220,11 @@ class McpOutputAccumulator
     const retained = this.outputParts.join('')
     if (this.totalOutputLength <= MAX_TOOL_OUTPUT_CHARS) return retained
 
-    const boundary = this.lastNewline > 0 ? this.lastNewline : retained.length
+    // back off to the last newline only when that keeps at least half the budget
+    const boundary =
+      this.lastNewline > 0 && this.lastNewline >= retained.length / 2
+        ? this.lastNewline
+        : retained.length
     const head = trimTrailingHighSurrogate(retained.slice(0, boundary))
     const omitted = this.totalOutputLength - head.length
     return `${head}\n\n${truncationFooter(omitted, this.totalOutputLength)}`
@@ -468,36 +476,50 @@ function formatStructuredContent(
   return `${label}\n${JSON.stringify(bounded, null, 2)}`
 }
 
-function formatUnsupportedContent(
-  content: CallToolResult['content'][number]
-): string
+function formatUnsupportedContent(content: Record<string, unknown>): string
 {
   switch (content.type)
   {
     case 'image':
-      return `[unsupported MCP image content: ${content.mimeType}]`
+      return typeof content.mimeType === 'string'
+        ? `[unsupported MCP image content: ${content.mimeType}]`
+        : '[unsupported MCP content]'
     case 'audio':
-      return `[unsupported MCP audio content: ${content.mimeType}]`
+      return typeof content.mimeType === 'string'
+        ? `[unsupported MCP audio content: ${content.mimeType}]`
+        : '[unsupported MCP content]'
     case 'resource':
-      return `[unsupported MCP binary resource: ${content.resource.uri}]`
+      return isPlainObject(content.resource) &&
+        typeof content.resource.uri === 'string'
+        ? `[unsupported MCP binary resource: ${content.resource.uri}]`
+        : '[unsupported MCP content]'
     case 'resource_link':
-      return `[unsupported MCP resource link: ${content.uri}]`
+      return typeof content.uri === 'string'
+        ? `[unsupported MCP resource link: ${content.uri}]`
+        : '[unsupported MCP content]'
     default:
       return '[unsupported MCP content]'
   }
 }
 
-function addMcpContent(
-  output: McpOutputAccumulator,
-  content: CallToolResult['content'][number]
-): void
+function addMcpContent(output: McpOutputAccumulator, content: unknown): void
 {
-  if (content.type === 'text')
+  if (!isPlainObject(content) || typeof content.type !== 'string')
+  {
+    output.addPart('[unsupported MCP content]')
+    return
+  }
+  if (content.type === 'text' && typeof content.text === 'string')
   {
     output.addPart(content.text)
     return
   }
-  if (content.type === 'resource' && 'text' in content.resource)
+  if (
+    content.type === 'resource' &&
+    isPlainObject(content.resource) &&
+    typeof content.resource.uri === 'string' &&
+    typeof content.resource.text === 'string'
+  )
   {
     output.addPart(
       `[MCP embedded resource: ${content.resource.uri}]\n`,
