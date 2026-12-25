@@ -8,6 +8,7 @@ import { controlJob } from '../../jobs/client.js'
 import { getJobDiff } from '../../jobs/git.js'
 import { createJobPlan } from '../../jobs/plan.js'
 import { assertJobsPlatform } from '../../jobs/process.js'
+import { isSupervisorProvenGone } from '../../jobs/supervisor.js'
 import {
   jobSpecDigest,
   listJobRecords,
@@ -132,6 +133,7 @@ export default function JobPanel({
   const [error, setError] = useState('')
   const [busy, setBusy] = useState('')
   const [unreadable, setUnreadable] = useState(0)
+  const [supervisorGone, setSupervisorGone] = useState(false)
   const [externalEditorOpen, setExternalEditorOpen] = useState(false)
   const [refresh, setRefresh] = useState(0)
   const [offset, offsetRef, setOffset] = useLiveState(0)
@@ -142,6 +144,10 @@ export default function JobPanel({
   const actionActive = useRef(false)
   const actionAbort = useRef<AbortController | undefined>(undefined)
   const pollGeneration = useRef(0)
+  // an edited spec that could not be saved, so `e` reopens it
+  const keptEdit = useRef<
+    { id: string; digest: string; text: string; conflict: boolean } | undefined
+  >(undefined)
 
   const detailId = screenJobId(screen)
   const tab = screen.kind === 'detail' ? screen.tab : 'overview'
@@ -174,15 +180,46 @@ export default function JobPanel({
     const controller = new AbortController()
     let timer: ReturnType<typeof setTimeout> | undefined
     let previousSnapshot: string | undefined
+    let nextSupervisorCheck = 0
+    let lastSupervisorGone = false
     const accepts = () =>
       !controller.signal.aborted && pollGeneration.current === generation
     async function poll()
     {
       try
       {
-        const listing = listJobRecords()
-        const records = orderJobs(listing.jobs)
+        let listing = listJobRecords()
+        let records = orderJobs(listing.jobs)
         if (!accepts()) return
+        const hasActive = (items: JobRecord[]) =>
+          items.some(
+            (record) =>
+              record.status === 'queued' || record.status === 'running'
+          )
+        let gone = false
+        if (hasActive(records))
+        {
+          const checkAt = performance.now()
+          if (checkAt >= nextSupervisorCheck)
+          {
+            nextSupervisorCheck = checkAt + 3_000
+            lastSupervisorGone = isSupervisorProvenGone()
+            if (lastSupervisorGone)
+            {
+              // re-read once in case the supervisor settled and exited mid-poll
+              listing = listJobRecords()
+              records = orderJobs(listing.jobs)
+              if (!accepts()) return
+            }
+          }
+          gone = lastSupervisorGone && hasActive(records)
+        }
+        else
+        {
+          nextSupervisorCheck = 0
+          lastSupervisorGone = false
+        }
+        setSupervisorGone(gone)
         setUnreadable(listing.invalid.length)
         setJobs((previous) =>
           records.map((record) =>
@@ -195,6 +232,12 @@ export default function JobPanel({
               : record
           })
         )
+        // pin the highlight to a task, so a poll reorder cannot move it
+        if (!records.some((record) => record.id === selectedIdRef.current))
+        {
+          const fallbackId = records[0]?.id
+          if (selectedIdRef.current !== fallbackId) setSelectedId(fallbackId)
+        }
         setNow(Date.now())
         const job = records.find((record) => record.id === detailId)
         if (detailId && !job) throw new Error(`Task not found: ${detailId}`)
@@ -227,7 +270,7 @@ export default function JobPanel({
       controller.abort()
       if (timer) clearTimeout(timer)
     }
-  }, [detailId, tab, refresh])
+  }, [detailId, tab, refresh, selectedIdRef, setSelectedId])
 
   const navigate = useCallback(
     (next: PanelScreen) =>
@@ -367,15 +410,61 @@ export default function JobPanel({
         const before = readJob(id)
         if (before.status !== 'draft')
           throw new Error('Only a draft task can be edited.')
+        const kept = keptEdit.current?.id === id ? keptEdit.current : undefined
         const beforeDigest = jobSpecDigest(before.spec)
         await suspendTerminal(async () =>
         {
           const outcome = await runInExternalEditor(
-            JSON.stringify(before.spec, null, 2)
+            kept?.text ?? JSON.stringify(before.spec, null, 2)
           )
-          if (outcome.text === null || !mounted.current) return
-          const spec = parseJobSpec(JSON.parse(outcome.text) as unknown)
-          await controlJob({ action: 'edit', id, digest: beforeDigest, spec })
+          if (outcome.empty) keptEdit.current = undefined
+          // an unchanged reopened edit retries after a typo/save error, never
+          // after a concurrent-edit conflict
+          const text =
+            outcome.text ??
+            (outcome.empty || kept?.conflict ? null : (kept?.text ?? null))
+          if (text === null || !mounted.current) return
+          const expectedDigest = kept?.digest ?? beforeDigest
+          try
+          {
+            const spec = parseJobSpec(JSON.parse(text) as unknown)
+            await controlJob({
+              action: 'edit',
+              id,
+              digest: expectedDigest,
+              spec,
+            })
+          }
+          catch (cause)
+          {
+            let latestDigest = expectedDigest
+            let changed = false
+            try
+            {
+              const latest = readJob(id)
+              if (latest.status === 'draft')
+              {
+                latestDigest = jobSpecDigest(latest.spec)
+                changed = latestDigest !== expectedDigest
+              }
+              else changed = true
+            }
+            catch
+            {
+              // keep the last known digest if the record cannot be read now
+            }
+            keptEdit.current = {
+              id,
+              digest: latestDigest,
+              text,
+              conflict: changed,
+            }
+            throw new Error(
+              `Not saved; e reopens your edit. ${toErrorMessage(cause)}`,
+              { cause }
+            )
+          }
+          keptEdit.current = undefined
           if (mounted.current)
           {
             setAcknowledgedDigest(undefined)
@@ -586,7 +675,8 @@ export default function JobPanel({
       events,
       snapshot,
       diff,
-      presenter
+      presenter,
+      supervisorGone
     )
   }, [
     current,
@@ -597,6 +687,7 @@ export default function JobPanel({
     presenter,
     screen,
     snapshot,
+    supervisorGone,
     width,
   ])
 
@@ -617,8 +708,14 @@ export default function JobPanel({
           {
             const selected = job.id === jobs[selectedIndex]?.id
             const id = selected ? chalk.bold(job.id) : job.id
+            const orphaned =
+              supervisorGone &&
+              (job.status === 'queued' || job.status === 'running')
+            const statusText = orphaned
+              ? `${job.status} (no live supervisor)`
+              : `${job.status}${job.phase ? `/${job.phase}` : ''}`
             const line = truncateLine(
-              ` ${selected ? '›' : ' '} ${id} · ${job.status}${job.phase ? `/${job.phase}` : ''} · ${sanitizeUntrustedText(job.spec.objective).replaceAll('\n', ' ')}`,
+              ` ${selected ? '›' : ' '} ${id} · ${statusText} · ${sanitizeUntrustedText(job.spec.objective).replaceAll('\n', ' ')}`,
               width
             )
             return selected ? selectionStyle()(padEnd(line, width)) : line
@@ -819,12 +916,16 @@ export default function JobPanel({
     return mounted.current ? outcome.text : null
   }
 
+  const currentOrphaned =
+    Boolean(current) &&
+    supervisorGone &&
+    (current!.status === 'queued' || current!.status === 'running')
   const heading =
     screen.kind === 'list'
       ? `Durable coding tasks · ${jobs.length}`
       : screen.kind === 'create'
         ? 'Prepare a durable coding task'
-        : `${detailId} · ${current?.status ?? 'loading'}${current?.phase ? ` · ${current.phase}` : ''}`
+        : `${detailId} · ${current?.status ?? 'loading'}${currentOrphaned ? ' (no live supervisor)' : current?.phase ? ` · ${current.phase}` : ''}`
   const tabs =
     screen.kind === 'detail'
       ? JOB_TABS.map((name, index) =>
@@ -875,7 +976,7 @@ export default function JobPanel({
             completionCommands={EMPTY_COMPLETIONS}
             onChange={changeInput}
             onSubmit={submitInput}
-            onEscape={back}
+            onEscape={submitInput}
             onInterrupt={close}
             onPageUp={NO_ACTION}
             onPageDown={NO_ACTION}

@@ -10,6 +10,7 @@ import {
 import { gatherProjectContext } from '../agent/request/project-context.js'
 import { AgentTodoState } from '../agent/state/todos.js'
 import { SURFACE_MAX_ITERATIONS, type AgentEvents } from '../agent/contracts.js'
+import { assertCoralConfigReadable } from '../config/project-config.js'
 import type { SessionData } from '../session/types.js'
 import { discoverSkills, loadUserInstructions } from '../skills/discover.js'
 import { BASH_DEFAULT_TIMEOUT_MS } from '../tools/bash.js'
@@ -226,13 +227,28 @@ function diffEvidence(diff: string, budget: number): string
   const more = hidden.size - names.length
   if (more) names.push(`${more} more`)
   // keep what the diff itself says it left out
-  const notes = diff.slice(end).match(/^\[\d+ untracked files omitted.*\]$/gm)
+  const notes = diff
+    .slice(end)
+    .match(/^\[(?:\d+\+?|additional) untracked files omitted.*\]$/gm)
   return [
     diff.slice(0, end).trimEnd(),
     ...(names.length ? [`[changed files not shown: ${names.join(', ')}]`] : []),
     ...(notes ?? []),
     '[diff truncated to fit the model; inspect the files for the rest]',
   ].join('\n')
+}
+
+// Git-ignored or subfolder config never reaches the worktree root, so the
+// planned checkout's own files count too; any one of them can deny a tool
+function policyFolders(job: JobRecord): string[]
+{
+  const { source, folder } = job.spec.repository
+  const worktree = job.worktree!.path
+  return [
+    worktree,
+    source,
+    ...(folder ? [join(worktree, folder), join(source, folder)] : []),
+  ]
 }
 
 // the Agent loads the worktree root's instruction file by itself; the planning
@@ -243,6 +259,7 @@ function folderInstructions(job: JobRecord): string[]
   if (!folder) return []
   const text = gatherProjectContext(join(job.worktree!.path, folder), {
     maxTotalChars: FOLDER_INSTRUCTIONS_MAX_CHARS,
+    folder,
   })
   return text
     ? [
@@ -424,7 +441,9 @@ export async function executeJob(
       todos: agent.getTodos(),
       ...agent.exportUndoStateForPersistence(),
     }
-    job.snapshot = durable(() => io.writeJobSnapshot(id, state))
+    job.snapshot = durable(() =>
+      io.writeJobSnapshot(id, state, (notice) => event('notice', notice))
+    )
     if (clearShells) job.unsettledShells = undefined
     save()
   }
@@ -438,6 +457,7 @@ export async function executeJob(
   ].join('\n')
   const prohibitedShellReplays = new Set<string>()
   let response = ''
+  let doomLoopMessage: string | undefined
   let pendingTokens = ''
   let pendingThinking = ''
   const flushStream = () =>
@@ -472,8 +492,11 @@ export async function executeJob(
     {
       return false
     },
-    async onDoomLoop()
+    async onDoomLoop(message)
     {
+      flushStream()
+      doomLoopMessage = message
+      event('doom_loop_stopped', message)
       return false
     },
     onDone()
@@ -498,15 +521,8 @@ export async function executeJob(
       : BASH_DEFAULT_TIMEOUT_MS
   const createAgent = (restored?: SessionData, readOnly = false) =>
   {
-    // Git-ignored or subfolder config never reaches the worktree root, so the
-    // planned checkout's own files count too; any one of them can deny a tool
     const { source, folder } = job.spec.repository
-    const worktree = job.worktree!.path
-    const { denied, disabled } = resolveJobToolPolicy([
-      worktree,
-      source,
-      ...(folder ? [join(worktree, folder), join(source, folder)] : []),
-    ])
+    const { denied, disabled } = resolveJobToolPolicy(policyFolders(job))
     const tools: Tool[] = allTools
       .filter(
         (tool) =>
@@ -627,6 +643,7 @@ export async function executeJob(
   {
     await enter(phase)
     response = ''
+    doomLoopMessage = undefined
     const outcome = await agent!.run(
       `${restrictions}\n\n${prompt}`,
       events,
@@ -648,8 +665,28 @@ export async function executeJob(
   {
     if (outcome.status === 'completed') return true
     if (outcome.status === 'failed') throw outcome.error
-    job.status = outcome.status === 'cancelled' ? 'cancelled' : 'needs_input'
-    job.error = `Agent stopped with ${outcome.status}; explicit continuation is required`
+    if (outcome.status === 'cancelled')
+    {
+      job.status = 'cancelled'
+      job.error = 'Task was cancelled; explicit continuation is required.'
+      return false
+    }
+    job.status = 'needs_input'
+    if (outcome.status === 'doom_loop_stopped')
+    {
+      const reason = doomLoopMessage
+        ? sanitizeUntrustedText(doomLoopMessage).replace(/\.$/, '')
+        : 'repeated tool calls'
+      job.error = `Stopped by the doom-loop guard: ${reason}. Explicit continuation is required.`
+    }
+    else if (outcome.status === 'iteration_limit')
+    {
+      job.error = `Stopped at the limit of ${SURFACE_MAX_ITERATIONS} model rounds; explicit continuation is required.`
+    }
+    else
+    {
+      job.error = `Agent stopped (${outcome.status}); explicit continuation is required.`
+    }
     return false
   }
   const runCommand = async (
@@ -702,6 +739,8 @@ export async function executeJob(
     job = await io.ensureJobWorktree(job, signal)
     save()
     await io.assertJobWorktree(job, signal)
+    // setup & checks run before the Agent reads its policy
+    policyFolders(job).forEach(assertCoralConfigReadable)
     const restored = job.snapshot
       ? durable(() => readJobSnapshot(id, job.snapshot!))
       : undefined

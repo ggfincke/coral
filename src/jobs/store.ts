@@ -13,7 +13,7 @@ import { isAbsolute, join } from 'node:path'
 import {
   decodeSessionData,
   decodeSessionPreview,
-  encodeSessionData,
+  encodeSessionSnapshot,
 } from '../session/codec.js'
 import type { SessionData } from '../session/types.js'
 import { coralHomePath } from '../utils/coral-home.js'
@@ -486,7 +486,8 @@ export function writeJob(job: JobRecord): void
       )
     }
   }
-  if (Buffer.byteLength(JSON.stringify(job)) > MAX_RECORD_BYTES)
+  // measure the indented JSON that writeJsonFile writes, matching readJob
+  if (Buffer.byteLength(JSON.stringify(job, null, 2)) > MAX_RECORD_BYTES)
   {
     throw new Error(`Task ${job.id} exceeded its record storage limit`)
   }
@@ -689,9 +690,13 @@ export function flushJobEvents(
   }
 }
 
-export function writeJobSnapshot(id: string, session: SessionData): string
+export function writeJobSnapshot(
+  id: string,
+  session: SessionData,
+  onNotice?: (notice: string) => void
+): string
 {
-  const encoded = encodeSessionData(session)
+  const { data: encoded, notices } = encodeSessionSnapshot(session)
   const valid = decodeSessionPreview(encoded)
   if (!valid || valid.meta.id !== id)
     throw new Error(`Invalid task checkpoint: ${id}`)
@@ -701,6 +706,7 @@ export function writeJobSnapshot(id: string, session: SessionData): string
   const name = `snapshot-${randomUUID()}.json`
   // the record will name this file, so its bytes have to reach the disk first
   writeNewPrivateFile(join(prepareDirectory(id), name), data, true)
+  for (const notice of notices) onNotice?.(notice)
   return name
 }
 

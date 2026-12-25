@@ -186,7 +186,7 @@ test('Agent iteration exhaustion never becomes ready for review', async () =>
     },
   })
   assert.equal(result.status, 'needs_input')
-  assert.match(result.error!, /iteration_limit/)
+  assert.match(result.error!, /model rounds/)
   assert.equal(checks, 0)
 })
 

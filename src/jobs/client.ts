@@ -14,6 +14,7 @@ import {
   coralJobProcessArgs,
   jobProcessEnvironment,
   jobRuntimePaths,
+  supervisorBuild,
 } from './runtime.js'
 import {
   isSupervisorOwnerGone,
@@ -94,7 +95,10 @@ export function sendJobRequest(
   })
 }
 
-export async function ensureJobSupervisor(signal?: AbortSignal): Promise<void>
+export async function ensureJobSupervisor(
+  signal?: AbortSignal,
+  options: { allowMismatchedBusy?: boolean } = {}
+): Promise<void>
 {
   assertJobsPlatform()
   const until = Date.now() + 30_000
@@ -103,6 +107,57 @@ export async function ensureJobSupervisor(signal?: AbortSignal): Promise<void>
   // like an absent one and a replacement is launched once its owner is gone
   const ping = async () =>
   {
+    let owner: SupervisorOwner | undefined
+    try
+    {
+      owner = readSupervisorOwner()
+    }
+    catch (error)
+    {
+      lastError = error
+      return undefined
+    }
+    const build = supervisorBuild()
+    if (
+      owner &&
+      build !== undefined &&
+      owner.build !== build &&
+      !isSupervisorOwnerGone()
+    )
+    {
+      const retire = await sendJobRequest(
+        { action: 'retire_if_idle' },
+        signal
+      ).catch((error: unknown) =>
+      {
+        lastError = error
+        return undefined
+      })
+      if (retire && !retire.ok)
+      {
+        const message = retire.error ?? 'Task supervisor version mismatch.'
+        if (/stopping|restarting/i.test(message))
+        {
+          lastError = new Error(message)
+          return undefined
+        }
+        if (!options.allowMismatchedBusy)
+        {
+          if (message === 'Invalid task request.')
+          {
+            throw new Error(
+              `An older task supervisor (pid ${owner.pid}) is running and does not support live retirement. Wait for it to exit or stop it, then retry.`
+            )
+          }
+          throw new Error(message)
+        }
+        // non-starting actions such as cancel must still reach a busy older supervisor
+      }
+      else
+      {
+        return undefined
+      }
+    }
     const response = await sendJobRequest({ action: 'ping' }, signal).catch(
       (error: unknown) =>
       {
@@ -200,19 +255,18 @@ function currentEnvironment(): Record<string, string>
 }
 
 export async function controlJob(
-  request: Exclude<JobRequest, { action: 'ping' }>,
+  request: Exclude<JobRequest, { action: 'ping' | 'retire_if_idle' }>,
   signal?: AbortSignal
 ): Promise<JobResponse>
 {
-  await ensureJobSupervisor(signal)
+  const startsWork = request.action === 'start' || request.action === 'resume'
+  await ensureJobSupervisor(signal, { allowMismatchedBusy: !startsWork })
   // an abort stops the wait only; a sent request may already be accepted
   signal?.throwIfAborted()
   // starting or resuming runs the task with this shell's environment, not
   // whichever shell happened to launch the long-lived supervisor
   const response = await sendJobRequest(
-    request.action === 'start' || request.action === 'resume'
-      ? { ...request, environment: currentEnvironment() }
-      : request
+    startsWork ? { ...request, environment: currentEnvironment() } : request
   )
   if (!response.ok) throw new Error(response.error ?? 'Task request failed.')
   return response

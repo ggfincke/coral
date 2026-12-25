@@ -10,11 +10,13 @@ import {
   InvalidArgumentError,
   Option,
 } from 'commander'
+import { coralConfigIssues } from '../config/permissions.js'
 import { controlJob } from '../jobs/client.js'
 import { runJobService } from '../jobs/entry.js'
 import { getJobDiff } from '../jobs/git.js'
 import { createJobPlan } from '../jobs/plan.js'
 import { assertJobsPlatform } from '../jobs/process.js'
+import { isSupervisorProvenGone } from '../jobs/supervisor.js'
 import {
   jobCommandOutputPath,
   jobRecordPath,
@@ -74,9 +76,29 @@ function minutes(value: string): number
   return parsed
 }
 
-function describe(job: JobRecord, transcript = false): void
+const SUPERVISOR_CHECK_MS = 3_000
+
+function isActiveStatus(status: JobRecord['status']): boolean
 {
-  output(`Task ${job.id}: ${job.status}${job.phase ? ` (${job.phase})` : ''}`)
+  return status === 'queued' || status === 'running'
+}
+
+function orphanNote(id: string): string
+{
+  return `No live task supervisor owns task ${id}; run coral jobs resume ${id} or coral jobs cancel ${id} to reconcile it.`
+}
+
+function orphanListNote(): string
+{
+  return 'No live task supervisor owns queued/running tasks; run coral jobs resume <id> or coral jobs cancel <id> to reconcile.'
+}
+
+function describe(job: JobRecord, transcript = false, orphan = false): void
+{
+  output(
+    `Task ${job.id}: ${job.status}${orphan ? ' (no live supervisor)' : ''}${job.phase ? ` (${job.phase})` : ''}`
+  )
+  if (orphan) output(`Attention: ${orphanNote(job.id)}`)
   output(
     `Active time recorded: ${(job.consumedMs / 60_000).toFixed(2)} / ${job.spec.activeTimeLimitMs / 60_000} minutes; repairs: ${job.repairs} / ${job.spec.maxRepairs}`
   )
@@ -170,13 +192,9 @@ async function followLogs(
 {
   readJob(id)
   let cursor = options.after
-  do
+  let nextSupervisorCheck = 0
+  const emitEvents = () =>
   {
-    signal.throwIfAborted()
-    // settlement events are appended before the status, so reading the
-    // status first guarantees the final event is in this batch
-    const settled =
-      options.follow && !['queued', 'running'].includes(readJob(id).status)
     for (const event of readJobEvents(id, cursor))
     {
       if (options.json) process.stdout.write(`${JSON.stringify(event)}\n`)
@@ -184,7 +202,33 @@ async function followLogs(
         output(`[${event.at} #${event.sequence} ${event.type}] ${event.text}`)
       cursor = event.sequence
     }
+  }
+  do
+  {
+    signal.throwIfAborted()
+    // settlement events are appended before the status, so reading the
+    // status first guarantees the final event is in this batch
+    const settled = options.follow && !isActiveStatus(readJob(id).status)
+    emitEvents()
     if (!options.follow || settled) break
+    const now = performance.now()
+    if (now >= nextSupervisorCheck)
+    {
+      nextSupervisorCheck = now + SUPERVISOR_CHECK_MS
+      if (isSupervisorProvenGone())
+      {
+        // re-read once in case the supervisor settled the task and exited mid-poll
+        const fresh = readJob(id)
+        emitEvents()
+        if (isActiveStatus(fresh.status))
+        {
+          const note = orphanNote(id)
+          if (options.json) process.stderr.write(`${note}\n`)
+          else output(note)
+        }
+        break
+      }
+    }
     await delay(250, undefined, { signal })
   } while (!signal.aborted)
 }
@@ -294,10 +338,13 @@ export async function runJobsCli(args: string[]): Promise<number>
           process.stderr.write(
             'Inspecting the selected commit and preparing an editable task draft…\n'
           )
+        const cwd = resolve(options.cwd)
+        for (const issue of coralConfigIssues(cwd))
+          process.stderr.write(`${sanitizeUntrustedText(issue)}\n`)
         const job = await createJobPlan(
           {
             objective: await objectiveFromInput(objective, options.promptFile),
-            cwd: resolve(options.cwd),
+            cwd,
             ref: options.ref,
             model: options.model,
             host: options.host,
@@ -369,15 +416,34 @@ export async function runJobsCli(args: string[]): Promise<number>
     .option('--json', 'print task records as JSON')
     .action((options: { json?: boolean }) =>
     {
-      const { jobs, invalid } = listJobRecords()
-      if (options.json) json(jobs)
+      let { jobs, invalid } = listJobRecords()
+      let supervisorGone = false
+      if (jobs.some((job) => isActiveStatus(job.status)))
+      {
+        supervisorGone = isSupervisorProvenGone()
+        // re-read once in case the supervisor settled a task and exited mid-read
+        if (supervisorGone) ({ jobs, invalid } = listJobRecords())
+      }
+      const hasOrphan =
+        supervisorGone && jobs.some((job) => isActiveStatus(job.status))
+      if (options.json)
+      {
+        json(jobs)
+        if (hasOrphan) process.stderr.write(`${orphanListNote()}\n`)
+      }
       else if (jobs.length === 0 && invalid.length === 0)
         output('No coding tasks yet. Create one with coral jobs plan.')
       else
+      {
         for (const job of jobs)
+        {
+          const orphan = supervisorGone && isActiveStatus(job.status)
           output(
-            `${job.id}  ${job.status.padEnd(16)}  ${job.spec.objective.replace(/\s+/g, ' ')}`
+            `${job.id}  ${job.status.padEnd(16)}  ${job.spec.objective.replace(/\s+/g, ' ')}${orphan ? ' (no live supervisor)' : ''}`
           )
+        }
+        if (hasOrphan) output(orphanListNote())
+      }
       for (const record of invalid)
         process.stderr.write(
           `${record.id}  unreadable        ${sanitizeUntrustedText(record.error)}\n`
@@ -393,8 +459,16 @@ export async function runJobsCli(args: string[]): Promise<number>
     .option('--json', 'print task details, digest, and draft path as JSON')
     .action((id: string, options: { transcript?: boolean; json?: boolean }) =>
     {
-      const job = readJob(id)
+      let job = readJob(id)
+      let orphan = false
+      if (isActiveStatus(job.status) && isSupervisorProvenGone())
+      {
+        // re-read once in case the supervisor settled the task and exited mid-read
+        job = readJob(id)
+        orphan = isActiveStatus(job.status)
+      }
       if (options.json)
+      {
         json({
           job,
           digest: jobSpecDigest(job.spec),
@@ -403,7 +477,9 @@ export async function runJobsCli(args: string[]): Promise<number>
             ? { transcript: readJobSnapshot(id, job.snapshot) }
             : {}),
         })
-      else describe(job, options.transcript)
+        if (orphan) process.stderr.write(`${orphanNote(id)}\n`)
+      }
+      else describe(job, options.transcript, orphan)
     })
 
   command

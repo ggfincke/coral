@@ -164,6 +164,7 @@ export interface JobPlanOptions
 
 export type JobRequest =
   | { action: 'ping' }
+  | { action: 'retire_if_idle' }
   | { action: 'edit'; id: string; digest: string; spec: JobSpec }
   | {
       action: 'start'

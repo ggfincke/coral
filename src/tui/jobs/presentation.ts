@@ -67,12 +67,28 @@ function commandLines(title: string, commands: string[]): string[]
   ]
 }
 
-export function jobOverview(job: JobRecord, now: number): string[]
+export function jobOverview(
+  job: JobRecord,
+  now: number,
+  supervisorGone = false
+): string[]
 {
+  const orphaned =
+    supervisorGone && (job.status === 'queued' || job.status === 'running')
   const consumed =
     job.consumedMs +
-    (job.activeSince ? Math.max(0, now - Date.parse(job.activeSince)) : 0)
+    (job.activeSince && !orphaned
+      ? Math.max(0, now - Date.parse(job.activeSince))
+      : 0)
   const lines = [
+    ...(orphaned
+      ? [
+          style('warning')(
+            `No live task supervisor owns this task; press c to cancel or run coral jobs resume ${job.id} to reconcile it.`
+          ),
+          '',
+        ]
+      : []),
     style('primary').bold('Objective'),
     revealUntrustedText(job.spec.objective),
     '',
@@ -160,7 +176,8 @@ export function jobDetailLines(
   events: JobEvent[],
   snapshot: SessionData | undefined,
   diff: string,
-  presenter: ToolCallPresenter
+  presenter: ToolCallPresenter,
+  supervisorGone = false
 ): string[]
 {
   let lines: string[]
@@ -217,6 +234,6 @@ export function jobDetailLines(
       diff || 'Loading staged, unstaged, and untracked changes…',
       width
     )
-  else lines = jobOverview(job, now)
+  else lines = jobOverview(job, now, supervisorGone)
   return physicalLines(lines, width)
 }
