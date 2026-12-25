@@ -85,6 +85,11 @@ export function readControlChange(
     throw invalidAcpParams('Invalid settings for the selected model')
   const values = isPlainObject(bundled) ? bundled : {}
   const individual = isControl(request.configId)
+  const local = parseModelRef(model).provider === 'ollama'
+  if (individual && !local)
+    throw invalidAcpParams(
+      'These settings do not apply to the selected backend'
+    )
   const thinking = individual
     ? request.configId === THINKING
       ? request.value
@@ -104,9 +109,7 @@ export function readControlChange(
   ] as const)
   const contextProfile = optionalChoice(profile, CONTEXT_PROFILES)
   const effort = optionalChoice(values.effort, HOSTED_EFFORTS)
-  if (
-    parseModelRef(model).provider === 'ollama' ? effort : mode || contextProfile
-  )
+  if (local ? effort : mode || contextProfile)
     throw invalidAcpParams(
       'These settings do not apply to the selected backend'
     )

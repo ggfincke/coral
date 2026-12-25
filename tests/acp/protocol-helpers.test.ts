@@ -193,14 +193,17 @@ test('event projection preserves exact tool identity and session permission', as
     await events.onToolApproval('search_code', args, undefined, undefined),
     false
   )
+  events.onToolStart?.(0)
   events.onToolResult('search_code', 'match', undefined, 0)
   await projection.drain()
 
   assert.equal(permissionRequests.length, 1)
-  assert.equal(notifications.length, 2)
+  assert.equal(notifications.length, 3)
+  const toolCallId = (notifications[0]!.update as { toolCallId: string })
+    .toolCallId
   assert.deepEqual(notifications[0]!.update, {
     sessionUpdate: 'tool_call',
-    toolCallId: (notifications[0]!.update as { toolCallId: string }).toolCallId,
+    toolCallId,
     title: 'search_code',
     kind: 'search',
     status: 'pending',
@@ -209,6 +212,11 @@ test('event projection preserves exact tool identity and session permission', as
       toolName: 'search_code',
       arguments: args,
     },
+  })
+  assert.deepEqual(notifications[1]!.update, {
+    sessionUpdate: 'tool_call_update',
+    toolCallId,
+    status: 'in_progress',
   })
   assert.deepEqual(
     (
