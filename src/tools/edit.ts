@@ -45,7 +45,9 @@ function formatEditRefusal(
     case 'repeated_lines':
       return `${normalized}, & new_string reorders or repeats its lines, so Coral can't map them to file lines. Re-read that region & copy old_string exactly incl. indentation.`
     case 'indent_mismatch':
-      return `${normalized}, & tabs meet spaces in the indentation of old_string, new_string, or that file region, so changed lines can't be re-indented safely. Re-read that region & resend both strings w/ the file's exact indentation.`
+      return `${normalized}, & its indentation doesn't map to that file region one way (tabs meet spaces, or a level could mean two things), so changed lines can't be re-indented safely. Re-read that region & resend both strings w/ the file's exact indentation.`
+    case 'line_endings':
+      return `${path} uses CRLF line endings, which edit_file keeps, so this edit changes nothing. Use write_file or bash to convert them.`
     case 'multiple':
       return `Found ${count} matches in ${path} — provide more context to uniquely identify the target, or set replace_all to true`
     case 'empty':
@@ -124,7 +126,8 @@ export const editTool: Tool = {
         ),
       }
     }
-    const updated = result.after
+    // half a surrogate pair is written as U+FFFD; keep the text undo will find
+    const updated = result.after.toWellFormed()
     const updatedBytes = Buffer.byteLength(updated, 'utf-8')
     // fail closed for in-workspace edits; outside-workspace skips undo capture
     if (!allowOutside && updatedBytes > TEXT_FILE_READ_LIMIT_BYTES)
@@ -140,7 +143,10 @@ export const editTool: Tool = {
 
     try
     {
-      await overwriteRegularFile(path, updated, { root: allowed.root })
+      await overwriteRegularFile(path, updated, {
+        root: allowed.root,
+        original: content,
+      })
       context?.observeFile?.(path, updated)
     }
     catch (err)

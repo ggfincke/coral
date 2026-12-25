@@ -5,8 +5,9 @@ import type { Tool, ToolExecutionContext, ToolResult } from './tool.js'
 import {
   execRipgrep,
   NO_MATCHING_FILES_MESSAGE,
+  planGlob,
   resolveRgSearchTarget,
-  RG_EXCLUDE_GIT_DIR,
+  rgScopeArgs,
 } from './ripgrep-utils.js'
 
 const MAX_FILES = 100
@@ -14,7 +15,7 @@ const MAX_FILES = 100
 export const globTool: Tool = {
   name: 'glob',
   description:
-    'Find files by name/path glob pattern. Returns matching file paths sorted by modification time (newest first). Requires ripgrep (rg) to be installed.',
+    'Find files by name/path glob pattern. Returns matching file paths sorted by modification time (newest first). Files skipped by ignore rules (.gitignore) are left out; pass an ignored folder or file as path to look there. Requires ripgrep (rg) to be installed.',
   subagentSafe: true,
   parallelSafe: true,
   // the path shows too, so an outside-workspace search names where it looks
@@ -33,7 +34,7 @@ export const globTool: Tool = {
       pattern: {
         type: 'string',
         description:
-          "Glob pattern to match files (e.g., '**/*.ts', 'src/**/test*')",
+          "Glob pattern to match files, relative to path (e.g., '**/*.ts', 'src/**/test*')",
       },
       path: {
         type: 'string',
@@ -45,35 +46,33 @@ export const globTool: Tool = {
   async execute(args, context?: ToolExecutionContext): Promise<ToolResult>
   {
     const pattern = args.pattern as string
-    const { searchPath, cwd, isProjectPath, error } =
-      await resolveRgSearchTarget(
-        args.path as string | undefined,
-        context?.cwd,
-        context?.allowOutsideWorkspace === true
-      )
-    if (error)
+    const target = await resolveRgSearchTarget(
+      args.path as string | undefined,
+      context?.cwd,
+      context?.allowOutsideWorkspace === true
+    )
+    if (target.error)
     {
-      return { output: '', error }
+      return { output: '', error: target.error }
     }
 
+    const plan = planGlob(pattern, target)
     const rgArgs = [
       '--files',
-      '--hidden',
       '--sortr=modified',
-      '--glob',
-      pattern,
-      ...RG_EXCLUDE_GIT_DIR,
+      ...plan.args,
+      ...rgScopeArgs(target),
     ]
 
     // '--' ends rg options so a model-supplied path can never act as a flag
-    if (searchPath !== '.') rgArgs.push('--', searchPath)
+    if (target.searchPath !== '.') rgArgs.push('--', target.searchPath)
 
-    const result = await execRipgrep(rgArgs, NO_MATCHING_FILES_MESSAGE, {
-      cwd: isProjectPath ? cwd : undefined,
+    return execRipgrep(rgArgs, NO_MATCHING_FILES_MESSAGE, {
+      target,
+      overridesIgnore: plan.overridesIgnore,
       signal: context?.signal,
       maxItems: MAX_FILES,
       label: 'files',
     })
-    return result
   },
 }

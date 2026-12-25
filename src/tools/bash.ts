@@ -52,11 +52,11 @@ function failureCause(result: ProcessGroupResult, timeout: number): string
   if (result.launchError) return `[could not start: ${result.launchError}]`
   if (result.stopped === 'timeout')
   {
-    return `[timed out after ${timeout} ms; the command and its child processes were stopped]`
+    return `[timed out after ${timeout} ms; the command and its process group were stopped]`
   }
   if (result.stopped === 'abort')
   {
-    return '[cancelled; the command and its child processes were stopped]'
+    return '[cancelled; the command and its process group were stopped]'
   }
   if (result.signal) return `[killed by ${result.signal}]`
   return `[exit code ${String(result.exitCode)}]`
@@ -73,9 +73,22 @@ function failureError(result: ProcessGroupResult, timeout: number): string
   return `${cause}\n${capToolOutput(stderr, budget, { preserveTail: true })}`
 }
 
+// append the notice when a background process outlived the command, since its
+// failure would otherwise never be seen
+function withBackgroundNote(
+  output: string,
+  result: ProcessGroupResult
+): string
+{
+  if (!result.outputOpen) return output
+  const gap = output && !output.endsWith('\n') ? '\n' : ''
+  return `${output}${gap}[a background process is still running; its later output is not captured]`
+}
+
 export const bashTool: Tool = {
   name: 'bash',
-  description: 'Execute a bash command and return its output.',
+  description:
+    'Execute a bash command and return its output. Every call starts in the workspace root, so a cd or export does not carry over. What a background process prints after the command returns is lost unless redirected to a file.',
   display: { label: 'Shell', summarize: (args) => String(args.command ?? '') },
   parameters: {
     type: 'object',
@@ -120,11 +133,13 @@ export const bashTool: Tool = {
     })
     if (result.exitCode !== 0 || result.stopped || result.launchError)
     {
-      return { output: result.stdout, error: failureError(result, timeout) }
+      return {
+        output: withBackgroundNote(result.stdout, result),
+        error: failureError(result, timeout),
+      }
     }
 
-    return {
-      output: result.stdout + (result.stderr ? `\n${result.stderr}` : ''),
-    }
+    const output = result.stdout + (result.stderr ? `\n${result.stderr}` : '')
+    return { output: withBackgroundNote(output, result) || '(no output)' }
   },
 }

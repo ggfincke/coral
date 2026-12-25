@@ -5,13 +5,16 @@ import { spawn } from 'node:child_process'
 import { platform } from 'node:os'
 import { toErrorMessage } from './errors.js'
 
-export interface ClipboardResult
-{
-  ok: boolean
-  error?: string
-  // transport that accepted the payload, for diagnosable copy feedback
-  via?: string
-}
+// what is known to have taken the text: tmux & the terminal accept a copy
+// w/o saying whether it reached the system clipboard
+export type ClipboardTarget = 'clipboard' | 'tmux' | 'terminal'
+
+type TransportResult = { ok: true } | { ok: false; error: string }
+
+// via names the transport that accepted the payload, for diagnosable feedback
+export type ClipboardResult =
+  | { ok: true; via: string; target: ClipboardTarget }
+  | { ok: false; error: string }
 
 interface ClipboardCommand
 {
@@ -19,7 +22,7 @@ interface ClipboardCommand
   args: string[]
 }
 
-// ordered candidate commands per platform; use the first available command
+// ordered candidate commands per platform; the first one that works is used
 function clipboardCommands(): ClipboardCommand[]
 {
   switch (platform())
@@ -38,39 +41,68 @@ function clipboardCommands(): ClipboardCommand[]
   }
 }
 
-// missing-binary errors so the caller can fall through to the next candidate
+// a missing binary says less than a real failure, so its error is not reported
 function isMissingCommand(error: string): boolean
 {
   return /ENOENT/.test(error)
 }
 
-// pipe text into one clipboard command; resolves ok on a clean exit
+// a command that never exits must not hold the turn or shutdown
+const COMMAND_TIMEOUT_MS = 5_000
+// how long a failed command's error text may trail its exit
+const STDERR_GRACE_MS = 250
+
+// pipe text into one clipboard command; resolves ok on a clean exit. wl-copy,
+// xclip, & xsel leave a server behind that holds inherited pipes open, so
+// this settles on exit & never waits for close
 function pipeToCommand(
   command: ClipboardCommand,
-  text: string
-): Promise<ClipboardResult>
+  text: string,
+  signal?: AbortSignal
+): Promise<TransportResult>
 {
   return new Promise((resolve) =>
   {
-    const child = spawn(command.file, command.args)
+    const child = spawn(command.file, command.args, {
+      stdio: ['pipe', 'ignore', 'pipe'],
+      timeout: COMMAND_TIMEOUT_MS,
+      killSignal: 'SIGKILL',
+      signal,
+    })
     let stderr = ''
+    let settled = false
+    let grace: ReturnType<typeof setTimeout> | undefined
+    const settle = (result: TransportResult): void =>
+    {
+      settled = true
+      clearTimeout(grace)
+      child.stdin?.destroy()
+      child.stderr?.destroy()
+      resolve(result)
+    }
 
     child.on('error', (err) =>
-    {
-      resolve({ ok: false, error: toErrorMessage(err) })
-    })
+      settle({ ok: false, error: toErrorMessage(err) })
+    )
     child.stderr?.on('data', (chunk) =>
     {
       stderr += String(chunk)
     })
-    child.on('close', (code) =>
+    child.on('exit', (code, killedBy) =>
     {
+      if (settled) return
       if (code === 0)
       {
-        resolve({ ok: true })
+        settle({ ok: true })
         return
       }
-      resolve({ ok: false, error: stderr.trim() || `exited with code ${code}` })
+      const reason = killedBy
+        ? `${command.file} was stopped by ${killedBy}`
+        : `exited with code ${code}`
+      const fail = (): void =>
+        settle({ ok: false, error: stderr.trim() || reason })
+      grace = setTimeout(fail, STDERR_GRACE_MS)
+      child.once('close', fail)
     })
 
     // swallow EPIPE when the command never spawned (ENOENT already reported)
@@ -126,7 +158,7 @@ export function tmuxLoadBufferArgs(env: ClipboardEnv): string[]
 
 // write an escape sequence straight to the terminal; optimistic-ok since most
 // terminals silently ignore unsupported sequences
-function writeToStdout(sequence: string): Promise<ClipboardResult>
+function writeToStdout(sequence: string): Promise<TransportResult>
 {
   return new Promise((resolve) =>
   {
@@ -148,65 +180,66 @@ function writeToStdout(sequence: string): Promise<ClipboardResult>
   })
 }
 
-type EnvReader = () => ClipboardEnv
-
-async function copyToClipboardWithEnv(
+// try each native clipboard command until one takes the text
+async function copyWithNativeCommand(
   text: string,
-  readEnv: EnvReader
+  signal?: AbortSignal
 ): Promise<ClipboardResult>
 {
-  const env = readEnv()
-  const ssh = overSsh(env)
-
-  // inside tmux, load-buffer feeds the server buffer (& system via -w); it is
-  // the only native path that works without terminal clipboard integration
-  if (inTmux(env))
+  let error = 'no clipboard command available'
+  for (const command of clipboardCommands())
   {
-    const result = await pipeToCommand(
-      { file: 'tmux', args: tmuxLoadBufferArgs(env) },
-      text
-    )
-    if (result.ok) return { ...result, via: 'tmux load-buffer' }
+    const result = await pipeToCommand(command, text, signal)
+    if (result.ok) return { ok: true, via: command.file, target: 'clipboard' }
+    if (signal?.aborted) break
+    if (!isMissingCommand(result.error)) error = result.error
   }
-
-  // local runs trust native binaries first; remote runs skip straight to
-  // escape-sequence transports because the binaries would target the wrong host
-  let lastError = ssh
-    ? 'clipboard binaries unavailable over ssh'
-    : 'no clipboard command available'
-  if (!ssh)
-  {
-    for (const command of clipboardCommands())
-    {
-      const result = await pipeToCommand(command, text)
-      if (result.ok) return { ...result, via: command.file }
-      lastError = result.error ?? lastError
-      // only keep trying candidates when the binary is simply absent
-      if (!isMissingCommand(lastError)) break
-    }
-  }
-
-  // escape-sequence fallback: bare OSC 52 normally; DCS-wrapped so tmux
-  // forwards it to the outer terminal intact
-  const wrapped = inTmux(env)
-  const sequence = wrapped
-    ? wrapOsc52ForTmux(encodeOsc52(text))
-    : encodeOsc52(text)
-  const result = await writeToStdout(sequence)
-  if (result.ok)
-  {
-    return {
-      ok: true,
-      via: wrapped ? 'OSC 52 (tmux passthrough)' : 'OSC 52',
-    }
-  }
-
-  return { ok: false, error: lastError }
+  return { ok: false, error }
 }
 
 // copy text to the clipboard trying transports in reliability order:
 // tmux buffer -> local natives -> OSC 52 (bare or tmux-wrapped)
-export async function copyToClipboard(text: string): Promise<ClipboardResult>
+export async function copyToClipboard(
+  text: string,
+  signal?: AbortSignal
+): Promise<ClipboardResult>
 {
-  return copyToClipboardWithEnv(text, () => process.env as ClipboardEnv)
+  const env = process.env as ClipboardEnv
+  const cancelled = { ok: false, error: 'cancelled' } as const
+
+  // inside tmux, load-buffer feeds the server buffer & w/ -w the terminal too;
+  // w/o -w only tmux has the text, so the system transports still run
+  let tmuxCopy: ClipboardResult | undefined
+  if (inTmux(env))
+  {
+    const args = tmuxLoadBufferArgs(env)
+    const result = await pipeToCommand({ file: 'tmux', args }, text, signal)
+    if (result.ok)
+      tmuxCopy = { ok: true, via: 'tmux load-buffer', target: 'tmux' }
+    if (tmuxCopy && !isItermTerminal(env)) return tmuxCopy
+    if (signal?.aborted) return cancelled
+  }
+
+  // local runs trust native binaries first; remote runs skip straight to
+  // escape-sequence transports because the binaries would target the wrong host
+  let error = 'clipboard binaries unavailable over ssh'
+  if (!overSsh(env))
+  {
+    const native = await copyWithNativeCommand(text, signal)
+    if (native.ok) return native
+    if (signal?.aborted) return cancelled
+    error = native.error
+  }
+
+  // escape-sequence fallback: bare OSC 52 normally; DCS-wrapped so tmux
+  // forwards it to the outer terminal intact when allow-passthrough is on
+  const wrapped = inTmux(env)
+  const sequence = encodeOsc52(text)
+  const sent = await writeToStdout(
+    wrapped ? wrapOsc52ForTmux(sequence) : sequence
+  )
+  if (tmuxCopy) return tmuxCopy
+  if (!sent.ok) return { ok: false, error }
+  const via = wrapped ? 'OSC 52 (tmux passthrough)' : 'OSC 52'
+  return { ok: true, via, target: 'terminal' }
 }

@@ -5,11 +5,14 @@ import type { Tool, ToolExecutionContext, ToolResult } from './tool.js'
 import {
   execRipgrep,
   NO_MATCHES_MESSAGE,
+  planGlob,
   resolveRgSearchTarget,
-  RG_EXCLUDE_GIT_DIR,
+  rgScopeArgs,
 } from './ripgrep-utils.js'
 
 const MAX_RESULTS = 200
+// longer lines (minified bundles, one-line JSON) show only their start
+const MAX_LINE_BYTES = 2000
 
 function normalizeProjectGrepOutput(output: string): string
 {
@@ -19,7 +22,7 @@ function normalizeProjectGrepOutput(output: string): string
 export const grepTool: Tool = {
   name: 'grep',
   description:
-    'Search file contents by regex pattern. Returns matching lines w/ file paths & line numbers. Requires ripgrep (rg) to be installed.',
+    'Search file contents by regex pattern. Returns matching lines w/ file paths & line numbers. Files skipped by ignore rules (.gitignore) are left out; pass an ignored folder or file as path to search it. Requires ripgrep (rg) to be installed.',
   subagentSafe: true,
   parallelSafe: true,
   display: {
@@ -42,7 +45,7 @@ export const grepTool: Tool = {
       include: {
         type: 'string',
         description:
-          "Glob pattern to filter files (e.g., '*.ts', '*.{js,jsx}')",
+          "Glob pattern to filter files, relative to path (e.g., '*.ts', '*.{js,jsx}')",
       },
     },
     required: ['pattern'],
@@ -50,46 +53,44 @@ export const grepTool: Tool = {
   async execute(args, context?: ToolExecutionContext): Promise<ToolResult>
   {
     const pattern = args.pattern as string
-    const { searchPath, cwd, isProjectPath, error } =
-      await resolveRgSearchTarget(
-        args.path as string | undefined,
-        context?.cwd,
-        context?.allowOutsideWorkspace === true
-      )
-    if (error)
+    const target = await resolveRgSearchTarget(
+      args.path as string | undefined,
+      context?.cwd,
+      context?.allowOutsideWorkspace === true
+    )
+    if (target.error)
     {
-      return { output: '', error }
+      return { output: '', error: target.error }
     }
     const include = args.include as string | undefined
+    const plan = include ? planGlob(include, target) : undefined
+    const overridesIgnore = plan?.overridesIgnore === true
 
     const rgArgs = [
       '-n',
       '-H',
-      '--hidden',
-      '--no-messages',
+      `--max-columns=${MAX_LINE_BYTES}`,
+      '--max-columns-preview',
       '--regexp',
       pattern,
+      ...(plan?.args ?? []),
+      ...rgScopeArgs(target),
     ]
-
-    if (include)
-    {
-      rgArgs.push('--glob', include)
-    }
-    rgArgs.push(...RG_EXCLUDE_GIT_DIR)
+    // a NUL after the path lets the ignore check read it safely
+    if (overridesIgnore) rgArgs.push('--null')
 
     // '--' ends rg options so a model-supplied path can never act as a flag
-    rgArgs.push('--', searchPath)
+    rgArgs.push('--', target.searchPath)
 
     const result = await execRipgrep(rgArgs, NO_MATCHES_MESSAGE, {
-      cwd: isProjectPath ? cwd : undefined,
+      target,
+      overridesIgnore,
       signal: context?.signal,
       maxItems: MAX_RESULTS,
       label: 'matches',
     })
-    if (result.error || result.output === NO_MATCHES_MESSAGE) return result
+    if (result.error || !target.isProjectPath) return result
 
-    return isProjectPath
-      ? { output: normalizeProjectGrepOutput(result.output) }
-      : result
+    return { output: normalizeProjectGrepOutput(result.output) }
   },
 }
