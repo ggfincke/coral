@@ -2,6 +2,7 @@
 // parse interactive CLI args and render the TUI
 
 import { resolve } from 'node:path'
+import chalk from 'chalk'
 import { isSessionDirectory, sameWorkspace } from '../session/resume.js'
 import type { CliOptions } from './args.js'
 import { loadPrefs } from '../config/prefs.js'
@@ -36,6 +37,8 @@ export async function runInteractiveCli(
     process.exitCode = 1
     return
   }
+  // chalk reads FORCE_COLOR but not NO_COLOR
+  if (noColorRequested()) chalk.level = 0
   // resolve theme: --theme flag > saved prefs > default for the background
   let themeChosen = true
   if (opts.theme)
@@ -220,12 +223,17 @@ export async function runInteractiveCli(
     },
     (props) =>
     {
-      render(createElement(App, props), {
+      const app = render(createElement(App, props), {
         stdin: tapTerminalControls(stdin),
         exitOnCtrlC: false,
         // kitty keyboard protocol is opt-in; the tokenizer learns CSI-u
         // shapes independently (src/tui/input/keypress.ts)
         kittyKeyboard: kittyKeyboardOptIn() ? { mode: 'enabled' } : undefined,
+      })
+      // Ink prints an error thrown while rendering & then ends as if all was well
+      app.waitUntilExit().catch(() =>
+      {
+        process.exitCode ||= 1
       })
     },
     (message) => console.error(message)

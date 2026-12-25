@@ -2,7 +2,7 @@
 // run one deterministic headless Agent turn and emit machine-readable evidence
 
 import { randomUUID } from 'node:crypto'
-import { access, constants, mkdir, stat } from 'node:fs/promises'
+import { access, constants, stat } from 'node:fs/promises'
 import { createReadStream } from 'node:fs'
 import type { Readable } from 'node:stream'
 import { dirname, resolve } from 'node:path'
@@ -30,7 +30,7 @@ import { allTools, subagentTools } from '../tools/registry.js'
 import type { Tool } from '../tools/tool.js'
 import { toErrorMessage } from '../utils/errors.js'
 import { agentsHomePath } from '../utils/agents-home.js'
-import { writeUserJsonFile } from '../utils/json.js'
+import { resolveUserFile, writeUserJsonFile } from '../utils/json.js'
 import { sanitizeUntrustedText } from '../utils/untrusted-text.js'
 
 export type ExecStatus =
@@ -243,6 +243,7 @@ export async function runCoralExec(
     mcpMode: mcp ? 'ask' : 'off',
     mcpConfig: mcp ? resolveMcpConfig() : { servers: [], issues: [] },
     verifyEdits: false,
+    interactive: false,
     think: options.think ?? true,
     skills,
     userInstructions: loadUserInstructions(agentsHome),
@@ -478,14 +479,7 @@ async function resolveExecPrompt(
 // find a target the final write cannot replace before a turn is spent on it
 async function checkResultFile(path: string): Promise<void>
 {
-  await mkdir(dirname(path), { recursive: true })
-  await access(dirname(path), constants.W_OK | constants.X_OK)
-  const target = await stat(path).catch((error: NodeJS.ErrnoException) =>
-  {
-    if (error.code === 'ENOENT') return undefined
-    throw error
-  })
-  if (target && !target.isFile()) throw new Error(`not a regular file: ${path}`)
+  await access(dirname(resolveUserFile(path)), constants.W_OK | constants.X_OK)
 }
 
 // what a shell reports for a command each of these ended; SIGPIPE stands for a
