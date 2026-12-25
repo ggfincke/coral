@@ -1,6 +1,8 @@
 // src/tui/session/agent-session.ts
 // construct primary Agents, bridge persisted sessions, & generate titles
 
+import { createHash } from 'node:crypto'
+import { SessionPersistenceError } from '../../session/errors.js'
 import { isSessionDirectory } from '../../session/resume.js'
 import { Agent } from '../../agent/agent.js'
 import type { AgentInferenceClient } from '../../agent/inference-client.js'
@@ -11,6 +13,7 @@ import type { McpMode } from '../../mcp/types.js'
 import {
   createSession,
   derivedSessionTitle,
+  findSessionFile,
   loadSession,
   saveSession,
 } from '../../session/store.js'
@@ -91,10 +94,45 @@ export function buildPrimaryAgent(options: PrimaryAgentOptions): Agent
       lastCompactedAt: options.restored.meta.lastCompactedAt,
     })
     agent.restoreUndoStack(options.restored.undo, options.restored.redo)
+    savedStates.set(agent, {
+      id: options.restored.meta.id,
+      print: statePrint(captureSessionState(agent)),
+    })
   }
   return agent
 }
 
+type AgentSessionState = ReturnType<typeof captureSessionState>
+
+function captureSessionState(agent: Agent)
+{
+  return {
+    model: agent.getModel(),
+    cwd: agent.getCwd(),
+    messages: agent.getMessages(),
+    todos: agent.getTodos(),
+    ...agent.exportUndoStateForPersistence(),
+    sessionCost: agent.getSessionCost(),
+    compactionCount: agent.getCompactionCount(),
+    lastCompactedAt: agent.getLastCompactedAt() ?? undefined,
+  }
+}
+
+// what each Agent last loaded or saved, so an idle one never rewrites its file
+const savedStates = new WeakMap<Agent, { id: string; print: string }>()
+
+// the system message follows project files, so a change there is no new work
+function statePrint(state: AgentSessionState): string
+{
+  const messages = state.messages.filter(({ role }) => role !== 'system')
+  return createHash('sha256')
+    .update(JSON.stringify({ ...state, messages }))
+    .digest('hex')
+}
+
+// save the conversation unless it is the one already on disk. returns the
+// session it is bound to now, which is a new one if the file was changed
+// elsewhere, or null after reporting a failure
 export function persistAgentSession(
   agent: Agent,
   target: SessionMeta | null,
@@ -103,45 +141,21 @@ export function persistAgentSession(
 {
   try
   {
-    const messages = agent.getMessages()
-    const model = agent.getModel()
-    const cwd = agent.getCwd()
-    const todos = agent.getTodos()
-    const { undo, redo } = agent.exportUndoStateForPersistence()
-    const metaHint = {
-      compactionCount: agent.getCompactionCount(),
-      lastCompactedAt: agent.getLastCompactedAt() ?? undefined,
-      ...(target
-        ? {
-            createdAt: target.createdAt,
-            title: target.title,
-          }
-        : {}),
-    }
-
-    return target
-      ? saveSession(
-          target.id,
-          model,
-          cwd,
-          messages,
-          metaHint,
-          todos,
-          undo,
-          redo,
-          agent.getSessionCost()
-        )
-      : createSession(
-          model,
-          cwd,
-          messages,
-          todos,
-          undo,
-          redo,
-          undefined,
-          metaHint,
-          agent.getSessionCost()
-        )
+    const state = captureSessionState(agent)
+    const print = statePrint(state)
+    const known = savedStates.get(agent)
+    if (
+      target &&
+      known?.id === target.id &&
+      known.print === print &&
+      findSessionFile(target.id)
+    )
+      return target
+    const saved = target
+      ? saveOrCopySession(state, target)
+      : createFromState(state)
+    savedStates.set(agent, { id: saved.id, print })
+    return saved
   }
   catch (error)
   {
@@ -149,6 +163,62 @@ export function persistAgentSession(
     onError?.(error)
     return null
   }
+}
+
+// both sides keep their turns when another process saved this session since:
+// the file stays as it is & this conversation goes on under a new id
+function saveOrCopySession(
+  state: AgentSessionState,
+  target: SessionMeta
+): SessionMeta
+{
+  try
+  {
+    return saveSession(
+      target.id,
+      state.model,
+      state.cwd,
+      state.messages,
+      {
+        createdAt: target.createdAt,
+        title: target.title,
+        compactionCount: state.compactionCount,
+        lastCompactedAt: state.lastCompactedAt,
+      },
+      state.todos,
+      state.undo,
+      state.redo,
+      state.sessionCost,
+      target.updatedAt
+    )
+  }
+  catch (error)
+  {
+    if (
+      error instanceof SessionPersistenceError &&
+      error.code === 'session_changed'
+    )
+      return createFromState(state, target.title)
+    throw error
+  }
+}
+
+function createFromState(
+  state: AgentSessionState,
+  title?: string
+): SessionMeta
+{
+  return createSession(
+    state.model,
+    state.cwd,
+    state.messages,
+    state.todos,
+    state.undo,
+    state.redo,
+    title,
+    state,
+    state.sessionCost
+  )
 }
 
 export type ForkSessionResult =

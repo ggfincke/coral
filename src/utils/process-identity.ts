@@ -17,14 +17,21 @@ const LINUX_START_TIME = /^([0-9a-f-]{36}):(\d+):(\d+)$/
 // the lease check runs inside a SQLite write transaction, so bound the spawn
 const SYNC_READ_TIMEOUT_MS = 1_000
 const BOOT_ID = /^[0-9a-f-]{36}$/
+// never equal to recorded start ticks, which are digits only
+const EXITED = 'exited'
 let bootIdentityValue: Promise<string | undefined> | undefined
+
+// a zombie has exited and only waits for its parent to collect it
+function isZombieRow(row: string): boolean
+{
+  return row.split(/\s+/).at(-1)!.startsWith('Z')
+}
 
 // "<lstart> <pgid>" from one ps row; a missing or zombie process reads as gone
 function identityFromRow(row: string): string | undefined
 {
-  if (!row) return undefined
+  if (!row || isZombieRow(row)) return undefined
   const state = row.split(/\s+/).at(-1)!
-  if (state.startsWith('Z')) return undefined
   return row.slice(0, -state.length).trim() || undefined
 }
 
@@ -58,7 +65,7 @@ function linuxPidNamespace(): string | undefined
 }
 
 // procfs start ticks count from boot, so a wall-clock step never moves them
-// the way it moves ps lstart; undefined for a gone, zombie, or unreadable entry
+// the way it moves ps lstart; EXITED for a zombie, undefined when unreadable
 function linuxStartTicks(procEntry: string): string | undefined
 {
   try
@@ -67,8 +74,8 @@ function linuxStartTicks(procEntry: string): string | undefined
     // fields after "(comm)" start at state (field 3); starttime is field 22
     const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ')
     const ticks = fields[19]
-    if (fields[0] === 'Z' || !ticks || !/^\d+$/.test(ticks)) return undefined
-    return ticks
+    if (fields[0] === 'Z' || fields[0] === 'X') return EXITED
+    return ticks && /^\d+$/.test(ticks) ? ticks : undefined
   }
   catch
   {
@@ -108,7 +115,7 @@ function isLinuxRecordGone(
 }
 
 // only ESRCH proves absence; EPERM means some process holds the pid
-function isPidAbsent(pid: number): boolean
+export function isPidAbsent(pid: number): boolean
 {
   try
   {
@@ -121,26 +128,26 @@ function isPidAbsent(pid: number): boolean
   }
 }
 
-function psStartTime(pid: number): string | undefined
+function readPsRow(pid: number): string
 {
   try
   {
-    const row = execFileSync(
-      PS_PATH,
-      ['-p', String(pid), ...IDENTITY_COLUMNS],
-      {
-        env: PS_ENV,
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'ignore'],
-        timeout: SYNC_READ_TIMEOUT_MS,
-      }
-    )
-    return PS_START_TIME.exec(identityFromRow(row.trim()) ?? '')?.[0]
+    return execFileSync(PS_PATH, ['-p', String(pid), ...IDENTITY_COLUMNS], {
+      env: PS_ENV,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: SYNC_READ_TIMEOUT_MS,
+    }).trim()
   }
   catch
   {
-    return undefined
+    return ''
   }
+}
+
+function startTimeFromRow(row: string): string | undefined
+{
+  return PS_START_TIME.exec(identityFromRow(row) ?? '')?.[0]
 }
 
 // an opaque start time for this process, equal only for the same process in
@@ -156,12 +163,13 @@ export function ownProcessStartTime(): string | undefined
       ? `${bootId}:${namespace}:${ticks}`
       : undefined
   }
-  if (process.platform === 'darwin') return psStartTime(process.pid)
+  if (process.platform === 'darwin')
+    return startTimeFromRow(readPsRow(process.pid))
   return undefined
 }
 
 // whether a pid recorded w/ a start time is conclusively no longer that
-// process: absent, or running one whose known start time differs. any value
+// process: absent, a zombie, or one whose known start time differs. a value
 // that is not a known start time for this platform only recovers on absence
 export function isRecordedProcessGone(
   pid: number,
@@ -175,7 +183,9 @@ export function isRecordedProcessGone(
   if (process.platform !== 'darwin') return false
   if (PS_START_TIME.exec(recordedStartTime)?.[0] !== recordedStartTime)
     return false
-  const liveStartTime = psStartTime(pid)
+  const row = readPsRow(pid)
+  if (row && isZombieRow(row)) return true
+  const liveStartTime = startTimeFromRow(row)
   return liveStartTime !== undefined && liveStartTime !== recordedStartTime
 }
 

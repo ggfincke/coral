@@ -2,16 +2,17 @@
 // exclusive owner-token leases for provider session runtimes
 
 import { randomUUID } from 'node:crypto'
-import { chmodSync } from 'node:fs'
+import { chmodSync, existsSync } from 'node:fs'
 import { hostname } from 'node:os'
 import Database from 'better-sqlite3'
 import { coralHomePath } from '../utils/coral-home.js'
+import { toErrorMessage } from '../utils/errors.js'
 import { ensurePrivateDir } from '../utils/fs.js'
 import {
   isRecordedProcessGone,
   ownProcessStartTime,
 } from '../utils/process-identity.js'
-import { SessionPersistenceError } from './errors.js'
+import { SessionPersistenceError, sessionWriteError } from './errors.js'
 import {
   isValidSessionId,
   type ProcessSessionRuntimeIdentity,
@@ -158,7 +159,7 @@ function clearRecoverableLease(
   {
     throw new SessionPersistenceError(
       'session_in_use',
-      `Session ${sessionId} is already in use`,
+      `Session ${sessionId} is already in use by another Coral process`,
       { sessionId }
     )
   }
@@ -174,6 +175,30 @@ function clearRecoverableLease(
       `Session ${sessionId} lease changed during recovery`,
       { sessionId }
     )
+  }
+}
+
+// whether a live process holds this session. it never creates the lease file,
+// & an unusable one answers no: opening only reads, and the next save names it
+export function isSessionInUse(sessionId: string): boolean
+{
+  if (!isValidSessionId(sessionId) || !existsSync(leasesPath())) return false
+  try
+  {
+    const database = openLeaseDatabase()
+    try
+    {
+      const row = leaseRow(database, sessionId)
+      return row !== undefined && !isConservativelyStale(row)
+    }
+    finally
+    {
+      database.close()
+    }
+  }
+  catch
+  {
+    return false
   }
 }
 
@@ -201,7 +226,7 @@ function deleteOwnedLease(sessionId: string, ownerToken: string): boolean
     if (error instanceof SessionPersistenceError) throw error
     throw new SessionPersistenceError(
       'lease_failed',
-      `Could not release session ${sessionId} lease`,
+      `Could not release session ${sessionId} lease in ${leasesPath()}: ${toErrorMessage(error)}`,
       { sessionId, cause: error }
     )
   }
@@ -311,7 +336,7 @@ export function acquireSessionLease(
     if (error instanceof SessionPersistenceError) throw error
     throw new SessionPersistenceError(
       'lease_failed',
-      `Could not acquire session ${sessionId} lease`,
+      `Could not acquire session ${sessionId} lease in ${leasesPath()}: ${toErrorMessage(error)}`,
       { sessionId, cause: error }
     )
   }
@@ -342,13 +367,15 @@ export function verifySessionLeaseOwnership(
   }
 }
 
-// serialize revision read/replace cycles with lease acquisition and release
+// serialize revision read/replace cycles with lease acquisition and release.
+// every save shares this one lock, so the action has to stay short
 export function withSessionWriteLock<T>(
   ownership: SessionLeaseOwnership | undefined,
   action: () => T,
   refuseLeaseForSessionId?: string
 ): T
 {
+  let acting = false
   try
   {
     const database = openLeaseDatabase()
@@ -375,7 +402,10 @@ export function withSessionWriteLock<T>(
         {
           clearRecoverableLease(database, refuseLeaseForSessionId)
         }
-        return action()
+        acting = true
+        const result = action()
+        acting = false
+        return result
       })
       return run.immediate()
     }
@@ -387,10 +417,12 @@ export function withSessionWriteLock<T>(
   catch (error)
   {
     if (error instanceof SessionPersistenceError) throw error
+    const sessionId = ownership?.sessionId ?? refuseLeaseForSessionId
+    if (acting) throw sessionWriteError(error, sessionId)
     throw new SessionPersistenceError(
       'lease_failed',
-      'Could not lock session persistence',
-      { sessionId: ownership?.sessionId, cause: error }
+      `Could not lock ${leasesPath()}: ${toErrorMessage(error)}`,
+      { sessionId, cause: error }
     )
   }
 }
