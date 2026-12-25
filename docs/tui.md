@@ -24,7 +24,7 @@ The todo panel under the status row shows the live `todo_write` list (max **8** 
 
 ## Slash commands
 
-Parser: input must start with `/`; the name is lowercased; the first space splits arguments. Unknown: `Unknown command: /name` plus a hint to `/help`.
+Parser: input must start with `/`; the name is lowercased; whitespace splits arguments. A name that contains `/` or starts with `*` is not a command, so messages that start with a path (`/tmp/a.png`) or a comment (`//`, `/*`) are sent as they are. Unknown: `Unknown command: /name` plus a hint to `/help`.
 
 Aliases work for dispatch and `/` completion. The command palette runs the **canonical** name (`/permissions`, not `/perm`).
 
@@ -62,9 +62,9 @@ synthetic instruction to load the selected skill.
 | `/telemetry`   |                   |                          | Lifetime local reliability counters per model                                                                                                                                                                                                                                                                                                          |
 | `/exit`        | `/quit`           |                          | Shutdown                                                                                                                                                                                                                                                                                                                                               |
 
-`Ctrl+Y` while a turn, command, transition, or approval is active: `Permission mode is locked while a turn or command is running.` `/permissions` cannot be submitted in that state (the prompt is ignored). Palette cannot open during a run or while a queued message is about to start. A queued message waits until an open picker closes.
+`Ctrl+Y` while a turn, command, transition, or approval is active: `Permission mode is locked while a turn or command is running.` Of the built-in commands, only `/queue` and `/transcript` work during a turn; the others print a notice and keep the draft. Palette cannot open during a run or while a queued message is about to start. A queued message waits until an open picker closes.
 
-`/model` without Ollama: `Failed to fetch models from Ollama — is it running?`
+`/model` without Ollama: `Failed to fetch models: …` with the reason.
 
 After abort, the transcript adds `Generation interrupted`. History keeps streamed assistant text; if only reasoning arrived, the stored assistant content is `(interrupted)`; if nothing streamed, history is unchanged.
 
@@ -74,7 +74,7 @@ After abort, the transcript adds `Generation interrupted`. History keeps streame
 
 ## Advertised keybindings
 
-From `src/tui/input/keybindings.ts` (same list as `/help`):
+From `src/tui/input/keybindings.ts` (same list as `/help`, which shows your overrides instead of these defaults):
 
 | Keys                  | Action                                                            |
 | --------------------- | ----------------------------------------------------------------- |
@@ -96,22 +96,22 @@ Palette Enter runs keybindings that declare an `action` (`toggle-thinking`, `tog
 
 Emacs-style editing on the prompt line (`src/tui/prompt/prompt-edit.ts`):
 
-| Keys                                           | Effect               |
-| ---------------------------------------------- | -------------------- |
-| `Ctrl+A` / Home                                | Start of line        |
-| `Ctrl+E` / End                                 | End of line          |
-| `Ctrl+B` / Left                                | Grapheme left        |
-| `Ctrl+F` / Right                               | Grapheme right       |
-| `Ctrl/Meta+Left`                               | Previous word        |
-| `Ctrl/Meta+Right`                              | Next word            |
-| `Ctrl+U`                                       | Delete to line start |
-| `Ctrl+K`                                       | Delete to line end   |
-| `Ctrl+W` / `Ctrl+Backspace` / `Meta+Backspace` | Delete word before   |
-| `Ctrl+D`                                       | Delete forward       |
-| `Ctrl+Delete` / `Meta+Delete`                  | Delete to line end   |
-| `Meta+D`                                       | Delete word after    |
-| Backspace / `Ctrl+H`                           | Delete backward      |
-| Delete                                         | Delete forward       |
+| Keys                                          | Effect               |
+| --------------------------------------------- | -------------------- |
+| `Ctrl+A` / Home                               | Start of line        |
+| `Ctrl+E` / End                                | End of line          |
+| `Ctrl+B` / Left                               | Grapheme left        |
+| `Ctrl+F` / Right                              | Grapheme right       |
+| `Ctrl/Alt+Left`                               | Previous word        |
+| `Ctrl/Alt+Right`                              | Next word            |
+| `Ctrl+U`                                      | Delete to line start |
+| `Ctrl+K`                                      | Delete to line end   |
+| `Ctrl+W` / `Ctrl+Backspace` / `Alt+Backspace` | Delete word before   |
+| `Ctrl+D`                                      | Delete forward       |
+| `Ctrl+Delete` / `Alt+Delete`                  | Delete to line end   |
+| `Alt+D`                                       | Delete word after    |
+| Backspace / `Ctrl+H`                          | Delete backward      |
+| Delete                                        | Delete forward       |
 
 Mouse wheel over the prompt scrolls the transcript by 3 lines.
 
@@ -120,15 +120,15 @@ Mouse wheel over the prompt scrolls the transcript by 3 lines.
 ## `@` mentions and `/` completion
 
 - `/` + a word completes built-ins and discovered skill winners (max 8 rows).
-- `@` completes project files from a session-owned catalog (text-like paths, up to 5,000 files, **max 8 rows**). Refresh happens when you type an `@` query.
-- Mentions: `@path` or `@"quoted path"` after start-of-line or whitespace. An unquoted mention drops trailing `.,;:!?` and an unmatched `)` or `]`, so `see @README.md.` attaches `README.md`; quote a name that really ends in one of those (completion does this for you).
-- On submit, mentioned files are attached in order, fitted to the request budget. Skip reasons: `not found`, `too large`, `binary`, `unreadable`, `outside workspace`, `over budget`. Caps include 64 files and a 1 MiB text read limit per file.
+- `@` completes project files from a session-owned catalog (text-like paths, up to 5,000 files, **max 8 rows**). In a project with more files the menu says so, and you can still type a path. The list is read again after files are created or deleted.
+- Mentions: `@path` or `@"quoted path"` after start-of-line, whitespace, or `(`. An unquoted mention drops trailing `.,;:!?` and an unmatched `)` or `]`, so `see @README.md.` attaches `README.md`; quote a name that really ends in one of those (completion does this for you).
+- On submit, mentioned files are attached in order, fitted to the request budget. Skip reasons: `not found`, `too large`, `binary`, `directory`, `unreadable`, `outside workspace`, `over budget`. Caps include 64 files and a 1 MiB text read limit per file.
 
 Completion menu: Up/Down select; Tab/Enter accept; Esc dismisses the **menu** (does not abort a run).
 
 Placeholder when idle: `ask coral anything`.
 
-Input history is `CORAL_HOME/history.jsonl` (default `~/.coral/history.jsonl`), mode `0o600`. Navigation loads the newest **500** valid rows. The file is append-only and is not compacted on read, so it can grow past 500. Slash commands and chat prompts are both recorded. If the file cannot be written, Coral says so and still runs them. Consecutive identical text is deduped.
+Input history is `CORAL_HOME/history.jsonl` (default `~/.coral/history.jsonl`), mode `0o600`. Navigation loads the newest **500** valid rows from the last 8 MiB. The file is append-only and is not compacted on read, so it can grow past 500. Slash commands and chat prompts are both recorded. If the file cannot be written, Coral says so and still runs them. Consecutive identical text is deduped.
 
 ---
 
@@ -146,7 +146,7 @@ Preferred pin: user [`ollama.defaultModel`](configuration.md#default-model), els
 
 ## Command palette
 
-`Ctrl+P`. Header `command palette ctrl+p`. Filter by typing. Enter runs a command or a palette-bound action. Esc / `Ctrl+C` / `Ctrl+P` close. Empty filter result: `no matches`.
+`Ctrl+P`, or your `open-palette` chord. The header shows the position and the chord, as in `command palette · 1/40 · ctrl+p`. Filter by typing. Enter runs a command or a palette-bound action. Esc, `Ctrl+C`, or the same chord closes it. Empty filter result: `no matches`.
 
 ---
 
@@ -180,9 +180,9 @@ Yolo auto-approves `require_approval` **tool** calls (including outside-workspac
 | `coral-light` | Coral Light | warm coral & deep teal for light terminals      |
 | `adaptive`    | Adaptive    | inherits your terminal's ANSI palette           |
 
-Coral never paints the whole screen: your terminal's background and text color show through, and only the message box, your messages, failures, diffs, and approvals are filled. Fills need a truecolor terminal. With `adaptive`, or with fewer colors, Coral draws outlines instead, and with 16 colors every theme uses the `adaptive` colors. With no saved theme and no `--theme`, Coral asks the terminal for its background and starts in `coral-light` if it is light. The other themes, apart from `coral-light`, are tuned for dark backgrounds.
+Coral never paints the whole screen: your terminal's background and text color show through, and only the message box, your messages, failures, diffs, and approvals are filled. Fills need a truecolor terminal. With `adaptive`, or with fewer colors, the message box and approvals get an outline, your messages and failures get a bar on the left, and wrapped diff rows repeat their `+` or `-`. With 16 colors every theme uses the `adaptive` colors. With no saved theme and no `--theme`, Coral asks the terminal for its background and starts in `coral-light` if it is light. The other themes, apart from `coral-light`, are tuned for dark backgrounds.
 
-CLI `--theme` applies for this process. `/theme` saves `theme` in `CORAL_HOME/prefs.json`.
+CLI `--theme` applies for this process. `/theme` saves `theme` in `CORAL_HOME/prefs.json`; if that file is a link, Coral keeps the link and writes its target. With `NO_COLOR` set, Coral uses no colors, bold, or dim text in any theme.
 
 ---
 
@@ -202,14 +202,14 @@ Submitting a message during generation queues it. Successful completion continue
 
 - `/queue` lists stable IDs and previews.
 - `/queue pause`, `/queue resume`, `/queue remove <id>`, and `/queue clear` work locally during generation. An explicit `/queue pause` lasts until `/queue resume`, also while the queue is empty.
-- `/queue edit <id>` requires idle state and uses the external editor. IDs and order stay fixed; the queue stays paused. Cancellation and errors preserve the entry.
-- Meta+Backspace with an empty composer returns the newest entry for editing and pauses the rest.
+- `/queue edit <id>` requires idle state and uses the external editor. IDs and order stay fixed; the queue stays paused. Cancellation, errors, and an edit that turns the entry into a command other than a skill keep the old text.
+- `Alt+Backspace` (`Option+Backspace` on macOS) with an empty composer returns the newest entry for editing and pauses the rest.
 
 New, clear/reset, resume, undo, redo, and forking refuse to proceed while queued entries remain. Resume or clear the queue first. Model changes, compaction, and rename retain it.
 
 ## Drafts, paste, and inspection
 
-Up/Down move through visual rows, including wrapped text, graphemes, and tabs. Only movement beyond the first/last visual row enters history. Home/End and kill-line commands retain logical-line behavior. Completion menus take priority; ordinary arrows and completion also work in Vim insert mode.
+Up/Down move through visual rows, including wrapped text, graphemes, and tabs. Only movement beyond the first/last visual row enters history. Home/End and kill-line commands retain logical-line behavior. Completion menus take priority. In Vim mode, arrows, Home, and End also work in NORMAL, and completion works in INSERT.
 
 Pastes of 1,000 characters or fewer stay inline, including multiline text. Larger pastes collapse to a label. Deleting any part of the label removes the whole paste, and text typed inside it lands after it. Multiline and large pastes require Enter to confirm, then Enter to send; ordinary edits do not remove that protection. Oversized pastes show dropped-character counts. Ctrl+G opens expanded paste contents in `$VISUAL` or `$EDITOR`; empty/unchanged output cancels, failures explain how to retry, and successful edits use normal composer undo/cursor handling. A one-line result drops its single trailing newline so Enter sends it directly; a result that arrives after the draft was reset is discarded with a notice.
 
@@ -219,7 +219,7 @@ Vim character operations preserve whole graphemes, including emoji and combining
 
 Ctrl+O targets the newest expandable output at the bottom. In scrollback it targets a visible output nearest the viewport center. Its status hint identifies the result and action. Expansion preserves its position, and the target stays selected until navigation changes. Unrelated output blocks do not advertise Ctrl+O. Palette and session results show position/count and allow navigation through all matches.
 
-Context occupancy starts with `~` after resume, fork, undo, redo, or transcript rebuilding, until measured usage arrives. Tokens “since open” are cumulative only for the current opening of a session.
+Context occupancy starts with `~` at startup, after a turn ends, and after `/new`, `/clear`, `/model`, resume, fork, undo, redo, or transcript rebuilding, until measured usage arrives. Tokens “since open” are cumulative only for the current opening of a session.
 
 ## Approvals and forks
 

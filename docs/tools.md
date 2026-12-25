@@ -23,7 +23,7 @@ TUI labels (Read, Write, Shell, …) are display only.
 | `code_intel`  | always_allow     | `path`               | yes      | no       | TS/JS LSP                           |
 | `bash`        | require_approval | no                   | no       | no       | Not sandboxed                       |
 | `git_status`  | always_allow     | no                   | yes      | yes      |                                     |
-| `git_diff`    | always_allow     | `path`               | yes      | yes      |                                     |
+| `git_diff`    | always_allow     | `path`, `ref`        | yes      | yes      |                                     |
 | `git_log`     | always_allow     | `path`               | yes      | yes      |                                     |
 | `git_add`     | require_approval | `paths`              | no       | no       |                                     |
 | `git_commit`  | require_approval | no                   | no       | no       | Staged only                         |
@@ -46,31 +46,31 @@ Ripgrep timeout 15s. `grep` and `glob` read rg output as it streams and keep onl
 
 ### `read_file`
 
-Read a text file. **Required:** `path` (absolute or relative). Optional `offset` (first line, 1-based) and `limit` (line count) return one page with the total line count.
+Read a text file. **Required:** `path` (absolute or relative). Optional `offset` (first line, 1-based) and `limit` (line count) return one page with the total line count. A read ends at a whole line when it reaches the output limit or the room left in the request, and reports the real last line and `Next offset`. A single line over the limit shows its start.
 
-Cap: 1,048,576 bytes. Oversized files tell the model to use `bash` with `head`/`tail`. Missing or unreadable paths error, and only regular files are read (a FIFO or device is refused instead of blocking). Binary files are **not** detected. Invalid UTF-8 is shown with U+FFFD in place of the bad bytes, after a note that `edit_file` and `write_file` will refuse to change that file. Workspace check as above.
+Cap: 1,048,576 bytes. Oversized files tell the model to use `grep`, or `bash` with `head`/`tail` when it has `bash`. Missing or unreadable paths error, and only regular files are read (a FIFO or device is refused instead of blocking). Binary files are **not** detected. Invalid UTF-8 is shown with U+FFFD in place of the bad bytes, after a note that `edit_file` and `write_file` will refuse to change that file. Workspace check as above.
 
 ### `write_file`
 
 Create/overwrite a file, creating parent directories. Refuses to create a path that starts or ends with whitespace. **Required:** `path`, `content`.
 
-In-workspace: refuses content over the 1 MiB undo-capture limit, and refuses if the previous file cannot be read for a snapshot; records a diff and undo snapshot. Outside workspace (after approval): writes, **not undoable**, and refuses an existing file that is over 1 MiB or cannot be read. Either way it refuses to overwrite an existing file that is not valid UTF-8 and tells the model to use `bash` for it.
+In-workspace: refuses content over the 1 MiB undo-capture limit, and refuses if the previous file cannot be read for a snapshot; records a diff and undo snapshot. Outside workspace (after approval): writes, **not undoable**, and refuses an existing file that is over 1 MiB or cannot be read. Either way it refuses to overwrite an existing file that is not valid UTF-8, a file that changed on disk since the model last read all of it, and a file that changed after you saw its approval.
 
 ### `edit_file`
 
 Surgical replace. **Required:** `path`, `old_string`, `new_string`. Optional `replace_all` (default false).
 
-Fails if `old_string` is empty, equals `new_string`, is missing, or matches more than once unless `replace_all`. Whitespace-tolerant fuzzy match may still apply and mark the call repaired (the model is told to copy exact text next time). Same undo size cap as write for in-workspace results. Refuses a file that is not valid UTF-8, and a fuzzy match whose indentation could mean two things. CRLF files keep CRLF, so an edit that changes only line endings is refused. If a write fails, `edit_file` and `write_file` put the old text back; if the file changed since it was read, they refuse.
+Fails if `old_string` is empty, equals `new_string`, is missing, or matches more than once unless `replace_all`. Whitespace-tolerant fuzzy match may still apply and mark the call repaired (the model is told to copy exact text next time). Same undo size cap as write for in-workspace results. Refuses a file that is not valid UTF-8, and a fuzzy match whose indentation could mean two things. CRLF files keep CRLF, so an edit that changes only line endings is refused. If a write fails, `edit_file` and `write_file` put the old text back. Both refuse when the file changed after you saw the approval. If a file the model had read changed before that, `edit_file` still edits the current text and tells the model to read it again.
 
 ### `grep`
 
-Regex search via `rg -n -H --hidden --regexp`, skipping `.git/` and files that ignore rules match. **Required:** `pattern`. Optional `path` (default cwd), `include` glob. [Search rules](#search-rules) cover both.
+Regex search via `rg -n -H --sort=path --hidden --regexp`, skipping `.git/` and files that ignore rules match. **Required:** `pattern`. Optional `path` (default cwd), non-empty `include` glob. `$` also matches before a CRLF line end. [Search rules](#search-rules) cover both.
 
 Max **200** hits. A line over 2,000 bytes shows only its start. No matches: `No matches found.` Missing `rg`: install hint `https://github.com/BurntSushi/ripgrep#installation`.
 
 ### `glob`
 
-File names via `rg --files --hidden --sortr=modified`, skipping `.git/` and files that ignore rules match. **Required:** `pattern`. Optional `path` (default cwd).
+File names via `rg --files --hidden --sortr=modified`, skipping `.git/` and files that ignore rules match. **Required:** non-empty `pattern`. Optional `path` (default cwd).
 
 Max **100** paths, newest first. No matches: `No matching files found.`
 
@@ -88,7 +88,7 @@ These hold for `grep` and `glob`:
 
 Indented tree. Optional `path` (default cwd), `depth` (default **2**, max **5**, minimum 1).
 
-Max **200** entries; the requested folder's own entries come first. A folder that cannot be read is an error. Directories show `/`. Symlink directories show `/@` and are **not** recursed. Symlink files show `@`, also when their target is missing. Skips common noise: `.git`, `node_modules`, `.next`, `.cache`, `dist`, `build`, `__pycache__`, `.venv`, `venv`, `target`, `.DS_Store`, `.idea`, `.vscode`, `coverage`, `.nyc_output`, `.turbo`, `.parcel-cache`.
+Max **200** entries; the requested folder's own entries come first. A folder that cannot be read is an error. Directories show `/`. Symlink directories show `/@` and are **not** recursed. Symlink files show `@`, also when their target is missing. Skips folders and links with common noise names: `.git`, `node_modules`, `.next`, `.cache`, `dist`, `build`, `__pycache__`, `.venv`, `venv`, `target`, `.DS_Store`, `.idea`, `.vscode`, `coverage`, `.nyc_output`, `.turbo`, `.parcel-cache`. A plain file is skipped only when it is named `.git` or `.DS_Store`.
 
 ---
 
@@ -133,7 +133,7 @@ collision diagnostics are documented in [Skills](skills.md).
 
 ### `code_intel`
 
-Bundled `typescript-language-server`. **Required:** `operation` (`definition` | `references` | `hover` | `diagnostics`), `path`. Position ops need 1-based integer `line` and `character` ≥ 1 (UTF-16). Diagnostics needs path only. Unsupported path: `code_intel supports .ts, .tsx, .mts, .cts, .js, .jsx, .mjs, and .cjs files`. No service: `code_intel is unavailable in this session`.
+Bundled `typescript-language-server`. **Required:** `operation` (`definition` | `references` | `hover` | `diagnostics`), `path`. Position ops need 1-based integer `line` and `character` ≥ 1 (UTF-16). Diagnostics needs path only. Unsupported path: `code_intel supports .ts, .tsx, .mts, .cts, .js, .jsx, .mjs, and .cjs files`. UTF-16 files are refused too. No service: `code_intel is unavailable in this session`.
 
 The server starts on first use, is shared with `task` subagents, and stops after 5 idle minutes or when the owning Agent disposes. Timeouts: 30s startup, 15s requests, 5s diagnostics (15s for the first answer after a start). `references` covers only the projects the server has loaded; use `grep` for a workspace-wide check. Diagnostics start with a note when no `tsconfig.json` or `jsconfig.json` includes the file. Other languages, code actions, rename, and workspace-wide diagnostics are out of scope. See [Architecture](architecture.md).
 
@@ -156,8 +156,8 @@ Refs/paths starting with `-` are rejected so git does not treat them as options.
 ### Read
 
 - **`git_status`** — optional `short` (default **true**) → `git status --short` vs `git status`. Short output prints names as they are on disk, relative to the session folder, so they can be passed to `git_add`.
-- **`git_diff`** — optional `staged`, `stat`, `ref`, `path`. Uses `--staged`, `--stat`, optional ref, `-- path`. Output cut off by the buffer or a timeout is an error, not a partial diff. Outside a usable repository it fails instead of comparing files.
-- **`git_log`** — optional `count` (default **10**, not clamped), `oneline` (default **true**), `ref`, `path`. Non-oneline pretty: `%h %s (%an, %ar)`.
+- **`git_diff`** — optional `staged`, `stat`, `ref`, `path`. Uses `--staged`, `--stat`, optional ref, `-- path`. Without `path` it covers the workspace folder only, also inside a larger repository. A `ref` that names a file outside the workspace, such as `HEAD:../other/a.ts`, needs approval like `path`. Output cut off by the buffer or a timeout is an error, not a partial diff. Outside a usable repository it fails instead of comparing files.
+- **`git_log`** — optional `count` (default **10**, a whole number from 1), `oneline` (default **true**), `ref`, `path`. With `oneline: false` it shows the full hash, author, date, and message.
 
 ### Mutation (always approval-gated by default)
 

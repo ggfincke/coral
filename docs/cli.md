@@ -12,7 +12,7 @@ coral --session abc1
 coral --sessions
 ```
 
-An initial positional prompt is submitted exactly once after model/session startup completes. A newer composer draft stays intact. `-C` sets the agent workspace without changing the shell's directory.
+An initial positional prompt is submitted exactly once after model/session startup completes. A newer composer draft stays intact. `-C` sets the agent workspace without changing the shell's directory. An option with an empty value is a syntax error (exit 1).
 
 | Option                | Behavior                                                                                                                                                      |
 | --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -32,7 +32,7 @@ Interactive conversations require terminal stdin **and** stdout, and a terminal 
 
 ## Headless: `coral exec [options] [prompt]`
 
-Shared model, host, thinking, workspace, and version options work before or after `exec`. Options that only make sense in the TUI (`--yolo`, `--resume`, `--session`, `--sessions`, `--theme`) are syntax errors. A nonempty model is required. Exec always runs one ephemeral turn without saving a conversation, prompt history, or interactive telemetry.
+Shared model, host, thinking, workspace, and version options work before or after `exec`. Options that only make sense in the TUI (`--yolo`, `--resume`, `--session`, `--sessions`, `--theme`) are syntax errors. A model is required, and an empty option value is a syntax error. Exec always runs one ephemeral turn without saving a conversation, prompt history, or interactive telemetry.
 
 ```bash
 coral exec -m gemma4:31b-mlx -C /path/to/worktree --no-think \
@@ -116,7 +116,8 @@ Result-file write failures set `error` to `failed to write result file: …`, or
 `coral calibrate` finds the largest context windows a local model fits on this
 machine and saves them as a [calibration record](configuration.md#measured-windows).
 New sessions for that model then use the measured window instead of Coral's
-memory estimate. Without a model it measures the one Coral would start with.
+memory estimate. Without a model it measures the one Coral would start with. Name the
+model as the argument or with `-m`; two different names are an error.
 
 ```bash
 coral calibrate --dry-run
@@ -140,9 +141,10 @@ coral calibrate qwen3.8:27b
 3. **Accuracy.** With the `aggressive` window full, the model answers 12
    questions about generated TypeScript modules, then the same 12 with a short
    prompt. If the full prompt loses at least 3, it asks 12 more of each. If the
-   gap is then 6 or more of 24, Coral checks the next smaller window that fits, and no
-   profile goes above the first one that keeps its accuracy. If none does,
-   nothing is saved. A window that runs out of memory during its questions is
+   gap is then 6 or more of 24, Coral goes down through the smaller windows it
+   already confirmed, and measures smaller ones only when none is left. No
+   profile goes above the first one that keeps its accuracy. Windows skipped on
+   the way down are not checked. If none keeps it, nothing is saved. A window that runs out of memory during its questions is
    dropped too. So is one that no longer fits when it is loaded again. A reply
    cut at the token limit counts as wrong, but Coral skips the check when cut
    replies alone decide it. Coral skips this step when Ollama does not reuse the
@@ -157,7 +159,7 @@ server. On exit it unloads the model only if the server still holds what the run
 loaded. When it cannot tell whose model is loaded, it leaves it and says so.
 Ctrl+C stops the run and saves nothing.
 
-It refuses hosted models, a server on another machine, a server that already has
+It refuses hosted models, embedding models, a server on another machine, a server that already has
 a model loaded, a Mac on battery, a Mac whose chip name it cannot read, and
 memory it cannot read. It needs an NVIDIA GPU with `nvidia-smi`, or a Mac. With
 several GPUs, only the ones the model uses count. A trial that leaves a Mac less than 15% free

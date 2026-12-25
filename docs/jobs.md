@@ -1,7 +1,8 @@
 # Durable coding tasks
 
 `coral jobs` runs an approved coding task in its own Git worktree, in the
-background, on macOS and Linux. The task keeps running after you close the
+background, on macOS and Linux. It needs `/bin/ps`, which small Linux images may
+lack (install `procps`). The task keeps running after you close the
 terminal or the TUI panel that started it. It never commits, pushes, or merges;
 you review the worktree yourself.
 
@@ -44,6 +45,9 @@ If `.coral.json`, `.coral.md`, `AGENTS.md`, or `CLAUDE.md` exists in your
 checkout but not in that commit, the draft names it. Planning does not offer
 `read_file` or `list_files` if your config denies or disables them. Commands
 that contain raw control characters are refused; write them as escapes.
+`--prompt-file <path>` reads the objective from a UTF-8 file, and
+`--prompt-file -` reads it from stdin. A hosted model plans at its configured
+effort.
 
 `coral jobs show <id>` prints the draft file path and the specification digest.
 You can edit the draft's `spec` (objective, plan, setup, checks, limits) until
@@ -98,9 +102,14 @@ A task runs with the environment of the shell that started or resumed it
 (`PATH`, Node version, virtualenv, credentials), minus hosted API keys
 (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `OPENAI_API_KEY`), not the environment of
 whichever shell launched the supervisor. The supervisor holds that environment
-in memory only; it is never written to task records. If the supervisor restarts
+in memory only; it is never written to task records. If the supervisor stops
 while a task is still queued, the environment is gone, so the task moves to
 `needs_input` and asks you to resume it from the intended shell.
+
+For Python, use `uv run` in checks, or a setup command that installs the
+worktree into its own virtualenv. With an activated virtualenv that holds an
+editable install of your checkout, checks can test your checkout instead of the
+task's code.
 
 ## Watch and review
 
@@ -116,7 +125,8 @@ Every `coral jobs` subcommand accepts `--json`.
 
 Each check or setup run is recorded with its command, attempt, result, and
 timing. A record keeps only the last 8 KiB of output; longer output is saved in
-full beside it as `output-<uuid>.log`, and `show` prints its path.
+full beside it as `output-<uuid>.log`, and `show` prints its path. An Agent shell
+command keeps only the last 2,048 characters in the record until its turn settles.
 
 ## Cancel and continue
 
@@ -141,12 +151,15 @@ Coral never silently repeats a command whose outcome is unknown:
 | An Agent shell command was interrupted | `--shell-resolution continue` (keep its effects, do not replay) or `--shell-resolution retry` |
 | A check command was interrupted        | `--shell-resolution retry` before the full suite runs again                                   |
 
+`coral jobs show` and `coral jobs resume` print the flags a task still needs.
+
 ## Recovery
 
 - **Crash or restart.** `list`, `show`, `logs --follow`, and `/jobs` say when no
   live supervisor owns a task, and `--follow` ends. The next `resume` or `cancel`
   marks the task `interrupted` with its worktree, events, and last checkpoint
-  kept. Nothing restarts automatically.
+  kept, and the reason says so if you had cancelled it just before. Nothing
+  restarts automatically.
 - **One bad task does not stop the queue.** An unreadable task record or event
   log, or a deleted task folder, is skipped; unreadable records are reported. A
   missing source checkout, a worker that cannot start, or a worktree that fails
@@ -160,8 +173,8 @@ Coral never silently repeats a command whose outcome is unknown:
   If creation was interrupted, the next run discards the partial worktree and
   builds it again, reusing the task branch only while it still points at the
   approved commit. A verified worktree that later goes missing is reported
-  instead of rebuilt, because it held the task's changes. - **Shared
-  `CORAL_HOME`.** Only one supervisor runs per `CORAL_HOME`, even across
+  instead of rebuilt, because the task's uncommitted changes were only there.
+- **Shared `CORAL_HOME`.** Only one supervisor runs per `CORAL_HOME`, even across
   containers that share it. A second one refuses to start and names the process
   that holds the lock.
 
@@ -169,16 +182,16 @@ See [Troubleshooting](troubleshooting.md#durable-tasks) for specific messages.
 
 ## Where data lives
 
-| Path                                        | Contents                                                                |
-| ------------------------------------------- | ----------------------------------------------------------------------- |
-| `CORAL_HOME/jobs/<id>/job.json`             | Task record: specification, approval, status, command results           |
-| `CORAL_HOME/jobs/<id>/events.json`          | Bounded event log (2 MiB, 2,048 events)                                 |
-| `CORAL_HOME/jobs/<id>/snapshot-<uuid>.json` | Conversation checkpoints, one per settled Agent turn                    |
-| `CORAL_HOME/jobs/<id>/output-<uuid>.log`    | Full output of setup and check runs longer than 8 KiB                   |
-| `CORAL_HOME/jobs/<id>/processes/`           | Ownership journals for running commands                                 |
-| `CORAL_HOME/jobs/<id>/worktree/`            | The task worktree, locked in the source repository                      |
-| `CORAL_HOME/jobs/control/`                  | Supervisor and worker locks, supervisor identity, active-worker journal |
-| `/tmp/coral-jobs-<uid>-<hash>/`             | Control socket and launch logs                                          |
+| Path                                        | Contents                                                                                   |
+| ------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| `CORAL_HOME/jobs/<id>/job.json`             | Task record: specification, approval, status, command results                              |
+| `CORAL_HOME/jobs/<id>/events.json`          | Bounded event log (2 MiB, 2,048 events)                                                    |
+| `CORAL_HOME/jobs/<id>/snapshot-<uuid>.json` | Conversation checkpoints, one per settled Agent turn                                       |
+| `CORAL_HOME/jobs/<id>/output-<uuid>.log`    | Full output of setup and check runs longer than 8 KiB                                      |
+| `CORAL_HOME/jobs/<id>/processes/`           | Ownership journals for running commands                                                    |
+| `CORAL_HOME/jobs/<id>/worktree/`            | The task worktree, locked in the source repository                                         |
+| `CORAL_HOME/jobs/control/`                  | Supervisor and worker locks, supervisor identity, active-worker journal, unfinished cancel |
+| `/tmp/coral-jobs-<uid>-<hash>/`             | Control socket, and a launch log while the supervisor starts                               |
 
 Task directories are private (`0o700`). Worktrees, `coral/job-<id>` branches,
 checkpoints, and logs are kept after a task settles; Coral does not delete them.

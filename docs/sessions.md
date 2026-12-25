@@ -1,6 +1,6 @@
 # Sessions
 
-Coral saves conversations as JSON under `CORAL_HOME/sessions/` (default `~/.coral/sessions/`). Interactive turns persist after completion. `coral exec` never writes a session.
+Coral saves conversations as JSON under `CORAL_HOME/sessions/` (default `~/.coral/sessions/`). Interactive turns persist after completion, and their finished tool rounds while they run. `coral exec` never writes a session.
 
 ---
 
@@ -37,7 +37,7 @@ Successful compaction count and timestamp survive first save, TUI/ACP resume, an
 
 ## When Coral writes
 
-- After every completed Agent **turn**
+- After every completed Agent **turn**, and during a turn in the terminal UI after each finished tool round, at most once a second. A round that finishes sooner is saved when the second is over
 - After `/compact`, `/undo`, `/redo`, `/todo clear`, `/new` (save then unbind), `/resume` (save current first), `/model` (persist current)
 - Skipped if there are zero non-system messages **and** no bound session id (`empty`)
 - Skipped if nothing changed since the session was loaded or last saved, so opening and quitting leaves the file alone
@@ -57,7 +57,7 @@ Discovery lists `sessions/*.json`. A legacy `sessions/index.json` is not read or
 | `coral --resume`        | n/a        | **yes**         | Newest usable session; skips unavailable directories, sessions without messages, and sessions another process holds; `-C` filters workspace               |
 | `coral --session <id>`  | **yes**    | **yes**         | Wins over `--resume`                                                                                                                                      |
 | `/resume [id]`          | **yes**    | **yes**         | No args: searchable global picker; Tab filters the current project. Saves current first; save error cancels resume                                        |
-| `/rename <title>`       | n/a        | n/a             | Needs a bound session; refused if another process changed it since                                                                                        |
+| `/rename <title>`       | n/a        | n/a             | Needs a bound session; line breaks and control codes are removed; refused if nothing is left, or if another process changed the session since             |
 | `/new`                  | n/a        | n/a             | Save first; on save error/stale **abort** (`Current session could not be saved; the new conversation was not started.`). Success: `clearHistory` + unbind |
 | `/clear` (`/reset`)     | n/a        | n/a             | Clear history/todos/undo/metrics, unbind. Does not rewrite or delete the old file                                                                         |
 

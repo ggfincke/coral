@@ -233,8 +233,9 @@ measurements show a dash. `/status` includes the session ID and message count.
 - Interactive sessions refresh the file picker after file creation or deletion.
   When a recently read, attached, or edited workspace file changes on disk,
   Coral gives the model a bounded notice before its next request so it can
-  reread the file. Notices are temporary context and reset with the session;
-  they do not prevent concurrent edits or refresh the semantic index.
+  reread the file, and `write_file` refuses to overwrite it until then. Notices
+  are temporary context and reset with the session; they do not refresh the
+  semantic index.
 - Press `Ctrl+P` to search commands and keybindings in the command palette.
 - Approval boxes show pending write/edit diffs when a preview is available.
 - In ask mode, the first or changed launch of each MCP server shows its full
@@ -244,16 +245,16 @@ measurements show a dash. `/status` includes the session ID and message count.
 - Press `Ctrl+C` or `Esc` during a run to interrupt it. While idle, `Ctrl+C`
   exits, asking again first if a draft or a held queue would be lost, and pressing `Esc` twice opens the fork picker. Forking saves the original conversation and restores the selected prompt in a fresh session; files and todos stay current.
 - Submit during a run to queue a follow-up. Coral sends it after the active
-  turn succeeds. Interruptions and failures hold the waiting messages until `/queue resume`; `/queue` lists controls. `Meta+Backspace` restores the newest entry for editing and pauses the rest.
+  turn succeeds. Interruptions and failures hold the waiting messages until `/queue resume`; `/queue` lists controls. `Alt+Backspace` restores the newest entry for editing and pauses the rest. On macOS, `Alt` is the Option key; Terminal and iTerm2 need "Use Option as Meta key" for it.
 - The composer follows the cursor through up to eight wrapped draft rows.
   Resizing preserves the draft; if the controls and statistics cannot fit,
   Coral asks you to enlarge the terminal before accepting further input.
 - Pastes up to 1,000 characters stay inline; larger pastes collapse to a label that is deleted as a whole. Multiline and large pastes require two Enters to send, even after editing.
-  `Ctrl+J` or `Meta+Enter` inserts a newline; `Shift+Enter` also works when the
+  `Ctrl+J` or `Alt+Enter` inserts a newline; `Shift+Enter` also works when the
   terminal reports it distinctly; inside tmux that needs `extended-keys on`.
   `Ctrl+G` opens the draft in `$VISUAL` or
   `$EDITOR`, and `/vim` toggles modal editing. `Ctrl+_` undoes a draft edit and
-  `Meta+Z` redoes it. In Vim NORMAL, `Ctrl+R` redoes too, and history search
+  `Alt+Z` redoes it. In Vim NORMAL, `Ctrl+R` redoes too, and history search
   opens from INSERT.
 - Use `PageUp`/`PageDown` to move through the transcript. Up/Down move through visual draft rows and recall history only beyond the first/last row. Completion menus temporarily own arrows, Tab, Enter, and Esc.
 
@@ -290,33 +291,37 @@ measurements show a dash. `/status` includes the session ID and message count.
 
 ### Keybindings
 
-| Keys                   | Behavior                                            |
-| ---------------------- | --------------------------------------------------- |
-| `Ctrl+P`               | Open the command palette                            |
-| `Ctrl+Y`               | Toggle `ask` / `yolo` permission mode               |
-| `Ctrl+T`               | Toggle streamed reasoning visibility                |
-| `Ctrl+C`               | Interrupt a run or model switch, or exit while idle |
-| `Esc`                  | Interrupt a run; twice while idle opens backtrack   |
-| Up/Down                | Move visual rows; history at draft boundaries       |
-| PageUp/PageDown        | Page through the transcript                         |
-| `Ctrl+J`, `Meta+Enter` | Insert a newline                                    |
-| `Ctrl+R`               | Search prompt history (redo in Vim NORMAL)          |
-| `Ctrl+G`               | Edit the draft in an external editor                |
-| `Ctrl+V`               | Yank the most recently killed text                  |
-| `Meta+Y`               | Cycle the previous yank through the kill ring       |
-| `Ctrl+O`               | Expand or collapse the targeted visible result      |
-| `Ctrl+Z`               | Suspend on Unix; use the shell's `fg` to resume     |
+| Keys                  | Behavior                                            |
+| --------------------- | --------------------------------------------------- |
+| `Ctrl+P`              | Open the command palette                            |
+| `Ctrl+Y`              | Toggle `ask` / `yolo` permission mode               |
+| `Ctrl+T`              | Toggle streamed reasoning visibility                |
+| `Ctrl+C`              | Interrupt a run or model switch, or exit while idle |
+| `Esc`                 | Interrupt a run; twice while idle opens backtrack   |
+| Up/Down               | Move visual rows; history at draft boundaries       |
+| PageUp/PageDown       | Page through the transcript                         |
+| `Ctrl+J`, `Alt+Enter` | Insert a newline                                    |
+| `Ctrl+R`              | Search prompt history (redo in Vim NORMAL)          |
+| `Ctrl+G`              | Edit the draft in an external editor                |
+| `Ctrl+V`              | Yank the most recently killed text                  |
+| `Alt+Y`               | Cycle the previous yank through the kill ring       |
+| `Ctrl+O`              | Expand or collapse the targeted visible result      |
+| `Ctrl+Z`              | Suspend on Unix; use the shell's `fg` to resume     |
 
 User keybinding overrides are an array of `{ "action": "open-editor",
 "chord": "ctrl+e" }` entries in `keybindings` in `~/.coral/prefs.json`
 (or `$CORAL_HOME/prefs.json`). Restart Coral after editing this file.
-`/keybindings` reports unsupported actions, reserved shortcuts, and conflicts.
+Hints, `/help`, and the command palette show your chords. `/keybindings` reports
+unsupported actions, reserved shortcuts, conflicts, and chords that would block
+typing, such as `shift+a`; Coral also lists them at startup.
 
 Completion, failure, and approval notifications are quiet while the terminal
-reports that it is focused. A turn you interrupt sends none. Terminals without
-focus reporting retain notifications; set `notifications` to `false` in the same
-preferences file to disable them. `CORAL_KITTY_KEYBOARD=1` enables the optional
-extended keyboard protocol, `CORAL_HYPERLINKS=1` enables file hyperlinks (never over ssh), and
+reports that it is focused. A turn you interrupt sends none. Inside tmux they
+need `set -g allow-passthrough on`, or `all` to also arrive from background
+windows. Terminals without focus reporting retain notifications; set
+`notifications` to `false` in the same preferences file to disable them.
+`CORAL_KITTY_KEYBOARD=1` enables the optional extended keyboard protocol,
+`CORAL_HYPERLINKS=1` enables file hyperlinks (never over ssh), and
 `CORAL_REDUCED_MOTION=1` disables animated shimmer and spinner frames.
 
 ## Agent capabilities
