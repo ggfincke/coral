@@ -4,6 +4,7 @@
 import { mkdir, readlink, realpath, rm } from 'node:fs/promises'
 import { basename, dirname, join, resolve } from 'node:path'
 import { toErrorMessage } from '../../utils/errors.js'
+import { flattenUntrustedText } from '../../utils/untrusted-text.js'
 import {
   createRegularFile,
   overwriteRegularFile,
@@ -313,6 +314,19 @@ async function rollbackAppliedChanges(
 }
 
 async function replayFileChanges(
+  changes: UndoFileChange[],
+  direction: ReplayDirection,
+  options: ReplayOptions
+): Promise<{ ok: true; changedFiles: number } | { ok: false; error: string }>
+{
+  const result = await tryReplay(changes, direction, options)
+  // errors name files, & a file name can hold line breaks or terminal codes
+  return result.ok
+    ? result
+    : { ok: false, error: flattenUntrustedText(result.error) }
+}
+
+async function tryReplay(
   changes: UndoFileChange[],
   direction: ReplayDirection,
   options: ReplayOptions

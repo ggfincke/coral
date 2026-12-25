@@ -33,6 +33,7 @@ import {
   type ToolApprovalResult,
   type ToolGrantPersistence,
 } from './interactive-runtime.js'
+import type { ProjectFileSuggestions } from '../prompt/file-suggestions.js'
 import { ProjectFileCatalog } from './project-file-catalog.js'
 import {
   buildPrimaryAgent,
@@ -100,7 +101,7 @@ export interface InteractiveSession
   sessionLabelId: string | null
   todos: TodoItem[]
   sessionCost: SessionCostSnapshot | null
-  refreshProjectFiles: (cwd: string) => Promise<string[]>
+  refreshProjectFiles: (cwd: string) => Promise<ProjectFileSuggestions>
   activateModel: (
     model: string,
     restored: SessionData | null
@@ -142,6 +143,7 @@ export interface InteractiveSession
   forgetSessionToolGrant: (toolName: string) => void
   // drop every session grant; returns how many there were
   clearSessionToolGrants: () => number
+  checkpointTurn: (handle: OperationHandle<Agent>) => SessionMeta | null
   completeTurn: (handle: OperationHandle<Agent>) => TurnCompletion
   finishCommand: (handle: OperationHandle<Agent>) => boolean
   runOperation: <T>(
@@ -167,6 +169,29 @@ class SaveRefusalTracker
   // new session id -> the one it left, until a turn or the exit says so
   private readonly moves = new Map<string, string>()
   private notices: string[] = []
+  private titleGenerator?: SessionTitleGenerator
+
+  setTitleGenerator(generator: SessionTitleGenerator): void
+  {
+    this.titleGenerator = generator
+  }
+
+  // mid-turn checkpoints stay silent & leave refusal/notice state for the
+  // settled save; a split to a new id still carries over to turn end
+  readonly persistCheckpoint = (
+    agent: Agent,
+    target: SessionMeta | null
+  ): SessionMeta | null =>
+  {
+    const saved = persistAgentSession(agent, target, undefined, undefined, {
+      checkpoint: true,
+    })
+    if (saved && target && saved.id !== target.id)
+    {
+      this.moves.set(saved.id, this.claimMove(target.id) ?? target.id)
+    }
+    return saved
+  }
 
   readonly persist = (
     agent: Agent,
@@ -186,7 +211,14 @@ class SaveRefusalTracker
           error instanceof SessionPersistenceError &&
           error.code === 'invalid_snapshot'
       },
-      (notice) => this.notices.push(notice)
+      (notice) => this.notices.push(notice),
+      this.titleGenerator
+        ? {
+            isGeneratedTitle: (id, title) =>
+              this.titleGenerator!.isGeneratedTitle(id, title),
+            onTitleReset: (id) => this.titleGenerator!.reset(id),
+          }
+        : undefined
     )
     if (saved) this.claimed = false
     if (saved && target && saved.id !== target.id)
@@ -320,6 +352,7 @@ export function useInteractiveSession(
       new InteractiveSessionRuntime<Agent>(
         {
           persist: saveRefusals.persist,
+          persistCheckpoint: saveRefusals.persistCheckpoint,
           recordTelemetry: (model, stats) => recordReliability(model, stats),
           onPromptChange: setActivePrompt,
           onSessionChange: setSessionMeta,
@@ -332,29 +365,31 @@ export function useInteractiveSession(
   )
 
   // one-shot background titles ride the shared client; failures stay silent
-  const [titleGenerator] = useState(
-    () =>
-      new SessionTitleGenerator({
-        client: inferenceClient,
-        isActiveSession: (id) => runtime.getSessionId() === id,
-        applyTitle: (id, title) =>
-        {
-          const renamed = renameSession(
-            id,
-            title,
-            runtime.getSessionMeta()?.updatedAt
-          )
-          if (renamed) runtime.updateCurrentSession(renamed)
-        },
-        // a settlement that lands inside the next turn leaves the save to that
-        // turn's completion instead of writing a mid-turn snapshot
-        onSettled: (id) =>
-        {
-          if (runtime.getSessionId() === id && !runtime.hasActiveOperation())
-            runtime.saveCurrent()
-        },
-      })
-  )
+  const [titleGenerator] = useState(() =>
+  {
+    const generator = new SessionTitleGenerator({
+      client: inferenceClient,
+      isActiveSession: (id) => runtime.getSessionId() === id,
+      applyTitle: (id, title) =>
+      {
+        const renamed = renameSession(
+          id,
+          title,
+          runtime.getSessionMeta()?.updatedAt
+        )
+        if (renamed) runtime.updateCurrentSession(renamed)
+      },
+      // a settlement that lands inside the next turn leaves the save to that
+      // turn's completion instead of writing a mid-turn snapshot
+      onSettled: (id) =>
+      {
+        if (runtime.getSessionId() === id && !runtime.hasActiveOperation())
+          runtime.saveCurrent()
+      },
+    })
+    saveRefusals.setTitleGenerator(generator)
+    return generator
+  })
 
   const fetchContextWindow = useCallback(
     (target: Agent) =>
@@ -435,6 +470,7 @@ export function useInteractiveSession(
       setActiveModel(nextAgent.getModel())
       setContextWindow(0)
       if (restored) viewRef.current.restoreSession(restored, nextAgent)
+      else viewRef.current.resetTokenUsage(nextAgent.getEstimatedTokens())
       fetchContextWindow(nextAgent)
       return true
     },
@@ -555,10 +591,11 @@ export function useInteractiveSession(
       if (!current) return false
       const renamed = renameSession(current.id, title, current.updatedAt)
       if (!renamed) return false
+      titleGenerator.markRenamed(current.id)
       runtime.updateCurrentSession(renamed)
       return true
     },
-    [runtime]
+    [runtime, titleGenerator]
   )
 
   const saveOperationSession = useCallback(
@@ -593,11 +630,14 @@ export function useInteractiveSession(
   const clearCurrentSession = useCallback(() =>
   {
     const current = runtime.getAgent()
+    // clear history alongside todos & binding so aborting can never split them
+    current?.clearHistory()
     current?.clearTodos()
     current?.resetSessionMetrics()
     saveRefusals.forgetRefusals()
     runtime.replaceSession(null)
     viewRef.current.clearSession()
+    viewRef.current.resetTokenUsage(current?.getEstimatedTokens() ?? 0)
   }, [runtime, saveRefusals])
 
   const resetTokenUsage = useCallback(() =>
@@ -868,6 +908,10 @@ export function useInteractiveSession(
     () => runtime.clearSessionToolGrants(),
     [runtime]
   )
+  const checkpointTurn = useCallback(
+    (handle: OperationHandle<Agent>) => runtime.checkpointTurn(handle),
+    [runtime]
+  )
   const completeTurn = useCallback(
     (handle: OperationHandle<Agent>): TurnCompletion =>
     {
@@ -943,7 +987,7 @@ export function useInteractiveSession(
     [runtime]
   )
   const refreshProjectFiles = useCallback(
-    (cwd: string) => projectFileCatalog.refresh(cwd),
+    (cwd: string) => projectFileCatalog.listSuggestions(cwd),
     [projectFileCatalog]
   )
 
@@ -977,6 +1021,7 @@ export function useInteractiveSession(
     settlePrompt,
     forgetSessionToolGrant,
     clearSessionToolGrants,
+    checkpointTurn,
     completeTurn,
     finishCommand,
     runOperation,

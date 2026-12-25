@@ -48,7 +48,8 @@ export function sameWorkspace(left: string, right: string): boolean
   {
     try
     {
-      return realpathSync(path)
+      // native gives the case on disk, so 'app' & 'App' are one folder on a Mac
+      return realpathSync.native(path)
     }
     catch
     {

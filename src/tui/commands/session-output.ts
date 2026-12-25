@@ -6,6 +6,7 @@ import {
   type ResumeSessionResolution,
 } from '../../session/resume.js'
 import type { SessionMeta } from '../../session/types.js'
+import { sanitizeUntrustedLine } from '../../utils/untrusted-text.js'
 import { sanitizeUntrustedText } from '../transcript/sanitize.js'
 import { style } from '../theme.js'
 import { coralHeader } from './output.js'
@@ -30,6 +31,11 @@ function cleanSessionModel(session: SessionMeta): string
   return sanitizeUntrustedText(session.model)
 }
 
+function cleanSessionTitle(session: SessionMeta): string
+{
+  return sanitizeUntrustedLine(session.title)
+}
+
 export function formatCliSessionList(sessions: SessionMeta[]): string
 {
   if (sessions.length === 0) return 'No saved sessions.'
@@ -40,7 +46,7 @@ export function formatCliSessionList(sessions: SessionMeta[]): string
     lines.push(
       `  ${cleanSessionId(session)}  ${cleanSessionModel(session)}  ${formatSessionDate(session)}  (${formatSessionCount(session)})`
     )
-    lines.push(`         ${sanitizeUntrustedText(session.title)}`)
+    lines.push(`         ${cleanSessionTitle(session)}`)
     lines.push('')
   }
   lines.push('Resume with: coral --session <id>')
@@ -62,7 +68,7 @@ export function formatTuiSessionList(
     lines.push(
       `${marker} ${style('user')(cleanSessionId(session))}  ${style('output')(cleanSessionModel(session))}  ${style('muted')(formatSessionDate(session))}  ${style('muted')(`(${formatSessionCount(session)})`)}`
     )
-    lines.push(`     ${style('muted')(sanitizeUntrustedText(session.title))}`)
+    lines.push(`     ${style('muted')(cleanSessionTitle(session))}`)
   }
   lines.push('')
   lines.push(style('muted')(`Resume with ${style('user')('/resume <id>')}`))
@@ -71,7 +77,7 @@ export function formatTuiSessionList(
 
 function formatResumedSession(session: SessionMeta): string
 {
-  return `Resumed session ${style('user')(cleanSessionId(session))} — ${sanitizeUntrustedText(session.title)}`
+  return `Resumed session ${style('user')(cleanSessionId(session))} — ${cleanSessionTitle(session)}`
 }
 
 function formatResumeMatches(matches: SessionMeta[]): string
@@ -80,7 +86,7 @@ function formatResumeMatches(matches: SessionMeta[]): string
     .slice(0, 5)
     .map(
       (session) =>
-        `  ${style('user')(cleanSessionId(session))}  ${style('muted')(sanitizeUntrustedText(session.title))}`
+        `  ${style('user')(cleanSessionId(session))}  ${style('muted')(cleanSessionTitle(session))}`
     )
     .join('\n')
 }

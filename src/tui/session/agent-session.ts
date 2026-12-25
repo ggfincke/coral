@@ -6,6 +6,10 @@ import { SessionPersistenceError } from '../../session/errors.js'
 import { isSessionDirectory } from '../../session/resume.js'
 import { Agent } from '../../agent/agent.js'
 import type { AgentInferenceClient } from '../../agent/inference-client.js'
+import {
+  isPruneMarker,
+  TURN_SUMMARY_MARKER,
+} from '../../agent/state/compaction.js'
 import { AgentTodoState } from '../../agent/state/todos.js'
 import { SessionCostTracker } from '../../agent/session-cost.js'
 import type { McpConfigResolution } from '../../config/mcp.js'
@@ -21,6 +25,7 @@ import {
   isValidSessionId,
   type SessionData,
   type SessionMeta,
+  type SessionMetaHint,
 } from '../../session/types.js'
 import { discoverSkills, loadUserInstructions } from '../../skills/discover.js'
 import type { OllamaMessage } from '../../types/inference.js'
@@ -97,6 +102,7 @@ export function buildPrimaryAgent(options: PrimaryAgentOptions): Agent
     savedStates.set(agent, {
       id: options.restored.meta.id,
       print: statePrint(captureSessionState(agent)),
+      settled: true,
     })
   }
   return agent
@@ -118,8 +124,12 @@ function captureSessionState(agent: Agent)
   }
 }
 
-// what each Agent last loaded or saved, so an idle one never rewrites its file
-const savedStates = new WeakMap<Agent, { id: string; print: string }>()
+// what each Agent last loaded or saved, so an idle one never rewrites its file;
+// settled is false for mid-turn checkpoints so turn completion still runs once
+const savedStates = new WeakMap<
+  Agent,
+  { id: string; print: string; settled: boolean }
+>()
 
 // the system message follows project files, so a change there is no new work
 function statePrint(state: AgentSessionState): string
@@ -130,6 +140,32 @@ function statePrint(state: AgentSessionState): string
     .digest('hex')
 }
 
+export interface PersistAgentSessionOptions
+{
+  checkpoint?: boolean
+  isGeneratedTitle?: (sessionId: string, title: string) => boolean
+  onTitleReset?: (sessionId: string) => void
+}
+
+// drop an auto-assigned title when undoing back to an empty session so the
+// next prompt can name it; explicit /rename & (fork) titles stay put
+function shouldDropEmptyTitle(
+  state: AgentSessionState,
+  target: SessionMeta,
+  isGeneratedTitle?: (sessionId: string, title: string) => boolean
+): boolean
+{
+  if (state.messages.some((message) => message.role === 'user')) return false
+  if (state.redo.length === 0) return false
+  if (target.title === derivedSessionTitle([])) return false
+  if (isGeneratedTitle?.(target.id, target.title)) return true
+  const undoneFirst = state.redo.at(-1)
+  return (
+    undoneFirst !== undefined &&
+    target.title === derivedSessionTitle(undoneFirst.messages)
+  )
+}
+
 // save the conversation unless it is the one already on disk. returns the
 // session it is bound to now, which is a new one if the file was changed
 // elsewhere, or null after reporting a failure
@@ -137,11 +173,13 @@ export function persistAgentSession(
   agent: Agent,
   target: SessionMeta | null,
   onError?: (error: unknown) => void,
-  onNotice?: (notice: string) => void
+  onNotice?: (notice: string) => void,
+  options?: PersistAgentSessionOptions
 ): SessionMeta | null
 {
   try
   {
+    const checkpoint = options?.checkpoint === true
     const state = captureSessionState(agent)
     const print = statePrint(state)
     const known = savedStates.get(agent)
@@ -149,13 +187,28 @@ export function persistAgentSession(
       target &&
       known?.id === target.id &&
       known.print === print &&
+      (checkpoint || known.settled) &&
       findSessionFile(target.id)
     )
       return target
-    const saved = target
-      ? saveOrCopySession(state, target, onNotice)
-      : createFromState(state, undefined, onNotice)
-    savedStates.set(agent, { id: saved.id, print })
+    const resetTitle =
+      !checkpoint &&
+      target !== null &&
+      shouldDropEmptyTitle(state, target, options?.isGeneratedTitle)
+    const saveTarget =
+      target && resetTitle
+        ? { ...target, title: derivedSessionTitle([]) }
+        : target
+    const noticeCallback = checkpoint ? undefined : onNotice
+    const saved = saveTarget
+      ? saveOrCopySession(state, saveTarget, noticeCallback)
+      : createFromState(state, undefined, noticeCallback)
+    savedStates.set(agent, { id: saved.id, print, settled: !checkpoint })
+    if (resetTitle && target)
+    {
+      options?.onTitleReset?.(target.id)
+      if (saved.id !== target.id) options?.onTitleReset?.(saved.id)
+    }
     return saved
   }
   catch (error)
@@ -230,6 +283,38 @@ export type ForkSessionResult =
   | { status: 'forked'; parentId: string; childId: string }
   | { status: 'error'; message: string; childId?: string }
 
+// carry compaction metrics onto a fork only when the kept prefix still holds a
+// frozen handoff, an in-turn summary, or pruned content from the parent
+function forkCompactionMetrics(
+  agent: Agent,
+  prefix: readonly OllamaMessage[]
+): Pick<SessionMetaHint, 'compactionCount' | 'lastCompactedAt'>
+{
+  const count = agent.getCompactionCount()
+  if (count === 0 || prefix.length <= 1)
+  {
+    return { compactionCount: 0, lastCompactedAt: undefined }
+  }
+  const hasCompactedPrefix =
+    agent.getFrozenPrefix().summaryBlocks > 0 ||
+    prefix.some(
+      (message) =>
+        (message.role === 'tool' && isPruneMarker(message.content)) ||
+        (message.role === 'assistant' &&
+          message.content === '[reasoning pruned]') ||
+        (message.role === 'user' &&
+          message.content.startsWith(TURN_SUMMARY_MARKER))
+    )
+  if (!hasCompactedPrefix)
+  {
+    return { compactionCount: 0, lastCompactedAt: undefined }
+  }
+  return {
+    compactionCount: count,
+    lastCompactedAt: agent.getLastCompactedAt() ?? undefined,
+  }
+}
+
 // persist the whole parent before creating a separate conversation-only child
 export function forkAgentSession(
   agent: Agent,
@@ -276,11 +361,7 @@ export function forkAgentSession(
       [],
       [],
       `${parent.title} (fork)`,
-      // the prefix keeps the parent's handoffs, so it keeps their metrics too
-      {
-        compactionCount: agent.getCompactionCount(),
-        lastCompactedAt: agent.getLastCompactedAt() ?? undefined,
-      },
+      forkCompactionMetrics(agent, prefix),
       sessionCost
     )
     childId = meta.id
@@ -391,9 +472,8 @@ export async function requestSessionTitle(
             content: `User: ${exchange.user}\n\nAssistant: ${exchange.assistant}`,
           },
         ],
-        // a title is a few words; bound decode regardless of model verbosity
-        num_predict: 32,
-        // local thinking would spend that whole budget before any visible title
+        // a title is a few words, but a model that thinks anyway needs the room
+        num_predict: 512,
         think: false,
         // reuse the session pin & shift mode so this request does not reload the runner
         num_ctx: numCtx,
@@ -404,6 +484,8 @@ export async function requestSessionTitle(
     {
       if (signal?.aborted) return null
       text += chunk.message.content ?? ''
+      // a cut title is worse than the first prompt it would replace
+      if (chunk.done_reason === 'length') return null
     }
   }
   catch
@@ -428,6 +510,7 @@ export interface SessionTitleGeneratorDependencies
 export class SessionTitleGenerator
 {
   private readonly attempted = new Set<string>()
+  private readonly generated = new Map<string, string>()
   private readonly pending = new Map<AbortController, Promise<void>>()
 
   constructor(
@@ -438,6 +521,24 @@ export class SessionTitleGenerator
   hasAttempted(sessionId: string): boolean
   {
     return this.attempted.has(sessionId)
+  }
+
+  isGeneratedTitle(sessionId: string, title: string): boolean
+  {
+    return this.generated.get(sessionId) === title
+  }
+
+  // drop recorded title state when an undone first turn clears the title
+  reset(sessionId: string): void
+  {
+    this.attempted.delete(sessionId)
+    this.generated.delete(sessionId)
+  }
+
+  // explicit /rename supersedes any generated title for this session
+  markRenamed(sessionId: string): void
+  {
+    this.generated.delete(sessionId)
   }
 
   // foreground work and shutdown retire the optional background inference
@@ -494,6 +595,7 @@ export class SessionTitleGenerator
         if (!current || current.meta.title !== sampledTitle) return
         if (!this.dependencies.isActiveSession(meta.id)) return
         this.dependencies.applyTitle(meta.id, title)
+        this.generated.set(meta.id, title)
       })
       .catch(() =>
       {

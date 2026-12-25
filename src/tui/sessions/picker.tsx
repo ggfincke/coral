@@ -1,7 +1,7 @@
 // src/tui/sessions/picker.tsx
 // interactive saved-session picker with fuzzy filter and transcript preview
 
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import chalk from 'chalk'
 import wrapAnsi from 'wrap-ansi'
 import { sameWorkspace } from '../../session/resume.js'
@@ -20,7 +20,10 @@ import {
 import { formatBlocksPlain } from '../transcript/plain.js'
 import { sanitizeUntrustedText } from '../transcript/sanitize.js'
 import { sanitizeUntrustedLine } from '../../utils/untrusted-text.js'
-import { buildRestoredBlocks } from '../transcript/restored-blocks.js'
+import {
+  buildRestoredBlocks,
+  findCompactionHandoffs,
+} from '../transcript/restored-blocks.js'
 import { useCoralInput } from '../input/use-coral-input.js'
 import { useLiveState } from '../input/use-live-state.js'
 import { appendDraftInput } from '../prompt/grapheme.js'
@@ -141,15 +144,34 @@ export function buildSessionPreviewTail(
 {
   const budget = Math.max(0, Math.floor(maxRows))
   const turnStarts = new Set(findUserTurnStarts(messages, undo))
+  const handoffs = findCompactionHandoffs(messages)
+  // results wait for the message that made the calls, which shows a failure
+  let results: OllamaMessage[] = []
   const groups: string[][] = []
   let retained = 0
   let index = messages.length - 1
   for (; index >= 0 && retained < budget; index--)
   {
     const message = messages[index]!
-    if (message.role === 'user' && !turnStarts.has(index)) continue
+    if (message.role === 'tool')
+    {
+      results.unshift(message)
+      continue
+    }
+    let group = [message]
+    if (message.role === 'assistant')
+    {
+      group = [message, ...results]
+      results = []
+    }
+    else if (message.role === 'user' && !handoffs.has(index))
+    {
+      if (!turnStarts.has(index)) continue
+      // a message in front keeps a typed prompt from reading as a handoff
+      group = [{ role: 'assistant', content: '' }, message]
+    }
     const lines = formatBlocksPlain(
-      buildRestoredBlocks([message]).filter(
+      buildRestoredBlocks(group).filter(
         (block) => block.type !== 'thinking' && block.type !== 'tool_result'
       )
     )
@@ -453,6 +475,8 @@ export default function SessionPicker({
     selectedIndex: 0,
   })
   const { query, currentProject, selectedIndex } = filter
+  // the parent unmounts this after the read, so its later keys go nowhere
+  const closedRef = useRef(false)
 
   const [reload, setReload] = useState(0)
   const [previewLoader] = useState(() => new SessionPreviewLoader())
@@ -583,8 +607,10 @@ export default function SessionPicker({
   useCoralInput(
     (input, key) =>
     {
+      if (closedRef.current) return
       if (key.escape || (key.ctrl && input.toLowerCase() === 'c'))
       {
+        closedRef.current = true
         onClose()
         return
       }
@@ -613,7 +639,11 @@ export default function SessionPicker({
       if (key.return)
       {
         const selected = liveMatches[liveIndex]
-        if (selected) onResume(selected.id)
+        if (selected)
+        {
+          closedRef.current = true
+          onResume(selected.id)
+        }
         return
       }
 
@@ -640,12 +670,11 @@ export default function SessionPicker({
       onPaste: (text) =>
       {
         if (state !== 'ready') return
+        const live = filterRef.current
+        const query = appendDraftInput(live.query, text)
+        if (query === live.query) return
         setPreview(null)
-        setFilter((live) => ({
-          ...live,
-          query: appendDraftInput(live.query, text),
-          selectedIndex: 0,
-        }))
+        setFilter({ ...live, query, selectedIndex: 0 })
       },
     }
   )

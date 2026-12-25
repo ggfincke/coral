@@ -23,6 +23,7 @@ import {
   type SessionMeta,
 } from './types.js'
 
+const SESSION_FORMAT_VERSION = 1
 const MESSAGE_ROLES = new Set(['system', 'user', 'assistant', 'tool'])
 
 interface SessionFileData
@@ -304,6 +305,10 @@ function isSessionCost(value: unknown): boolean
 function isSessionFileData(value: unknown): value is SessionFileData
 {
   if (!isPlainObject(value)) return false
+  // no Coral writes a version yet; one from a newer build marks a format that
+  // this one would trim on its next save
+  if (value.version !== undefined && value.version !== SESSION_FORMAT_VERSION)
+    return false
   if (!isSessionMeta(value.meta)) return false
   if (value.sessionCost !== undefined && !isSessionCost(value.sessionCost))
     return false
