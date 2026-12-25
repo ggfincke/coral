@@ -14,7 +14,7 @@ Coral reads JSON from two files, environment variables, and CLI flags. Mutable s
 
 Unknown top-level keys are ignored. User file ignores `retrieval` / `verify` even if present. Project file ignores `mcp` even if present.
 
-**Invalid JSON** (missing, unreadable, parse error, non-object): treated as `{}`. No diagnostic for a corrupt whole file. Wrong-typed fields in a section are dropped; valid sibling fields still apply. MCP is stricter about **server entries**: bad servers are excluded and `/mcp` lists issues. If `mcp` exists but `mcp.servers` is not an object: `mcp.servers must be an object`. A corrupt entire `~/.coral.json` yields empty MCP with **no** issues.
+A **missing or empty** `.coral.json` counts as `{}`. One that cannot be read, is not valid JSON, or is not a JSON object stops the TUI, `coral exec`, planning or running a task, and new or resumed ACP sessions with an error that names the file, so its `always_deny` rules are never dropped silently. **Invalid values** (wrong types, unknown policy values, misspelled built-in tool names) are ignored and reported; valid sibling fields still apply. MCP is stricter about **server entries**: bad servers are excluded and `/mcp` lists issues. If `mcp` exists but `mcp.servers` is not an object: `mcp.servers must be an object`. A damaged `prefs.json` counts as empty when read, but `/theme` and `/vim` then change only the current session and name the file instead of overwriting it.
 
 Numeric `context.maxNumCtx` is still clamped to supported token bounds later. Strings such as `"32768"` are **not** numbers and are ignored.
 
@@ -32,7 +32,7 @@ Numeric `context.maxNumCtx` is still clamped to supported token bounds later. St
 | Tool profile     | User + project `tools.disabled` union; project `tools.localTask` and `tools.localGitWrite` override user; default `false`                                 |
 | Verify           | Project `verify.enabled` boolean (Ollama models only); otherwise `false`                                                                                  |
 | MCP servers      | User `mcp` only                                                                                                                                           |
-| Theme            | `--theme` > `prefs.json` > `coral-reef`                                                                                                                   |
+| Theme            | `--theme` > `prefs.json` > `coral-light` when the terminal reports a light background, else `coral-reef`                                                  |
 | Ollama host      | `--host` else `http://localhost:11434` (not `OLLAMA_HOST`)                                                                                                |
 | Model            | `--model` else resumed session's model else picker, which starts on user `ollama.defaultModel`                                                            |
 | Think requests   | `--no-think` else on                                                                                                                                      |
@@ -189,10 +189,12 @@ applies to the model picker, ACP clients, and `coral calibrate` without a model:
 }
 ```
 
-Use the full tag from `ollama list`. When it is unset, Coral prefers
-`orcarouter/Qwen4-35B-A3B-abliterated:latest`. If the preferred tag is not
-installed, Coral uses the most recently modified model. `--model` still wins, and
-project files cannot set this.
+Use the full tag from `ollama list`; a name without a tag means its `:latest`
+tag. When it is unset, Coral prefers
+`orcarouter/Qwen4-35B-A3B-abliterated:latest`. If the preferred model is not
+installed, Coral uses the most recently modified local chat model, never an
+embedding, hosted, or Ollama cloud model. `--model` still wins, and project files
+cannot set this.
 
 ### Measured windows
 
@@ -227,7 +229,7 @@ config. Without a record it does nothing.
 | Changed since measuring                                                                                                  | Result                                                              |
 | ------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------- |
 | Model digest, server address, operating system or CPU type, GPU, VRAM, Mac chip or RAM, `ollama.kvCacheType`, the runner | Coral ignores the record and uses the estimate                      |
-| Ollama version, or the version or runner cannot be read                                                                  | Coral keeps the window, marks it stale, and says so once in the TUI |
+| Ollama version, or the version, runner, GPU name or Mac chip cannot be read                                              | Coral keeps the window, marks it stale, and says so once in the TUI |
 | GPU driver, model tag                                                                                                    | Nothing                                                             |
 
 Records apply only to a server on `localhost`, `127.0.0.1` or `[::1]`, on any
@@ -365,7 +367,7 @@ Think, yolo, host, model, `--theme` for this process: [CLI](cli.md). Slash-comma
 
 At request time Coral injects one project instruction file into the system prompt: the first of `.coral.md`, `AGENTS.md`, or `CLAUDE.md` that exists as a regular, non-blank file inside the workspace. A symlink that resolves outside it or a file that cannot be read is skipped, and the TUI and `/status` show a one-line notice such as "AGENTS.md links outside the workspace; not loaded". When Coral starts in a subfolder of a repository, an instruction file in a parent folder is not loaded, and the same notice names it. READMEs, manifests, and the directory tree are not loaded; the model reads them with tools when it needs them. The prompt always carries a short root summary (project name, project type detected from root manifests, top-level entries), captured once per session and refreshed on a model switch, `/new`, or `/clear` so a new root entry does not rewrite the prompt prefix.
 
-Cap 8,192 bytes. Total budget scales with the pinned window (~1/8, clamped 4,096–32,768 characters) and is dropped only after Git context and history compaction cannot make the request fit. Injected text **cannot grant tools**.
+Cap 8,192 bytes. In a small window the budget is about 1/8 of it, at least 4,096 characters. It is dropped only after Git context and history compaction cannot make the request fit. When a file is cut, the TUI and `/status` say how much was loaded, and the prompt tells the model which file to read for the rest. Injected text **cannot grant tools**.
 
 ---
 

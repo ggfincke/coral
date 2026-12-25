@@ -21,7 +21,7 @@ Title is derived from the first user message (ellipsized to 80 characters), or `
 - **meta:** `id`, `model`, `cwd`, `createdAt`, `updatedAt`, `title`, `messageCount` (non-system messages), optional `compactionCount`, `lastCompactedAt`
 - **messages:** `system` \| `user` \| `assistant` \| `tool` with `content`; optional `displayContent`, `thinking`, `tool_name`, `tool_calls`, `attachmentReport`, `gitContext` (the Git snapshot sent with that user turn)
 - **todos:** `{ content, status }` with `pending` \| `in_progress` \| `completed`
-- **undo / redo:** up to **10** live-tail turns; persisted JSON byte cap **8 MiB**. File `before`/`after` snapshots can duplicate secrets. Aligned undo may omit redundant `messages` and rehydrate from history; redo always stores messages
+- **undo / redo:** up to **10** live-tail turns; persisted JSON byte cap **8 MiB**; Coral says so when the newest turn alone is larger and cannot be undone after a restart. File `before`/`after` snapshots can duplicate secrets. Aligned undo may omit redundant `messages` and rehydrate from history; redo always stores messages
 
 Invalid files are skipped in lists. Opening one by its full ID says that it is damaged or from a newer Coral and names the file.
 
@@ -65,7 +65,7 @@ Discovery lists `sessions/*.json`. A legacy `sessions/index.json` is not read or
 
 There is **no delete-session command**. `/clear` and `/new` leave the old file on disk. “Retirement” in the runtime means MCP managers and Agent dispose, not garbage-collecting session JSON.
 
-If an explicitly selected stored cwd is unavailable: CLI prints `Cannot resume session {id}.` / `Working directory no longer exists: {cwd}`; TUI shows `Session unavailable: {id}`.
+If the folder of an explicitly selected session is gone, Coral prints `Cannot resume session {id}.` / `Working directory no longer exists: {cwd}` (TUI: `Session unavailable: {id}`) and how to move it: `coral --session <id> -C <dir>` binds the session to `<dir>` and says so. A folder that exists but cannot be read gives `Working directory cannot be read: {cwd}`, and its session stays where it is.
 
 ---
 

@@ -89,7 +89,7 @@ Caps: 2,000 files, 512 KiB each, no symlinks. Huge monorepos will be incomplete;
 
 - `--resume` skips sessions whose directory is gone. With none left: `No sessions to resume.`, exit 1.
 - `--session` and `/resume` accept an exact id or a unique prefix. Ambiguous prefix: list of matches, use the full id.
-- `Working directory no longer exists` — the session's `cwd` is gone. TUI: `Session unavailable: {id}`.
+- `Working directory no longer exists` — the session's folder was renamed or deleted. `coral --session <id> -C <new-dir>` moves the session there. `Working directory cannot be read` means it still exists, so fix its permissions or mount instead.
 - `Current session could not be saved; resume was canceled.` Same pattern for `/new`: `…the new conversation was not started.`
 - `/clear` and `/new` do not delete JSON files.
 - TUI resume: `No other sessions to resume.`; `Already in this session.`; `Failed to load session: {id}`.
@@ -112,7 +112,7 @@ Caps: 2,000 files, 512 KiB each, no symlinks. Huge monorepos will be incomplete;
 
 `Unknown tool: …` — name not in the active catalog (MCP not admitted yet, or not in the headless profile).
 
-Doom loop modal: identical tool+args or identical error **3** times in **12** calls. `y` continue, `n` stop. Exec emits `doom_loop_stopped` and ends with status `doom_loop_stopped` (exit 1).
+Doom loop modal: identical tool+args or identical error **3** times in **12** calls. `y` continue, `n` stop, which also holds queued messages. Exec emits `doom_loop_stopped` and ends with status `doom_loop_stopped` (exit 1).
 
 `code_intel`: `code_intel supports .ts, .tsx, .mts, .cts, .js, .jsx, .mjs, and .cjs files`; `code_intel is unavailable in this session` / `TypeScript language server is unavailable`; `TypeScript diagnostics timed out after 5000ms` (or `15000ms` for the first answer after a start). Run the project typecheck as a fallback when diagnostics time out; Coral does not run it automatically.
 
@@ -128,7 +128,7 @@ Doom loop modal: identical tool+args or identical error **3** times in **12** ca
 
 ## Interrupt vs exit
 
-During a run, `Ctrl+C` / `Esc` abort the Agent (partial assistant or `(interrupted)`). When idle, the same keys exit. MCP launch Esc **aborts the run**; tool-approval Esc **rejects the call**.
+During a run, `Ctrl+C` / `Esc` abort the Agent (partial assistant or `(interrupted)`). When idle, `Ctrl+C` exits (it asks again first if a draft or a held queue would be lost) and `Esc` twice opens the fork picker. MCP launch Esc **aborts the run**; tool-approval Esc **rejects the call**.
 
 ---
 
@@ -143,6 +143,9 @@ During a run, `Ctrl+C` / `Esc` abort the Agent (partial assistant or `(interrupt
 | `needs_input`: source checkout is missing                                                      | The repository the task was approved against moved or was deleted. Restore it at the same path, then `coral jobs resume <id>`.                                                                                                                  |
 | `needs_input`: the supervisor restarted before this task ran                                   | Its starting environment was held only in memory. Resume it from a shell with the intended `PATH` and credentials.                                                                                                                              |
 | `needs_input`: repair or time budget exhausted                                                 | Inspect `coral jobs show <id>` and the checks output, then resume with instructions, or plan a new task with larger limits.                                                                                                                     |
+| `Task HEAD moved from approved commit ... to ...`                                              | Someone committed on the task branch. `coral jobs diff <id>` still shows the changes. To keep them and resume, run the `git reset --soft` command that the error prints.                                                                        |
+| `An older task supervisor is still finishing a task`                                           | Coral was upgraded while an older supervisor was running a task. Wait for it, or stop the task with `coral jobs cancel <id>`, then retry.                                                                                                       |
+| A task shows `(no live supervisor)`                                                            | The supervisor died or the machine restarted. Continue it with `coral jobs resume <id>`, or end it with `coral jobs cancel <id>`.                                                                                                               |
 | Task worktree is missing                                                                       | A verified worktree was deleted. It held the task's changes on `coral/job-<id>`; restore it or plan a new task.                                                                                                                                 |
 | Branch `coral/job-<id>` already exists at a different commit                                   | Something moved the task branch before its worktree was verified. Inspect or delete the branch, then resume.                                                                                                                                    |
 | Resume asks for `--setup-resolution` or `--shell-resolution`                                   | A command was interrupted with unknown effects. Inspect the files and the recorded command, then choose; see [Durable tasks](jobs.md#cancel-and-continue).                                                                                      |

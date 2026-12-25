@@ -242,17 +242,19 @@ measurements show a dash. `/status` includes the session ID and message count.
   Yolo never opens or persists launch trust; commission the identity in ask
   first.
 - Press `Ctrl+C` or `Esc` during a run to interrupt it. While idle, `Ctrl+C`
-  exits and pressing `Esc` twice opens the fork picker. Forking saves the original conversation and restores the selected prompt in a fresh session; files and todos stay current.
+  exits, asking again first if a draft or a held queue would be lost, and pressing `Esc` twice opens the fork picker. Forking saves the original conversation and restores the selected prompt in a fresh session; files and todos stay current.
 - Submit during a run to queue a follow-up. Coral sends it after the active
-  turn succeeds. Interruptions and failures pause the queue until `/queue resume`; `/queue` lists controls. `Meta+Backspace` pauses and restores the newest entry for editing.
+  turn succeeds. Interruptions and failures hold the waiting messages until `/queue resume`; `/queue` lists controls. `Meta+Backspace` restores the newest entry for editing and pauses the rest.
 - The composer follows the cursor through up to eight wrapped draft rows.
   Resizing preserves the draft; if the controls and statistics cannot fit,
   Coral asks you to enlarge the terminal before accepting further input.
-- Pastes up to 1,000 characters stay inline; larger pastes collapse. Multiline and large pastes require two Enters to send, even after editing.
+- Pastes up to 1,000 characters stay inline; larger pastes collapse to a label that is deleted as a whole. Multiline and large pastes require two Enters to send, even after editing.
   `Ctrl+J` or `Meta+Enter` inserts a newline; `Shift+Enter` also works when the
   terminal reports it distinctly; inside tmux that needs `extended-keys on`.
   `Ctrl+G` opens the draft in `$VISUAL` or
-  `$EDITOR`, and `/vim` toggles modal editing.
+  `$EDITOR`, and `/vim` toggles modal editing. `Ctrl+_` undoes a draft edit and
+  `Meta+Z` redoes it. In Vim NORMAL, `Ctrl+R` redoes too, and history search
+  opens from INSERT.
 - Use `PageUp`/`PageDown` to move through the transcript. Up/Down move through visual draft rows and recall history only beyond the first/last row. Completion menus temporarily own arrows, Tab, Enter, and Esc.
 
 ### Slash commands
@@ -288,22 +290,22 @@ measurements show a dash. `/status` includes the session ID and message count.
 
 ### Keybindings
 
-| Keys                   | Behavior                                          |
-| ---------------------- | ------------------------------------------------- |
-| `Ctrl+P`               | Open the command palette                          |
-| `Ctrl+Y`               | Toggle `ask` / `yolo` permission mode             |
-| `Ctrl+T`               | Toggle streamed reasoning visibility              |
-| `Ctrl+C`               | Interrupt a run, or exit while idle               |
-| `Esc`                  | Interrupt a run; twice while idle opens backtrack |
-| Up/Down                | Move visual rows; history at draft boundaries     |
-| PageUp/PageDown        | Page through the transcript                       |
-| `Ctrl+J`, `Meta+Enter` | Insert a newline                                  |
-| `Ctrl+R`               | Search prompt history                             |
-| `Ctrl+G`               | Edit the draft in an external editor              |
-| `Ctrl+V`               | Yank the most recently killed text                |
-| `Meta+Y`               | Cycle the previous yank through the kill ring     |
-| `Ctrl+O`               | Expand or collapse the targeted visible result    |
-| `Ctrl+Z`               | Suspend on Unix; use the shell's `fg` to resume   |
+| Keys                   | Behavior                                            |
+| ---------------------- | --------------------------------------------------- |
+| `Ctrl+P`               | Open the command palette                            |
+| `Ctrl+Y`               | Toggle `ask` / `yolo` permission mode               |
+| `Ctrl+T`               | Toggle streamed reasoning visibility                |
+| `Ctrl+C`               | Interrupt a run or model switch, or exit while idle |
+| `Esc`                  | Interrupt a run; twice while idle opens backtrack   |
+| Up/Down                | Move visual rows; history at draft boundaries       |
+| PageUp/PageDown        | Page through the transcript                         |
+| `Ctrl+J`, `Meta+Enter` | Insert a newline                                    |
+| `Ctrl+R`               | Search prompt history (redo in Vim NORMAL)          |
+| `Ctrl+G`               | Edit the draft in an external editor                |
+| `Ctrl+V`               | Yank the most recently killed text                  |
+| `Meta+Y`               | Cycle the previous yank through the kill ring       |
+| `Ctrl+O`               | Expand or collapse the targeted visible result      |
+| `Ctrl+Z`               | Suspend on Unix; use the shell's `fg` to resume     |
 
 User keybinding overrides are an array of `{ "action": "open-editor",
 "chord": "ctrl+e" }` entries in `keybindings` in `~/.coral/prefs.json`
@@ -314,7 +316,7 @@ Completion, failure, and approval notifications are quiet while the terminal
 reports that it is focused. A turn you interrupt sends none. Terminals without
 focus reporting retain notifications; set `notifications` to `false` in the same
 preferences file to disable them. `CORAL_KITTY_KEYBOARD=1` enables the optional
-extended keyboard protocol, `CORAL_HYPERLINKS=1` enables file hyperlinks, and
+extended keyboard protocol, `CORAL_HYPERLINKS=1` enables file hyperlinks (never over ssh), and
 `CORAL_REDUCED_MOTION=1` disables animated shimmer and spinner frames.
 
 ## Agent capabilities
@@ -487,11 +489,11 @@ launch through `<workspace>/.coral.json`.
         ],
         "enabledTools": ["get_me", "get_file_contents", "pull_request_read"],
         "yoloTools": ["get_me", "get_file_contents"],
-        "passEnv": [
-          "GITHUB_PERSONAL_ACCESS_TOKEN",
-          "GITHUB_READ_ONLY",
-          "GITHUB_TOOLS"
-        ],
+        "env": {
+          "GITHUB_READ_ONLY": "1",
+          "GITHUB_TOOLS": "get_me,get_file_contents,pull_request_read"
+        },
+        "passEnv": ["GITHUB_PERSONAL_ACCESS_TOKEN"],
         "startupTimeoutMs": 30000,
         "toolTimeoutMs": 60000
       }
@@ -503,13 +505,11 @@ launch through `<workspace>/.coral.json`.
 }
 ```
 
-Set the values in the environment that starts Coral; do not put secret values
-in the JSON file:
+Set secrets in the environment that starts Coral; `env` in the JSON file is only
+for values that anyone may see:
 
 ```bash
 export GITHUB_PERSONAL_ACCESS_TOKEN="$(gh auth token)"
-export GITHUB_READ_ONLY=1
-export GITHUB_TOOLS=get_me,get_file_contents,pull_request_read
 npm run dev
 ```
 
@@ -530,6 +530,7 @@ Server fields:
 | `args`             | Ordered argument array; defaults to `[]`; maximum 64 items                                                                                     |
 | `enabledTools`     | Required exact names using 1–128 letters, digits, `_`, or `-`; wildcards are rejected                                                          |
 | `yoloTools`        | Optional exact unique subset of `enabledTools`; defaults to `[]`, which prevents that server from starting in yolo                             |
+| `env`              | Optional literal values that are not secret, up to 32; shown by `/mcp` and in the launch prompt; no name may also be in `passEnv`              |
 | `passEnv`          | Environment-variable names to forward; values are read at launch and never shown by `/mcp`                                                     |
 | `startupTimeoutMs` | Total server startup/discovery timeout; default 10,000; allowed range 1,000–60,000                                                             |
 | `toolTimeoutMs`    | Per-call timeout; default 60,000; allowed range 1,000–600,000                                                                                  |
@@ -547,13 +548,13 @@ fresh manager or session.
 
 On first use, Coral resolves the executable to its real path and asks you to
 approve the alias, configured command, resolved executable, complete ordered
-arguments, neutral home-directory working directory, environment names,
-enabled tools, yolo-eligible tools, and SHA-256 launch fingerprint. Approvals
+arguments, neutral home-directory working directory, `env` values, forwarded
+environment names, enabled tools, yolo-eligible tools, and SHA-256 launch fingerprint. Approvals
 are stored as one record per approved launch under `CORAL_HOME/mcp-trust.d/`. A
 nonempty `yoloTools` list is fingerprinted, so adding, widening, narrowing, or
 removing yolo authority requires ask-mode approval again unless that exact
-launch was approved before. Missing or empty `yoloTools` is omitted from
-the hash so unchanged v0.13 ask-only trust records stay valid. The fingerprint
+launch was approved before. The same goes for `env`. When either is missing or
+empty it is omitted from the hash, so older trust records stay valid. The fingerprint
 does not hash executable contents or resolve a mutable container tag, so an
 update at the same path or tag does not trigger reapproval.
 

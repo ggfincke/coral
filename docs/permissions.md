@@ -62,7 +62,7 @@ After you approve, that invocation may read/write the resolved path. Outside-wor
 
 ### Protected paths
 
-`write_file` and `edit_file` calls aimed at a protected path always ask in ask mode, even when the tool is `always_allow` or a session or workspace grant exists. Protected paths are any `.git` directory or file (judged on both the path given and its symlink-resolved target), any folder laid out as a git directory under another name (`HEAD` with `objects` and `refs`, or with `commondir`), `CORAL_HOME`, `AGENTS_HOME`, and `~/.coral.json`. The prompt labels the call protected and offers no `(a)` or `(p)`. A root that does not exist yet still matches when reached through a symlinked parent, a symlinked `HOME`, or the macOS `/System/Volumes/Data` spelling. On macOS and Windows the comparison ignores case, so `~/.Coral.json` counts too, and on Windows trailing dots and spaces in a name are ignored. Only a jobs worktree (`CORAL_HOME/jobs/<id>/worktree`) keeps its own files ordinary; any other workspace inside or equal to one of these directories asks for every file write. ACP `auto-accept-edits` and its session grants never cover them; yolo and ACP `full-access` still allow them. `coral exec` and jobs reject them like any other approval.
+`write_file` and `edit_file` calls aimed at a protected path always ask in ask mode, even when the tool is `always_allow` or a session or workspace grant exists. Protected paths are any `.git` directory or file (judged on both the path given and its symlink-resolved target), any folder laid out as a git directory under another name (`HEAD` with `objects` and `refs`, or with `commondir`), `CORAL_HOME`, `AGENTS_HOME`, `~/.coral.json`, a `.coral.json` in any folder, and the file the workspace's own `.coral.json` links to. The prompt labels the call protected and offers no `(a)` or `(p)`. A root that does not exist yet still matches when reached through a symlinked parent, a symlinked `HOME`, or the macOS `/System/Volumes/Data` spelling. On macOS and Windows the comparison ignores case, so `~/.Coral.json` counts too, and on Windows trailing dots and spaces in a name are ignored. Only a jobs worktree (`CORAL_HOME/jobs/<id>/worktree`) keeps its own files ordinary, except a `.coral.json`; any other workspace inside or equal to one of these directories asks for every file write. ACP `auto-accept-edits` and its session grants never cover them; yolo and ACP `full-access` still allow them. `coral exec` and jobs reject them like any other approval.
 
 ### Control characters on approval surfaces
 
@@ -93,7 +93,7 @@ A batch of consecutive calls runs in parallel only if each tool is `parallelSafe
 
 See [TUI](tui.md) for keys and scrolling. Tool reject message to the model: `Tool call rejected by user`, or with a typed reason `Tool call rejected by user: "<reason>". Adjust your approach to follow this feedback instead of retrying the same call.` (reason sanitized, one line, max 500 characters). ACP, exec, and jobs never carry a reason. Deny: `Tool {name} is denied by permission policy`. Unknown: `Unknown tool: {name}`. Interrupt: `Tool call interrupted`.
 
-MCP launch body includes alias, command, resolved executable, args, home-directory working directory, forwarded **environment names** (not values), enabled tools, yolo tools, SHA-256 fingerprint, and a not-sandboxed warning.
+MCP launch body includes alias, command, resolved executable, args, home-directory working directory, literal `env` values, forwarded **environment names** (not their values), enabled tools, yolo tools, SHA-256 fingerprint, and a not-sandboxed warning.
 
 ### Session and workspace grants
 
@@ -108,7 +108,7 @@ On a tool approval, `(a)` approves and grants that tool identity, with **any arg
 - Project config cannot create, read, or widen a grant. Only a key press in an interactive approval writes one.
 - `coral exec` and ACP never consult workspace grants. ACP's always-allow option (named for its inside- or outside-workspace scope) keeps an in-memory grant for its session binding only, with the same in-workspace and outside-workspace scopes.
 
-`/permissions grants` lists the active session workspace's grants. `/permissions revoke <tool>` forgets one and also drops the matching session grant (names are case-sensitive, and an unknown name is reported); `/permissions revoke all` forgets every grant for the workspace. Storage: `CORAL_HOME/tool-grants.d/<sha256>.json`, one file per grant, validated and fail-closed on read.
+`/permissions grants` lists the active session workspace's grants. `/permissions revoke <tool>` forgets one and also drops the matching session grant (names are case-sensitive, and an unknown name is reported); `/permissions revoke all` forgets every grant for the workspace and every session grant, MCP and outside-workspace ones included. Saved grants are read on each call, so a revoke also reaches other open sessions. Storage: `CORAL_HOME/tool-grants.d/<sha256>.json`, one file per grant, validated and fail-closed on read.
 
 ---
 

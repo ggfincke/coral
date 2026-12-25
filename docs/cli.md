@@ -14,19 +14,19 @@ coral --sessions
 
 An initial positional prompt is submitted exactly once after model/session startup completes. A newer composer draft stays intact. `-C` sets the agent workspace without changing the shell's directory.
 
-| Option                | Behavior                                                                                               |
-| --------------------- | ------------------------------------------------------------------------------------------------------ |
-| `-m, --model <model>` | Select an Ollama tag; overrides a resumed session's model when supplied                                |
-| `--host <url>`        | Ollama host, default `http://localhost:11434`; HTTP(S), without userinfo, query, or fragment           |
-| `--no-think`          | Disable reasoning requests; default on                                                                 |
-| `-C, --cwd <path>`    | Existing workspace directory; filters `--resume` and `--sessions` when supplied                        |
-| `-V, --version`       | Print version and exit                                                                                 |
-| `--yolo`              | Auto-approve gated calls; denied tools stay blocked; MCP still requires exact pre-trusted tools        |
-| `--resume`            | Newest usable saved session, skipping unavailable directories, empty sessions, and sessions in use     |
-| `--session <id>`      | Exact ID or unique prefix; never substitutes another session; conflicting explicit `--cwd` is an error |
-| `--sessions`          | List saved sessions and exit                                                                           |
-| `--theme <name>`      | Theme ID or label; overrides saved preferences                                                         |
-| `-h, --help`          | Show help and exit                                                                                     |
+| Option                | Behavior                                                                                                                                                      |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `-m, --model <model>` | Select an Ollama tag; overrides a resumed session's model when supplied                                                                                       |
+| `--host <url>`        | Ollama host, default `http://localhost:11434`; HTTP(S), without userinfo, query, or fragment                                                                  |
+| `--no-think`          | Disable reasoning requests; default on                                                                                                                        |
+| `-C, --cwd <path>`    | Existing workspace directory; filters `--resume` and `--sessions` when supplied                                                                               |
+| `-V, --version`       | Print version and exit                                                                                                                                        |
+| `--yolo`              | Auto-approve gated calls; denied tools stay blocked; MCP still requires exact pre-trusted tools                                                               |
+| `--resume`            | Newest usable saved session, skipping unavailable directories, empty sessions, and sessions in use                                                            |
+| `--session <id>`      | Exact ID or unique prefix; never substitutes another session; an explicit `--cwd` moves the session when its folder is gone and is an error when it conflicts |
+| `--sessions`          | List saved sessions and exit                                                                                                                                  |
+| `--theme <name>`      | Theme ID or label; overrides saved preferences                                                                                                                |
+| `-h, --help`          | Show help and exit                                                                                                                                            |
 
 Interactive conversations require terminal stdin **and** stdout, and a terminal other than `TERM=dumb`. Otherwise Coral writes an actionable message to stderr and exits 1. Help, version, and session listing work without a TTY. An explicitly requested unavailable or ambiguous session fails; it does not start a new conversation.
 
@@ -94,7 +94,7 @@ These profiles are catalogs, not a sandbox. `bash` still runs on the host.
 
 **`stream-json`:** NDJSON events, then `{ "type": "result", …result }`.
 
-Event `type` strings: `init`, `assistant_delta`, `thinking_delta`, `tool_call`, `tool_result`, `approval_rejected`, `mcp_launch_rejected`, `doom_loop_stopped`, `usage`, `done`, `error`, `result`.
+Event `type` strings: `init`, `assistant_delta`, `thinking_delta`, `tool_call`, `tool_result`, `approval_rejected`, `mcp_launch_rejected`, `mcp_warning`, `doom_loop_stopped`, `usage`, `done`, `error`, `result`. The other formats print MCP warnings on stderr.
 
 Result object:
 
@@ -130,8 +130,9 @@ coral calibrate qwen3.8:27b
 | `--json`       | Print the plan, the saved record, or the failed trials as JSON |
 
 1. **Search.** Short requests at growing windows show where memory runs out.
-   Models on Ollama's MLX runner skip this, since their memory grows with the
-   prompt.
+   Models on Ollama's MLX runner get one small window here, since their memory
+   grows with the prompt. One longer request measures how many tokens the test
+   text takes.
 2. **Confirm.** For each profile, Coral loads the model fresh and sends one
    prompt at the input limit a session would have. A window that misses the
    profile's memory limit, or makes Ollama run out of memory, is dropped and a
@@ -139,7 +140,7 @@ coral calibrate qwen3.8:27b
 3. **Accuracy.** With the `aggressive` window full, the model answers 12
    questions about generated TypeScript modules, then the same 12 with a short
    prompt. If the full prompt loses at least 3, it asks 12 more of each. If the
-   gap is then 6 or more of 24, Coral checks the next smaller window, and no
+   gap is then 6 or more of 24, Coral checks the next smaller window that fits, and no
    profile goes above the first one that keeps its accuracy. If none does,
    nothing is saved. A window that runs out of memory during its questions is
    dropped too. So is one that no longer fits when it is loaded again. A reply
@@ -157,8 +158,9 @@ loaded. When it cannot tell whose model is loaded, it leaves it and says so.
 Ctrl+C stops the run and saves nothing.
 
 It refuses hosted models, a server on another machine, a server that already has
-a model loaded, a Mac on battery, and memory it cannot read. It needs an NVIDIA
-GPU with `nvidia-smi`, or a Mac. A trial that leaves a Mac less than 15% free
+a model loaded, a Mac on battery, a Mac whose chip name it cannot read, and
+memory it cannot read. It needs an NVIDIA GPU with `nvidia-smi`, or a Mac. With
+several GPUs, only the ones the model uses count. A trial that leaves a Mac less than 15% free
 memory is stopped and counts as a miss. On a Mac, a window is measured again
 when another app freed memory meanwhile, at most three times in a run. A run
 also stops when free memory does not come back after a window is unloaded, so
