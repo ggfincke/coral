@@ -15,6 +15,8 @@ import {
 // bound the live stack by count and persisted snapshots by bytes
 export { MAX_UNDO_TURNS } from '../types/undo.js'
 const DEFAULT_PERSISTED_UNDO_BYTE_CAP = 8 * 1024 * 1024
+export const UNDO_CAP_DROPPED_NOTICE =
+  'This turn is too large to undo after a restart.'
 
 export interface PersistedUndoTurn
 {
@@ -30,6 +32,13 @@ export interface PersistedUndoState
 {
   undo: PersistedUndoTurn[]
   redo: PersistedUndoTurn[]
+}
+
+export interface SerializedUndoResult
+{
+  state: PersistedUndoState
+  // true when capping emptied a non-empty undo stack, dropping the newest turn
+  droppedNewestUndo: boolean
 }
 
 export interface HydratedUndoState
@@ -105,12 +114,12 @@ function sliceNewestTurns(turns: UndoTurn[], maxTurns: number): UndoTurn[]
   return turns.slice(-maxTurns)
 }
 
-export function serializeUndoState(
+export function serializeUndoStateWithReport(
   messages: OllamaMessage[],
   undo: UndoTurn[],
   redo: UndoTurn[],
   options: SerializeOptions = {}
-): PersistedUndoState
+): SerializedUndoResult
 {
   const cappedUndo = sliceNewestTurns(undo, MAX_UNDO_TURNS)
   const cappedRedo = sliceNewestTurns(redo, MAX_UNDO_TURNS)
@@ -122,7 +131,22 @@ export function serializeUndoState(
     redo: cappedRedo.map((turn) => serializeTurn(turn, true)),
   }
 
-  return capState(state, options.byteCap ?? DEFAULT_PERSISTED_UNDO_BYTE_CAP)
+  const hadUndo = state.undo.length > 0
+  capState(state, options.byteCap ?? DEFAULT_PERSISTED_UNDO_BYTE_CAP)
+  return {
+    state,
+    droppedNewestUndo: hadUndo && state.undo.length === 0,
+  }
+}
+
+export function serializeUndoState(
+  messages: OllamaMessage[],
+  undo: UndoTurn[],
+  redo: UndoTurn[],
+  options: SerializeOptions = {}
+): PersistedUndoState
+{
+  return serializeUndoStateWithReport(messages, undo, redo, options).state
 }
 
 function hydrateUndoTurn(

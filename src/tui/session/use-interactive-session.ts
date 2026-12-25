@@ -73,6 +73,8 @@ export interface TurnCompletion extends OperationCompletion
   // the session this conversation left for a new one, since another process
   // changed its file
   copiedFrom?: string
+  // non-fatal notices from saving, such as an oversized undo turn
+  saveNotices?: string[]
 }
 
 export type PermissionTransitionResult =
@@ -122,6 +124,8 @@ export interface InteractiveSession
   ) => Promise<PermissionTransitionResult>
   beginOperation: (kind: 'turn' | 'command') => OperationHandle<Agent> | null
   acceptsEvent: (handle: OperationHandle<Agent>) => boolean
+  // still true while an interrupted operation settles
+  isCurrentOperation: (handle: OperationHandle<Agent>) => boolean
   acceptsCommandEvent: (handle: OperationHandle<Agent>) => boolean
   acceptsCommandTerminal: (handle: OperationHandle<Agent>) => boolean
   requestPrompt: (
@@ -136,6 +140,8 @@ export interface InteractiveSession
   settlePrompt: (id: number, settlement: PromptSettlement) => boolean
   // drop a session grant after its persistent grant is revoked
   forgetSessionToolGrant: (toolName: string) => void
+  // drop every session grant; returns how many there were
+  clearSessionToolGrants: () => number
   completeTurn: (handle: OperationHandle<Agent>) => TurnCompletion
   finishCommand: (handle: OperationHandle<Agent>) => boolean
   runOperation: <T>(
@@ -160,6 +166,7 @@ class SaveRefusalTracker
   private claimed = false
   // new session id -> the one it left, until a turn or the exit says so
   private readonly moves = new Map<string, string>()
+  private notices: string[] = []
 
   readonly persist = (
     agent: Agent,
@@ -168,19 +175,32 @@ class SaveRefusalTracker
   {
     this.refused = false
     this.failure = undefined
-    const saved = persistAgentSession(agent, target, (error) =>
-    {
-      this.failure = toErrorMessage(error)
-      this.refused =
-        error instanceof SessionPersistenceError &&
-        error.code === 'invalid_snapshot'
-    })
+    this.notices = []
+    const saved = persistAgentSession(
+      agent,
+      target,
+      (error) =>
+      {
+        this.failure = toErrorMessage(error)
+        this.refused =
+          error instanceof SessionPersistenceError &&
+          error.code === 'invalid_snapshot'
+      },
+      (notice) => this.notices.push(notice)
+    )
     if (saved) this.claimed = false
     if (saved && target && saved.id !== target.id)
     {
       this.moves.set(saved.id, this.claimMove(target.id) ?? target.id)
     }
     return saved
+  }
+
+  claimNotices(): string[]
+  {
+    const current = this.notices
+    this.notices = []
+    return current
   }
 
   // the session that `id` was split from, told once
@@ -194,13 +214,23 @@ class SaveRefusalTracker
   // what the user has not been told by the time Coral exits
   exitNotices(): string[]
   {
-    const notices = [...this.moves].map(
-      ([to, from]) =>
-        `Another Coral process changed session ${from}, so your conversation was saved as session ${to}.`
-    )
+    const notices = [
+      ...[...this.moves].map(
+        ([to, from]) =>
+          `Another Coral process changed session ${from}, so your conversation was saved as session ${to}.`
+      ),
+      ...this.notices,
+    ]
     return this.failure
       ? [...notices, `Session save failed on exit: ${this.failure}`]
       : notices
+  }
+
+  // another conversation has not been told about its own refusals yet
+  forgetRefusals(): void
+  {
+    this.refused = false
+    this.claimed = false
   }
 
   // true once for the first refused save after a success
@@ -382,6 +412,7 @@ export function useInteractiveSession(
         throw error
       }
 
+      saveRefusals.forgetRefusals()
       const previous = runtime.getAgent()
       const watcherCleanup = retireProjectWatcher()
       if (previous && previous.getCwd() !== nextAgent.getCwd())
@@ -412,6 +443,7 @@ export function useInteractiveSession(
       projectFileCatalog,
       retireProjectWatcher,
       runtime,
+      saveRefusals,
       titleGenerator,
     ]
   )
@@ -491,7 +523,8 @@ export function useInteractiveSession(
   )
 
   const activateModel = useCallback(
-    (
+    // async, so an Agent that cannot be built rejects instead of throwing
+    async (
       nextModel: string,
       restored: SessionData | null
     ): Promise<ModelTransitionResult> =>
@@ -501,19 +534,16 @@ export function useInteractiveSession(
       {
         return switchModel(nextModel)
       }
-      if (closingRef.current || runtime.isClosing())
-        return Promise.resolve({ status: 'stale' })
+      if (closingRef.current || runtime.isClosing()) return { status: 'stale' }
 
       const adopted = adoptAgent(
         () =>
           buildAgent(nextModel, restored?.meta.cwd ?? options.cwd, restored),
         restored
       )
-      return Promise.resolve(
-        adopted
-          ? { status: 'changed', persistence: { status: 'empty' } }
-          : { status: 'busy' }
-      )
+      return adopted
+        ? { status: 'changed', persistence: { status: 'empty' } }
+        : { status: 'busy' }
     },
     [adoptAgent, buildAgent, options.cwd, runtime, switchModel]
   )
@@ -565,9 +595,10 @@ export function useInteractiveSession(
     const current = runtime.getAgent()
     current?.clearTodos()
     current?.resetSessionMetrics()
+    saveRefusals.forgetRefusals()
     runtime.replaceSession(null)
     viewRef.current.clearSession()
-  }, [runtime])
+  }, [runtime, saveRefusals])
 
   const resetTokenUsage = useCallback(() =>
   {
@@ -802,6 +833,10 @@ export function useInteractiveSession(
     (handle: OperationHandle<Agent>) => runtime.acceptsEvent(handle),
     [runtime]
   )
+  const isCurrentOperation = useCallback(
+    (handle: OperationHandle<Agent>) => runtime.isCurrentOperation(handle),
+    [runtime]
+  )
   const acceptsCommandEvent = useCallback(
     (handle: OperationHandle<Agent>) => runtime.acceptsCommandEvent(handle),
     [runtime]
@@ -827,6 +862,10 @@ export function useInteractiveSession(
   )
   const forgetSessionToolGrant = useCallback(
     (toolName: string) => runtime.forgetSessionToolGrant(toolName),
+    [runtime]
+  )
+  const clearSessionToolGrants = useCallback(
+    () => runtime.clearSessionToolGrants(),
     [runtime]
   )
   const completeTurn = useCallback(
@@ -859,6 +898,10 @@ export function useInteractiveSession(
         copiedFrom:
           completion.accepted && completion.session
             ? saveRefusals.claimMove(completion.session.id)
+            : undefined,
+        saveNotices:
+          completion.accepted && completion.persistence === 'saved'
+            ? saveRefusals.claimNotices()
             : undefined,
       }
     },
@@ -926,12 +969,14 @@ export function useInteractiveSession(
     setPermissionMode,
     beginOperation,
     acceptsEvent,
+    isCurrentOperation,
     acceptsCommandEvent,
     acceptsCommandTerminal,
     requestPrompt,
     requestToolApproval,
     settlePrompt,
     forgetSessionToolGrant,
+    clearSessionToolGrants,
     completeTurn,
     finishCommand,
     runOperation,

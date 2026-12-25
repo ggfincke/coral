@@ -10,6 +10,8 @@ import { toErrorMessage } from '../utils/errors.js'
 import { ensurePrivateDir } from '../utils/fs.js'
 import {
   isRecordedProcessGone,
+  lastBootTimeMs,
+  machineIdentity,
   ownProcessStartTime,
 } from '../utils/process-identity.js'
 import { SessionPersistenceError, sessionWriteError } from './errors.js'
@@ -19,6 +21,10 @@ import {
 } from './types.js'
 
 const LEASE_SCHEMA_VERSION = 1
+const ISO_TIMESTAMP =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/
+// margin absorbs minor NTP adjustments around boot without releasing live rows
+const BOOT_SKEW_MARGIN_MS = 60_000
 let processStartedAtValue: string | undefined
 
 interface LeaseRow
@@ -92,6 +98,19 @@ function isNonEmptyBoundedString(value: string): boolean
   return value.length > 0 && value.length <= 256
 }
 
+function currentHostIdentity(): string
+{
+  return machineIdentity() ?? hostname()
+}
+
+// leases written before machine ids hold the host's name, so accept either
+function isSameMachine(recorded: string): boolean
+{
+  const machine = machineIdentity()
+  if (machine !== undefined && recorded === machine) return true
+  return recorded === hostname()
+}
+
 function assertRuntimeIdentity(runtime: ProcessSessionRuntimeIdentity): void
 {
   if (
@@ -109,7 +128,7 @@ function assertRuntimeIdentity(runtime: ProcessSessionRuntimeIdentity): void
     )
   }
   if (
-    runtime.hostname !== hostname() ||
+    !isSameMachine(runtime.hostname) ||
     runtime.processId !== process.pid ||
     runtime.processStartedAt !== processStartedAt()
   )
@@ -121,14 +140,37 @@ function assertRuntimeIdentity(runtime: ProcessSessionRuntimeIdentity): void
   }
 }
 
+// pre-0.18 leases recorded an ISO timestamp instead of OS start ticks/lstart;
+// once the machine has rebooted since, that owner cannot still be running
+function isPreBootLegacyLease(row: LeaseRow): boolean
+{
+  if (
+    !ISO_TIMESTAMP.test(row.process_started_at) ||
+    !ISO_TIMESTAMP.test(row.acquired_at)
+  )
+    return false
+  const bootMs = lastBootTimeMs()
+  if (bootMs === undefined) return false
+  const cutoff = bootMs - BOOT_SKEW_MARGIN_MS
+  const startedMs = Date.parse(row.process_started_at)
+  const acquiredMs = Date.parse(row.acquired_at)
+  return (
+    Number.isFinite(startedMs) &&
+    Number.isFinite(acquiredMs) &&
+    startedMs < cutoff &&
+    acquiredMs < cutoff
+  )
+}
+
 // only a conclusively gone process on this host is recoverable: its pid is
-// absent, or now runs a process whose known start time differs from the record
+// absent, it predates boot (legacy ISO rows), or its known start time differs
 function isConservativelyStale(row: LeaseRow): boolean
 {
-  if (row.hostname !== hostname()) return false
+  if (!isSameMachine(row.hostname)) return false
   if (!Number.isSafeInteger(row.process_id) || row.process_id <= 0) return false
   if (!isNonEmptyBoundedString(row.runtime_id)) return false
   if (!isNonEmptyBoundedString(row.process_started_at)) return false
+  if (isPreBootLegacyLease(row)) return true
   return isRecordedProcessGone(row.process_id, row.process_started_at)
 }
 
@@ -276,7 +318,7 @@ export function createSessionRuntimeIdentity(
   return {
     kind: 'process',
     runtimeId,
-    hostname: hostname(),
+    hostname: currentHostIdentity(),
     processId: process.pid,
     processStartedAt: processStartedAt(),
   }

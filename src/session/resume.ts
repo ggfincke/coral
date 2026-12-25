@@ -2,7 +2,12 @@
 // session resume target resolution
 
 import { isSessionInUse } from './lease.js'
-import { findSessionFile, listSessions, loadSession } from './store.js'
+import {
+  findNewestSession,
+  findSessionFile,
+  listSessions,
+  loadSession,
+} from './store.js'
 import {
   isValidSessionId,
   type SessionData,
@@ -23,6 +28,20 @@ export function isSessionDirectory(cwd: string): boolean
   }
 }
 
+// gone for certain; a folder that only cannot be read right now may come back
+export function isSessionDirectoryGone(cwd: string): boolean
+{
+  try
+  {
+    return !statSync(cwd).isDirectory()
+  }
+  catch (error)
+  {
+    const code = (error as NodeJS.ErrnoException).code
+    return code === 'ENOENT' || code === 'ENOTDIR'
+  }
+}
+
 export function sameWorkspace(left: string, right: string): boolean
 {
   const normalize = (path: string) =>
@@ -40,7 +59,7 @@ export function sameWorkspace(left: string, right: string): boolean
 }
 
 export type ResumeSessionResolution =
-  | { type: 'target'; session: SessionMeta }
+  | { type: 'target'; session: SessionMeta; reboundFrom?: string }
   | { type: 'current'; session: SessionMeta }
   | { type: 'unavailable'; session: SessionMeta }
   // another live process holds it, so nothing done here could be saved
@@ -54,6 +73,8 @@ export type ResumeSessionResolution =
 export interface ResolveResumeSessionOptions
 {
   cwd?: string
+  // move an explicit session here only when its stored folder is gone
+  rebindMissingCwd?: string
   requestedId?: string
   currentSessionId?: string | null
   allowPrefix?: boolean
@@ -71,21 +92,35 @@ function asResolution(
   session: SessionMeta,
   currentSessionId: string | null | undefined,
   requireExistingCwd: boolean,
-  canResumeInCwd: (cwd: string) => boolean
+  canResumeInCwd: (cwd: string) => boolean,
+  rebindMissingCwd?: string
 ): ResumeSessionResolution
 {
   if (session.id === currentSessionId) return { type: 'current', session }
+  let target: { session: SessionMeta; reboundFrom?: string } = { session }
   if (requireExistingCwd && !canResumeInCwd(session.cwd))
   {
-    return { type: 'unavailable', session }
+    if (
+      !rebindMissingCwd ||
+      !isSessionDirectoryGone(session.cwd) ||
+      !canResumeInCwd(rebindMissingCwd)
+    )
+    {
+      return { type: 'unavailable', session }
+    }
+    target = {
+      session: { ...session, cwd: rebindMissingCwd },
+      reboundFrom: session.cwd,
+    }
   }
   if (isSessionInUse(session.id)) return { type: 'in_use', session }
-  return { type: 'target', session }
+  return { type: 'target', ...target }
 }
 
 export function resolveResumeSessionFromCandidates({
   requestedId,
   cwd,
+  rebindMissingCwd,
   currentSessionId,
   allowPrefix = false,
   requireExistingCwd = false,
@@ -121,7 +156,8 @@ export function resolveResumeSessionFromCandidates({
       exact,
       currentSessionId,
       requireExistingCwd,
-      canResumeInCwd
+      canResumeInCwd,
+      rebindMissingCwd
     )
 
   const onDisk = loadSessionById(normalizedId)
@@ -130,7 +166,8 @@ export function resolveResumeSessionFromCandidates({
       onDisk.meta,
       currentSessionId,
       requireExistingCwd,
-      canResumeInCwd
+      canResumeInCwd,
+      rebindMissingCwd
     )
 
   if (allowPrefix)
@@ -144,7 +181,8 @@ export function resolveResumeSessionFromCandidates({
         matches[0]!,
         currentSessionId,
         requireExistingCwd,
-        canResumeInCwd
+        canResumeInCwd,
+        rebindMissingCwd
       )
     if (matches.length > 1)
     {
@@ -162,8 +200,27 @@ export async function resolveResumeSession(
   options: ResolveResumeSessionOptions & { signal?: AbortSignal } = {}
 ): Promise<ResumeSessionResolution>
 {
+  const normalizedId = options.requestedId?.trim() ?? ''
+  // bare resume only needs the newest usable body, not every saved file
+  if (!normalizedId)
+  {
+    let held: SessionMeta | undefined
+    const newest = await findNewestSession((session) =>
+    {
+      const resolution = resolveResumeSessionFromCandidates({
+        ...options,
+        sessions: [session],
+      })
+      if (resolution.type === 'target') return true
+      if (resolution.type === 'in_use') held ??= resolution.session
+      return false
+    }, options.signal)
+    options.signal?.throwIfAborted()
+    if (newest) return { type: 'target', session: newest }
+    return held ? { type: 'in_use', session: held } : { type: 'empty' }
+  }
   // a full id names one file, so the others need no reading
-  const sessions = isValidSessionId(options.requestedId?.trim() ?? '')
+  const sessions = isValidSessionId(normalizedId)
     ? []
     : await listSessions({ signal: options.signal })
   options.signal?.throwIfAborted()

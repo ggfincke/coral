@@ -3,6 +3,7 @@
 
 import { execFile, execFileSync } from 'node:child_process'
 import { readFileSync, readlinkSync } from 'node:fs'
+import { uptime } from 'node:os'
 
 const PS_PATH = '/bin/ps'
 // one clock & locale, so a recorded start time stays comparable as a string
@@ -17,9 +18,15 @@ const LINUX_START_TIME = /^([0-9a-f-]{36}):(\d+):(\d+)$/
 // the lease check runs inside a SQLite write transaction, so bound the spawn
 const SYNC_READ_TIMEOUT_MS = 1_000
 const BOOT_ID = /^[0-9a-f-]{36}$/
+const LINUX_MACHINE_ID = /^[0-9a-f]{32}$/
+const DARWIN_PLATFORM_UUID =
+  /"IOPlatformUUID"\s*=\s*"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"/i
+const LINUX_MACHINE_ID_PATHS = ['/etc/machine-id', '/var/lib/dbus/machine-id']
+const ALL_ZERO_ID = /^[0-]+$/
 // never equal to recorded start ticks, which are digits only
 const EXITED = 'exited'
 let bootIdentityValue: Promise<string | undefined> | undefined
+let machineIdentityValue: string | undefined
 
 // a zombie has exited and only waits for its parent to collect it
 function isZombieRow(row: string): boolean
@@ -150,6 +157,35 @@ function startTimeFromRow(row: string): string | undefined
   return PS_START_TIME.exec(identityFromRow(row) ?? '')?.[0]
 }
 
+// like ownProcessStartTime, for any live pid; only Linux has one that a clock
+// step cannot move
+export function linuxProcessStartTime(pid: number): string | undefined
+{
+  if (process.platform !== 'linux' || !procMatchesPidNamespace())
+    return undefined
+  const bootId = linuxBootId()
+  const namespace = linuxPidNamespace()
+  const ticks = linuxStartTicks(String(pid))
+  return bootId && namespace && ticks && ticks !== EXITED
+    ? `${bootId}:${namespace}:${ticks}`
+    : undefined
+}
+
+// whether a live pid is still the process a start time was recorded for;
+// undefined when this pid namespace or platform cannot tell
+export function hasStartTime(
+  pid: number,
+  recorded: string
+): boolean | undefined
+{
+  const live = linuxProcessStartTime(pid)
+  const then = LINUX_START_TIME.exec(recorded)
+  if (!live || !then) return undefined
+  if (live === recorded) return true
+  const now = LINUX_START_TIME.exec(live)!
+  return then[1] !== now[1] || then[2] === now[2] ? false : undefined
+}
+
 // an opaque start time for this process, equal only for the same process in
 // the same boot & pid namespace, or undefined when it cannot be read
 export function ownProcessStartTime(): string | undefined
@@ -207,6 +243,70 @@ export function processIdentity(pid: number): Promise<string | undefined>
   })
 }
 
+function readLinuxMachineId(): string | undefined
+{
+  for (const path of LINUX_MACHINE_ID_PATHS)
+  {
+    try
+    {
+      const id = readFileSync(path, 'utf8').trim().toLowerCase()
+      if (LINUX_MACHINE_ID.test(id) && !ALL_ZERO_ID.test(id))
+        return `machine-id:${id}`
+    }
+    catch
+    {
+      // try the next standard path before falling back
+    }
+  }
+  return undefined
+}
+
+function readDarwinMachineId(): string | undefined
+{
+  try
+  {
+    const output = execFileSync(
+      '/usr/sbin/ioreg',
+      ['-rd1', '-c', 'IOPlatformExpertDevice'],
+      {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: SYNC_READ_TIMEOUT_MS,
+      }
+    )
+    const uuid = DARWIN_PLATFORM_UUID.exec(output)?.[1]?.toLowerCase()
+    return uuid && !ALL_ZERO_ID.test(uuid) ? `machine-id:${uuid}` : undefined
+  }
+  catch
+  {
+    return undefined
+  }
+}
+
+// stable per-machine id that survives DHCP or network hostname changes;
+// only successful reads are cached so a transient spawn failure retries
+export function machineIdentity(): string | undefined
+{
+  if (machineIdentityValue !== undefined) return machineIdentityValue
+  const id =
+    process.platform === 'linux'
+      ? readLinuxMachineId()
+      : process.platform === 'darwin'
+        ? readDarwinMachineId()
+        : undefined
+  if (id !== undefined) machineIdentityValue = id
+  return id
+}
+
+// approximate wall-clock epoch ms of the machine's last boot, or undefined
+export function lastBootTimeMs(): number | undefined
+{
+  const upSeconds = uptime()
+  if (!Number.isFinite(upSeconds) || upSeconds < 0) return undefined
+  const boot = Date.now() - upSeconds * 1_000
+  return Number.isFinite(boot) && boot > 0 ? boot : undefined
+}
+
 // whether a recorded value has the shape of a boot identity
 export function isBootIdentity(value: string): boolean
 {
@@ -218,13 +318,25 @@ export function isBootIdentity(value: string): boolean
 // unreadable boot id leaves ownership to the identity checks as before
 export function bootIdentity(): Promise<string | undefined>
 {
-  bootIdentityValue ??= new Promise((resolve, reject) =>
+  if (bootIdentityValue) return bootIdentityValue
+  const pending =
+    process.platform === 'linux'
+      ? Promise.resolve(linuxBootId())
+      : darwinBootSession()
+  bootIdentityValue = pending
+  // a read that failed or found nothing is tried again next time
+  const forget = () =>
   {
-    if (process.platform === 'linux')
-    {
-      resolve(linuxBootId())
-      return
-    }
+    if (bootIdentityValue === pending) bootIdentityValue = undefined
+  }
+  pending.then((id) => id ?? forget(), forget)
+  return pending
+}
+
+function darwinBootSession(): Promise<string>
+{
+  return new Promise((resolve, reject) =>
+  {
     execFile(
       '/usr/sbin/sysctl',
       ['-n', 'kern.bootsessionuuid'],
@@ -241,5 +353,4 @@ export function bootIdentity(): Promise<string | undefined>
       }
     )
   })
-  return bootIdentityValue
 }
