@@ -1,7 +1,14 @@
 // src/session/store.ts
 // session persistence and resume
 
-import { existsSync, statSync, type BigIntStats } from 'node:fs'
+import {
+  chmodSync,
+  constants,
+  copyFileSync,
+  existsSync,
+  statSync,
+  type BigIntStats,
+} from 'node:fs'
 import {
   acquireSessionLease,
   releaseSessionLease,
@@ -93,12 +100,6 @@ function storedUpdatedAt(value: object | undefined): string | undefined
   return isPlainObject(meta) && typeof meta.updatedAt === 'string'
     ? meta.updatedAt
     : undefined
-}
-
-// same validity and id rule as loadSession without hydrating undo state
-function isStoredSession(value: object | undefined, id: string): boolean
-{
-  return decodeSessionPreview(value)?.meta.id === id
 }
 
 // parse a saved file now & return a check that parses it again only if the file
@@ -486,9 +487,11 @@ export function saveSession(
     createdAt: metaHint?.createdAt ?? storedMeta?.createdAt ?? now,
     updatedAt: now,
     title:
-      keptSessionTitle(metaHint?.title) ??
-      keptSessionTitle(storedMeta?.title) ??
-      extractTitle(messages),
+      metaHint?.title === EMPTY_TITLE
+        ? extractTitle(messages)
+        : (keptSessionTitle(metaHint?.title) ??
+          keptSessionTitle(storedMeta?.title) ??
+          extractTitle(messages)),
     messageCount: countConversationMessages(messages),
     compactionCount: metaHint?.compactionCount ?? storedMeta?.compactionCount,
     lastCompactedAt: metaHint?.lastCompactedAt ?? storedMeta?.lastCompactedAt,
@@ -884,7 +887,20 @@ export function createProviderSession(input: {
   }
 }
 
-// retries write the same captured whole snapshot under the same exclusive lease
+// copy a file that does not load to a name no list or id lookup matches, so
+// its content outlives the save that replaces it
+function keepDamagedFile(id: string, path: string): string
+{
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+  const copy = join(dirname(path), `${id}.damaged-${stamp}.json`)
+  copyFileSync(path, copy, constants.COPYFILE_EXCL)
+  if (process.platform !== 'win32') chmodSync(copy, 0o600)
+  return copy
+}
+
+// retries write the same captured whole snapshot under the same exclusive
+// lease. the lease keeps other writers out, so a missing or damaged file is
+// written anew; only a readable one of another session is refused
 export function saveProviderSession(
   input: ProviderSessionSaveInput
 ): SessionData
@@ -899,21 +915,32 @@ export function saveProviderSession(
       'Snapshot does not match its leased session'
     )
   }
-  const isStored = readSavedFile(input.sessionId, (value) =>
-    isStoredSession(value, input.sessionId)
+  const path = sessionPath(input.sessionId)
+  const storedId = readSavedFile(
+    input.sessionId,
+    (value) => decodeSessionPreview(value)?.meta.id
   )
+  let damagedCopy: string | undefined
   writeSessionData(input.snapshot, {
     lease: input.lease,
     check: () =>
     {
-      if (!isStored())
+      const id = storedId()
+      if (id === undefined && existsSync(path))
+        damagedCopy = keepDamagedFile(input.sessionId, path)
+      if (id !== undefined && id !== input.sessionId)
         throw new SessionPersistenceError(
-          'session_not_found',
-          'Session disappeared before save'
+          'invalid_session',
+          `The file of session ${input.sessionId} holds session ${id}`,
+          { sessionId: input.sessionId }
         )
     },
     onNotice: input.onNotice,
   })
+  if (damagedCopy)
+    input.onNotice?.(
+      `The session file could not be read and was replaced. The old file is kept at ${damagedCopy}`
+    )
   return input.snapshot
 }
 

@@ -74,7 +74,7 @@ Alias keys: `/^[a-z0-9][a-z0-9_-]{0,31}$/` — 1–32 characters, start with a l
 | `startupTimeoutMs` | Integer 1,000–60,000. Default **10,000**                                                                                                                                                      |
 | `toolTimeoutMs`    | Integer 1,000–600,000. Default **60,000**                                                                                                                                                     |
 
-Working directory is **not configurable**. Coral always sets `launchCwd` to `os.homedir()`. Trust fingerprints include that path — changing home invalidates trust.
+Working directory is **not configurable**. Coral always sets `launchCwd` to your home folder, and `HOME` must be an absolute path. Trust fingerprints include that path — changing home invalidates trust.
 
 Hard limits: at most **4** servers; at most **12** `enabledTools` **per server and across all accepted servers**. Exceeding the global cap rejects **all** servers. `yoloTools` does not add to the count.
 
@@ -114,7 +114,7 @@ On first use in **ask**, Coral resolves the executable to a real path and asks y
 
 Fingerprint payload (version 1): alias, command, executable, args, launchCwd, sorted `passEnv`, sorted `enabledTools`, and sorted `yoloTools` and `env` **only if nonempty**. Empty or missing ones are omitted so older trust records stay valid. Adding, widening, narrowing, or removing yolo authority changes the hash, so Coral asks again unless that exact launch was approved before.
 
-The hash does **not** include executable file bytes or container image contents. An update at the same path or tag does not by itself force reapproval.
+The hash does **not** include executable file bytes or container image contents. An update at the same path or tag does not by itself force reapproval. Coral's own `write_file` and `edit_file` always ask before they change a file that a configured server names as its command or as an argument.
 
 Storage:
 
@@ -129,15 +129,15 @@ Launch approvals in ask run sequentially in configuration order. Coral starts at
 
 `/mcp` prints mode, config issues, and per server: alias, state, executable, working dir, `env` values, forwarded env names, ask tools (`enabledTools`), yolo tools, available namespaced tools when ready, detail, stderr. Footer (when at least one server is listed): `Config changes require a new Coral session.` Problems with the config or a server, and skipped tools, also show once in the transcript when a turn starts the servers.
 
-| State         | Meaning                                                                                                                                                                                                                          |
-| ------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `configured`  | Valid config, not started yet — send a chat turn in the active mode                                                                                                                                                              |
-| `needs_trust` | Ask can prompt on a turn; yolo skips                                                                                                                                                                                             |
-| `blocked`     | Mode has no opted-in tools, MCP is `off`, or `always_deny` removed every candidate                                                                                                                                               |
-| `failed`      | Missing executable/env, Docker failure, timeout, protocol error, or **no usable allowlisted tool remains**. A single missing/skipped tool with others still installed leaves the server `ready`; Detail lists every skipped tool |
-| `rejected`    | Ask-mode launch trust declined for this session                                                                                                                                                                                  |
-| `stopped`     | Interrupted/timed-out call retired the server; restart Coral to use it again                                                                                                                                                     |
-| `ready`       | Discovery succeeded; only listed active-mode namespaced tools are available                                                                                                                                                      |
+| State         | Meaning                                                                                                                                                                                                                                                 |
+| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `configured`  | Valid config, not started yet — send a chat turn in the active mode                                                                                                                                                                                     |
+| `needs_trust` | Ask can prompt on a turn; yolo skips                                                                                                                                                                                                                    |
+| `blocked`     | Mode has no opted-in tools, MCP is `off`, or `always_deny` removed every candidate                                                                                                                                                                      |
+| `failed`      | Missing executable/env, Docker failure, timeout, protocol error, an exit after startup, or **no usable allowlisted tool remains**. A single missing/skipped tool with others still installed leaves the server `ready`; Detail lists every skipped tool |
+| `rejected`    | Ask-mode launch trust declined for this session                                                                                                                                                                                                         |
+| `stopped`     | Interrupted/timed-out call retired the server. Later calls fail with the reason and without a prompt until you restart Coral or switch MCP mode                                                                                                         |
+| `ready`       | Discovery succeeded; only listed active-mode namespaced tools are available                                                                                                                                                                             |
 
 Empty config: `No MCP servers are configured in ~/.coral.json.`
 

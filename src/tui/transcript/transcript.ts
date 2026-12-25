@@ -30,7 +30,11 @@ import {
   visibleWidth,
 } from '../wrap.js'
 import type { ToolCallPresentation } from '../../tools/tool.js'
-import { ellipsize, trimLeadingLowSurrogate } from '../../utils/ellipsize.js'
+import {
+  ellipsize,
+  trimLeadingLowSurrogate,
+  trimTrailingHighSurrogate,
+} from '../../utils/ellipsize.js'
 import {
   flattenUntrustedText,
   stringifyForDisplay,
@@ -112,6 +116,19 @@ const place = (block: OutputBlock, inGroup: boolean): Placed => ({
   more: false,
 })
 
+// look back to the last user block for the latest call owning callId so a
+// notice emitted mid-call does not detach the tool's output from its call
+function findOwnerCallIndex(placed: readonly Placed[], callId: number): number
+{
+  for (let i = placed.length - 1; i >= 0; i--)
+  {
+    const block = placed[i]!.block
+    if (block.type === 'user') return -1
+    if (block.type === 'tool_call' && block.callId === callId) return i
+  }
+  return -1
+}
+
 // parallel calls are listed before their outputs, so draw each output under
 // the call that made it; a diff no call made is its own block
 function placeBlocks(blocks: readonly OutputBlock[]): Placed[]
@@ -145,14 +162,40 @@ function placeBlocks(blocks: readonly OutputBlock[]): Placed[]
         ? -1
         : calls.findLastIndex((call) => call.callId === callId)
     )
-    calls.forEach((call, index) =>
+    for (let index = 0; index < calls.length; index++)
     {
-      placed.push(place(call, true))
-      const owned = outputs.filter((_, at) => owners[at] === index)
-      placed.push(...owned.map((output) => place(output, true)))
-    })
-    const loose = outputs.filter((_, at) => owners[at]! < 0)
-    placed.push(...loose.map((output) => place(output, false)))
+      placed.push(place(calls[index]!, true))
+      for (let i = 0; i < outputs.length; i++)
+      {
+        if (owners[i] === index) placed.push(place(outputs[i]!, true))
+      }
+    }
+    for (let i = 0; i < outputs.length; i++)
+    {
+      if (owners[i]! >= 0) continue
+      const output = outputs[i]!
+      const ownerIndex =
+        output.callId === undefined
+          ? -1
+          : findOwnerCallIndex(placed, output.callId)
+      if (ownerIndex >= 0)
+      {
+        let insertAt = ownerIndex + 1
+        while (
+          insertAt < placed.length &&
+          placed[insertAt]!.inGroup &&
+          isOutput(placed[insertAt]!.block)
+        )
+        {
+          insertAt++
+        }
+        placed.splice(insertAt, 0, place(output, true))
+      }
+      else
+      {
+        placed.push(place(output, false))
+      }
+    }
   }
   return placed
 }
@@ -335,22 +378,54 @@ const HEADER_MIN_CHARS = 80
 // the longest cluster a column can hold in practice; bounds the text measured
 const UNITS_PER_COLUMN = 8
 
-// the longest end of a path whose header fits the rows, so its file name shows
-function pathTailRows(
-  path: string,
-  limit: number,
-  room: number,
-  rowsFor: (summary: string) => string[]
+interface PathSpan
+{
+  prefix: string
+  path: string
+  suffix: string
+}
+
+// locate the flattened path arg inside a tool summary (last occurrence wins
+// when an earlier pattern happens to share the same substring)
+function findPathSpan(
+  args: Record<string, unknown>,
+  whole: string
+): PathSpan | undefined
+{
+  for (const field of PATH_ARG_FIELDS)
+  {
+    const value = args[field]
+    if (typeof value !== 'string' || !value) continue
+    const path = flattenUntrustedText(value)
+    if (!path) continue
+    const at = whole.lastIndexOf(path)
+    if (at >= 0)
+    {
+      return {
+        prefix: whole.slice(0, at),
+        path,
+        suffix: whole.slice(at + path.length),
+      }
+    }
+  }
+  return undefined
+}
+
+// the longest text whose header still fits, by how many characters it keeps
+function longestFit(
+  min: number,
+  max: number,
+  rowsOf: (keep: number) => string[] | undefined
 ): string[] | undefined
 {
   let best: string[] | undefined
-  let low = 1
-  let high = Math.min(path.length - 1, room)
+  let low = min
+  let high = max
   while (low <= high)
   {
     const keep = (low + high) >> 1
-    const rows = rowsFor(`…${trimLeadingLowSurrogate(path.slice(-keep))}`)
-    if (rows.length <= limit)
+    const rows = rowsOf(keep)
+    if (rows)
     {
       best = rows
       low = keep + 1
@@ -358,6 +433,58 @@ function pathTailRows(
     else high = keep - 1
   }
   return best
+}
+
+// shorten a header around its path: the path gives up its start first, then the
+// text before it its end; undefined when cutting the end of it all is enough
+function fitPathHeader(
+  { prefix, path, suffix }: PathSpan,
+  limit: number,
+  room: number,
+  rowsFor: (summary: string) => string[]
+): string[] | undefined
+{
+  const most = room * UNITS_PER_COLUMN
+  const fit = (summary: string): string[] | undefined =>
+  {
+    if (summary.length > most) return undefined
+    const rows = rowsFor(summary)
+    return rows.length <= limit ? rows : undefined
+  }
+  const pathEnd = (keep: number): string =>
+    keep >= path.length
+      ? path
+      : `…${trimLeadingLowSurrogate(path.slice(-keep))}`
+  const nameLength = path.length - path.lastIndexOf('/') - 1
+  const shortPath = (end: string): string[] | undefined =>
+    longestFit(Math.max(nameLength, 1), Math.min(path.length, most), (keep) =>
+      fit(prefix + pathEnd(keep) + end)
+    )
+
+  const whole = shortPath(suffix)
+  if (whole) return whole
+  if (suffix && fit(`${prefix}${path}…`)) return undefined
+  const open = suffix ? shortPath('…') : undefined
+  if (open) return open
+
+  // neither side fits: the path takes up to half the room, the rest goes to the
+  // start of what comes before it
+  const tail = pathEnd(Math.max(room >> 1, 1))
+  const gap = /\s$/.test(prefix) ? '… ' : '…'
+  for (const end of suffix ? [suffix, '…'] : [''])
+  {
+    const rows = longestFit(0, Math.min(prefix.length, most), (keep) =>
+      fit(
+        prefix
+          ? trimTrailingHighSurrogate(prefix.slice(0, keep)) + gap + tail + end
+          : tail + end
+      )
+    )
+    if (rows) return rows
+  }
+  return longestFit(1, Math.min(path.length, most), (keep) =>
+    fit(pathEnd(keep) + (suffix ? '…' : ''))
+  )
 }
 
 // label, summary & duration as rows: all of it in the pager, else a few rows
@@ -406,15 +533,10 @@ function callHeaderRows(
     const rows = rowsFor(whole)
     if (rows.length <= limit) return rows
   }
-  if (
-    PATH_ARG_FIELDS.some(
-      (field) =>
-        typeof block.args[field] === 'string' &&
-        flattenUntrustedText(block.args[field]) === whole
-    )
-  )
+  const pathSpan = findPathSpan(block.args, whole)
+  if (pathSpan)
   {
-    const rows = pathTailRows(whole, limit, room, rowsFor)
+    const rows = fitPathHeader(pathSpan, limit, room, rowsFor)
     if (rows) return rows
   }
   const kept = rowsFor(start, '').slice(0, limit)
@@ -484,6 +606,15 @@ let thinkingCache: ThinkingCache | undefined
 
 const hasEscapeStart = (text: string): boolean =>
   text.includes('\x1b') || text.includes('\x9b')
+
+// true when a chunk ended on the first half of a surrogate pair, so the next
+// chunk must sanitize both halves together instead of turning them into U+FFFD
+function endsInHighSurrogate(text: string): boolean
+{
+  if (text.length === 0) return false
+  const code = text.charCodeAt(text.length - 1)
+  return code >= 0xd800 && code <= 0xdbff
+}
 
 function appendCompletedThinking(
   lines: string[],
@@ -560,7 +691,10 @@ function formatStreamingThinking(
       : undefined
   const delta = content.slice(cached?.raw.length ?? 0)
   const rows =
-    cached && cached.completed === undefined && !hasEscapeStart(delta)
+    cached &&
+    cached.completed === undefined &&
+    !endsInHighSurrogate(cached.raw) &&
+    !hasEscapeStart(delta)
       ? extendThinking(cached, delta)
       : rebuildThinking(cached, content, width)
   thinkingCache = {
@@ -786,6 +920,8 @@ export interface TranscriptOptions
   themeGeneration?: number
   // render every tool result in full (the pager); default keeps the budgets
   forceExpanded?: boolean
+  // effective chord shown when streamed reasoning is hidden; null means unbound
+  toggleThinkingChord?: string | null
 }
 
 export interface ToolResultSpan
@@ -911,7 +1047,13 @@ export function buildLiveTranscript(
   }
   else if (streamingThinking)
   {
-    const hint = `${thinkingLabel()} ${style('muted')('· ctrl+t to show')}`
+    const chord =
+      opts.toggleThinkingChord === undefined
+        ? 'ctrl+t'
+        : opts.toggleThinkingChord
+    const hint = chord
+      ? `${thinkingLabel()} ${style('muted')(`· ${chord} to show`)}`
+      : thinkingLabel()
     appendLines(lines, gap)
     appendLines(lines, physicalLines([hint], width))
   }

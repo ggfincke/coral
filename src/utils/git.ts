@@ -20,6 +20,8 @@ export interface GitCommandResult
   error?: string
   // what git wrote to stderr on a run that succeeded, such as warnings
   warnings?: string
+  // set w/ error when the output passed maxBuffer
+  overflowed?: boolean
 }
 
 export interface GitCommandOptions
@@ -31,6 +33,8 @@ export interface GitCommandOptions
   // for a read of names or settings, which runs no hook or filter: skip the
   // overrides, so it also works in a repo whose filters cannot be disabled
   namesOnly?: boolean
+  // overrides already read for this folder, so a group of reads asks git once
+  overrides?: ReadOnlyOverrides
   timeout?: number
   maxBuffer?: number
   signal?: AbortSignal
@@ -39,6 +43,10 @@ export interface GitCommandOptions
   // so a cut diff is never returned as complete
   allowStdoutOnError?: boolean
 }
+
+// '-c' settings that switch off the configured hooks & filters, or why a
+// read must not run
+export type ReadOnlyOverrides = { args: string[] } | { error: string }
 
 const DEFAULT_GIT_TIMEOUT = 10_000
 
@@ -151,7 +159,7 @@ function configSubsection(
 // every filter driver (clean, smudge, process)
 function disableConfiguredCommands(
   entries: GitConfigEntry[]
-): { args: string[] } | { error: string }
+): ReadOnlyOverrides
 {
   const overrides = new Set<string>()
   for (const { key, value } of entries)
@@ -222,9 +230,10 @@ async function execMutatingGit(
     stderr,
     message: `git exited with ${result.signal ?? `code ${String(result.exitCode)}`}`,
     code: result.exitCode ?? undefined,
-    // only a group coral stopped reads as a signal, which the caller reports
-    // as a timeout; an outside kill shows in the message instead
-    signal: result.stopped ? 'SIGTERM' : undefined,
+    // only a group coral stopped carries killed:true, which the caller reports
+    // as a timeout; an outside kill reports the signal instead
+    signal: result.stopped ? 'SIGTERM' : result.signal,
+    ...(result.stopped ? { killed: true } : {}),
   }
 }
 
@@ -297,7 +306,8 @@ export async function readGitConfig(
     }
     return {
       error:
-        formatProcessError(result, { fallback: 'git config failed' }) +
+        (interruptedGitError(result, timeout, maxBuffer) ??
+          formatProcessError(result, { fallback: 'git config failed' })) +
         gitLimitHint(result.stderr),
     }
   }
@@ -315,10 +325,10 @@ export async function readGitConfig(
 }
 
 // a read-only call switches off every configured hook & filter command
-async function readOnlyConfigOverrides(
+export async function readOnlyConfigOverrides(
   cwd: string,
-  options: { timeout: number; maxBuffer: number; signal?: AbortSignal }
-): Promise<{ args: string[] } | { error: string }>
+  options: { timeout?: number; maxBuffer?: number; signal?: AbortSignal } = {}
+): Promise<ReadOnlyOverrides>
 {
   const config = await readGitConfig('^(hook|filter)\\.', cwd, options)
   if ('error' in config) return config
@@ -359,7 +369,7 @@ async function withGitPolicy(
   args: string[],
   cwd: string,
   options: { timeout: number; maxBuffer: number; signal?: AbortSignal },
-  { config = [], namesOnly }: GitCommandOptions
+  { config = [], namesOnly, overrides: known }: GitCommandOptions
 ): Promise<{ args: string[] } | { error: string }>
 {
   const extra = config.flatMap((setting) => ['-c', setting])
@@ -368,7 +378,7 @@ async function withGitPolicy(
     return { args: [...EVERY_CALL_CONFIG, ...extra, ...args] }
   }
   if (namesOnly) return { args: withReadOnlyGitPolicy(args, extra) }
-  const overrides = await readOnlyConfigOverrides(cwd, options)
+  const overrides = known ?? (await readOnlyConfigOverrides(cwd, options))
   if ('error' in overrides) return overrides
   return { args: withReadOnlyGitPolicy(args, [...overrides.args, ...extra]) }
 }
@@ -391,7 +401,11 @@ function interruptedGitError(
   }
   if (result.signal)
   {
-    return withStderr(`git did not finish within ${timeout} ms`)
+    return withStderr(
+      result.killed
+        ? `git did not finish within ${timeout} ms`
+        : `git killed by ${result.signal}`
+    )
   }
   return undefined
 }
@@ -435,7 +449,15 @@ export async function runGitCommand(
   // a timeout or maxBuffer kill leaves partial stdout behind, so report the
   // cut instead of returning it as complete output
   const interrupted = interruptedGitError(result, timeout, maxBuffer)
-  if (interrupted) return { output: '', error: interrupted }
+  if (interrupted)
+  {
+    const overflowed = result.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER'
+    return {
+      output: '',
+      error: interrupted,
+      ...(overflowed ? { overflowed } : {}),
+    }
+  }
 
   if (allowStdoutOnError && result.code === 1 && result.stdout)
   {
@@ -506,20 +528,90 @@ export async function repoPrefix(
   return result.error ? '' : result.output
 }
 
+// the path a revision names itself, from the repo root: 'HEAD~1:src/a.ts' or
+// ':src/a.ts'. a ':' inside braces is a date or a search, as is a leading ':/'
+function revisionPath(
+  revision: string,
+  everyBrace: boolean
+): string | undefined
+{
+  const name = revision.replace(/^\^/, '')
+  if (name.startsWith(':'))
+  {
+    return name[1] === '/' ? undefined : name.replace(/^:(?:[0-3]:)?/, '')
+  }
+  let depth = 0
+  for (let index = 0; index < name.length; index++)
+  {
+    const char = name[index]
+    if (char === '{')
+    {
+      if (everyBrace || /[@^]/.test(name[index - 1] ?? '')) depth++
+    }
+    else if (char === '}' && depth > 0) depth--
+    else if (char === ':' && depth === 0) return name.slice(index + 1)
+  }
+  return undefined
+}
+
+export interface RevisionPaths
+{
+  // every path the ref may name, relative to the caller's folder
+  paths: string[]
+  // a range w/ a path on both sides, which git refuses or empties when a
+  // pathspec is added
+  pathRange: boolean
+}
+
+// git splits a range at its first '..' & reads the whole ref as one revision
+// when that fails, & only older versions open a group at every '{', so each
+// reading counts. prefix is repoPrefix's answer
+export function revisionPaths(ref: string, prefix: string): RevisionPaths
+{
+  const dots = ref.indexOf('..')
+  const sides =
+    dots < 0
+      ? []
+      : [ref.slice(0, dots), ref.slice(dots).replace(/^\.{2,3}/, '')]
+  const readings = [false, true].map((everyBrace) => ({
+    sides: sides.map((side) => revisionPath(side, everyBrace)),
+    whole: revisionPath(ref, everyBrace),
+  }))
+  const pathRange =
+    sides.length > 0 &&
+    readings.every((reading) =>
+      reading.sides.every((path) => path !== undefined)
+    )
+  const relative = /^\.{1,2}\//
+  const named = readings
+    .flatMap(({ sides, whole }) =>
+      pathRange && !relative.test(whole ?? '') ? sides : [...sides, whole]
+    )
+    .filter((path) => path !== undefined)
+  return {
+    paths: [...new Set(named)].map((path) =>
+      relative.test(path)
+        ? path
+        : posix.relative(`/${prefix}`, `/${path}`) || '.'
+    ),
+    pathRange,
+  }
+}
+
 // branch name, or detached@<sha> / unknown when HEAD is detached or unborn
 export async function currentBranchLabel(
   cwd: string,
-  signal?: AbortSignal
+  options: Pick<GitCommandOptions, 'signal' | 'overrides'> = {}
 ): Promise<string>
 {
-  const branch = await runGitCommand(['branch', '--show-current'], cwd, {
-    signal,
-  })
+  const branch = await runGitCommand(['branch', '--show-current'], cwd, options)
   if (!branch.error && branch.output.trim()) return branch.output.trim()
 
-  const sha = await runGitCommand(['rev-parse', '--short', 'HEAD'], cwd, {
-    signal,
-  })
+  const sha = await runGitCommand(
+    ['rev-parse', '--short', 'HEAD'],
+    cwd,
+    options
+  )
   return !sha.error && sha.output.trim()
     ? `detached@${sha.output.trim()}`
     : 'unknown'

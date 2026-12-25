@@ -113,8 +113,8 @@ export interface CompactionResult
   removedReasoning?: number
   // what triggered this compaction transition
   cause?: CompactionCause
-  // why a trim ran: the stored message cap or repeated summary failures
-  trimReason?: 'message_limit' | 'summary_failed'
+  // why a trim ran: the stored message cap, a failed summary, or none that fits
+  trimReason?: 'message_limit' | 'summary_failed' | 'summary_too_large'
 }
 
 // outcome of an explicit manual compaction request
@@ -188,7 +188,8 @@ function buildPruneMarker(msg: OllamaMessage): string
   return `[tool result pruned — ${toolName}: ${preview}, ~${tokens} tokens]`
 }
 
-function isPruneMarker(content: string): boolean
+// true only for a marker written here, never for a result that starts like one
+export function isPruneMarker(content: string): boolean
 {
   return (
     content.length <= PRUNE_MARKER_MAX_CHARS &&
@@ -593,14 +594,8 @@ export function formatMessagesForSummary(messages: OllamaMessage[]): string
   return lines.join('\n')
 }
 
-// build the structured handoff for the summarizer
-export function buildCompactionPrompt(
-  messagesToSummarize: OllamaMessage[]
-): string
-{
-  const formatted = formatMessagesForSummary(messagesToSummarize)
-
-  return `Summarize this conversation into a structured handoff document. Another instance of you will continue the work using only this summary as context.
+// opens every summary request; the transcript follows it
+export const COMPACTION_INSTRUCTIONS = `Summarize this conversation into a structured handoff document. Another instance of you will continue the work using only this summary as context.
 
 Use this exact format:
 
@@ -627,7 +622,14 @@ Be concise but complete. Omit pleasantries. Focus on facts & state.
 
 Conversation to summarize:
 
-${formatted}`
+`
+
+// build the structured handoff for the summarizer
+export function buildCompactionPrompt(
+  messagesToSummarize: OllamaMessage[]
+): string
+{
+  return `${COMPACTION_INSTRUCTIONS}${formatMessagesForSummary(messagesToSummarize)}`
 }
 
 // count the system prompt and contiguous frozen summaries on restore
@@ -784,6 +786,30 @@ export function splitTurnsForDrop(
   return null
 }
 
+// the reload line below, at the end of a stored turn summary
+const SKILL_RELOAD_LINE =
+  /\n\nSkills loaded in those steps: (.+)\. Load one again if you still need it\.$/
+
+// split an earlier turn summary into its text & the skills it says to reload
+export function readTurnSummary(
+  message: OllamaMessage | undefined
+): { text: string; skills: string[] } | null
+{
+  // a tool result or reply can quote one; only a stored summary is a user message
+  if (
+    message?.role !== 'user' ||
+    !message.content.startsWith(TURN_SUMMARY_MARKER)
+  )
+    return null
+  const separator = message.content.indexOf('\n\n')
+  if (separator === -1) return null
+  const body = message.content.slice(separator + 2)
+  const reload = SKILL_RELOAD_LINE.exec(body)
+  return reload
+    ? { text: body.slice(0, reload.index), skills: reload[1]!.split(', ') }
+    : { text: body, skills: [] }
+}
+
 // build the message that stands in for older rounds of the active turn;
 // skill instructions leave w/ their round, so it says which ones to reload
 export function buildTurnSummaryMessage(
@@ -791,13 +817,15 @@ export function buildTurnSummaryMessage(
   dropped: readonly OllamaMessage[] = []
 ): OllamaMessage
 {
-  const skills = new Set(
-    dropped
+  // an earlier summary among them is all that is left of its own skill calls
+  const skills = new Set([
+    ...dropped.flatMap((message) => readTurnSummary(message)?.skills ?? []),
+    ...dropped
       .flatMap((message) => message.tool_calls ?? [])
       .filter((call) => call.function.name === 'skill')
       .map((call) => call.function.arguments?.name)
-      .filter((name) => typeof name === 'string')
-  )
+      .filter((name) => typeof name === 'string'),
+  ])
   const reload =
     skills.size > 0
       ? `\n\nSkills loaded in those steps: ${[...skills].join(', ')}. Load one again if you still need it.`

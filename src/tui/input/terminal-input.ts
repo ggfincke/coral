@@ -14,6 +14,15 @@ const BRACKETED_PASTE_FRAGMENT_RE = new RegExp(`^${ESC}\\[(?:2|20|200|201)?$`)
 const FOCUS_PACKET_RE = new RegExp(`^${ESC}\\[[IO]$`)
 const FOCUS_PREFIX_RE = new RegExp(`^${ESC}\\[[IO]`)
 const FOCUS_FRAGMENT_RE = new RegExp(`^${ESC}\\[$`)
+/* eslint-disable no-control-regex */
+// complete OSC (ESC ] ... BEL/ST), DCS (ESC P ... ST), or APC (ESC _ ... ST)
+const TERMINAL_REPLY_PACKET_RE =
+  /^\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|[P_][^\x1b]*\x1b\\)$/
+/* eslint-enable no-control-regex */
+// how long a lone reply opener waits before flushing as Alt+]/P/_
+const REPLY_OPENER_TIMEOUT_MS = 25
+// how long an unterminated reply body waits before being discarded
+const REPLY_BODY_TIMEOUT_MS = 100
 // fixed control-sequence anchors must stay in sync w/ the prefix, packet, and
 // fragment regexes; add each new control type to every corresponding list
 const CONTROL_PREFIXES = [
@@ -115,7 +124,155 @@ function isControlFragment(input: string): boolean
 
 function isIgnoredControlPacket(input: string): boolean
 {
-  return BRACKETED_PASTE_PACKET_RE.test(input) || FOCUS_PACKET_RE.test(input)
+  return (
+    BRACKETED_PASTE_PACKET_RE.test(input) ||
+    FOCUS_PACKET_RE.test(input) ||
+    TERMINAL_REPLY_PACKET_RE.test(input)
+  )
+}
+
+type ReplyKind = 'osc' | 'dcs' | 'apc'
+
+interface ReplyState
+{
+  kind: ReplyKind
+  opener: string
+  hasBody: boolean
+  sawEsc: boolean
+}
+
+export interface TerminalReplyFilter
+{
+  push: (raw: string) => string[]
+  reset: () => void
+}
+
+function replyKindForOpener(raw: string): ReplyKind | null
+{
+  if (raw === '\x1b]') return 'osc'
+  if (raw === '\x1bP') return 'dcs'
+  if (raw === '\x1b_') return 'apc'
+  return null
+}
+
+function findReplyEnd(
+  kind: ReplyKind,
+  raw: string
+): { index: number; length: number } | null
+{
+  const st = raw.indexOf('\x1b\\')
+  const bel = kind === 'osc' ? raw.indexOf('\x07') : -1
+  if (bel >= 0 && (st < 0 || bel < st)) return { index: bel, length: 1 }
+  if (st >= 0) return { index: st, length: 2 }
+  return null
+}
+
+// how the replies terminals send begin: `]11;rgb:`, `P>|name`, `P1$r`, `_Gi=1`
+const REPLY_BODY_START_RE: Record<ReplyKind, RegExp> = {
+  osc: /^\d/,
+  dcs: /^[\d>!$+]/,
+  apc: /^G/,
+}
+
+// filter Ink-split OSC/DCS/APC replies while still delivering a lone
+// meta+], meta+shift+P, or meta+_ keypress after a brief pause
+export function createTerminalReplyFilter(
+  onFlush: (raw: string) => void
+): TerminalReplyFilter
+{
+  let state: ReplyState | null = null
+  let timer: ReturnType<typeof setTimeout> | null = null
+
+  const clearTimer = () =>
+  {
+    if (!timer) return
+    clearTimeout(timer)
+    timer = null
+  }
+
+  const reset = () =>
+  {
+    clearTimer()
+    state = null
+  }
+
+  const armTimer = (delayMs: number) =>
+  {
+    clearTimer()
+    timer = setTimeout(() =>
+    {
+      timer = null
+      if (!state) return
+      const flush = !state.hasBody ? state.opener : null
+      state = null
+      if (flush) onFlush(flush)
+    }, delayMs)
+    timer.unref?.()
+  }
+
+  const pushInReply = (active: ReplyState, raw: string): string[] =>
+  {
+    if (active.sawEsc)
+    {
+      reset()
+      if (raw.startsWith('\\')) return raw.length > 1 ? push(raw.slice(1)) : []
+      return active.hasBody ? push(raw) : [active.opener, ESC, ...push(raw)]
+    }
+
+    const end = findReplyEnd(active.kind, raw)
+    if (end)
+    {
+      reset()
+      const tail = raw.slice(end.index + end.length)
+      return tail ? push(tail) : []
+    }
+
+    // ctrl+c always aborts immediately
+    if (raw === '\x03')
+    {
+      reset()
+      return [raw]
+    }
+    if (raw === ESC && active.hasBody)
+    {
+      active.sawEsc = true
+      armTimer(REPLY_OPENER_TIMEOUT_MS)
+      return []
+    }
+    if (raw.startsWith(ESC))
+    {
+      reset()
+      return active.hasBody ? push(raw) : [active.opener, ...push(raw)]
+    }
+    // anything else right after an opener was typed after Alt+]/P/_
+    if (!active.hasBody && !REPLY_BODY_START_RE[active.kind].test(raw))
+    {
+      reset()
+      return [active.opener, raw]
+    }
+    if (active.hasBody && (raw.includes('\x18') || raw.includes('\x1a')))
+    {
+      reset()
+      return raw === '\x1a' ? [raw] : []
+    }
+
+    active.hasBody = true
+    armTimer(REPLY_BODY_TIMEOUT_MS)
+    return []
+  }
+
+  const push = (raw: string): string[] =>
+  {
+    if (!raw) return []
+    if (state) return pushInReply(state, raw)
+    const kind = replyKindForOpener(raw.slice(0, 2))
+    if (!kind) return [raw]
+    state = { kind, opener: raw.slice(0, 2), hasBody: false, sawEsc: false }
+    armTimer(REPLY_OPENER_TIMEOUT_MS)
+    return raw.length > 2 ? push(raw.slice(2)) : []
+  }
+
+  return { push, reset }
 }
 
 // the complete packets Ink 8 drops; see tapTerminalControls in control-tap.ts
@@ -273,6 +430,17 @@ export function toInputEvent(packet: string): ParsedInputEvent | null
   }
 
   const keypress = parseKeypress(packet)
+  // drop key releases, super/hyper chords, and unknown kitty functional keys
+  if (
+    keypress.eventType === 'release' ||
+    keypress.super ||
+    keypress.hyper ||
+    (keypress.isKittyProtocol && !keypress.isPrintable && !keypress.name)
+  )
+  {
+    return null
+  }
+
   const key = buildKey({
     upArrow: keypress.name === 'up',
     downArrow: keypress.name === 'down',
@@ -294,10 +462,12 @@ export function toInputEvent(packet: string): ParsedInputEvent | null
 
   // CSI-u printable keys carry their character in sequence rather than name
   let input = keypress.ctrl
-    ? keypress.name ||
-      (keypress.sequence.startsWith('\u001b')
-        ? ''
-        : keypress.sequence.toLowerCase())
+    ? keypress.name === 'space'
+      ? ' '
+      : keypress.name ||
+        (keypress.sequence.startsWith('\u001b')
+          ? ''
+          : keypress.sequence.toLowerCase())
     : keypress.sequence
   if (/^f(?:[1-9]|1[0-2])$/.test(keypress.name))
   {

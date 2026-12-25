@@ -6,15 +6,15 @@ Coral reads JSON from two files, environment variables, and CLI flags. Mutable s
 
 ## Files
 
-| File                      | What is read                                                                                                                    |
-| ------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
-| `~/.coral.json`           | `permissions`, `tools`, `context`, `providers`, `ollama`, `skills`, `mcp` only. Path is always `join(homedir(), '.coral.json')` |
-| `<workspace>/.coral.json` | `permissions`, `tools`, `retrieval`, `context`, `verify` only                                                                   |
-| `CORAL_HOME/prefs.json`   | UI prefs; the code writes `theme` and `vim`                                                                                     |
+| File                      | What is read                                                                                                                                |
+| ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| `~/.coral.json`           | `permissions`, `tools`, `context`, `providers`, `ollama`, `skills`, `mcp` only. Always in your home folder; `HOME` must be an absolute path |
+| `<workspace>/.coral.json` | `permissions`, `tools`, `retrieval`, `context`, `verify` only                                                                               |
+| `CORAL_HOME/prefs.json`   | UI prefs; the code writes `theme` and `vim`                                                                                                 |
 
 Unknown top-level keys are ignored. User file ignores `retrieval` / `verify` even if present. Project file ignores `mcp` even if present.
 
-A **missing or empty** `.coral.json` counts as `{}`. One that cannot be read, is not valid JSON, or is not a JSON object stops the TUI, `coral exec`, planning or running a task, and new or resumed ACP sessions with an error that names the file, so its `always_deny` rules are never dropped silently. **Invalid values** (wrong types, unknown policy values, misspelled built-in tool names) are ignored and reported; valid sibling fields still apply. MCP is stricter about **server entries**: bad servers are excluded and `/mcp` lists issues. If `mcp` exists but `mcp.servers` is not an object: `mcp.servers must be an object`. A damaged `prefs.json` counts as empty when read, but `/theme` and `/vim` then change only the current session and name the file instead of overwriting it.
+A **missing or empty** `.coral.json` counts as `{}`. One that cannot be read, is not a regular file, is larger than 1 MiB, is not valid JSON, or is not a JSON object stops the TUI, `coral exec`, planning or running a task, and new or resumed ACP sessions with an error that names the file, so its `always_deny` rules are never dropped silently. A project file that links outside the workspace stops them too. **Invalid values** (wrong types, unknown policy values, misspelled built-in tool names) are ignored and reported; valid sibling fields still apply. MCP is stricter about **server entries**: bad servers are excluded and `/mcp` lists issues. If `mcp` exists but `mcp.servers` is not an object: `mcp.servers must be an object`. A damaged `prefs.json` counts as empty when read, but `/theme` and `/vim` then change only the current session and name the file instead of overwriting it.
 
 Numeric `context.maxNumCtx` is still clamped to supported token bounds later. Strings such as `"32768"` are **not** numbers and are ignored.
 
@@ -56,7 +56,7 @@ Coral does **not** live-reload JSON on an existing Agent:
 
 `/new` and `/clear` keep the same Agent, so they do **not** re-read `.coral.json`. Restart Coral (or replace the Agent via resume/model flows that construct a new one) to pick up permission file edits. When `/mcp` lists at least one server, the footer says `Config changes require a new Coral session.`
 
-Empty `mcp: {}` (object without a `servers` object) yields issue `mcp.servers must be an object`. Working directory for launches is always `os.homedir()`; there is no `launchCwd` JSON field.
+Empty `mcp: {}` (object without a `servers` object) yields issue `mcp.servers must be an object`. Working directory for launches is always your home folder; there is no `launchCwd` JSON field.
 
 ---
 
@@ -308,14 +308,14 @@ Coral-owned reads in `src/`:
 
 | Variable                  | Behavior                                                                                                                                                                                                                                                                                                                                     |
 | ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `CORAL_HOME`              | If set and nonempty, `resolve` that path (a relative value resolves against `~`, not the cwd). Else `~/.coral`. Relocates **mutable state only**, not `~/.coral.json`                                                                                                                                                                        |
+| `CORAL_HOME`              | If set and not blank, that path. A leading `~` is your home folder, and a relative value resolves against it, not the cwd. Else `~/.coral`. Relocates **mutable state only**, not `~/.coral.json`                                                                                                                                            |
 | `CORAL_NUM_CTX`           | Used only when it is a whole decimal number `> 0`; anything else (`128k`, `1e5`) is ignored. Wins over user and project `maxNumCtx`. Still floored at **8192** unless native is smaller, and capped by native and by memory unless `ollama.minNumCtx` raises it. Local request prompts default to **57,344** tokens, configurable separately |
 | `CORAL_MAX_PROMPT_TOKENS` | Used only when it is a whole decimal number `> 0`; anything else (`128k`, `1e5`) is ignored. Otherwise falls back to user `context.maxPromptTokens` (or the model's default), lowered by a smaller project value. Local models only; bounded by the window minus response reserve                                                            |
 | `CORAL_CONTEXT_PROFILE`   | `safe`, `default`, or `aggressive`. Overrides user `ollama.contextProfile` for models with a [measured window](#measured-windows). An empty or unknown value is ignored                                                                                                                                                                      |
 | `CORAL_EMBEDDING_MODEL`   | Trimmed nonempty wins over project embedding model                                                                                                                                                                                                                                                                                           |
 | `ANTHROPIC_API_KEY`       | Enables `anthropic/<id>` models and lists them in the picker. Read when models are first listed or a hosted model is first used, and again after the provider rejects it                                                                                                                                                                     |
 | `OPENAI_API_KEY`          | Enables `openai/<id>` models and lists them in the picker. Read when models are first listed or a hosted model is first used, and again after the provider rejects it                                                                                                                                                                        |
-| `AGENTS_HOME`             | Shared Agents directory; defaults to `~/.agents`. A relative value resolves against `~`. Personal skills use `skills/`, and standing instructions use `AGENTS.md`                                                                                                                                                                            |
+| `AGENTS_HOME`             | Shared Agents directory; defaults to `~/.agents`. A leading `~` is your home folder, and a relative value resolves against it. Personal skills use `skills/`, and standing instructions use `AGENTS.md`                                                                                                                                      |
 
 On Linux, hosted credentials can also be stored in the desktop keyring with
 `secret-tool`, using attributes `application coral` and `provider anthropic` or
@@ -349,7 +349,7 @@ Default root: `~/.coral`. Directories `0o700`, session/trust/index files typical
 | `retrieval/index.sqlite`                        | Legacy cache; current Coral does **not** open it                                                                      |
 | `jobs/<8hex>/`                                  | Durable task record, events, checkpoints, command output, and worktree; see [Durable tasks](jobs.md#where-data-lives) |
 
-Durable tasks also use `jobs/control/` for their locks and a private directory, `/tmp/coral-jobs-<uid>-<hash>/`, for the control socket and launch logs; one supervisor serves each `CORAL_HOME`.
+Durable tasks also use `jobs/control/` for their locks and a private directory, `/tmp/coral-jobs-<uid>-<hash>/`, for the control socket and a launch log while the supervisor starts; one supervisor serves each `CORAL_HOME`.
 
 Multiple Coral processes may share one `CORAL_HOME`. Session discovery scans files (a stale index cannot hide a session). Same session ID: the second process to save continues under a new ID. Telemetry deltas and per-launch trust avoid unrelated lost updates. Preferences are whole-file LWW. History is not rewritten on ordinary reads.
 

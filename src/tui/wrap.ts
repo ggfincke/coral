@@ -96,11 +96,28 @@ export function wrapLines(text: string, width: number, indent = ''): string[]
 // normalize formatted content before viewport slicing so every row is counted
 export function physicalLines(lines: string[], width: number): string[]
 {
-  return lines.flatMap((line) =>
-    wrapAnsi(line, Math.max(width, 1), {
+  const maxWidth = Math.max(width, 1)
+  const out: string[] = []
+  for (const line of lines)
+  {
+    if (
+      !line.includes('\n') &&
+      !line.includes('\t') &&
+      !line.includes('\r') &&
+      visibleWidth(line) <= maxWidth
+    )
+    {
+      out.push(line)
+      continue
+    }
+    for (const wrapped of wrapAnsi(line, maxWidth, {
       hard: true,
       trim: false,
       wordWrap: true,
-    }).split('\n')
-  )
+    }).split('\n'))
+    {
+      out.push(wrapped)
+    }
+  }
+  return out
 }

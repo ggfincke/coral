@@ -1,8 +1,8 @@
 // src/config/mcp.ts
 // user-owned MCP server config parsing
 
-import { homedir } from 'node:os'
 import { isAbsolute } from 'node:path'
+import { userHome } from '../utils/coral-home.js'
 import { isPlainObject } from '../utils/guards.js'
 import { loadUserConfig } from './project-config.js'
 
@@ -260,7 +260,7 @@ function parseServer(
       passEnv: passEnv.value!,
       startupTimeoutMs: startupTimeout.value!,
       toolTimeoutMs: toolTimeout.value!,
-      launchCwd: homedir(),
+      launchCwd: userHome(),
     },
   }
 }

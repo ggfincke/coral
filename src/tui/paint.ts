@@ -21,11 +21,25 @@ export const trunk = (role: Role = 'stem'): string => style(role)(' │  ')
 export const fork = (last: boolean, role: Role = 'stem'): string =>
   style(role)(last ? ' ╰─ ' : ' ├─ ')
 
-// pad to an exact width so the fill reaches the edge; plain w/o fills
-export function band(fill: Fill, text: string, width: number): string
+// colors of the bar that stands in for a band's fill
+const BARS: Partial<Record<Fill, Role>> = { panel: 'user', fail: 'error' }
+
+// pad to an exact width so the fill reaches the edge; w/o fills a bar takes the
+// blank first column, unless the row has a mark of its own
+export function band(
+  fill: Fill,
+  text: string,
+  width: number,
+  marked = false
+): string
 {
   const padded = padEnd(text, width)
-  return fillStyle(fill)?.(padded) ?? padded
+  const paint = fillStyle(fill)
+  if (paint) return paint(padded)
+  const bar = BARS[fill]
+  return bar && !marked && padded.startsWith(' ')
+    ? style(bar)('│') + padded.slice(1)
+    : padded
 }
 
 // half-row edge under a band, drawn inside a blank row that spacing costs

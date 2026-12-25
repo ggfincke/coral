@@ -12,7 +12,11 @@ import {
 } from '../../types/inference.js'
 import { assertValidApiKey, type HostedProviderSettings } from '../config.js'
 import {
+  formatHostedApiErrorMessage,
+  formatPermissionDeniedError,
   HOSTED_LOOKUP_TIMEOUT_MS,
+  hostedConnectionDetail,
+  hostedStreamConnectionError,
   isBillingRejectedStatus,
   RejectedKeyError,
   SDK_LOGGER,
@@ -131,8 +135,11 @@ function describeError(err: unknown, keySource: string, model?: string): Error
   }
   if (err instanceof Anthropic.PermissionDeniedError)
   {
-    return new Error(
-      'Anthropic denied access (403); check the key has API credits'
+    return formatPermissionDeniedError(
+      'Anthropic',
+      err.apiMessage,
+      err.message,
+      err.status
     )
   }
   if (err instanceof Anthropic.NotFoundError)
@@ -150,7 +157,8 @@ function describeError(err: unknown, keySource: string, model?: string): Error
   if (err instanceof Anthropic.APIConnectionError)
   {
     return new InferenceConnectionError(
-      `Cannot reach the Anthropic API: ${err.message}`
+      `Cannot reach the Anthropic API: ${hostedConnectionDetail(err)}`,
+      { cause: err }
     )
   }
   if (err instanceof Anthropic.APIError)
@@ -162,8 +170,12 @@ function describeError(err: unknown, keySource: string, model?: string): Error
         `Anthropic is overloaded${code}; ${retryAdvice(err.headers)}`
       )
     }
-    return new Error(`Anthropic API error: ${err.message}`)
+    return new Error(
+      `Anthropic API error: ${formatHostedApiErrorMessage(err.message, err.status)}`
+    )
   }
+  const connectionError = hostedStreamConnectionError('Anthropic', err)
+  if (connectionError) return connectionError
   return err instanceof Error ? err : new Error(String(err))
 }
 

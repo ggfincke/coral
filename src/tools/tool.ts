@@ -8,6 +8,17 @@ import type { UndoFileChange, UndoTodoChange } from '../types/undo.js'
 import type { CodeIntelService } from '../lsp/contracts.js'
 import type { TodoState } from '../types/todo.js'
 
+// file lines a result shows, 1-based & inclusive; to < from when it shows none
+export interface ShownFileLines
+{
+  path: string
+  // the whole file, so later pages of the same version can add up
+  content: string
+  from: number
+  to: number
+  total: number
+}
+
 // result returned after tool execution
 export interface ToolResult
 {
@@ -23,6 +34,12 @@ export interface ToolResult
   // tool recovered from a near-miss call (e.g. a whitespace-tolerant edit match);
   // the agent folds this into ReliabilityStats
   repaired?: boolean
+  // characters already omitted before returning output (e.g. bounded bash pipes)
+  omittedChars?: number
+  // lines of a read, noted as seen only if the model's copy keeps them
+  shown?: ShownFileLines
+  // the same page w/ fewer whole lines, so a tight budget never cuts its middle
+  shorten?: (maxChars: number) => ToolResult
 }
 
 // TUI presentation metadata — one source of truth for the tool header, label,
@@ -55,8 +72,19 @@ export interface ToolExecutionContext
   subagentRunner?: SubagentRunner
   codeIntel?: CodeIntelService
   todoState?: TodoState
-  // exact successful file contents for Agent-local stale-context tracking
-  observeFile?: (path: string, content: string) => void
+  // exact successful file contents for Agent-local stale-context tracking;
+  // refresh=false keeps an earlier seen hash when the model knows only a part
+  observeFile?: (path: string, content: string, refresh?: boolean) => void
+  // false when disk content differs from what the model last saw; undefined if unseen
+  matchesSeen?: (path: string, content: string) => boolean | undefined
+  // drop an observed path once a read confirms it is missing
+  forgetFile?: (path: string) => void
+  // sha-256 digest of the file state shown in an approval preview (null = absent)
+  previewHash?: string | null
+  // character cap applied by the loop to this call's output
+  maxOutputChars?: number
+  // whether the active catalog & policy expose bash to the model
+  bashAvailable?: boolean
   signal?: AbortSignal
 }
 
@@ -74,6 +102,8 @@ export interface Tool
   display?: ToolDisplay
   // override built-in coercion for tools with richer input schemas
   validateArgs?(args: Record<string, unknown>): ToolArgumentValidation
+  // return why a previously admitted tool cannot run now, skipping approval
+  unavailableReason?(): string | undefined
   execute(
     args: Record<string, unknown>,
     context?: ToolExecutionContext

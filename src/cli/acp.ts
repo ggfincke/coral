@@ -37,8 +37,31 @@ export async function serveAcpStdio(
   const input = Readable.toWeb(
     process.stdin
   ) as unknown as ReadableStream<Uint8Array>
-  const stream = acp.ndJsonStream(output, input)
+  // a client that stopped reading must not hold a closed connection open
+  const sink = output.getWriter()
+  const closedError = new Error('ACP connection closed')
+  let outputReleased = false
+  // the stream runs one write at a time. racing them against one shared promise
+  // would keep a reaction for every message until the connection ends
+  let failWrite: (error: Error) => void = () =>
+  {}
+  const releaseOutput = () =>
+  {
+    outputReleased = true
+    failWrite(closedError)
+  }
+  const boundedOutput = new WritableStream<Uint8Array>({
+    write: (chunk) =>
+      new Promise<void>((resolve, reject) =>
+      {
+        if (outputReleased) return reject(closedError)
+        failWrite = reject
+        sink.write(chunk).then(resolve, reject)
+      }),
+  })
+  const stream = acp.ndJsonStream(boundedOutput, input)
   const connection = app.connect(stream)
+  connection.signal.addEventListener('abort', releaseOutput, { once: true })
   onStarted()
   const abortForSignal = (): void => connection.close()
   process.once('SIGINT', abortForSignal)
@@ -56,6 +79,7 @@ export async function serveAcpStdio(
   }
   finally
   {
+    releaseOutput()
     process.off('SIGINT', abortForSignal)
     process.off('SIGTERM', abortForSignal)
     try
@@ -65,6 +89,12 @@ export async function serveAcpStdio(
     finally
     {
       process.off('SIGHUP', abortForSignal)
+      // unread bytes on stdout keep Node alive after shutdown; an unref'd
+      // timer exits only if stdout still blocks the loop
+      if (process.stdout.writableLength > 0)
+      {
+        setTimeout(() => process.exit(), 50).unref()
+      }
     }
   }
 }

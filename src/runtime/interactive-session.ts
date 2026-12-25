@@ -86,6 +86,9 @@ interface SessionBinding
   meta: SessionMeta | null
 }
 
+// minimum gap between mid-turn checkpoints so tight tool loops don't hammer disk
+export const CHECKPOINT_INTERVAL_MS = 1_000
+
 interface ActiveOperation<A extends InteractiveLifetimeAgent>
 {
   handle: OperationHandle<A>
@@ -93,6 +96,9 @@ interface ActiveOperation<A extends InteractiveLifetimeAgent>
   binding: SessionBinding
   phase: 'running' | 'aborting'
   handedOff: boolean
+  lastCheckpointAt: number | null
+  // saves a round that finished inside the gap once the gap is over
+  lateCheckpoint?: NodeJS.Timeout
   task: Promise<void> | null
 }
 
@@ -206,6 +212,11 @@ export interface InteractiveRuntimeDependencies<
 >
 {
   persist: (agent: A, target: SessionMeta | null) => SessionMeta | null
+  // optional mid-turn save hook; defaults to persist when omitted
+  persistCheckpoint?: (
+    agent: A,
+    target: SessionMeta | null
+  ) => SessionMeta | null
   recordTelemetry: (model: string, stats: ReliabilityStats) => void
   onPromptChange: (prompt: ActivePrompt | null) => void
   onSessionChange: (meta: SessionMeta | null) => void
@@ -326,6 +337,7 @@ export class InteractiveSessionRuntime<A extends InteractiveLifetimeAgent>
       binding: this.binding,
       phase: 'running',
       handedOff: false,
+      lastCheckpointAt: null,
       task: null,
     }
     return handle
@@ -639,6 +651,38 @@ export class InteractiveSessionRuntime<A extends InteractiveLifetimeAgent>
     return true
   }
 
+  // save a settled tool round mid-turn, rate limited so rapid tool loops don't
+  // thrash disk; never settles the operation or an open prompt. a round inside
+  // the gap is saved late, since the next one may be minutes away
+  checkpointTurn(
+    handle: OperationHandle<A>,
+    now = performance.now()
+  ): SessionMeta | null
+  {
+    const active = this.operation
+    if (!active || active.handle !== handle || !this.acceptsEvent(handle))
+    {
+      return null
+    }
+    const wait =
+      active.lastCheckpointAt === null
+        ? 0
+        : active.lastCheckpointAt + CHECKPOINT_INTERVAL_MS - now
+    if (wait > 0)
+    {
+      active.lateCheckpoint ??= setTimeout(() =>
+      {
+        active.lateCheckpoint = undefined
+        this.checkpointTurn(handle)
+      }, wait).unref()
+      return null
+    }
+    clearTimeout(active.lateCheckpoint)
+    active.lateCheckpoint = undefined
+    active.lastCheckpointAt = now
+    return this.persistToBinding(handle.agent, active.binding, true)
+  }
+
   completeTurn(handle: OperationHandle<A>): OperationCompletion
   {
     const active = this.operation
@@ -780,13 +824,14 @@ export class InteractiveSessionRuntime<A extends InteractiveLifetimeAgent>
 
   private persistToBinding(
     agent: A,
-    binding: SessionBinding
+    binding: SessionBinding,
+    checkpoint = false
   ): SessionMeta | null
   {
-    const persisted = this.dependencies.persist(
-      agent,
-      cloneSessionMeta(binding.meta)
-    )
+    const writer = checkpoint
+      ? (this.dependencies.persistCheckpoint ?? this.dependencies.persist)
+      : this.dependencies.persist
+    const persisted = writer(agent, cloneSessionMeta(binding.meta))
     if (!persisted) return null
 
     binding.meta = cloneSessionMeta(persisted)

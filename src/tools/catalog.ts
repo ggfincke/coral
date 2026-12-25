@@ -10,6 +10,7 @@ import {
   stringifyForDisplay,
 } from '../utils/untrusted-text.js'
 import { normalizeToolName } from '../utils/tool-name.js'
+import { validateToolArgs } from './validation.js'
 import {
   estimateOllamaToolTokens,
   toolToOllamaFormat,
@@ -25,6 +26,8 @@ export type DefaultToolPolicy =
 export interface WorkspacePathRule
 {
   argument: 'path' | 'paths'
+  // an argument holding a git revision, which can name a path of its own
+  revisionArgument?: 'ref'
 }
 
 export interface BuiltInToolRegistration
@@ -95,7 +98,7 @@ const REGISTRATIONS: BuiltInToolRegistration[] = [
   {
     name: 'git_diff',
     defaultPolicy: 'always_allow',
-    workspacePath: { argument: 'path' },
+    workspacePath: { argument: 'path', revisionArgument: 'ref' },
   },
   {
     name: 'git_log',
@@ -234,6 +237,8 @@ function snapshotTool(tool: Tool): Tool
   }
   if (tool.display) snapshot.display = Object.freeze({ ...tool.display })
   if (tool.validateArgs) snapshot.validateArgs = tool.validateArgs
+  if (tool.unavailableReason)
+    snapshot.unavailableReason = tool.unavailableReason
   return Object.freeze(snapshot)
 }
 
@@ -261,14 +266,20 @@ function quoteOuterWhitespace(text: string): string
   return `"${show(text.slice(0, start))}${trimmed}${show(text.slice(start + trimmed.length))}"`
 }
 
+// a shell skips line breaks around a command, & many commands end in one
+export function presentCommand(command: string): string
+{
+  return quoteOuterWhitespace(
+    revealUntrustedText(command).replace(/^\n+|\n+$/g, '')
+  )
+}
+
 function sanitizePresentationSummary(toolName: string, text: string): string
 {
-  const shown = revealUntrustedText(text)
   return ellipsize(
-    // a shell skips line breaks around a command, & many commands end in one
-    quoteOuterWhitespace(
-      toolName === 'bash' ? shown.replace(/^\n+|\n+$/g, '') : shown
-    ),
+    toolName === 'bash'
+      ? presentCommand(text)
+      : quoteOuterWhitespace(revealUntrustedText(text)),
     MAX_PRESENTATION_SUMMARY_CHARS,
     PRESENTATION_SUMMARY_TRUNCATION
   )
@@ -372,9 +383,16 @@ export class ToolCatalog
     let customSummary: string | undefined
     try
     {
-      const summarizeArgs = cloneFrozenJson(args)
-      const value = tool.display?.summarize?.(summarizeArgs)
-      if (typeof value === 'string') customSummary = value
+      const summarize = tool.display?.summarize
+      if (summarize)
+      {
+        // describe the arguments the tool will run w/, not the ones it was sent
+        const checked = validateToolArgs(tool, args)
+        const value = summarize(
+          cloneFrozenJson(checked.ok ? checked.args : args)
+        )
+        if (typeof value === 'string') customSummary = value
+      }
     }
     catch
     {

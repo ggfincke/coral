@@ -18,8 +18,12 @@ from pathlib import Path
 from typing import Any
 
 ASSETS = Path(__file__).resolve().parents[3] / "swe-bench-live"
-# also runs dataset log parsers, which are untrusted code
-PYTHON_IMAGE = "public.ecr.aws/docker/library/python:3.14-slim"
+# also runs dataset log parsers, which are untrusted code. pinned like the issue
+# images, so a pilot can be repeated
+PYTHON_IMAGE = (
+    "public.ecr.aws/docker/library/python:3.14-slim"
+    "@sha256:f57c4c23b985d95deea5bc5249e2f9c8a512b4cc9d5d3fd31900cbd2f5f0a604"
+)
 # finds leftovers by hand after a crash: docker ps --filter label=...
 LABEL = "coral-swe-bench-pilot"
 # far above the largest log a pilot has kept, 19 MB

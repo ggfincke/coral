@@ -1,7 +1,11 @@
 // src/utils/process-identity.ts
 // start-time & boot identity reads that tell a live owner from a reused pid
 
-import { execFile, execFileSync } from 'node:child_process'
+import {
+  execFile,
+  execFileSync,
+  type ExecFileException,
+} from 'node:child_process'
 import { readFileSync, readlinkSync } from 'node:fs'
 import { uptime } from 'node:os'
 
@@ -225,6 +229,23 @@ export function isRecordedProcessGone(
   return liveStartTime !== undefined && liveStartTime !== recordedStartTime
 }
 
+// explain missing or blocked /bin/ps in terms of the package users install
+export function psLaunchError(error: ExecFileException): Error
+{
+  if (
+    error.code === 'ENOENT' ||
+    error.code === 'EACCES' ||
+    error.code === 'EPERM'
+  )
+  {
+    return new Error(
+      `Background tasks require ${PS_PATH} (usually in the procps package on Linux), which could not be executed (${error.message}).`,
+      { cause: error }
+    )
+  }
+  return error
+}
+
 // start time and process group distinguish a live owner from a reused pid
 export function processIdentity(pid: number): Promise<string | undefined>
 {
@@ -236,7 +257,7 @@ export function processIdentity(pid: number): Promise<string | undefined>
       { env: PS_ENV },
       (error, stdout) =>
       {
-        if (error && Number(error.code) !== 1) reject(error)
+        if (error && Number(error.code) !== 1) reject(psLaunchError(error))
         else resolve(identityFromRow(stdout.trim()))
       }
     )

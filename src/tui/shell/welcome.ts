@@ -2,10 +2,10 @@
 // startup welcome splash: half-block colony logo + wordmark, theme-tinted
 
 import chalk, { type ChalkInstance } from 'chalk'
-import { homedir } from 'node:os'
 import { sanitizeUntrustedText } from '../../utils/untrusted-text.js'
 import { getTheme, lerpRgb, roleRgb, style, type RGB } from '../theme.js'
 import { center, truncateLine, visibleWidth } from '../wrap.js'
+import { userHome } from '../../utils/coral-home.js'
 
 // half-block grids: '.' empty, '#' coral, 'o' back stem, '*' tip, '=' sand
 // two pixel rows render as one terminal row
@@ -161,7 +161,7 @@ function paintLogo(grid: readonly string[]): string[]
 
 function shortenCwd(cwd: string): string
 {
-  const home = homedir()
+  const home = userHome()
   if (cwd === home) return '~'
   if (cwd.startsWith(home + '/')) return '~' + cwd.slice(home.length)
   return cwd

@@ -3,6 +3,7 @@
 
 import { realpathSync, statSync } from 'node:fs'
 import { createRequire } from 'node:module'
+import { isAbsolute } from 'node:path'
 import * as acp from '@agentclientprotocol/sdk/unstable'
 import {
   controlOptions,
@@ -15,7 +16,7 @@ import {
   INSIGHTS_KEY,
   COMPACT_KEY,
 } from './session-insights.js'
-import { Agent } from '../agent/agent.js'
+import { Agent, ModelConfigurationError } from '../agent/agent.js'
 import {
   SURFACE_MAX_ITERATIONS,
   type AcceptedTurn,
@@ -45,6 +46,7 @@ import {
 import { isSessionDirectoryGone } from '../session/resume.js'
 import {
   createProviderSession,
+  findSessionFile,
   loadSession,
   retryProviderSessionSave,
   saveProviderSession,
@@ -61,6 +63,7 @@ import { recordReliability } from '../telemetry/store.js'
 import type { HostedEffort, Model } from '../types/inference.js'
 import type { UndoTurn } from '../types/undo.js'
 import { agentsHomePath } from '../utils/agents-home.js'
+import { isAbortError } from '../utils/abort.js'
 import { toError } from '../utils/errors.js'
 import { isPlainObject } from '../utils/guards.js'
 import { revealUntrustedText } from '../utils/untrusted-text.js'
@@ -78,6 +81,7 @@ import {
 import {
   availableModelNames,
   buildModelConfigOption,
+  requestedModelFromConfigOption,
   selectedModelFromRequest,
 } from './model-config.js'
 import {
@@ -149,6 +153,7 @@ interface CoralAcpControllerDependencies
   createRuntimeIdentity: () => ProcessSessionRuntimeIdentity
   acquireLease: typeof acquireSessionLease
   createSession: typeof createProviderSession
+  findSessionFile: typeof findSessionFile
   loadSession: typeof loadSession
   saveTurn: typeof saveProviderSession
   retryTurn: typeof retryProviderSessionSave
@@ -196,10 +201,17 @@ type ControllerPhase =
 
 function canonicalDirectory(path: string): string
 {
+  if (!isAbsolute(path))
+  {
+    throw invalidAcpParams(
+      `Working directory must be an absolute path: ${path}`
+    )
+  }
   let canonical: string
   try
   {
-    canonical = realpathSync(path)
+    // native gives the case on disk, so 'app' & 'App' are one folder on a Mac
+    canonical = realpathSync.native(path)
   }
   catch
   {
@@ -356,6 +368,7 @@ export class CoralAcpController
       createRuntimeIdentity: createSessionRuntimeIdentity,
       acquireLease: acquireSessionLease,
       createSession: createProviderSession,
+      findSessionFile,
       loadSession,
       saveTurn: saveProviderSession,
       retryTurn: retryProviderSessionSave,
@@ -492,6 +505,14 @@ export class CoralAcpController
     {
       throw coralAcpError('invalid_session', 'ACP is not initialized')
     }
+    if (this.phase === 'closing')
+    {
+      throw coralAcpError('session_busy', 'The ACP session is closing')
+    }
+    if (this.phase === 'closed')
+    {
+      throw coralAcpError('invalid_session', 'The ACP connection is closed')
+    }
     if (this.phase !== 'ready_unbound')
     {
       throw coralAcpError('session_busy', 'An ACP session is already bound')
@@ -500,13 +521,23 @@ export class CoralAcpController
 
   private requireBinding(sessionId: string): BoundSession
   {
+    if (this.phase === 'uninitialized')
+    {
+      throw coralAcpError('invalid_session', 'ACP is not initialized')
+    }
+    if (this.phase === 'closing')
+    {
+      throw coralAcpError('session_busy', 'The ACP session is closing')
+    }
+    if (this.phase === 'binding')
+    {
+      throw coralAcpError('session_busy', 'A session is being prepared')
+    }
     if (this.phase !== 'bound')
     {
       throw coralAcpError(
-        'session_busy',
-        this.phase === 'closing'
-          ? 'The ACP session is closing'
-          : 'No ACP session is currently bound'
+        'session_not_bound',
+        'No ACP session is currently bound'
       )
     }
     const binding = this.binding
@@ -861,7 +892,7 @@ export class CoralAcpController
     catch (error)
     {
       if (this.phase === 'binding') this.phase = 'ready_unbound'
-      this.throwRequestError(error)
+      this.throwRequestError(error, signal)
     }
   }
 
@@ -880,9 +911,19 @@ export class CoralAcpController
       const initial = this.dependencies.loadSession(request.sessionId)
       if (!initial)
       {
+        const existingPath = this.dependencies.findSessionFile(
+          request.sessionId
+        )
+        if (existingPath)
+        {
+          throw coralAcpError(
+            'invalid_session',
+            `Session ${request.sessionId} exists but cannot be read (damaged or from a newer Coral): ${revealUntrustedText(existingPath)}`
+          )
+        }
         throw coralAcpError(
           'session_not_found',
-          `Session ${request.sessionId} was not found or is corrupt`
+          `Session ${request.sessionId} was not found`
         )
       }
       // a session moves to the requested folder only when its own is gone
@@ -955,7 +996,37 @@ export class CoralAcpController
     catch (error)
     {
       if (this.phase === 'binding') this.phase = 'ready_unbound'
-      this.throwRequestError(error)
+      this.throwRequestError(error, signal)
+    }
+  }
+
+  private saveMetadataWithRecovery(
+    binding: BoundSession,
+    input: ProviderSessionMetadataSaveInput
+  ): SessionData
+  {
+    try
+    {
+      return this.dependencies.saveMetadata(input)
+    }
+    catch (error)
+    {
+      if (
+        !(error instanceof SessionPersistenceError) ||
+        error.code !== 'session_not_found'
+      )
+      {
+        throw error
+      }
+      // the lease is still held; rebuild the file from live in-memory state
+      return this.dependencies.saveTurn({
+        ...buildProviderTurnSaveInput(
+          binding.agent,
+          binding.session,
+          binding.lease
+        ),
+        onNotice: (notice) => binding.notices.push(notice),
+      })
     }
   }
 
@@ -972,7 +1043,7 @@ export class CoralAcpController
       const saved =
         pending.kind === 'turn'
           ? this.dependencies.retryTurn(pending.input)
-          : this.dependencies.saveMetadata(pending.input)
+          : this.saveMetadataWithRecovery(binding, pending.input)
       binding.session = saved
       binding.pendingWrite = undefined
       binding.dirtyError = undefined
@@ -1259,11 +1330,14 @@ export class CoralAcpController
         {
           binding.pendingWrite = {
             kind: 'turn',
-            input: buildProviderTurnSaveInput(
-              handle.agent,
-              binding.session,
-              binding.lease
-            ),
+            input: {
+              ...buildProviderTurnSaveInput(
+                handle.agent,
+                binding.session,
+                binding.lease
+              ),
+              onNotice: (notice) => binding.notices.push(notice),
+            },
           }
           if (!binding.runtime.saveOperation(handle))
             throw new Error('Could not save compacted history')
@@ -1400,8 +1474,27 @@ export class CoralAcpController
     }
     catch (error)
     {
-      return this.throwRequestError(error)
+      return this.throwRequestError(error, requestSignal)
     }
+  }
+
+  private async selectedConfigModel(
+    request: acp.SetSessionConfigOptionRequest,
+    names: readonly string[],
+    signal: AbortSignal
+  ): Promise<string>
+  {
+    const requested = requestedModelFromConfigOption(request)
+    if (
+      !names.includes(requested) &&
+      parseModelRef(requested).provider === 'ollama'
+    )
+    {
+      // surface an Ollama outage instead of reporting a local model as unknown
+      await this.dependencies.listModels(signal, { localOnly: true })
+      signal.throwIfAborted()
+    }
+    return selectedModelFromRequest(request, names)
   }
 
   private async executeSetConfigOption(
@@ -1426,11 +1519,11 @@ export class CoralAcpController
         async () =>
         {
           const names = await this.modelNames(signal)
-          binding.modelNames = [...names]
           const agent = handle.agent
           const model = isControl(request.configId)
             ? agent.getModel()
-            : selectedModelFromRequest(request, names)
+            : await this.selectedConfigModel(request, names, signal)
+          binding.modelNames = [...names]
           const changed = model !== agent.getModel()
           const hasSettings = request._meta?.[SETTINGS_KEY] !== undefined
           if (hasSettings && !this.settingsEnabled)
@@ -1462,7 +1555,12 @@ export class CoralAcpController
             catch (error)
             {
               signal.throwIfAborted()
-              throw invalidAcpParams(boundedDiagnostic(error))
+              // backend lookup failures stay ordinary errors
+              if (error instanceof ModelConfigurationError)
+              {
+                throw invalidAcpParams(boundedDiagnostic(error))
+              }
+              throw error
             }
             // only a settings bundle speaks for effort; otherwise the choice
             // holds for the session
@@ -1497,7 +1595,7 @@ export class CoralAcpController
           binding.pendingWrite = { kind: 'metadata', input }
           try
           {
-            const saved = this.dependencies.saveMetadata(input)
+            const saved = this.saveMetadataWithRecovery(binding, input)
             binding.session = saved
             binding.pendingWrite = undefined
             binding.dirtyError = undefined
@@ -1512,6 +1610,14 @@ export class CoralAcpController
         }
       )
       return { configOptions }
+    }
+    catch (error)
+    {
+      if (signal.aborted && isAbortError(error))
+      {
+        throw acp.RequestError.requestCancelled()
+      }
+      throw error
     }
     finally
     {
@@ -1595,7 +1701,7 @@ export class CoralAcpController
     }
     catch (error)
     {
-      return this.throwRequestError(error)
+      return this.throwRequestError(error, requestSignal)
     }
   }
 
@@ -1619,6 +1725,14 @@ export class CoralAcpController
       signal.throwIfAborted()
       selectedInteractionMode(request.modeId)
       return {}
+    }
+    catch (error)
+    {
+      if (signal.aborted && isAbortError(error))
+      {
+        throw acp.RequestError.requestCancelled()
+      }
+      throw error
     }
     finally
     {
@@ -1707,12 +1821,16 @@ export class CoralAcpController
     if (persistenceError) throw persistenceError
   }
 
-  private throwRequestError(error: unknown): never
+  private throwRequestError(error: unknown, signal?: AbortSignal): never
   {
     if (error instanceof acp.RequestError) throw error
     if (error instanceof SessionPersistenceError)
     {
       throw persistenceRequestError(error)
+    }
+    if (signal?.aborted && isAbortError(error))
+    {
+      throw acp.RequestError.requestCancelled()
     }
     throw acp.RequestError.internalError(
       { code: 'coral_internal_error' },

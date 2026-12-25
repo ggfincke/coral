@@ -13,6 +13,7 @@ import { StringDecoder } from 'node:string_decoder'
 import { ellipsize, excerpt, truncateUtf8 } from '../utils/ellipsize.js'
 import { readRegularFileSync } from '../utils/file-read.js'
 import { isPathInsideProject } from '../utils/path-containment.js'
+import { truncateToLineBoundary } from '../utils/truncate-output.js'
 import { flattenUntrustedText } from '../utils/untrusted-text.js'
 import { parseSkillFrontmatter } from './parse.js'
 import {
@@ -373,14 +374,16 @@ export function loadUserInstructions(agentsHome: string): string
   try
   {
     const read = readRegularFileSync(path, USER_INSTRUCTIONS_READ_LIMIT_BYTES)
-    // leave a partial trailing UTF-8 code point out of the retained prefix
-    const content = read.truncated
-      ? new StringDecoder('utf8').write(read.bytes)
-      : read.bytes.toString('utf-8')
-    if (!content.trim()) return ''
-    return read.truncated
-      ? `${content}${USER_INSTRUCTIONS_TRUNCATED_MARKER}`
-      : content
+    if (!read.truncated)
+    {
+      const content = read.bytes.toString('utf-8')
+      return content.trim() ? content : ''
+    }
+    // leave a partial trailing UTF-8 code point out of the retained prefix, &
+    // stand in for the unread rest so the prefix also ends at a line break
+    const prefix = new StringDecoder('utf8').write(read.bytes)
+    const { head } = truncateToLineBoundary(`${prefix}…`, prefix.length)
+    return head.trim() ? `${head}${USER_INSTRUCTIONS_TRUNCATED_MARKER}` : ''
   }
   catch
   {

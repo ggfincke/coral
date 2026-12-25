@@ -6,7 +6,7 @@ import stripAnsi from 'strip-ansi'
 import type { CoralKey } from '../input/terminal-input.js'
 import { appendDraftInput, deleteDraftGrapheme } from '../prompt/grapheme.js'
 import { rule } from '../paint.js'
-import { style } from '../theme.js'
+import { inverse, style } from '../theme.js'
 import { sanitizeUntrustedText } from './sanitize.js'
 import { truncateLine, visibleWidth } from '../wrap.js'
 
@@ -206,16 +206,34 @@ function reduceSearchInput(
   return { state: { ...state, draft: next } }
 }
 
-// less-style browsing keys; everything unhandled leaves the state untouched
-export function reducePagerInput(
+function hasPagerControlKey(key: PagerKey): boolean
+{
+  return (
+    key.ctrl ||
+    key.meta ||
+    key.tab ||
+    key.return ||
+    key.escape ||
+    key.backspace ||
+    key.delete ||
+    key.upArrow ||
+    key.downArrow ||
+    key.pageUp ||
+    key.pageDown ||
+    key.home ||
+    key.end ||
+    key.wheelUp ||
+    key.wheelDown
+  )
+}
+
+function reduceBrowseKey(
   state: PagerState,
   input: string,
   key: PagerKey,
   view: PagerView
 ): PagerStep
 {
-  if (state.draft !== null) return reduceSearchInput(state, input, key, view)
-
   const letter = input
   if (key.ctrl && letter.toLowerCase() === 'c')
     return { state, interrupt: true }
@@ -254,6 +272,37 @@ export function reducePagerInput(
   return { state }
 }
 
+// less-style browsing keys; everything unhandled leaves the state untouched
+export function reducePagerInput(
+  state: PagerState,
+  input: string,
+  key: PagerKey,
+  view: PagerView
+): PagerStep
+{
+  if (state.draft !== null) return reduceSearchInput(state, input, key, view)
+
+  if (!hasPagerControlKey(key) && input.length > 1)
+  {
+    let current = state
+    let offset = 0
+    for (const char of input)
+    {
+      if (current.draft !== null)
+      {
+        return reduceSearchInput(current, input.slice(offset), key, view)
+      }
+      const step = reduceBrowseKey(current, char, key, view)
+      if (step.interrupt || step.close) return step
+      current = step.state
+      offset += char.length
+    }
+    return { state: current }
+  }
+
+  return reduceBrowseKey(state, input, key, view)
+}
+
 // style codes & links, the only escapes a transcript row holds
 // eslint-disable-next-line no-control-regex
 const ROW_ESCAPE = /(\x1b\[[0-9;]*m|\x1b\]8;.*?(?:\x07|\x1b\\))/
@@ -271,7 +320,8 @@ function matchStarts(text: string, needle: string): number[]
 }
 
 // mark the matches inside a styled row, so fills & colors around them stay;
-// inverse reads on any fill & the current match adds its own color
+// inverse reads on any fill & the current match adds its own color, or an
+// underline w/o any
 export function highlightRow(
   row: string,
   query: string,
@@ -282,7 +332,9 @@ export function highlightRow(
   const plain = stripAnsi(row)
   const lower = plain.toLowerCase()
   const needle = query.toLowerCase()
-  const mark = isCurrent ? style('primary').bold.inverse : chalk.inverse
+  const current =
+    chalk.level === 0 ? inverse.underline : style('primary').bold.inverse
+  const mark = isCurrent ? current : inverse
   const starts = matchStarts(lower, needle)
   if (starts.length === 0) return row
   // case folding changed the length, so offsets no longer line up

@@ -94,9 +94,10 @@ export const SURFACE_MAX_ITERATIONS = 100
 // stored reply text for a turn interrupted after thinking but before any text
 export const INTERRUPTED_REPLY_PLACEHOLDER = '(interrupted)'
 
-// a rejection may carry the user's free-text reason; plain booleans stay valid
+// a rejection may carry the user's free-text reason; an approval may carry the
+// previewed file's digest (null when absent) so disk changes refuse execution
 export type ToolApprovalDecision =
-  boolean | { approved: boolean; reason?: string }
+  boolean | { approved: boolean; reason?: string; previewHash?: string | null }
 
 // callbacks for streaming tokens, tool calls, and completion
 export interface AgentEvents
@@ -119,6 +120,8 @@ export interface AgentEvents
     callId: number,
     diff?: string
   ) => void
+  // report a tool round whose calls & results are both in history
+  onToolRound?: () => void
   // approve or reject a require_approval invocation; promoted (path leaves the
   // workspace) & protectedPath (write to git internals or Coral control files)
   // are the only reasons an always_allow tool gets gated
@@ -227,6 +230,10 @@ export interface AgentOptions
   userInstructions?: string
   // inject the project instruction file; read-only subagents opt out
   projectContext?: boolean
+  // false when nobody can answer a question during the run
+  interactive?: boolean
+  // false when the host forbids commits, pushes & branch changes
+  allowGitMutations?: boolean
   // share one runner between the task tool and post-edit verification
   readOnlySubagentRunner?: SubagentRunner
   // preserve lazy MCP SDK loading while allowing manager test doubles

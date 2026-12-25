@@ -182,13 +182,137 @@ function anchoredGlobs(pattern: string, target: RgSearchTarget): string[]
   return [glob, `/${prefix}/${glob.replace(/^\/+/, '')}`]
 }
 
+// an escaped character or a [...] class; the text between them is literal
+const GLOB_TOKEN_RE = /(\\[\s\S]|\[[!^]?\]?[^\]]*\])/
+// 2^4 spellings at most; later classes keep their glob meaning
+const MAX_BRACKET_VARIANTS = 16
+
+function escapeBrackets(text: string): string
+{
+  return text.replace(/[[\]]/g, '\\$&')
+}
+
+// check whether every unescaped [...] is closed w/ valid ranges in ripgrep's
+// globset; invalid ones (unclosed '[' or '[user-id]') use the escaped form only
+function hasValidBracketClasses(glob: string): boolean
+{
+  for (let i = 0; i < glob.length;)
+  {
+    if (glob[i] === '\\')
+    {
+      i += 2
+      continue
+    }
+    if (glob[i] !== '[')
+    {
+      i++
+      continue
+    }
+    i++
+    if (glob[i] === '!' || glob[i] === '^') i++
+    let first = true
+    let prev: number | undefined
+    let closed = false
+    while (i < glob.length)
+    {
+      const cp = glob.codePointAt(i)!
+      const step = cp > 0xffff ? 2 : 1
+      if (!first && cp === 0x5d)
+      {
+        closed = true
+        i += step
+        break
+      }
+      first = false
+      if (
+        cp === 0x2d &&
+        prev !== undefined &&
+        i + 1 < glob.length &&
+        glob[i + 1] !== ']'
+      )
+      {
+        const next = glob.codePointAt(i + 1)!
+        if (prev > next) return false
+        i += 1 + (next > 0xffff ? 2 : 1)
+        continue
+      }
+      prev = cp
+      i += step
+    }
+    if (!closed) return false
+  }
+  return true
+}
+
+// each [...] may be a class or part of a real name such as app/[id]/page.tsx,
+// so both spellings are tried
+function bracketVariants(glob: string): string[]
+{
+  let variants = ['']
+  for (const [index, part] of glob.split(GLOB_TOKEN_RE).entries())
+  {
+    let spellings = [part]
+    if (index % 2 === 0) spellings = [escapeBrackets(part)]
+    else if (part.startsWith('['))
+    {
+      const escaped = escapeBrackets(part)
+      if (!hasValidBracketClasses(part)) spellings = [escaped]
+      else if (variants.length < MAX_BRACKET_VARIANTS)
+        spellings = [part, escaped]
+    }
+    variants = variants.flatMap((start) =>
+      spellings.map((spelling) => start + spelling)
+    )
+  }
+  return variants
+}
+
+function hasNonAscii(text: string): boolean
+{
+  for (let i = 0; i < text.length; i++)
+  {
+    if (text.charCodeAt(i) > 0x7f) return true
+  }
+  return false
+}
+
+// macOS APFS stores decomposed names while models pass composed text, so
+// non-ASCII globs match either normalization form
+function unicodeVariants(glob: string): string[]
+{
+  if (!hasNonAscii(glob)) return [glob]
+  // a class stays as typed: decomposing `[à-ÿ]` changes its range
+  const parts = glob.split(GLOB_TOKEN_RE)
+  const normalized = (form: 'NFC' | 'NFD') =>
+    parts
+      .map((part, index) => (index % 2 === 0 ? part.normalize(form) : part))
+      .join('')
+  return [...new Set([glob, normalized('NFC'), normalized('NFD')])]
+}
+
+function escapeLeadingHash(glob: string): string
+{
+  return glob.startsWith('#') ? `\\${glob}` : glob
+}
+
+function expandPositiveGlobs(globs: readonly string[]): string[]
+{
+  const expanded = globs.flatMap((glob) =>
+    bracketVariants(glob).flatMap(unicodeVariants).map(escapeLeadingHash)
+  )
+  return [...new Set(expanded)]
+}
+
 // a glob that only names files becomes an rg file type, which leaves
 // .gitignore in force; one w/ a folder has to override it
 export function planGlob(pattern: string, target: RgSearchTarget): GlobPlan
 {
   if (pattern.startsWith('!'))
   {
-    return { args: [`--glob=${pattern}`], overridesIgnore: false }
+    return {
+      args: unicodeVariants(pattern).map((glob) => `--glob=${glob}`),
+      overridesIgnore: false,
+    }
   }
   const globs = anchoredGlobs(pattern, target)
   // rg trims trailing spaces on --glob but not on a type
@@ -198,12 +322,18 @@ export function planGlob(pattern: string, target: RgSearchTarget): GlobPlan
   if (name)
   {
     const typeGlob = name === '**' ? '*' : name
+    const typeArgs = expandPositiveGlobs([typeGlob]).map(
+      (glob) => `--type-add=coral:${glob}`
+    )
     return {
-      args: [`--type-add=coral:${typeGlob}`, '--type=coral'],
+      args: [...typeArgs, '--type=coral'],
       overridesIgnore: false,
     }
   }
-  return { args: globs.map((glob) => `--glob=${glob}`), overridesIgnore: true }
+  return {
+    args: expandPositiveGlobs(globs).map((glob) => `--glob=${glob}`),
+    overridesIgnore: true,
+  }
 }
 
 const RG_TIMEOUT = 15_000
@@ -234,6 +364,7 @@ interface RipgrepOptions
 interface RipgrepRun
 {
   code: number | null
+  signal: NodeJS.Signals | null
   stderr: string
   timedOut: boolean
   error?: NodeJS.ErrnoException
@@ -292,7 +423,13 @@ function runRipgrep(
     }
     catch (error)
     {
-      resolve({ code: null, stderr: '', timedOut, error: error as Error })
+      resolve({
+        code: null,
+        signal: null,
+        stderr: '',
+        timedOut,
+        error: error as Error,
+      })
       return
     }
     const timer = setTimeout(() =>
@@ -306,7 +443,11 @@ function runRipgrep(
     )
     const flushStderr = stderr.capture(child.stderr!)
     let settled = false
-    const settle = (code: number | null, error?: NodeJS.ErrnoException) =>
+    const settle = (
+      code: number | null,
+      signal: NodeJS.Signals | null,
+      error?: NodeJS.ErrnoException
+    ) =>
     {
       if (settled) return
       settled = true
@@ -314,10 +455,10 @@ function runRipgrep(
       sink.append(decoder.end())
       sink.end?.()
       flushStderr()
-      resolve({ code, stderr: stderr.toString(), timedOut, error })
+      resolve({ code, signal, stderr: stderr.toString(), timedOut, error })
     }
-    child.once('error', (error) => settle(null, error))
-    child.once('close', (code) => settle(code))
+    child.once('error', (error) => settle(null, null, error))
+    child.once('close', (code, signal) => settle(code, signal))
   })
 }
 
@@ -331,13 +472,21 @@ function runFailure(run: RipgrepRun): string | undefined
   }
   if (run.error) return toErrorMessage(run.error)
   if (run.timedOut) return `rg timed out after ${RG_TIMEOUT} ms`
+  if (run.signal) return exitMessage(run)
   if (run.code === null || run.code > 2) return exitMessage(run)
   return undefined
 }
 
 function exitMessage(run: RipgrepRun): string
 {
-  return run.stderr.trim() || `rg exited with code ${String(run.code)}`
+  const stderr = run.stderr.trim()
+  if (run.signal)
+  {
+    return stderr
+      ? `rg killed by ${run.signal}\n${stderr}`
+      : `rg killed by ${run.signal}`
+  }
+  return stderr || `rg exited with code ${String(run.code)}`
 }
 
 function plainPath(path: string): string

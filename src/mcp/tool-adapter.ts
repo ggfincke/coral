@@ -33,6 +33,7 @@ export interface CreateMcpToolOptions
   outputSchema?: JsonSchema
   secretValues: readonly string[]
   schemaCompilers?: McpSchemaCompilers
+  unavailableReason?: () => string | undefined
   invoke: (
     args: Record<string, unknown>,
     signal: AbortSignal | undefined,
@@ -295,6 +296,9 @@ export function createMcpTool(options: CreateMcpToolOptions): Tool
     parameters: modelParameters(options.inputSchema, options.secretValues),
     display: { label: options.displayLabel },
     validateArgs,
+    ...(options.unavailableReason
+      ? { unavailableReason: options.unavailableReason }
+      : {}),
     execute: (args, context) =>
       options.invoke(args, context?.signal, bridgeResult),
   }

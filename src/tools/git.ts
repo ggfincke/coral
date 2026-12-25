@@ -1,18 +1,23 @@
 // src/tools/git.ts
 // git status, diff, and log tools plus approval-gated add, commit, switch, and push
 
-import { access, constants, stat } from 'node:fs/promises'
+import { access, constants, lstat, stat } from 'node:fs/promises'
 import { isAbsolute, join, relative, resolve } from 'node:path'
 import type { Tool, ToolExecutionContext, ToolResult } from './tool.js'
 import { getCwd } from '../cwd.js'
-import { checkWorkspacePath } from '../shared/workspace-path.js'
+import {
+  checkWorkspacePath,
+  resolveWorkspacePath,
+} from '../shared/workspace-path.js'
 import { ellipsize } from '../utils/ellipsize.js'
 import { tryParseJson } from '../utils/json.js'
+import { MAX_ERROR_MESSAGE_CHARS } from '../utils/limits.js'
 import {
   currentBranchLabel,
   displayPath,
   readGitConfig,
   repoPrefix,
+  revisionPaths,
   runGitCommand,
   shortStatusRows,
   type GitCommandOptions,
@@ -21,6 +26,7 @@ import {
 } from '../utils/git.js'
 import { isPathInsideProject } from '../utils/path-containment.js'
 import { flattenUntrustedText } from '../utils/untrusted-text.js'
+import { capToolOutput } from './tool-output.js'
 
 // reject model-supplied refs that look like options because git could treat
 // '--output=<path>' as an arbitrary file target
@@ -47,6 +53,23 @@ async function checkPathspec(
     context?.allowOutsideWorkspace === true
   )
   return allowed.ok ? undefined : allowed.error
+}
+
+// a revision such as 'HEAD:../other/a.ts' reads a file too. git looks it up in
+// the commit & follows no link, so only the name itself is checked
+function checkRevisionPaths(
+  paths: readonly string[],
+  cwd: string,
+  context?: ToolExecutionContext
+): string | undefined
+{
+  if (context?.allowOutsideWorkspace === true) return undefined
+  const outside = paths
+    .map((path) => resolveWorkspacePath(cwd, path))
+    .find(({ isInsideWorkspace }) => !isInsideWorkspace)
+  return (
+    outside && `Access outside workspace requires approval: ${outside.path}`
+  )
 }
 
 // refspec syntax that turns a branch push into a force (+), delete or rename
@@ -418,6 +441,14 @@ const HOOK_GIT_TIMEOUT_MS = 5 * 60_000
 // stderr kept below stdout on successful mutating git calls (hook & server notes)
 const MAX_GIT_WARNING_CHARS = 2_000
 
+// a hook prints its summary last, so a long failure keeps its head & its tail
+// within the loop's error cap; note is added whole
+function mutationError(error: string, note = ''): string
+{
+  const budget = MAX_ERROR_MESSAGE_CHARS - note.length
+  return capToolOutput(error, budget, { preserveTail: true }) + note
+}
+
 function appendWarnings(output: string, warnings: string | undefined): string
 {
   if (!warnings) return output
@@ -436,6 +467,30 @@ async function runGit(
   const result = await runGitCommand(args, cwd, options)
   if (result.error) return result
   return { output: result.output || placeholder }
+}
+
+// an empty diff or log reads the same for an unchanged path & a mistyped one
+async function emptyPathNote(
+  path: string | undefined,
+  ref: string | undefined,
+  cwd: string,
+  signal?: AbortSignal
+): Promise<string>
+{
+  if (!path) return '(no output)'
+  const onDisk = await lstat(resolve(cwd, path)).catch(() => undefined)
+  if (onDisk) return '(no output)'
+  // a range may leave out the commits that touched it
+  const start = ref && !ref.includes('..') ? ref : 'HEAD'
+  for (const args of [
+    ['ls-files', '--', path],
+    ['log', '-n', '1', '--format=%h', start, '--', path],
+  ])
+  {
+    const found = await runGitCommand(args, cwd, { signal })
+    if (found.error || found.output.trim()) return '(no output)'
+  }
+  return `(no output; path matched nothing: ${path})`
 }
 
 // short status w/ names git_add accepts as they are
@@ -491,7 +546,10 @@ export const gitDiffTool: Tool = {
   display: {
     label: 'Git Diff',
     summarize: (args) =>
-      [args.ref, args.path].filter(Boolean).map(String).join(' '),
+      [args.staged && '--staged', args.stat && '--stat', args.ref, args.path]
+        .filter(Boolean)
+        .map(String)
+        .join(' '),
   },
   parameters: {
     type: 'object',
@@ -534,10 +592,14 @@ export const gitDiffTool: Tool = {
 
     // w/o a usable repo git diff compares its two arguments as plain files,
     // which would read any path passed as a ref
-    const repo = await runGitCommand(['rev-parse', '--git-dir'], cwd, {
+    const repo = await runGitCommand(['rev-parse', '--show-prefix'], cwd, {
       signal: context?.signal,
     })
     if (repo.error) return { output: '', error: repo.error }
+
+    const named = ref ? revisionPaths(ref, repo.output) : undefined
+    const refError = checkRevisionPaths(named?.paths ?? [], cwd, context)
+    if (refError) return { output: '', error: refError }
 
     const flags = ['diff']
     if (stat) flags.push('--stat')
@@ -545,15 +607,22 @@ export const gitDiffTool: Tool = {
     // '--' after the ref keeps git from reading it as a pathspec instead
     if (ref) flags.push(ref)
     flags.push('--')
+    // git covers the whole repo w/o a pathspec, siblings of the workspace too
     if (path) flags.push(path)
+    else if (!named?.pathRange) flags.push('.')
 
     // git diff can exit 1 with valid output in some configs, so trust stdout
-    return runGit(flags, cwd, '(no output)', {
+    const diff = await runGitCommand(flags, cwd, {
       allowStdoutOnError: true,
       signal: context?.signal,
     })
+    if (diff.error || diff.output) return diff
+    return { output: await emptyPathNote(path, ref, cwd, context?.signal) }
   },
 }
+
+// git reads the count as a 32-bit integer, & a negative one as no limit
+const MAX_LOG_COUNT = 2_147_483_647
 
 export const gitLogTool: Tool = {
   name: 'git_log',
@@ -598,28 +667,31 @@ export const gitLogTool: Tool = {
       return { output: '', error: `Invalid ref: ${ref}` }
     }
 
+    if (!Number.isInteger(count) || count < 1 || count > MAX_LOG_COUNT)
+    {
+      return {
+        output: '',
+        error: `git_log count must be a whole number from 1 to ${MAX_LOG_COUNT}, got ${String(count)}`,
+      }
+    }
+
     const cwd = context?.cwd ?? getCwd()
     const pathError = path ? await checkPathspec(path, cwd, context) : undefined
     if (pathError) return { output: '', error: pathError }
 
-    const flags = ['log', `-n`, String(count)]
-    if (oneline)
-    {
-      flags.push('--oneline')
-    }
-    else
-    {
-      flags.push('--pretty=format:%h %s (%an, %ar)')
-    }
+    // medium is git's own default, named so a format.pretty setting cannot
+    // drop the commit body
+    const flags = ['log', '-n', String(count)]
+    flags.push(oneline ? '--oneline' : '--pretty=medium')
 
     // '--' after the ref keeps git from reading it as a pathspec instead
     if (ref) flags.push(ref)
     flags.push('--')
     if (path) flags.push(path)
 
-    return runGit(flags, cwd, '(no output)', {
-      signal: context?.signal,
-    })
+    const log = await runGitCommand(flags, cwd, { signal: context?.signal })
+    if (log.error || log.output) return log
+    return { output: await emptyPathNote(path, ref, cwd, context?.signal) }
   },
 }
 
@@ -713,7 +785,9 @@ async function addAndReport(args: string[], cwd: string): Promise<ToolResult>
   if (result.warnings)
     lines.push(ellipsize(result.warnings, MAX_GIT_WARNING_CHARS))
   const output = lines.join('\n')
-  return result.error ? { output, error: result.error } : { output }
+  return result.error
+    ? { output, error: mutationError(result.error) }
+    : { output }
 }
 
 // approval-gated write tool — stages files for the next commit
@@ -900,10 +974,13 @@ export const gitCommitTool: Tool = {
         const shortSha = await readShortHeadSha(cwd, afterHead)
         return {
           output: '',
-          error: `${result.error}\nthe commit was created (${shortSha})`,
+          error: mutationError(
+            result.error,
+            `\nthe commit was created (${shortSha})`
+          ),
         }
       }
-      return { output: '', error: result.error }
+      return { output: '', error: mutationError(result.error) }
     }
     const base =
       (result.output || '(commit created)') + (await committedFiles(cwd))
@@ -994,7 +1071,10 @@ export const gitSwitchTool: Tool = {
     const switched = await runGitCommand(flags, cwd, {
       timeout: HOOK_GIT_TIMEOUT_MS,
     })
-    if (switched.error) return switched
+    if (switched.error)
+    {
+      return { output: '', error: mutationError(switched.error) }
+    }
 
     const currentBranch = await currentBranchLabel(cwd)
     const status = await shortStatus(cwd)
@@ -1022,7 +1102,10 @@ export const gitPushTool: Tool = {
   display: {
     label: 'Git Push',
     summarize: (args) =>
-      [args.remote, args.branch].filter(Boolean).map(String).join(' '),
+      [args.setUpstream ? '-u' : '', args.remote, args.branch]
+        .filter(Boolean)
+        .map(String)
+        .join(' '),
   },
   parameters: {
     type: 'object',
@@ -1128,7 +1211,7 @@ export const gitPushTool: Tool = {
       config: branch ? [] : oneBranchPush(config.entries),
       timeout: HOOK_GIT_TIMEOUT_MS,
     })
-    if (pushed.error) return pushed
+    if (pushed.error) return { output: '', error: mutationError(pushed.error) }
     return {
       output: appendWarnings(pushed.output || '(pushed)', pushed.warnings),
     }

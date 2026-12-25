@@ -52,6 +52,8 @@ export interface TextFileReadSuccess
   // set when invalid UTF-8 bytes were replaced w/ U+FFFD; writing content back
   // would change the file's bytes
   lossy?: true
+  // set when the file begins w/ a UTF-16 LE or BE byte order mark
+  utf16?: true
 }
 
 export interface TextFileReadFailure
@@ -510,6 +512,12 @@ function unreadableFailure(path: string, err: unknown): TextFileReadFailure
 // a BOM is valid UTF-8 and stays in the text so writes keep it
 const STRICT_UTF8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
 
+function hasUtf16Mark(bytes: Buffer): boolean
+{
+  const mark = bytes.length >= 2 ? bytes.readUInt16BE(0) : 0
+  return mark === 0xfeff || mark === 0xfffe
+}
+
 function decodeText(path: string, bytes: Buffer): TextFileReadSuccess
 {
   try
@@ -529,6 +537,7 @@ function decodeText(path: string, bytes: Buffer): TextFileReadSuccess
       content: bytes.toString('utf8'),
       existed: true,
       lossy: true,
+      ...(hasUtf16Mark(bytes) ? { utf16: true } : {}),
     }
   }
 }
@@ -604,18 +613,6 @@ export function formatNotUtf8Notice(path: string): string
     `Note: ${path} is not valid UTF-8; invalid bytes are shown as U+FFFD, ` +
     `and edit_file & write_file will refuse to change it.\n`
   )
-}
-
-export function formatRequiredTextFileError(
-  failure: TextFileReadFailure
-): string
-{
-  if (failure.reason === 'oversized')
-  {
-    return `${failure.message}. Use bash w/ head/tail to read a portion.`
-  }
-
-  return failure.message
 }
 
 export function formatPreviewSkipMessage(failure: TextFileReadFailure): string

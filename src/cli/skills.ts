@@ -3,6 +3,7 @@
 
 import { resolve } from 'node:path'
 import type { CliOptions, SkillsCliAction } from './args.js'
+import { isSessionDirectory } from '../session/resume.js'
 import {
   discoverSkills,
   formatSkippedSkill,
@@ -69,7 +70,9 @@ export function runSkillsCli(
       writeStdout(`${agentsHomePath('skills')}\n`)
       return 0
     }
-    const cwd = options.cwd ? resolve(options.cwd) : process.cwd()
+    const cwd = resolve(options.cwd ?? process.cwd())
+    if (!isSessionDirectory(cwd))
+      throw new Error(`Not a workspace directory: ${cwd}`)
     writeStdout(
       formatSkillsList(discoverSkills({ cwd, agentsHome: agentsHomePath() }))
     )

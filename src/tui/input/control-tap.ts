@@ -65,6 +65,7 @@ export function tapTerminalControls(
 {
   let pending = ''
   let pendingAt = 0
+  let inPaste = false
   const repair = createPacketRepair()
   const read = (size?: number): string | null =>
   {
@@ -77,17 +78,27 @@ export function tapTerminalControls(
     if (now - pendingAt > PENDING_TAIL_MS) pending = ''
     const parsed = tokenizeTerminalChunk(text, pending)
     pending = parsed.pending
-    // a burst can end on the ESC that opens the next packet; a lone ESC
-    // read is the Escape key and is never held
-    if (!pending && text.length > 1 && text.endsWith('\x1b')) pending = '\x1b'
     pendingAt = now
     for (const token of parsed.tokens)
     {
-      if (isMouseOrFocusPacket(token))
+      if (token === PASTE_START)
+      {
+        inPaste = true
+        continue
+      }
+      if (token === PASTE_END)
+      {
+        inPaste = false
+        continue
+      }
+      if (!inPaste && isMouseOrFocusPacket(token))
       {
         terminalControlEvents.emit('packet', token)
       }
     }
+    // hold a trailing ESC (including a 1-byte read) for 20ms so mouse/focus
+    // packets split right after ESC reassemble without affecting Escape in Ink
+    if (!inPaste && !pending && text.endsWith('\x1b')) pending = '\x1b'
     return text
   }
 

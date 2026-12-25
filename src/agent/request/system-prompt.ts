@@ -241,6 +241,10 @@ export function buildSystemPrompt(ctx: {
   skills?: SkillIndex
   userInstructions?: string
   supplementalBudget?: number
+  // false when nobody can answer a question during the run
+  interactive?: boolean
+  // false when the host forbids commits, pushes & branch changes
+  allowGitMutations?: boolean
 }): string
 {
   const snapshot =
@@ -304,9 +308,12 @@ export function buildSystemPrompt(ctx: {
       '- If a `bash` command fails, read the error carefully & try to fix the root cause rather than retrying blindly'
     )
   }
-  rules.push(
-    '- Ask the user only when a decision would materially change the result; otherwise proceed & state the assumption'
-  )
+  if (ctx.interactive !== false)
+  {
+    rules.push(
+      '- Ask the user only when a decision would materially change the result; otherwise proceed & state the assumption'
+    )
+  }
 
   const planningRules: string[] = []
   if (ctx.catalog.has('todo_write'))
@@ -319,17 +326,12 @@ export function buildSystemPrompt(ctx: {
   }
   if (ctx.catalog.has('search_code'))
   {
-    const followUp = ctx.catalog.has('read_file')
-      ? '; follow up with `read_file` before editing'
-      : '; inspect the matching source before editing'
+    const beforeEditing = canEditFiles ? ' before editing' : ''
+    const followUp = canReadFiles
+      ? `; follow up with \`read_file\`${beforeEditing}`
+      : `; inspect the matching source${beforeEditing}`
     planningRules.push(
       `- Use \`search_code\` when you need to find conceptually related code but don't know exact names yet${followUp}`
-    )
-  }
-  if (skills.size > 0)
-  {
-    planningRules.push(
-      '- Call `skill` with a matching name from the Skills catalog when a task matches a skill description; do not guess a skill body'
     )
   }
   if (ctx.catalog.has('code_intel'))
@@ -352,14 +354,18 @@ export function buildSystemPrompt(ctx: {
   const gitRules: string[] = []
   const hasGitStatus = ctx.catalog.has('git_status')
   const hasGitDiff = ctx.catalog.has('git_diff')
-  const hasGitCommit = ctx.catalog.has('git_commit')
-  const hasGitSwitch = ctx.catalog.has('git_switch')
-  const hasGitAdd = ctx.catalog.has('git_add')
-  const hasGitPush = ctx.catalog.has('git_push')
+  const canMutate = (tool: string) =>
+    ctx.allowGitMutations !== false && ctx.catalog.has(tool)
+  const hasGitCommit = canMutate('git_commit')
+  const hasGitSwitch = canMutate('git_switch')
+  const hasGitAdd = canMutate('git_add')
+  const hasGitPush = canMutate('git_push')
   const hasGitTool = ctx.catalog.names.some((name) => name.startsWith('git_'))
-
   // bash can still commit & push when the dedicated tools are not offered
-  if (hasGitCommit || hasGitPush || ctx.catalog.has('bash'))
+  const canCommitOrPush = hasGitCommit || hasGitPush || canMutate('bash')
+  const canChangeGit = canCommitOrPush || hasGitAdd || hasGitSwitch
+
+  if (canCommitOrPush)
   {
     gitRules.push('- Only commit when asked; only push when asked')
   }
@@ -422,7 +428,7 @@ export function buildSystemPrompt(ctx: {
   {
     gitRules.push('- Push with `git_push` only after the user asks')
   }
-  if (hasGitTool)
+  if (hasGitTool && canChangeGit)
   {
     gitRules.push(
       '- If the repo is mid-merge, rebase, cherry-pick, revert, or bisect, stop and surface that state before branch or commit work'
@@ -447,7 +453,10 @@ ${projectContext}${loadedProjectContext}
 ${rules.join('\n')}`
 
   prompt += formatBulletSection('Planning & delegation', planningRules)
-  prompt += formatBulletSection('Committing changes', gitRules)
+  prompt += formatBulletSection(
+    canChangeGit ? 'Committing changes' : 'Git inspection',
+    gitRules
+  )
 
   return prompt
 }

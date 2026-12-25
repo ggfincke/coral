@@ -2,12 +2,15 @@
 // turn-start git snapshot for model turns
 
 import { existsSync } from 'node:fs'
-import { basename, isAbsolute, relative, resolve } from 'node:path'
+import { basename, isAbsolute, resolve } from 'node:path'
 import type { OllamaMessage } from '../../types/inference.js'
 import {
   runGitCommand,
   currentBranchLabel,
+  readOnlyConfigOverrides,
   shortStatusRows,
+  type GitCommandOptions,
+  type GitCommandResult,
 } from '../../utils/git.js'
 import { excerpt } from '../../utils/ellipsize.js'
 
@@ -20,7 +23,7 @@ export const GIT_CONTEXT_HEADING = '## Git Context'
 // the compacted form keeps this lead so the "not a user message" line survives
 const GIT_CONTEXT_PREAMBLE_LEAD =
   'Automatic Coral repository snapshot taken at turn start, not a user message;'
-const GIT_CONTEXT_PREAMBLE = `${GIT_CONTEXT_PREAMBLE_LEAD} call git tools before staging, committing, switching branches, or pushing. Later turns repeat it only when it changes.`
+const GIT_CONTEXT_PREAMBLE = `${GIT_CONTEXT_PREAMBLE_LEAD} it is out of date once files or branches change. Later turns repeat it only when it changes.`
 // snapshot fields a budget-compacted snapshot keeps
 const COMPACT_GIT_FIELDS = ['root', 'cwd', 'branch', 'operation', 'status']
 
@@ -32,13 +35,16 @@ interface StatusGroups
   untracked: string[]
 }
 
+// one snapshot's reads share the cancel signal & one look at the git config
+type SnapshotReads = Pick<GitCommandOptions, 'signal' | 'overrides'>
+
 async function gitOutput(
   cwd: string,
   args: string[],
-  signal?: AbortSignal
+  reads: SnapshotReads
 ): Promise<string | null>
 {
-  const result = await runGitCommand(args, cwd, { signal })
+  const result = await runGitCommand(args, cwd, reads)
   if (result.error) return null
   return result.output
 }
@@ -95,9 +101,11 @@ function formatLimitedList(label: string, values: string[]): string[]
   return lines
 }
 
+// null means the read failed, which is not the same as nothing to show
 function formatBlock(label: string, value: string | null): string[]
 {
-  if (!value?.trim()) return [`- ${label}: none`]
+  if (value === null) return [`- ${label}: unknown`]
+  if (!value.trim()) return [`- ${label}: none`]
 
   const lines = value.trim().split('\n')
   const suffix =
@@ -114,15 +122,48 @@ function summarizeGitError(error: string | undefined): string
   return excerpt(error ?? '', 180) || 'git command failed'
 }
 
+// a big untracked folder can overflow the full list, so retry w/ one row per
+// untracked folder
+async function readStatus(
+  cwd: string,
+  reads: SnapshotReads
+): Promise<GitCommandResult>
+{
+  const args = ['status', '--porcelain=v1', '-z']
+  const full = await runGitCommand([...args, '-uall'], cwd, reads)
+  return full.overflowed
+    ? runGitCommand([...args, '-unormal'], cwd, reads)
+    : full
+}
+
+// git log fails before the first commit too; only then does HEAD name a branch
+// that has no ref yet
+async function recentCommits(
+  cwd: string,
+  reads: SnapshotReads
+): Promise<string | null>
+{
+  const log = await gitOutput(
+    cwd,
+    ['log', '-n', String(MAX_RECENT_COMMITS), '--oneline'],
+    reads
+  )
+  if (log !== null) return log
+  const head = await gitOutput(cwd, ['symbolic-ref', '-q', 'HEAD'], reads)
+  if (!head) return null
+  const ref = await runGitCommand(['for-each-ref', head], cwd, reads)
+  return ref.error || ref.warnings || ref.output ? null : ''
+}
+
 async function upstreamSummary(
   cwd: string,
-  signal?: AbortSignal
+  reads: SnapshotReads
 ): Promise<string>
 {
   const upstream = await gitOutput(
     cwd,
     ['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'],
-    signal
+    reads
   )
 
   if (!upstream?.trim()) return 'none'
@@ -130,16 +171,17 @@ async function upstreamSummary(
   const counts = await gitOutput(
     cwd,
     ['rev-list', '--left-right', '--count', 'HEAD...@{u}'],
-    signal
+    reads
   )
-  const [ahead = '0', behind = '0'] = counts?.trim().split(/\s+/) ?? []
+  if (counts === null) return `${upstream.trim()} (ahead and behind unknown)`
+  const [ahead = '0', behind = '0'] = counts.trim().split(/\s+/)
 
   return `${upstream.trim()} (${ahead} ahead, ${behind} behind)`
 }
 
 async function operationState(
   cwd: string,
-  signal?: AbortSignal
+  reads: SnapshotReads
 ): Promise<string>
 {
   const checks: Array<[string, string]> = [
@@ -157,7 +199,7 @@ async function operationState(
       '--path-format=absolute',
       ...checks.flatMap(([gitPath]) => ['--git-path', gitPath]),
     ],
-    signal
+    reads
   )
   const paths = batched?.split('\n')
   const batchResolved =
@@ -172,7 +214,7 @@ async function operationState(
     {
       const path = batchResolved
         ? paths[index]!
-        : await gitOutput(cwd, ['rev-parse', '--git-path', gitPath], signal)
+        : await gitOutput(cwd, ['rev-parse', '--git-path', gitPath], reads)
       return path && existsSync(resolve(cwd, path)) ? label : null
     })
   )
@@ -198,8 +240,18 @@ export async function buildGitContextMessage(
 ): Promise<OllamaMessage | null>
 {
   signal?.throwIfAborted()
-  const root = await gitOutput(cwd, ['rev-parse', '--show-toplevel'], signal)
-  if (!root?.trim()) return null
+  const overrides = await readOnlyConfigOverrides(cwd, { signal })
+  signal?.throwIfAborted()
+  const reads: SnapshotReads = { signal, overrides }
+  // git knows the folder by its real path, so cwd may be a link to it
+  const place = await gitOutput(
+    cwd,
+    ['rev-parse', '--show-toplevel', '--show-prefix'],
+    reads
+  )
+  if (!place?.trim()) return null
+  // the prefix ends in '/' & is left out at the root
+  const [, root, prefix = ''] = /^(.+?)(?:\n(.+)\/)?$/s.exec(place)!
 
   // fan out independent reads so one snapshot uses a single wave of git spawns
   const [
@@ -209,19 +261,15 @@ export async function buildGitContextMessage(
     operation,
     stagedStat,
     unstagedStat,
-    recentCommits,
+    commits,
   ] = await Promise.all([
-    runGitCommand(['status', '--porcelain=v1', '-uall', '-z'], cwd, { signal }),
-    currentBranchLabel(cwd, signal),
-    upstreamSummary(cwd, signal),
-    operationState(cwd, signal),
-    gitOutput(cwd, ['diff', '--staged', '--stat'], signal),
-    gitOutput(cwd, ['diff', '--stat'], signal),
-    gitOutput(
-      cwd,
-      ['log', '-n', String(MAX_RECENT_COMMITS), '--oneline'],
-      signal
-    ),
+    readStatus(cwd, reads),
+    currentBranchLabel(cwd, reads),
+    upstreamSummary(cwd, reads),
+    operationState(cwd, reads),
+    gitOutput(cwd, ['diff', '--staged', '--stat'], reads),
+    gitOutput(cwd, ['diff', '--stat'], reads),
+    recentCommits(cwd, reads),
   ])
   signal?.throwIfAborted()
 
@@ -232,7 +280,6 @@ export async function buildGitContextMessage(
       groups.unstaged.length +
       groups.untracked.length
     : 0
-  const cwdFromRoot = relative(root, cwd) || '.'
   const conflicts = groups?.conflicted.length ?? 0
   const statusLine = groups
     ? `- status: ${
@@ -262,7 +309,7 @@ export async function buildGitContextMessage(
     GIT_CONTEXT_PREAMBLE,
     '',
     `- root: ${root}`,
-    `- cwd: ${cwdFromRoot}`,
+    `- cwd: ${prefix || '.'}`,
     `- branch: ${branch}`,
     `- upstream: ${upstream}`,
     `- operation: ${operation}`,
@@ -270,7 +317,7 @@ export async function buildGitContextMessage(
     ...fileLines,
     ...formatBlock('staged diff stat', stagedStat),
     ...formatBlock('unstaged diff stat', unstagedStat),
-    ...formatBlock('recent commits', recentCommits),
+    ...formatBlock('recent commits', commits),
   ]
 
   return {

@@ -2,19 +2,89 @@
 // parse terminal keypresses for Coral's shared input layer
 
 const ESC = '\u001b'
-const META_KEY_CODE_RE = new RegExp(`^(?:${ESC})([a-zA-Z0-9])$`)
-// kitty CSI-u: ESC [ codepoint (:shifted)? (;mods)? u — kitty encodes mods+1,
-// so a plain key sends 1 and any value >= 1 is treated as base-minus-one
-const CSI_U_RE = new RegExp(`^(?:${ESC})\\[(\\d+)(?::\\d+)?(?:;(\\d+))?u$`)
+/* eslint-disable no-control-regex */
+const META_KEY_CODE_RE = /^(?:\x1b)([^\p{C}[])$/u
+const LEGACY_SPACE_RE = /^\x1b?[ \x00]$/
+const LEGACY_CTRL_RE = /^\x1b?[\x00-\x1f]$/
+// kitty CSI-u: ESC [ cp (:shifted (:base)?)? (;mods (:eventType)? (;text)?)? u
+const CSI_U_RE =
+  /^\x1b\[(\d+)(?::(\d*)(?::(\d+))?)?(?:;(\d*)(?::(\d+))?(?:;([\d:]+))?)?u$/
+// kitty-enhanced CSI special keys with optional modifiers & :eventType
+const KITTY_SPECIAL_RE = /^\x1b\[(\d+)(?:;(\d+)(?::(\d+))?)?([A-Za-z~])$/
+/* eslint-enable no-control-regex */
 // functional codepoints from the kitty keyboard protocol
 const CSI_U_KEY_NAMES: Record<number, string> = {
   9: 'tab',
   13: 'return',
   27: 'escape',
+  32: 'space',
   127: 'backspace',
   57414: 'return',
-  57425: 'tab',
-  57427: 'escape',
+  57417: 'left',
+  57418: 'right',
+  57419: 'up',
+  57420: 'down',
+  57421: 'pageup',
+  57422: 'pagedown',
+  57423: 'home',
+  57424: 'end',
+  57425: 'insert',
+  57426: 'delete',
+  57427: 'clear',
+}
+// numpad printable PUA keys sent under kitty disambiguate mode
+const CSI_U_KEYPAD_CHARS: Record<number, string> = {
+  57399: '0',
+  57400: '1',
+  57401: '2',
+  57402: '3',
+  57403: '4',
+  57404: '5',
+  57405: '6',
+  57406: '7',
+  57407: '8',
+  57408: '9',
+  57409: '.',
+  57410: '/',
+  57411: '*',
+  57412: '-',
+  57413: '+',
+  57415: '=',
+  57416: ',',
+}
+// letter-terminated kitty special keys; R is left to FN_KEY_RE to avoid CPR
+const KITTY_SPECIAL_LETTER_KEYS: Record<string, string> = {
+  A: 'up',
+  B: 'down',
+  C: 'right',
+  D: 'left',
+  E: 'clear',
+  F: 'end',
+  H: 'home',
+  P: 'f1',
+  Q: 'f2',
+  S: 'f4',
+}
+const KITTY_SPECIAL_NUMBER_KEYS: Record<number, string> = {
+  2: 'insert',
+  3: 'delete',
+  5: 'pageup',
+  6: 'pagedown',
+  7: 'home',
+  8: 'end',
+  11: 'f1',
+  12: 'f2',
+  13: 'f3',
+  14: 'f4',
+  15: 'f5',
+  17: 'f6',
+  18: 'f7',
+  19: 'f8',
+  20: 'f9',
+  21: 'f10',
+  23: 'f11',
+  24: 'f12',
+  57427: 'clear',
 }
 const MAX_CODEPOINT = 0x10ffff
 const FN_KEY_RE = new RegExp(
@@ -25,6 +95,10 @@ const KEY_NAME: Record<string, string> = {
   OQ: 'f2',
   OR: 'f3',
   OS: 'f4',
+  '[P': 'f1',
+  '[Q': 'f2',
+  '[R': 'f3',
+  '[S': 'f4',
   '[11~': 'f1',
   '[12~': 'f2',
   '[13~': 'f3',
@@ -91,7 +165,12 @@ const KEY_NAME: Record<string, string> = {
   '[Z': 'tab',
 }
 
-export const nonAlphanumericKeys = [...Object.values(KEY_NAME), 'backspace']
+export const nonAlphanumericKeys = [
+  ...Object.values(KEY_NAME),
+  'backspace',
+  'escape',
+  'return',
+]
 const SHIFT_CODES = new Set([
   '[a',
   '[b',
@@ -120,13 +199,18 @@ const CTRL_CODES = new Set([
   '[8^',
 ])
 
-interface ParsedKey
+export interface ParsedKey
 {
   name: string
   ctrl: boolean
   meta: boolean
   shift: boolean
   option: boolean
+  super?: boolean
+  hyper?: boolean
+  eventType?: 'press' | 'repeat' | 'release'
+  isKittyProtocol?: boolean
+  isPrintable?: boolean
   sequence: string
   raw?: string
 }
@@ -141,20 +225,144 @@ function isCtrlKey(code: string): boolean
   return CTRL_CODES.has(code)
 }
 
-export function parseKeypress(input: string = ''): ParsedKey
+function isValidCodepoint(cp: number): boolean
 {
-  const value = input
-  let parts: RegExpExecArray | null
+  return (
+    Number.isInteger(cp) &&
+    cp >= 0 &&
+    cp <= MAX_CODEPOINT &&
+    !(cp >= 0xd800 && cp <= 0xdfff)
+  )
+}
 
-  const key: ParsedKey = {
-    name: '',
-    ctrl: false,
-    meta: false,
-    shift: false,
-    option: false,
-    sequence: value,
-    raw: value,
+function isPrintableCodepoint(cp: number): boolean
+{
+  return (
+    isValidCodepoint(cp) &&
+    cp >= 32 &&
+    !(cp >= 127 && cp <= 159) &&
+    !(cp >= 57344 && cp <= 63743)
+  )
+}
+
+function resolveEventType(raw?: string): 'press' | 'repeat' | 'release'
+{
+  if (raw === '3') return 'release'
+  if (raw === '2') return 'repeat'
+  return 'press'
+}
+
+function applyKittyModifiers(key: ParsedKey, rawMods?: string): void
+{
+  const modsParam = rawMods ? Number.parseInt(rawMods, 10) : 0
+  const mods = modsParam >= 1 ? modsParam - 1 : 0
+  key.shift = !!(mods & 1)
+  // fold both kitty alt (bit 1) and kitty meta (bit 5) into meta
+  key.meta = !!(mods & (2 | 32))
+  key.ctrl = !!(mods & 4)
+  if (mods & 8) key.super = true
+  if (mods & 16) key.hyper = true
+}
+
+function parseKittyText(raw?: string): string
+{
+  if (!raw) return ''
+  let text = ''
+  for (const part of raw.split(':'))
+  {
+    if (!part) continue
+    const cp = Number.parseInt(part, 10)
+    if (isPrintableCodepoint(cp)) text += String.fromCodePoint(cp)
   }
+  return text
+}
+
+function parseKittyCsiU(value: string, key: ParsedKey): boolean
+{
+  const parts = CSI_U_RE.exec(value)
+  if (!parts) return false
+
+  const codepoint = Number.parseInt(parts[1]!, 10)
+  key.isKittyProtocol = true
+  key.isPrintable = false
+  if (!isValidCodepoint(codepoint)) return true
+
+  applyKittyModifiers(key, parts[4])
+  key.eventType = resolveEventType(parts[5])
+
+  const named = CSI_U_KEY_NAMES[codepoint]
+  if (named)
+  {
+    key.name = named
+    if (codepoint === 32)
+    {
+      key.sequence = ' '
+      key.isPrintable = true
+    }
+    return true
+  }
+
+  const keypadChar = CSI_U_KEYPAD_CHARS[codepoint]
+  if (keypadChar)
+  {
+    key.sequence = keypadChar
+    key.isPrintable = true
+    return true
+  }
+
+  const text = parseKittyText(parts[6])
+  if (text && !key.ctrl && !key.meta)
+  {
+    key.sequence = text
+    key.isPrintable = true
+    return true
+  }
+
+  const shifted = parts[2] ? Number.parseInt(parts[2], 10) : Number.NaN
+  // use the alternate shifted codepoint only when shift is held
+  const resolvedCp =
+    key.shift && isPrintableCodepoint(shifted) ? shifted : codepoint
+  if (isPrintableCodepoint(resolvedCp))
+  {
+    key.sequence = String.fromCodePoint(resolvedCp)
+    key.isPrintable = true
+  }
+  return true
+}
+
+function parseKittySpecial(value: string, key: ParsedKey): boolean
+{
+  const parts = KITTY_SPECIAL_RE.exec(value)
+  if (!parts) return false
+
+  const number = Number.parseInt(parts[1]!, 10)
+  const terminator = parts[4]!
+  if (terminator !== '~' && number !== 1) return false
+
+  const name =
+    terminator === '~'
+      ? KITTY_SPECIAL_NUMBER_KEYS[number]
+      : KITTY_SPECIAL_LETTER_KEYS[terminator]
+  if (!name) return false
+
+  key.isKittyProtocol = true
+  key.isPrintable = false
+  applyKittyModifiers(key, parts[2])
+  // w/o an event type this is also xterm's form, where bit 8 means meta
+  // (iTerm2 sends option+up as `1;9A`)
+  if (parts[3] === undefined && key.super)
+  {
+    key.super = false
+    key.meta = true
+  }
+  key.eventType = resolveEventType(parts[3])
+  key.name = name
+  return true
+}
+
+function parseLegacyKeypress(value: string, key: ParsedKey): void
+{
+  let parts: RegExpExecArray | null
 
   if (value === '\r')
   {
@@ -174,9 +382,10 @@ export function parseKeypress(input: string = ''): ParsedKey
   {
     key.name = ''
   }
-  else if (value === '\t')
+  else if (value === '\t' || value === '\x1b\t')
   {
     key.name = 'tab'
+    key.meta = value.length === 2
   }
   else if (value === '\b' || value === '\x1b\b')
   {
@@ -194,20 +403,18 @@ export function parseKeypress(input: string = ''): ParsedKey
     key.name = 'escape'
     key.meta = value.length === 2
   }
-  else if (value === ' ' || value === '\x1b ')
+  else if (LEGACY_SPACE_RE.test(value))
   {
     key.name = 'space'
+    key.ctrl = value.endsWith('\x00')
     key.meta = value.length === 2
   }
-  else if (value === '\x1f')
+  else if (LEGACY_CTRL_RE.test(value))
   {
-    key.name = '_'
+    const codepoint = value.charCodeAt(value.length - 1)
+    key.name = String.fromCharCode(codepoint + (codepoint <= 26 ? 96 : 64))
     key.ctrl = true
-  }
-  else if (value.length === 1 && value <= '\x1a')
-  {
-    key.name = String.fromCharCode(value.charCodeAt(0) + 'a'.charCodeAt(0) - 1)
-    key.ctrl = true
+    key.meta = value.length === 2
   }
   else if (value.length === 1 && value >= '0' && value <= '9')
   {
@@ -221,24 +428,6 @@ export function parseKeypress(input: string = ''): ParsedKey
   {
     key.name = value.toLowerCase()
     key.shift = true
-  }
-  // CSI-u must be recognized before the generic escape fall-throughs, which
-  // would otherwise consume e.g. ESC [ 13 u as an unknown fn key
-  else if ((parts = CSI_U_RE.exec(value)))
-  {
-    const codepoint = Number.parseInt(parts[1]!, 10)
-    const modsParam = Number.parseInt(parts[2] ?? '0', 10)
-    const mods = modsParam >= 1 ? modsParam - 1 : 0
-
-    key.shift = !!(mods & 1)
-    key.meta = !!(mods & 2)
-    key.ctrl = !!(mods & 4)
-    key.name = CSI_U_KEY_NAMES[codepoint] ?? ''
-    if (!key.name && codepoint <= MAX_CODEPOINT)
-    {
-      // printable codepoints insert like typed chars; name stays ''
-      key.sequence = String.fromCodePoint(codepoint)
-    }
   }
   else if ((parts = META_KEY_CODE_RE.exec(value)))
   {
@@ -259,23 +448,52 @@ export function parseKeypress(input: string = ''): ParsedKey
     const modifier = Number(parts[3] || parts[5] || 1) - 1
 
     key.ctrl = !!(modifier & 4)
-    key.meta = !!(modifier & 2)
+    key.meta = !!(modifier & 10)
     key.shift = !!(modifier & 1)
     key.name = KEY_NAME[code] ?? ''
     key.shift = isShiftKey(code) || key.shift
     key.ctrl = isCtrlKey(code) || key.ctrl
   }
+}
 
-  // handle iTerm natural text editing word movement
-  if (key.raw === '\x1Bb')
+export function parseKeypress(input: string = ''): ParsedKey
+{
+  const value = input
+  const key: ParsedKey = {
+    name: '',
+    ctrl: false,
+    meta: false,
+    shift: false,
+    option: false,
+    sequence: value,
+    raw: value,
+  }
+
+  // kitty parsers run first so CSI-u & :eventType sequences never fall through
+  if (!parseKittyCsiU(value, key) && !parseKittySpecial(value, key))
+  {
+    parseLegacyKeypress(value, key)
+  }
+
+  const kittyWordMove =
+    key.isKittyProtocol &&
+    key.meta &&
+    !key.ctrl &&
+    !key.shift &&
+    !key.super &&
+    !key.hyper
+  // handle iTerm & kitty natural word movement (Alt+b / Alt+f)
+  if (key.raw === '\x1Bb' || (kittyWordMove && key.sequence === 'b'))
   {
     key.meta = true
     key.name = 'left'
+    key.isPrintable = false
   }
-  else if (key.raw === '\x1Bf')
+  else if (key.raw === '\x1Bf' || (kittyWordMove && key.sequence === 'f'))
   {
     key.meta = true
     key.name = 'right'
+    key.isPrintable = false
   }
 
   return key

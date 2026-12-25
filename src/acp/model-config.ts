@@ -36,9 +36,8 @@ export function buildModelConfigOption(
   }
 }
 
-export function selectedModelFromRequest(
-  request: SetSessionConfigOptionRequest,
-  availableModels: readonly string[]
+export function requestedModelFromConfigOption(
+  request: SetSessionConfigOptionRequest
 ): string
 {
   if (request.configId !== CORAL_MODEL_CONFIG_ID)
@@ -51,9 +50,18 @@ export function selectedModelFromRequest(
   {
     throw invalidAcpParams('The model configuration requires a select value')
   }
-  if (!availableModels.includes(request.value))
-  {
-    throw invalidAcpParams(`Unknown model: ${request.value}`)
-  }
   return request.value
+}
+
+export function selectedModelFromRequest(
+  request: SetSessionConfigOptionRequest,
+  availableModels: readonly string[]
+): string
+{
+  const value = requestedModelFromConfigOption(request)
+  if (!availableModels.includes(value))
+  {
+    throw invalidAcpParams(`Unknown model: ${value}`)
+  }
+  return value
 }

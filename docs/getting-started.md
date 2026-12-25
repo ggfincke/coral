@@ -87,7 +87,8 @@ or the same command with `provider openai`. An environment variable takes preced
 `coral models --json` lists the same reachable local and configured hosted models
 for external model pickers. Each hosted model also carries an `effort` object with
 its configured default and the available levels. This only discovers models; it
-does not run inference.
+does not run inference. `coral models --details <names...>` prints sizing and
+capabilities as JSON for up to 32 models.
 
 The TUI footer shows estimated USD spent in the session, including tool rounds,
 compaction, subagents, and automatic titles. `/status` breaks it down by provider

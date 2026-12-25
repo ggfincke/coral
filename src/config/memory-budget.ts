@@ -21,6 +21,8 @@ export interface MemoryBudget
 {
   kind: MemoryKind
   totalBytes: number
+  // per-GPU VRAM for discrete hosts, in nvidia-smi row order
+  gpuBytes?: number[]
   // names of the NVIDIA GPUs behind discrete memory
   gpu?: string
   // why VRAM could not be read, which leaves system RAM as a guess
@@ -75,19 +77,28 @@ async function detectMemoryBudget(): Promise<MemoryBudget>
 
   // sum every GPU since Ollama splits layers across them
   let totalMiB = 0
+  const gpuBytes: number[] = []
   const names: string[] = []
-  for (const line of result.stdout.split('\n'))
+  for (const raw of result.stdout.split('\n'))
   {
-    const value = Number.parseInt(line.trim(), 10)
-    if (!Number.isFinite(value) || value <= 0) continue
+    const line = raw.trim()
+    if (!line) continue
+    const comma = line.indexOf(',')
+    const amount = (comma === -1 ? line : line.slice(0, comma)).trim()
+    if (!/^\d+$/.test(amount)) continue
+    const value = Number(amount)
+    if (value <= 0) continue
     totalMiB += value
-    names.push(line.slice(line.indexOf(',') + 1).trim())
+    gpuBytes.push(value * MiB)
+    const name = comma === -1 ? '' : line.slice(comma + 1).trim()
+    if (name) names.push(name)
   }
 
   return totalMiB > 0
     ? {
         kind: 'discrete',
         totalBytes: totalMiB * MiB,
+        gpuBytes,
         gpu: names.join(', '),
       }
     : unified

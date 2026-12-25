@@ -48,10 +48,16 @@ const MAX_SNAPSHOT_BYTES = 64 * 1024 * 1024
 // records keep only this much of each command's output so they stay small
 // enough to rewrite on every heartbeat
 export const JOB_OUTPUT_TAIL_CHARS = 8_192
+// agent shell results stay until the turn ends, and a resumed task is shown
+// even less of them, so their tails are shorter
+export const JOB_SHELL_OUTPUT_TAIL_CHARS = 2_048
 // the longest delay setTimeout honors, less the supervisor's settle margin
 export const MAX_JOB_ACTIVE_MS = 2_147_482_000
 // the longest shell command a record can hold as setup, check, or agent intent
 export const MAX_JOB_COMMAND_CHARS = 16_384
+export const MAX_JOB_UNSETTLED_SHELLS = 1_000
+export const MAX_JOB_COMMAND_RESULTS = 10_000
+const MAX_JOB_ERROR_CHARS = 65_536
 const MAX_EVENTS_BYTES = 2 * 1024 * 1024
 const MAX_EVENTS = 2048
 const MAX_EVENT_TEXT = 16 * 1024
@@ -82,6 +88,12 @@ function integer(value: unknown): value is number
 function timestamp(value: unknown): value is string
 {
   return text(value, 40) && Number.isFinite(Date.parse(value))
+}
+
+// an error text the record can always hold, whatever the failure printed
+export function formatJobError(message: string): string
+{
+  return sanitizeUntrustedText(message).slice(0, MAX_JOB_ERROR_CHARS)
 }
 
 // a command the record can persist: nonblank, bounded, and free of NUL bytes
@@ -212,7 +224,7 @@ export function isValidJobRecord(value: unknown): value is JobRecord
     !integer(value.consumedMs) ||
     !integer(value.repairs) ||
     !Array.isArray(value.commandResults) ||
-    value.commandResults.length > 10_000
+    value.commandResults.length > MAX_JOB_COMMAND_RESULTS
   )
   {
     return false
@@ -254,7 +266,7 @@ export function isValidJobRecord(value: unknown): value is JobRecord
   {
     if (
       !Array.isArray(value.unsettledShells) ||
-      value.unsettledShells.length > 1000
+      value.unsettledShells.length > MAX_JOB_UNSETTLED_SHELLS
     )
       return false
     for (const shell of value.unsettledShells)
@@ -502,30 +514,50 @@ export interface JobListing
   invalid: { id: string; error: string }[]
 }
 
-export function listJobRecords(): JobListing
+// records by path, reused while their files stay unchanged
+export type KnownJobRecords = Map<string, { revision: string; job: JobRecord }>
+
+// every write replaces the file, so a new one always has another revision
+function jobRecordRevision(path: string): string
+{
+  const info = lstatSync(path, { bigint: true })
+  return [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(':')
+}
+
+// a caller that lists often passes `known` and must not change the records
+export function listJobRecords(known?: KnownJobRecords): JobListing
 {
   assertStateDirectories()
   const listing: JobListing = { jobs: [], invalid: [] }
+  const seen = new Set<string>()
   if (!existsSync(jobsDirectory())) return listing
   for (const entry of readdirSync(jobsDirectory(), { withFileTypes: true }))
   {
-    if (
-      !entry.isDirectory() ||
-      !JOB_ID.test(entry.name) ||
-      !existsSync(jobRecordPath(entry.name))
-    )
+    const path = join(jobsDirectory(), entry.name, 'job.json')
+    if (!entry.isDirectory() || !JOB_ID.test(entry.name) || !existsSync(path))
       continue
     try
     {
-      const directory = jobDirectory(entry.name)
-      removeStaleTemps(directory, readdirSync(directory))
-      listing.jobs.push(readJob(entry.name))
+      // taken before the read, so a write in between is read again next time
+      const revision = jobRecordRevision(path)
+      let record = known?.get(path)
+      if (record?.revision !== revision)
+      {
+        const directory = jobDirectory(entry.name)
+        removeStaleTemps(directory, readdirSync(directory))
+        record = { revision, job: readJob(entry.name) }
+        known?.set(path, record)
+      }
+      seen.add(path)
+      listing.jobs.push(record.job)
     }
     catch (error)
     {
       listing.invalid.push({ id: entry.name, error: toErrorMessage(error) })
     }
   }
+  for (const path of known?.keys() ?? [])
+    if (!seen.has(path)) known!.delete(path)
   listing.jobs.sort(
     (a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id)
   )

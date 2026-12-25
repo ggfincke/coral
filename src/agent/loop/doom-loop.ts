@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto'
 import type { OllamaMessage } from '../../types/inference.js'
 import { excerpt } from '../../utils/ellipsize.js'
 import { estimateUtf8Tokens } from '../../utils/limits.js'
+import { isPruneMarker } from '../state/compaction.js'
 
 // repeated observations required before a trip fires
 const DEFAULT_DOOM_LOOP_THRESHOLD = 3
@@ -17,9 +18,6 @@ const HIDDEN_REPEAT_FACTOR = 2
 
 // bound echoed arguments without changing the full invocation sent to tools
 export const MAX_STORED_TOOL_ARGUMENT_TOKENS = 2_048
-
-// opens the marker that replaces a pruned tool result in state/compaction.ts
-const PRUNED_RESULT_PREFIX = '[tool result pruned'
 
 // stored tool errors from refused/denied calls; counted separately from normal
 // results so an unpruned refusal cannot mask a pruned prior read
@@ -282,7 +280,7 @@ function visibleResultCounts(messages: readonly OllamaMessage[]): {
     }
     const signature = pending.shift()
     if (signature === undefined) continue
-    if (message.content.startsWith(PRUNED_RESULT_PREFIX)) continue
+    if (isPruneMarker(message.content)) continue
     if (isUntrackedResult(message.content)) continue
     const target = isDeniedResult(message.content) ? denied : normal
     target.set(signature, (target.get(signature) ?? 0) + 1)

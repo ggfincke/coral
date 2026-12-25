@@ -150,10 +150,15 @@ Coral's own request errors use JSON-RPC code `-31000` and name the cause in
 - **Save failure:** repair disk space or permissions while the owning process
   remains alive, then retry. Close/shutdown also tries the captured write. If
   persistence remains impossible or the process is lost, only the last valid
-  snapshot is durable; an unsaved turn is not acknowledged as successful.
+  snapshot is durable; an unsaved turn is not acknowledged as successful. If the
+  session file was deleted or damaged while Coral still holds the lease, saving
+  writes it again from memory. A damaged file is kept next to it as
+  `<id>.damaged-<time>.json`.
 - **Invalid snapshot or working directory:** restore the original directory or
   a known-good native snapshot while all owners are stopped. Do not change the
-  stored directory to redirect a session into another project.
+  stored directory to redirect a session into another project. Creating and
+  resuming need an absolute `cwd`. Resuming a session that is damaged or from a
+  newer Coral returns `invalid_session` with the path of its file.
 - **Incompatible executable:** run `coral acp --help`, not just `coral --version`.
   A launcher must invoke Node and an explicit build entrypoint; recursively
   resolving `coral` from within a wrapper named `coral` cannot work.

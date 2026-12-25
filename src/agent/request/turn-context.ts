@@ -1,6 +1,7 @@
 // src/agent/request/turn-context.ts
 // durable turn capture and per-turn repository context
 
+import type { ShownFileLines } from '../../tools/tool.js'
 import type { OllamaMessage } from '../../types/inference.js'
 import type { AttachmentReader } from './attachments.js'
 import {
@@ -10,7 +11,9 @@ import {
   type AttachmentMaterialization,
 } from './attachments.js'
 import { buildGitContextMessage } from './git-context.js'
-import { FileChangeContext } from './file-changes.js'
+import { FileChangeContext, type GatheredFileNotice } from './file-changes.js'
+
+export type { GatheredFileNotice } from './file-changes.js'
 
 export interface TurnInput
 {
@@ -38,7 +41,7 @@ export interface TurnContextDependencies
 export class TurnContextAssembler
 {
   private readonly cwd: string
-  private readonly fileChanges?: FileChangeContext
+  private readonly fileChanges: FileChangeContext
   private readonly attachmentReader?: AttachmentReader
   private readonly gitBuilder: NonNullable<
     TurnContextDependencies['buildGitContext']
@@ -51,7 +54,8 @@ export class TurnContextAssembler
   )
   {
     this.cwd = cwd
-    this.fileChanges = trackFileChanges ? new FileChangeContext(cwd) : undefined
+    // retain seen hashes even when notices are off so exec & tools still detect stale writes
+    this.fileChanges = new FileChangeContext(cwd, trackFileChanges)
     this.attachmentReader = dependencies.attachmentReader
     this.gitBuilder = dependencies.buildGitContext ?? buildGitContextMessage
   }
@@ -75,7 +79,7 @@ export class TurnContextAssembler
       if (entry.status === 'captured')
       {
         // capture may be omitted later; retain earlier observations until commit
-        this.fileChanges?.observe(entry.path, entry.content, false)
+        this.fileChanges.observe(entry.path, entry.content, false)
       }
     }
     return Object.freeze({ input, attachments })
@@ -113,28 +117,81 @@ export class TurnContextAssembler
     return this.gitBuilder(this.cwd, signal)
   }
 
-  observeFile(path: string, content: string): void
+  observeFile(path: string, content: string, refresh = true): void
   {
-    this.fileChanges?.observe(path, content)
+    this.fileChanges.observe(path, content, refresh)
+  }
+
+  observeFileLines(shown: ShownFileLines): void
+  {
+    this.fileChanges.observeLines(shown)
+  }
+
+  matchesSeenFile(path: string, content: string): boolean | undefined
+  {
+    return this.fileChanges.matches(path, content)
+  }
+
+  forgetFile(path: string): void
+  {
+    this.fileChanges.forget(path)
+  }
+
+  acknowledgeDeletedFiles(paths: readonly string[]): void
+  {
+    this.fileChanges.acknowledgeDeleted(paths)
+  }
+
+  startFileTurn(): void
+  {
+    this.fileChanges.startTurn()
+  }
+
+  finishFileTurn(recorded: boolean): void
+  {
+    this.fileChanges.finishTurn(recorded)
+  }
+
+  replayFileObservations(direction: 'undo' | 'redo'): void
+  {
+    this.fileChanges.replay(direction)
+  }
+
+  clearFileUndoHistory(): void
+  {
+    this.fileChanges.clearUndoHistory()
+  }
+
+  trimFileUndoHistory(undoCount: number, redoCount: number): void
+  {
+    this.fileChanges.trimUndoHistory(undoCount, redoCount)
+  }
+
+  guardFileUndoHistory(): () => void
+  {
+    return this.fileChanges.guardUndoHistory()
   }
 
   invalidateFiles(paths: readonly string[] | null): void
   {
-    this.fileChanges?.invalidate(paths)
+    this.fileChanges.invalidate(paths)
   }
 
-  gatherFileChanges(signal?: AbortSignal): Promise<OllamaMessage | null>
+  gatherFileChanges(
+    signal?: AbortSignal,
+    alreadyCovered?: ReadonlyMap<string, string>
+  ): Promise<GatheredFileNotice>
   {
-    return this.fileChanges?.gather(signal) ?? Promise.resolve(null)
+    return this.fileChanges.gather(signal, alreadyCovered)
   }
 
   clearFileObservations(): void
   {
-    this.fileChanges?.clear()
+    this.fileChanges.clear()
   }
 
   dispose(): void
   {
-    this.fileChanges?.dispose()
+    this.fileChanges.dispose()
   }
 }

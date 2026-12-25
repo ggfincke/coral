@@ -51,6 +51,8 @@ export interface CommandContext
   setVimMode: (enabled: boolean) => void
   // live modal-editing state for toggle commands
   isVimMode: () => boolean
+  // mount-time effective chord -> action overrides for hints & /keybindings
+  chordOverrides?: ReadonlyMap<string, string>
   manageQueue: (args: string) => Promise<void>
   // persistent per-workspace tool grants; revoke also drops the session grant
   toolGrants: {

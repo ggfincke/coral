@@ -3,11 +3,12 @@
 
 import { readFileSync } from 'node:fs'
 import { coralHomePath } from '../utils/coral-home.js'
+import { ensureParentDir } from '../utils/fs.js'
 import { isPlainObject } from '../utils/guards.js'
 import {
   readJsonObjectFile,
   tryParseJson,
-  writeJsonFile,
+  writeUserJsonFile,
 } from '../utils/json.js'
 
 export interface Prefs
@@ -77,6 +78,8 @@ export function savePrefs(patch: Partial<Prefs>): Prefs
   const path = coralHomePath('prefs.json')
   const existing = stripInvalidPrefFields(readExistingPrefsForSave(path))
   const next = { ...existing, ...patch }
-  writeJsonFile(path, next)
+  ensureParentDir(path)
+  // the file may be a link into a dotfiles folder, which keeps its own mode
+  writeUserJsonFile(path, next)
   return next
 }

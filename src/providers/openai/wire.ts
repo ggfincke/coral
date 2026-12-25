@@ -123,7 +123,18 @@ export function toOpenAIInput(
   const instructions: string[] = []
   const input: ResponseInputItem[] = []
   let pendingCallIds: string[] = []
+  const deferredSystems: string[] = []
   let seenConversation = false
+
+  // hold later system notes until the round's function_call_output items are in
+  const flushDeferredSystems = () =>
+  {
+    for (const content of deferredSystems)
+    {
+      input.push({ role: 'developer', content })
+    }
+    deferredSystems.length = 0
+  }
 
   // every function call needs an output before the next model turn
   const closePendingCalls = () =>
@@ -137,6 +148,7 @@ export function toOpenAIInput(
       })
     }
     pendingCallIds = []
+    flushDeferredSystems()
   }
 
   messages.forEach((message, index) =>
@@ -146,7 +158,8 @@ export function toOpenAIInput(
       if (!seenConversation) instructions.push(message.content)
       else if (message.content.trim())
       {
-        input.push({ role: 'developer', content: message.content })
+        if (pendingCallIds.length > 0) deferredSystems.push(message.content)
+        else input.push({ role: 'developer', content: message.content })
       }
       return
     }
@@ -165,6 +178,7 @@ export function toOpenAIInput(
         return
       }
       input.push({ type: 'function_call_output', call_id: callId, output })
+      if (pendingCallIds.length === 0) flushDeferredSystems()
       return
     }
 

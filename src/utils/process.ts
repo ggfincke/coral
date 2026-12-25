@@ -2,6 +2,7 @@
 // shared child-process execution limits, env, & the process-group runner
 
 import { execFile, spawn, type ChildProcess } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import type { Readable } from 'node:stream'
 import { StringDecoder } from 'node:string_decoder'
 import { toErrorMessage } from './errors.js'
@@ -90,6 +91,9 @@ export interface ProcessGroupResult
   launchError?: string
   // a background descendant still held the output pipes when the run ended
   outputOpen?: boolean
+  // characters omitted from stdout/stderr by BoundedOutput when > 0
+  stdoutOmitted?: number
+  stderrOmitted?: number
 }
 
 // the current env minus hosted provider credentials, plus any overrides
@@ -157,6 +161,11 @@ export class BoundedOutput
     return () => this.append(decoder.end())
   }
 
+  get omittedChars(): number
+  {
+    return this.omitted
+  }
+
   toString(): string
   {
     if (!this.omitted) return this.head + this.tail
@@ -202,6 +211,17 @@ export async function drainChildOutput(
   return open
 }
 
+// a launch in a folder that is gone fails w/ the same ENOENT, naming the
+// program, as a program that is not there
+function launchErrorMessage(err: unknown, file: string, cwd?: string): string
+{
+  const message = toErrorMessage(err)
+  if ((err as NodeJS.ErrnoException).code !== 'ENOENT') return message
+  return cwd !== undefined && !existsSync(cwd)
+    ? `workspace no longer exists: ${cwd}`
+    : `${file} is not installed or not on PATH (${message})`
+}
+
 // signal every member of a process group; false once the group is empty
 function signalGroup(pgid: number, signal: NodeJS.Signals | 0): boolean
 {
@@ -235,8 +255,8 @@ function waitForExit(
 async function stopGroup(pgid: number): Promise<void>
 {
   if (!signalGroup(pgid, 'SIGTERM')) return
-  const until = Date.now() + STOP_GRACE_MS
-  while (Date.now() < until)
+  const until = performance.now() + STOP_GRACE_MS
+  while (performance.now() < until)
   {
     await new Promise((resolve) => setTimeout(resolve, 25))
     if (!signalGroup(pgid, 0)) return
@@ -256,10 +276,15 @@ export async function runProcessGroup(
   const stdout = new BoundedOutput(options.maxOutput)
   const stderr = new BoundedOutput(options.maxOutput)
   const result = (
-    fields: Omit<ProcessGroupResult, 'stdout' | 'stderr'>
+    fields: Omit<
+      ProcessGroupResult,
+      'stdout' | 'stderr' | 'stdoutOmitted' | 'stderrOmitted'
+    >
   ): ProcessGroupResult => ({
     stdout: stdout.toString(),
     stderr: stderr.toString(),
+    ...(stdout.omittedChars > 0 ? { stdoutOmitted: stdout.omittedChars } : {}),
+    ...(stderr.omittedChars > 0 ? { stderrOmitted: stderr.omittedChars } : {}),
     ...fields,
   })
   if (options.signal?.aborted)
@@ -284,7 +309,7 @@ export async function runProcessGroup(
     return result({
       exitCode: null,
       signal: null,
-      launchError: toErrorMessage(err),
+      launchError: launchErrorMessage(err, file, options.cwd),
     })
   }
   const flushes = [stdout.capture(child.stdout!), stderr.capture(child.stderr!)]
@@ -316,7 +341,7 @@ export async function runProcessGroup(
     return result({
       exitCode: null,
       signal: null,
-      launchError: toErrorMessage(exit.error),
+      launchError: launchErrorMessage(exit.error, file, options.cwd),
     })
   }
   return result({
@@ -386,7 +411,10 @@ export function execFileCommand(
       {
         if (err)
         {
-          resolve(processFailure(err, stdout, stderr))
+          resolve({
+            ...processFailure(err, stdout, stderr),
+            message: launchErrorMessage(err, file, options.cwd),
+          })
           return
         }
 

@@ -1564,7 +1564,7 @@ test('resume rejects missing, corrupt, mismatched, and actively leased sessions'
                 cwd,
                 mcpServers: [],
               }),
-              /not found or is corrupt/
+              /was not found/
             )
             await assert.rejects(
               contenderCx.request(acp.methods.agent.session.resume, {
@@ -1572,7 +1572,7 @@ test('resume rejects missing, corrupt, mismatched, and actively leased sessions'
                 cwd,
                 mcpServers: [],
               }),
-              /not found or is corrupt/
+              /exists but cannot be read/
             )
             await assert.rejects(
               contenderCx.request(acp.methods.agent.session.resume, {

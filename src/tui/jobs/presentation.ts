@@ -7,6 +7,10 @@ import {
   type JobEvent,
   type JobRecord,
 } from '../../jobs/types.js'
+import {
+  parseModelRef,
+  type HostedProvider,
+} from '../../providers/model-ref.js'
 import type { SessionData } from '../../session/types.js'
 import {
   revealUntrustedText,
@@ -67,12 +71,24 @@ function commandLines(title: string, commands: string[]): string[]
   ]
 }
 
+const HOSTED_PROVIDER_LABELS: Record<HostedProvider, string> = {
+  anthropic: 'Anthropic',
+  openai: 'OpenAI',
+}
+
+export function hostedProviderLabel(model: string): string | undefined
+{
+  const { provider } = parseModelRef(model.trim())
+  return provider === 'ollama' ? undefined : HOSTED_PROVIDER_LABELS[provider]
+}
+
 export function jobOverview(
   job: JobRecord,
   now: number,
   supervisorGone = false
 ): string[]
 {
+  const hostedProvider = hostedProviderLabel(job.spec.model)
   const orphaned =
     supervisorGone && (job.status === 'queued' || job.status === 'running')
   const consumed =
@@ -98,6 +114,7 @@ export function jobOverview(
       : []),
     `Pinned commit: ${job.spec.repository.commit}`,
     `Model: ${sanitizeUntrustedText(job.spec.model)}`,
+    ...(hostedProvider ? [`Hosted API: ${hostedProvider}`] : []),
     `Ollama host: ${sanitizeUntrustedText(job.spec.host)}`,
     `Active time: ${jobDuration(consumed)} / ${jobDuration(job.spec.activeTimeLimitMs)}`,
     `Repair attempts: ${job.repairs} / ${job.spec.maxRepairs}`,
@@ -175,30 +192,41 @@ export function jobDetailLines(
   now: number,
   events: JobEvent[],
   snapshot: SessionData | undefined,
-  diff: string,
+  diff: string | undefined,
   presenter: ToolCallPresenter,
-  supervisorGone = false
+  supervisorGone = false,
+  diffError?: string
 ): string[]
 {
   let lines: string[]
   if (tab === 'transcript')
   {
-    lines = snapshot
-      ? [
-          style('muted')(
-            'Last settled checkpoint. The events tab shows live execution.'
-          ),
-          '',
-          ...buildTranscriptLines({
-            cwd: job.worktree?.path,
-            blocks: snapshotBlocks(snapshot, presenter),
-            streaming: '',
-            width,
-          }),
-        ]
-      : [
+    if (!snapshot)
+      return physicalLines(
+        [
           'No settled conversation checkpoint yet. Open events for live progress.',
-        ]
+        ],
+        width
+      )
+    // transcript rows are already wrapped & cached; wrap only the banner
+    const rows = physicalLines(
+      [
+        style('muted')(
+          'Last settled checkpoint. The events tab shows live execution.'
+        ),
+        '',
+      ],
+      width
+    )
+    for (const line of buildTranscriptLines({
+      cwd: job.worktree?.path,
+      blocks: snapshotBlocks(snapshot, presenter),
+      streaming: '',
+      width,
+      forceExpanded: true,
+    }))
+      rows.push(line)
+    return rows
   }
   else if (tab === 'events')
     lines = events.length
@@ -230,10 +258,18 @@ export function jobDetailLines(
         ])
       : ['No settled command results yet.']
   else if (tab === 'diff')
-    lines = renderUnifiedDiff(
-      diff || 'Loading staged, unstaged, and untracked changes…',
-      width
-    )
+    // a diff that loaded once stays when a later read fails
+    lines =
+      diff !== undefined
+        ? diff
+          ? renderUnifiedDiff(diff, width)
+          : ['(no changes)']
+        : diffError
+          ? [
+              style('error')('Unable to load diff'),
+              sanitizeUntrustedText(diffError),
+            ]
+          : ['Loading staged, unstaged, and untracked changes…']
   else lines = jobOverview(job, now, supervisorGone)
   return physicalLines(lines, width)
 }

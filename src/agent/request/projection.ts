@@ -8,8 +8,7 @@ import type {
   OllamaToolCall,
   ProviderState,
 } from '../../types/inference.js'
-import { isPlainObject } from '../../utils/guards.js'
-import { nonNegativeInteger } from './budget.js'
+import { isPlainObject, nonNegativeInteger } from '../../utils/guards.js'
 import {
   CHARS_PER_TOKEN,
   estimateModelRequestValue,

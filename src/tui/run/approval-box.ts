@@ -6,6 +6,7 @@ import wrapAnsi from 'wrap-ansi'
 import type { McpLaunchApprovalRequest } from '../../mcp/types.js'
 import {
   getBuiltInToolRegistration,
+  presentCommand,
   PRESENTATION_SUMMARY_TRUNCATION,
 } from '../../tools/catalog.js'
 import type { ToolCallPresentation } from '../../tools/tool.js'
@@ -159,12 +160,7 @@ function uncutSummary(
 ): string
 {
   if (!summary.endsWith(PRESENTATION_SUMMARY_TRUNCATION)) return summary
-  const whole =
-    toolName === 'bash'
-      ? args.command
-      : toolName === 'git_commit'
-        ? args.message
-        : undefined
+  const whole = toolName === 'git_commit' ? args.message : undefined
   return typeof whole === 'string' ? whole : stringifyForDisplay(args, 2)
 }
 
@@ -179,6 +175,9 @@ function formatApprovalArgs(
   // prefix
   if (presentation?.mcp)
     return revealUntrustedText(stringifyForDisplay(args, 2))
+  // the header joins the lines of a command; here each one keeps its row
+  if (toolName === 'bash' && typeof args.command === 'string')
+    return `$ ${presentCommand(args.command)}`
   const summary =
     presentation?.summary !== undefined
       ? revealUntrustedText(uncutSummary(toolName, args, presentation.summary))

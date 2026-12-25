@@ -356,7 +356,7 @@ describe('system-prompt', () =>
       catalog: profiles[1]!.catalog,
     })
     assert.match(subagentPrompt, /## Planning & delegation/)
-    assert.match(subagentPrompt, /## Committing changes/)
+    assert.match(subagentPrompt, /## Git inspection/)
     for (const name of [
       'todo_write',
       'task',

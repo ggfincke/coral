@@ -844,19 +844,11 @@ test('read_file pages cover the original contents and preserve full-file observa
   const dir = await tempDir('coral-read-pages-')
   const content = 'first\r\n\r\nthird\nfourth\nlast'
   await writeFile(join(dir, 'pages.txt'), content)
-  const observed: string[] = []
-  const context = {
-    cwd: dir,
-    ollamaHost: 'http://localhost:11434',
-    observeFile: (_path: string, value: string) =>
-    {
-      observed.push(value)
-    },
-  }
-  assert.equal(
-    (await readTool.execute({ path: 'pages.txt' }, context)).output,
-    content
-  )
+  const context = { cwd: dir, ollamaHost: 'http://localhost:11434' }
+  const whole = await readTool.execute({ path: 'pages.txt' }, context)
+  assert.equal(whole.output, content)
+  assert.equal(whole.shown?.content, content)
+  assert.deepEqual([whole.shown?.from, whole.shown?.to], [1, 5])
   const pages = []
   for (const offset of [1, 3, 5])
   {
@@ -866,15 +858,13 @@ test('read_file pages cover the original contents and preserve full-file observa
     )
     assert.equal(page.error, undefined)
     assert.match(page.output, new RegExp(`^Lines ${offset}-`))
+    assert.equal(page.shown?.content, content)
+    assert.equal(page.shown?.from, offset)
     pages.push(page.output.slice(page.output.indexOf('\n') + 1))
     if (offset < 5)
       assert.match(page.output, new RegExp(`Next offset: ${offset + 2}`))
   }
   assert.equal(pages.join(''), content)
-  assert.equal(
-    observed.every((value) => value === content),
-    true
-  )
   assert.match(
     (await readTool.execute({ path: 'pages.txt', offset: 3 }, context)).output,
     /^Lines 3-5 of 5\.\nthird/

@@ -1,7 +1,12 @@
 // src/cli/args.ts
 // lightweight shared argument parsing before loading an execution runtime
 
-import { Command, CommanderError, Option } from 'commander'
+import {
+  Command,
+  CommanderError,
+  InvalidArgumentError,
+  Option,
+} from 'commander'
 import { createRequire } from 'node:module'
 import { DEFAULT_OLLAMA_HOST } from '../ollama/host.js'
 export type ExecPermissionProfile = 'none' | 'read-only' | 'workspace-write'
@@ -65,6 +70,18 @@ function refuseRootOptions(command: Command, names: readonly string[]): void
     )
 }
 
+// an unset shell variable arrives as '', which must not read as "not given"
+export function nonBlank(value: string): string
+{
+  if (!value.trim()) throw new InvalidArgumentError('It must not be empty.')
+  return value
+}
+
+function modelName(value: string): string
+{
+  return nonBlank(value).trim()
+}
+
 export function parseCliArgs(argv: string[]): ParsedCli
 {
   let parsed: ParsedCli | undefined
@@ -78,22 +95,28 @@ export function parseCliArgs(argv: string[]): ParsedCli
     .addHelpText('after', '\nDurable coding tasks: coral jobs --help')
     .option(
       '-m, --model <model>',
-      'Ollama model, or anthropic/<id> or openai/<id> for a hosted API'
+      'Ollama model, or anthropic/<id> or openai/<id> for a hosted API',
+      modelName
     )
-    .option('--host <url>', 'Ollama host URL', DEFAULT_OLLAMA_HOST)
+    .option('--host <url>', 'Ollama host URL', nonBlank, DEFAULT_OLLAMA_HOST)
     .option('--no-think', 'disable streamed reasoning requests')
     .option(
       '-C, --cwd <path>',
-      'workspace directory (does not change the shell directory)'
+      'workspace directory (does not change the shell directory)',
+      nonBlank
     )
     .option('--yolo', 'auto-approve gated calls; denies stay blocked')
     .option(
       '--resume',
       'resume the newest usable session; -C restricts the workspace'
     )
-    .option('--session <id>', 'resume an exact ID or unique ID prefix')
+    .option(
+      '--session <id>',
+      'resume an exact ID or unique ID prefix',
+      nonBlank
+    )
     .option('--sessions', 'list saved sessions and exit')
-    .option('--theme <name>', 'color theme (see /theme)')
+    .option('--theme <name>', 'color theme (see /theme)', nonBlank)
     .argument('[prompt]', 'initial prompt, submitted once after startup')
     .exitOverride()
     .action((prompt: string | undefined, _opts, command: Command) =>
@@ -110,7 +133,8 @@ export function parseCliArgs(argv: string[]): ParsedCli
     .version(version)
     .option(
       '--prompt-file <path>',
-      'read a UTF-8 file; - reads stdin (maximum 1 MiB)'
+      'read a UTF-8 file; - reads stdin (maximum 1 MiB)',
+      nonBlank
     )
     .addOption(
       new Option('--permission-profile <profile>', 'headless tool profile')
@@ -122,7 +146,11 @@ export function parseCliArgs(argv: string[]): ParsedCli
         .choices(['text', 'json', 'stream-json'])
         .default('text')
     )
-    .option('--result-file <path>', 'atomically write the structured result')
+    .option(
+      '--result-file <path>',
+      'atomically write the structured result',
+      nonBlank
+    )
     .option(
       '--ephemeral',
       'compatibility marker; exec never persists a conversation'
@@ -161,7 +189,8 @@ export function parseCliArgs(argv: string[]): ParsedCli
     .option('--json', 'print the model inventory as JSON', false)
     .option(
       '--details <names...>',
-      'fetch sizing and capability details for named models'
+      'print sizing and capability details for up to 32 named models as JSON',
+      (name, names: string[] = []) => [...names, nonBlank(name)]
     )
     .addHelpText('after', '\nShared options: --host, -C/--cwd.')
     .action((_opts, command: Command) =>
@@ -174,7 +203,11 @@ export function parseCliArgs(argv: string[]): ParsedCli
   program
     .command('calibrate')
     .description('Measure the context windows an Ollama model fits here')
-    .argument('[model]', 'installed model, default the one Coral starts with')
+    .argument(
+      '[model]',
+      'installed model, default the one Coral starts with',
+      modelName
+    )
     .option('--json', 'print the result as JSON', false)
     .option('--dry-run', 'check and print the plan without loading a model')
     .addHelpText(
@@ -184,6 +217,14 @@ export function parseCliArgs(argv: string[]): ParsedCli
     .action((model: string | undefined, _opts, command: Command) =>
     {
       const options = command.optsWithGlobals<CliOptions>()
+      if (
+        model !== undefined &&
+        options.model !== undefined &&
+        model !== options.model
+      )
+        command.error(
+          `error: got two models, '${model}' and --model '${options.model}'; give one`
+        )
       parsed = {
         kind: 'calibrate',
         options: { ...options, model: model ?? options.model },

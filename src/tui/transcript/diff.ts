@@ -4,7 +4,7 @@
 import { diffWords } from 'diff'
 import chalk from 'chalk'
 import { band } from '../paint.js'
-import { fillStyle, style } from '../theme.js'
+import { activeFills, fillStyle, style } from '../theme.js'
 import { expandTabs, padEnd, physicalLines, visibleWidth } from '../wrap.js'
 import {
   closeDiffLine,
@@ -62,6 +62,10 @@ interface DiffRow
   text: string
   oldNum?: number
   newNum?: number
+  // the line ended in CRLF; the CR itself is never drawn
+  crlf: boolean
+  // the marker git puts below a last line w/o a newline
+  marker?: string
 }
 
 // one emphasized-or-plain fragment of a paired row body
@@ -103,7 +107,7 @@ function hunkRowKind(raw: string): RowKind | null
 // parse the unified text into literals and per-hunk content-row runs; each
 // hunk header's counts bound its rows, so `--`/`++` content stays a row and
 // anything outside a hunk (headers, untracked file bodies) stays a literal
-function parseItems(rawLines: string[]): Item[]
+function parseItems(rawLines: string[], crlfLines: Set<number>): Item[]
 {
   const items: Item[] = []
   let run: DiffRow[] | null = null
@@ -118,23 +122,30 @@ function parseItems(rawLines: string[]): Item[]
   let newLine = 0
   let oldLeft = 0
   let newLeft = 0
-  for (const raw of rawLines)
+  for (const [index, raw] of rawLines.entries())
   {
     const kind = oldLeft > 0 || newLeft > 0 ? hunkRowKind(raw) : null
     if (kind)
     {
-      const text = expandBody(raw)
+      const row = { kind, text: expandBody(raw), crlf: crlfLines.has(index) }
       run ??= []
-      if (kind === 'add') run.push({ kind, text, newNum: newLine++ })
-      else if (kind === 'del') run.push({ kind, text, oldNum: oldLine++ })
-      else run.push({ kind, text, oldNum: oldLine++, newNum: newLine++ })
+      if (kind === 'add') run.push({ ...row, newNum: newLine++ })
+      else if (kind === 'del') run.push({ ...row, oldNum: oldLine++ })
+      else run.push({ ...row, oldNum: oldLine++, newNum: newLine++ })
       if (kind !== 'add') oldLeft = Math.max(oldLeft - 1, 0)
       if (kind !== 'del') newLeft = Math.max(newLeft - 1, 0)
       continue
     }
 
-    // no-newline markers sit inside a hunk w/o consuming its counts; any
-    // other non-row line ends a hunk whose header overstated its size
+    // no-newline markers sit inside a hunk w/o consuming its counts & belong to
+    // the row above, so the rows around one still pair
+    const above = run?.at(-1)
+    if (raw.startsWith('\\') && above && !above.marker)
+    {
+      above.marker = expandTabs(raw)
+      continue
+    }
+    // any other non-row line ends a hunk whose header overstated its size
     if (!raw.startsWith('\\'))
     {
       oldLeft = 0
@@ -176,7 +187,7 @@ function wordSegments(
 {
   if (
     oldBody.length + newBody.length > WORD_DIFF_MAX_CHARS ||
-    Date.now() >= deadline
+    performance.now() >= deadline
   )
   {
     return undefined
@@ -186,7 +197,7 @@ function wordSegments(
   {
     parts = diffWords(oldBody, newBody, {
       maxEditLength: WORD_DIFF_MAX_EDITS,
-      timeout: Math.max(1, deadline - Date.now()),
+      timeout: Math.max(1, deadline - performance.now()),
     })
   }
   catch
@@ -283,20 +294,55 @@ function paneSides(group: PairGroup): {
 const PRINTABLE_ASCII = /^[ -~]*$/
 const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' })
 
-// text & column length of each unit that must stay whole
-function measureUnits(text: string): { length: number; width: number }[]
+interface TextUnit
 {
-  return Array.from(graphemes.segment(text), ({ segment }) => ({
-    length: segment.length,
-    width: visibleWidth(segment),
-  }))
+  length: number
+  width: number
+}
+const ASCII_UNIT: TextUnit = { length: 1, width: 1 }
+
+// text & column length of each unit that must stay whole. two ascii characters
+// never join, so only the stretches around other ones are segmented & measured
+function measureUnits(text: string): TextUnit[]
+{
+  const units: TextUnit[] = []
+  const known = new Map<string, TextUnit>()
+  const isAscii = (at: number): boolean => text.charCodeAt(at) < 0x80
+  let pos = 0
+  while (pos < text.length)
+  {
+    let end = pos + 1
+    if (isAscii(pos) && (end === text.length || isAscii(end)))
+    {
+      units.push(ASCII_UNIT)
+      pos = end
+      continue
+    }
+    while (end < text.length && !(isAscii(end - 1) && isAscii(end))) end += 1
+    for (const { segment } of graphemes.segment(text.slice(pos, end)))
+    {
+      let unit = known.get(segment)
+      if (!unit)
+      {
+        unit = { length: segment.length, width: visibleWidth(segment) }
+        known.set(segment, unit)
+      }
+      units.push(unit)
+    }
+    pos = end
+  }
+  return units
 }
 
 // end offsets of the rows a code line needs: after a space where one falls in
 // the later half of the row, else wherever the row is full. nothing is dropped
-function rowEnds(text: string, first: number, rest: number): number[]
+function rowEnds(
+  text: string,
+  units: TextUnit[] | null,
+  first: number,
+  rest: number
+): number[]
 {
-  const units = PRINTABLE_ASCII.test(text) ? null : measureUnits(text)
   const ends: number[] = []
   let unit = 0
   let start = 0
@@ -365,11 +411,13 @@ function sliceCells(cells: CellSegment[], ends: number[]): CellSegment[][]
 function wrapCells(cells: CellSegment[], width: number): CellSegment[][]
 {
   const text = cells.map((cell) => cell.text).join('')
-  if (visibleWidth(text) <= width) return [cells]
+  const units = PRINTABLE_ASCII.test(text) ? null : measureUnits(text)
+  const columns = units?.reduce((sum, unit) => sum + unit.width, 0)
+  if ((columns ?? text.length) <= width) return [cells]
   const lead = text.search(/\S|$/)
   // deep indents still leave half the row for code
   const hang = Math.min(lead + HANG, Math.floor(width / 2))
-  const rows = sliceCells(cells, rowEnds(text, width, width - hang))
+  const rows = sliceCells(cells, rowEnds(text, units, width, width - hang))
   const indent = { text: ' '.repeat(hang), emph: false }
   return rows.map((row, i) => (i > 0 ? [indent, ...row] : row))
 }
@@ -403,12 +451,14 @@ function codeLines(
   const ink = style(look.text)
   const word = fillStyle(look.word) ?? ((text: string) => text)
   const sign = style(look.sign).bold(row.text.slice(0, 1))
+  // w/o a fill only the sign tells which side a wrapped row belongs to
+  const later = activeFills() ? ' ' : sign
   return rows.map((line, i) =>
   {
     const code = line
       .map((c) => (c.emph ? word(ink.bold(c.text)) : ink(c.text)))
       .join('')
-    return band(look.fill, `${i > 0 ? ' ' : sign}${code}`, width)
+    return band(look.fill, `${i > 0 ? later : sign}${code}`, width)
   })
 }
 
@@ -432,6 +482,9 @@ function renderUnifiedRow(
   )
 }
 
+const markerLines = (row: DiffRow | null, width: number): string[] =>
+  row?.marker ? physicalLines([style('muted')(row.marker)], width) : []
+
 // both panes wrap independently & keep their own signs, so each side reads w/o
 // color; the shorter side ends in blanks
 function renderSideBySideGroup(
@@ -442,6 +495,9 @@ function renderSideBySideGroup(
   const { left, right, leftCells, rightCells } = paneSides(group)
   const leftLines = left ? codeLines(left, leftCells, width) : []
   const rightLines = right ? codeLines(right, rightCells, width) : []
+  // each marker stays in the pane of the side it is about
+  leftLines.push(...markerLines(left, width))
+  rightLines.push(...markerLines(right, width))
   return Array.from(
     { length: Math.max(leftLines.length, rightLines.length) },
     (_, i) =>
@@ -455,6 +511,20 @@ function renderLiteral(raw: string): string
   const hunk = HUNK_HEADER.exec(raw)?.[0]
   if (hunk) return style('muted')(hunk) + style('code')(raw.slice(hunk.length))
   return isFileHeader(raw) ? chalk.bold(raw) : style('muted')(raw)
+}
+
+// a pair that differs in nothing but its line ending reads as two equal rows
+function lineEndingNote(groups: PairGroup[]): string | undefined
+{
+  for (const { left, right } of groups)
+  {
+    if (!left || !right || left.crlf === right.crlf) continue
+    if (left.text.slice(1) !== right.text.slice(1)) continue
+    // git's own marker already says that one side ends w/o any newline
+    if (left.marker || right.marker) continue
+    return left.crlf ? 'CRLF -> LF' : 'LF -> CRLF'
+  }
+  return undefined
 }
 
 function rowGeometry(rawLines: string[], width: number): RowGeometry
@@ -478,22 +548,31 @@ function rowGeometry(rawLines: string[], width: number): RowGeometry
 // changed words picked out, and two panes when the viewport is wide enough
 export function renderUnifiedDiff(unified: string, width: number): string[]
 {
-  const wordDiffDeadline = Date.now() + WORD_DIFF_BUDGET_MS
+  const wordDiffDeadline = performance.now() + WORD_DIFF_BUDGET_MS
   // controls show escaped so an OSC run can never hide whole diff lines
-  const rawLines = revealUntrustedText(closeDiffLine(unified))
-    .replace(/\n$/, '')
-    .split('\n')
+  const closed = closeDiffLine(unified)
+  const rawLines = revealUntrustedText(closed).replace(/\n$/, '').split('\n')
+  // the line breaks are the same in both, so the indexes line up
+  const crlfLines = new Set<number>()
+  closed.split('\n').forEach((line, index) =>
+  {
+    if (line.endsWith('\r')) crlfLines.add(index)
+  })
   const geometry = rowGeometry(rawLines, width)
 
-  return parseItems(rawLines).flatMap((item) =>
+  return parseItems(rawLines, crlfLines).flatMap((item) =>
   {
     if (item.type === 'literal')
       return physicalLines([renderLiteral(item.raw)], width)
 
     const groups = groupRows(item.rows, wordDiffDeadline)
+    const note = lineEndingNote(groups)
+    const notes = note ? physicalLines([style('muted')(note)], width) : []
     if (width > SIDE_BY_SIDE_MIN_WIDTH)
     {
-      return groups.flatMap((group) => renderSideBySideGroup(group, geometry))
+      return notes.concat(
+        groups.flatMap((group) => renderSideBySideGroup(group, geometry))
+      )
     }
     // preserve unified row order even when word emphasis pairs distant rows
     const segments = new Map<DiffRow, CellSegment[] | undefined>()
@@ -502,8 +581,11 @@ export function renderUnifiedDiff(unified: string, width: number): string[]
       if (group.left) segments.set(group.left, group.leftCells)
       if (group.right) segments.set(group.right, group.rightCells)
     }
-    return item.rows.flatMap((row) =>
-      renderUnifiedRow(row, segments.get(row), geometry)
+    return notes.concat(
+      item.rows.flatMap((row) => [
+        ...renderUnifiedRow(row, segments.get(row), geometry),
+        ...markerLines(row, width),
+      ])
     )
   })
 }

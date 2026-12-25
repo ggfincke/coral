@@ -22,10 +22,11 @@ test('CSI-u maps functional codepoints onto existing key names', () =>
   const backspace = parseKeypress('\x1b[127u')
   assert.equal(backspace.name, 'backspace')
 
-  // alternate kitty functional codepoints
+  // kitty numpad functional codepoints
   assert.equal(parseKeypress('\x1b[57414u').name, 'return')
-  assert.equal(parseKeypress('\x1b[57427u').name, 'escape')
-  assert.equal(parseKeypress('\x1b[57425u').name, 'tab')
+  assert.equal(parseKeypress('\x1b[57425u').name, 'insert')
+  assert.equal(parseKeypress('\x1b[57426u').name, 'delete')
+  assert.equal(parseKeypress('\x1b[57427u').name, 'clear')
 })
 
 test('CSI-u decodes kitty modifiers+1 bitfield', () =>

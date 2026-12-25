@@ -109,7 +109,7 @@ Default host is `http://localhost:11434`. URLs must be `http` or `https`, with n
 
 Chat requests send `keep_alive: '10m'` unless a caller overrides `ChatRequest.keep_alive`. They also send `options.num_ctx` (the pinned window) and `options.num_predict` (the request's reply limit, at least its response reserve). Streamed reasoning uses Ollama's `think` field when the Agent think flag is on. `--no-think` still sends `think: false`; it does not omit the field.
 
-If `/api/chat` returns HTTP **400, 404, or 422** and the error body mentions `think` or `unknown field`, the client retries **once** without `think` and caches that the model does not support it. Other rejections are not retried.
+If `/api/chat` returns HTTP **400, 404, or 422** and the error body mentions `think` or `unknown field`, the client retries **once** without `think`, and caches that the model does not support it only if the retry works. Other rejections are not retried.
 
 Every non-cancelled chat stream must end with a valid `done: true` record. The client accepts an unterminated final line and metadata-only completion records, preserves server error messages, and rejects malformed records or premature EOF. On failure, Agent retains streamed text with its reasoning (reasoning-only output is not stored), discards incomplete tool calls, and reports failure without `onDone`.
 
@@ -273,7 +273,7 @@ In order:
 ### 4. Each iteration
 
 - The **Git context** was gathered once before the first iteration and stored with the user message when it differs from the newest stored snapshot; every iteration resends it unchanged. If the cwd is not a git work tree, it is omitted.
-- **Compact if needed** (prune old tool results, then summarize; fail-twice trim; plus a 100-message guard). See [Context](context.md).
+- **Compact if needed** (prune old tool results, then summarize; fail-twice trim; plus a message-count guard). See [Context](context.md).
 - `RequestPlanner.planModelRequest` builds the exact messages/tools payload. If it does not fit: compact git → drop git → hard-fit compaction (earlier history, then older rounds of the active turn) → strip project context → fit attachments. Overflow of protected history or fixed cost becomes a `RequestBudgetError` (`fixed_cost_overflow` or `history_overflow`) surfaced as `onError`.
 - `chatStream` to Ollama. `thinking` chunks → `onThinking`. `content` → `onToken`. `tool_calls` are merged by function index.
 
@@ -296,7 +296,7 @@ The loop continues.
 - Tool-shaped invalid text: **1** reprompt — _That looked like a tool call, but it wasn't valid…_
 - If `RequestPlanner` still cannot fit after compacting and dropping Git context, it returns `needs_history_compaction` before touching project context. The Agent then runs **hard-fit** compaction, which prunes tool results, summarizes history before the active turn, then older rounds of the active turn (or drops them when no summary can be generated), and retries the plan. A budget that still does not fit is retried once with the lowest prompt scale seen, then becomes `RequestBudgetError`.
 - `finalizeActiveTurn` records an undo turn (messages, file changes, todo change), caps at 10, and **clears redo**.
-- `InteractiveSessionRuntime.completeTurn` saves the session after that turn unless nothing changed (`persistence`: `saved` / `error` / `not_attempted`). The React adapter's `persistCurrent` (slash commands) skips when there are zero non-system messages **and** no bound session id (`status: 'empty'`). `stale` means the Agent is already closing.
+- `InteractiveSessionRuntime.checkpointTurn` saves finished tool rounds while the turn runs, at most once a second and without notices. `completeTurn` saves the session after that turn unless nothing changed (`persistence`: `saved` / `error` / `not_attempted`). The React adapter's `persistCurrent` (slash commands) skips when there are zero non-system messages **and** no bound session id (`status: 'empty'`). `stale` means the Agent is already closing.
 
 Headless `coral exec` runs the same Agent loop once, never creates a Coral session, and rejects every interactive approval. `--ephemeral` is a compatibility marker; exec never persists either way.
 
@@ -318,7 +318,7 @@ This is the ownership rule that keeps compaction, undo, and MCP from racing.
 | **InteractiveSessionRuntime** | Which Agent is current, session binding, prompts, shutdown                                                                            | Message contents (reads Agent snapshots)                               |
 | **Session store**             | Files under `CORAL_HOME/sessions/`                                                                                                    | Live Agent memory except via load/restore                              |
 
-`ConversationState.touch()` bumps a revision on every mutation. Compaction and undo plans carry that revision; a stale plan returns `{ status: 'stale' }` and does not commit. Summarize, hard-fit, `/compact`, and `/clear` **clear undo/redo**, except a hard-fit drop of rounds inside the active turn. Tool-result **prune** does not (it rewrites tool bodies in place and leaves stacks aligned), and a trim keeps the records of surviving turns. Undo refuses “after compaction or history changes” and “after concurrent history changes”.
+`ConversationState.touch()` bumps a revision on every mutation. Compaction and undo plans carry that revision; a stale plan returns `{ status: 'stale' }` and does not commit. Summarize, hard-fit, `/compact`, and `/clear` **clear undo/redo**, except when only rounds inside the active turn are summarized or dropped. Tool-result **prune** does not (it rewrites tool bodies in place and leaves stacks aligned), and a trim keeps the records of surviving turns. Undo refuses “after compaction or history changes” and “after concurrent history changes”.
 
 ---
 
@@ -540,20 +540,20 @@ flowchart TD
   round["Tool round needs room"] --> early["early: prune, older turns, older rounds"]
   need --> hard["hard-fit: summarize between system and active turn"]
   user["/compact"] --> manual["manual: system-only frozen prefix"]
-  count["message count > 100"] --> trimGuard["trim once to 70, cut at a turn start"]
+  count["message count > 100, or 300 in a roomy window"] --> trimGuard["trim once to 70, cut at a turn start"]
 ```
 
-| Mode                    | When                                                                                 | What it keeps                                                                                                                                                                                           | Clears undo?            |
-| ----------------------- | ------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------- |
-| **automatic prune**     | ≥ 10 messages, estimated tokens > **75%** of the window, and at least **5%** to free | Newest **6** tool results; others become `[tool result pruned — toolName: preview, ~N tokens]`                                                                                                          | **No**                  |
-| **automatic summarize** | ≥ 20 messages and tokens > **90%**                                                   | Newest **10** messages verbatim, plus at most **4** frozen `[Conversation handoff` summaries                                                                                                            | **Yes**                 |
-| **early**               | A tool round has less free room than its results want                                | Nothing is dropped. Older turns use the automatic plan, then the older rounds of the active turn are summarized                                                                                         | **Yes** for older turns |
-| **hard-fit**            | Planner returned `needs_history_compaction`                                          | System + active turn; everything between is summarized                                                                                                                                                  | **Yes**                 |
-| **manual** (`/compact`) | User command                                                                         | Frozen prefix is **system only**, then the new handoff. TUI refuses when **non-system** messages < 4; `forceCompact` / `prepareSummary('manual')` refuse when **total** messages (including system) < 4 | **Yes**                 |
+| Mode                    | When                                                                                 | What it keeps                                                                                                                                                                                           | Clears undo?                                      |
+| ----------------------- | ------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------- |
+| **automatic prune**     | ≥ 10 messages, estimated tokens > **75%** of the window, and at least **5%** to free | Newest **6** tool results; others become `[tool result pruned — toolName: preview, ~N tokens]`                                                                                                          | **No**                                            |
+| **automatic summarize** | ≥ 20 messages and tokens > **90%**                                                   | Newest **10** messages verbatim, plus at most **4** frozen `[Conversation handoff` summaries                                                                                                            | **Yes**                                           |
+| **early**               | A tool round has less free room than its results want                                | Nothing is dropped. Older turns use the automatic plan, then the older rounds of the active turn are summarized                                                                                         | **Yes** for older turns                           |
+| **hard-fit**            | Planner returned `needs_history_compaction`                                          | System + active turn; everything between is summarized                                                                                                                                                  | **Yes**, except for rounds inside the active turn |
+| **manual** (`/compact`) | User command                                                                         | Frozen prefix is **system only**, then the new handoff. TUI refuses when **non-system** messages < 4; `forceCompact` / `prepareSummary('manual')` refuse when **total** messages (including system) < 4 | **Yes**                                           |
 
-A separate **message-count guard** (`CompactionCoordinator.enforceHistoryLimit`) runs every model-request iteration after `compactIfNeeded`: if stored messages exceed 100, Coral trims once to at most **70** at the latest turn start that fits (long turns can leave fewer) while keeping the active turn whole, even when it alone exceeds 70, so the request prefix changes only at that crossing. Undo records of surviving turns are rebased, not cleared. Compaction and trim boundaries move backward to the owning assistant when a cutoff would split its tool results; an indivisible group can therefore exceed the target. Summary preparation returns a no-op when no complete group can be summarized. The count guard is independent of whether prune/summarize ran.
+A separate **message-count guard** (`CompactionCoordinator.enforceHistoryLimit`) runs every model-request iteration after `compactIfNeeded`: if stored messages exceed 100, or 300 while the request uses at most half of the prompt limit, Coral trims once to at most **70** at the latest turn start that fits (long turns can leave fewer) while keeping the active turn whole, even when it alone exceeds 70, so the request prefix changes only at that crossing. Undo records of surviving turns are rebased, not cleared. Compaction and trim boundaries move backward to the owning assistant when a cutoff would split its tool results; an indivisible group can therefore exceed the target. Summary preparation returns a no-op when no complete group can be summarized. The count guard is independent of whether prune/summarize ran.
 
-`onCompactionStart` fires only before a **summarization** model call, not before prune. Successful summarize TUI notices include `Undo history cleared`. Prune and trim notices do not.
+`onCompactionStart` fires only before a **summarization** model call, not before prune. TUI notices include `Undo history cleared` whenever the change cleared it: a summary or a drop of history before the active turn. Prune, message-limit, and in-turn notices do not.
 
 ---
 
@@ -561,12 +561,12 @@ A separate **message-count guard** (`CompactionCoordinator.enforceHistoryLimit`)
 
 `AgentOptions` includes four narrow injections. None of them is a plugin host or a second inference provider.
 
-| Option                   | Type                                                  | Why it exists                                                                            |
-| ------------------------ | ----------------------------------------------------- | ---------------------------------------------------------------------------------------- |
-| `inferenceClient`        | `AgentInferenceClient`                                | Tests and causal doubles. Production: `OllamaClient`.                                    |
-| `readOnlySubagentRunner` | `SubagentRunner`                                      | Share one runner between `task` and post-edit verification.                              |
-| `mcpManagerFactory`      | `(mode: 'ask' \| 'yolo') => Promise<AgentMcpManager>` | Lazy SDK load + manager test doubles.                                                    |
-| `turnContext`            | `TurnContextDependencies`                             | Deterministic git/project/attachment I/O for tests. Production uses the real filesystem. |
+| Option                   | Type                                                  | Why it exists                                                                                                                     |
+| ------------------------ | ----------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| `inferenceClient`        | `AgentInferenceClient`                                | Tests and causal doubles. Production: `OllamaClient`.                                                                             |
+| `readOnlySubagentRunner` | `SubagentRunner`                                      | Share one runner between `task` and post-edit verification.                                                                       |
+| `mcpManagerFactory`      | `(mode: 'ask' \| 'yolo') => Promise<AgentMcpManager>` | Lazy SDK load + manager test doubles.                                                                                             |
+| `turnContext`            | `TurnContextDependencies`                             | Git and attachment I/O. Tests replace it; the self-check and the read-only phases of a task use it to leave out the Git snapshot. |
 
 Other options you can observe: `think` (CLI/TUI pass boolean; the type also allows `'low' \| 'medium' \| 'high'` but the interactive CLI does not), `tools`, `maxIterations`, `numCtx`, `verifyEdits`, `permissions`, `codeIntel`, `mcpMode`, `mcpConfig`, `todoState`.
 

@@ -1,6 +1,11 @@
 // src/tui/shell/notify.ts
 // pure escape-sequence builders for bell, desktop notifications, and focus-aware gating
 
+import {
+  inTmux,
+  wrapOsc52ForTmux,
+  type ClipboardEnv,
+} from '../../utils/clipboard.js'
 import { isUnsafeTerminalControl } from '../../utils/untrusted-text.js'
 
 const OSC_PAYLOAD_MAX = 200
@@ -36,15 +41,21 @@ export function buildBell(): string
   return '\u0007'
 }
 
-// OSC 9 desktop notification; body segment only when non-empty, '' when both empty
-export function buildDesktopNotification(title: string, body?: string): string
+// OSC 9 desktop notification; body segment only when non-empty, '' when both
+// empty. inside tmux, wrap in DCS passthrough so tmux can forward it out
+export function buildDesktopNotification(
+  title: string,
+  body?: string,
+  env?: ClipboardEnv
+): string
 {
   const safeTitle = sanitizeOscPayload(title)
   const safeBody = sanitizeOscPayload(body ?? '')
   if (!safeTitle && !safeBody) return ''
 
   const payload = safeBody ? `${safeTitle};${safeBody}` : safeTitle
-  return `\u001b]9;${payload}\u0007`
+  const sequence = `\u001b]9;${payload}\u0007`
+  return env && inTmux(env) ? wrapOsc52ForTmux(sequence) : sequence
 }
 
 // fire when enabled unless the terminal is definitely focused;

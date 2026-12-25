@@ -12,7 +12,7 @@ import {
   childProcessEnv,
   execFileCommand,
 } from '../utils/process.js'
-import { createIgnoredEntrySet } from './ignored-entries.js'
+import { createIgnoredEntrySet, isIgnoredFileName } from './ignored-entries.js'
 import { formatProjectPath } from './project-tree.js'
 
 const GIT_FILE_LIST_MAX_BUFFER = 16 * 1024 * 1024
@@ -45,9 +45,27 @@ export interface ProjectFileWalkerOptions
   signal?: AbortSignal
 }
 
-function hasIgnoredPathSegment(path: string, ignored: Set<string>): boolean
+// the shared names stand for folders, so a file such as ./build stays listed;
+// a caller's own names hide files too
+function hiddenFileNames(options: ProjectFileWalkerOptions): Set<string>
 {
-  return path.split('/').some((segment) => ignored.has(segment))
+  return new Set([
+    ...[...createIgnoredEntrySet()].filter(isIgnoredFileName),
+    ...(options.ignoredEntries ?? []),
+  ])
+}
+
+function hasIgnoredPathSegment(
+  path: string,
+  ignored: Set<string>,
+  hiddenFiles: Set<string>
+): boolean
+{
+  const folders = path.split('/')
+  const name = folders.pop()!
+  return (
+    hiddenFiles.has(name) || folders.some((segment) => ignored.has(segment))
+  )
 }
 
 async function statProjectFile(
@@ -193,6 +211,7 @@ async function* iterateGitProjectFiles(
   )
   // a caller's own extras still apply to tracked paths
   for (const name of options.ignoredEntries ?? []) trackedIgnored.add(name)
+  const hiddenFiles = hiddenFileNames(options)
   const isInWorkspace = workspaceParentCheck(cwd)
   let yielded = 0
 
@@ -200,7 +219,13 @@ async function* iterateGitProjectFiles(
   {
     options.signal?.throwIfAborted()
     if (options.maxFiles !== undefined && yielded >= options.maxFiles) return
-    if (hasIgnoredPathSegment(path, tracked ? trackedIgnored : ignored))
+    if (
+      hasIgnoredPathSegment(
+        path,
+        tracked ? trackedIgnored : ignored,
+        hiddenFiles
+      )
+    )
     {
       continue
     }
@@ -227,7 +252,11 @@ function hasGitEntryAbove(folder: string): boolean
 
 // outer .gitignore files count only below a .git, even a damaged one: a '*'
 // in the home folder must not hide a plain project under it
-function ripgrepListArgs(folder: string, ignored: Set<string>): string[]
+function ripgrepListArgs(
+  folder: string,
+  ignored: Set<string>,
+  hiddenFiles: Set<string>
+): string[]
 {
   return [
     '--no-config',
@@ -239,7 +268,11 @@ function ripgrepListArgs(folder: string, ignored: Set<string>): string[]
     '--no-ignore-dot',
     '--no-ignore-messages',
     ...(hasGitEntryAbove(folder) ? [] : ['--no-ignore-parent']),
-    ...[...ignored].flatMap((name) => ['--glob', `!${name}`]),
+    // a trailing slash limits the name to folders
+    ...[...ignored].flatMap((name) => [
+      '--glob',
+      hiddenFiles.has(name) ? `!${name}` : `!${name}/`,
+    ]),
   ]
 }
 
@@ -248,10 +281,11 @@ function ripgrepListArgs(folder: string, ignored: Set<string>): string[]
 async function* walkWithRipgrep(
   folder: string,
   ignored: Set<string>,
+  hiddenFiles: Set<string>,
   signal?: AbortSignal
 ): AsyncGenerator<string>
 {
-  const child = spawn('rg', ripgrepListArgs(folder, ignored), {
+  const child = spawn('rg', ripgrepListArgs(folder, ignored, hiddenFiles), {
     cwd: folder,
     env: childProcessEnv(),
     signal,
@@ -318,7 +352,12 @@ async function* iterateWalkedProjectFiles(
 
   const ignored = createIgnoredEntrySet(options.ignoredEntries)
   let yielded = 0
-  for await (const name of walkWithRipgrep(folder, ignored, options.signal))
+  for await (const name of walkWithRipgrep(
+    folder,
+    ignored,
+    hiddenFileNames(options),
+    options.signal
+  ))
   {
     const path = formatProjectPath(folder, join(folder, name))
     if (options.includePath && !options.includePath(path)) continue

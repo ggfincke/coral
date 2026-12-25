@@ -37,6 +37,8 @@ export interface ModelPickerController
   visible: boolean
   errorTitle: string
   error: string
+  // why part of the list is missing, or an empty string
+  notice: string
   models: Model[]
   selectedIndex: number
   reopen: () => void
@@ -61,11 +63,13 @@ export function useModelPicker(
     shutdown: shutdownSession,
     onPersistenceError,
   } = options
-  const [state, setState] = useState<ModelPickerState>(
+  // keys of one stdin read arrive before a render, so actions check the ref
+  const [state, stateRef, setState] = useLiveState<ModelPickerState>(
     requestedModel ? 'hidden' : 'loading'
   )
   const [errorTitle, setErrorTitle] = useState('Failed to load models')
   const [error, setError] = useState('')
+  const [notice, setNotice] = useState('')
   const [models, setModels] = useState<Model[]>([])
   const [selectedIndex, selectedIndexRef, setSelectedIndex] = useLiveState(0)
   const loadAbortRef = useRef<AbortController | null>(null)
@@ -108,7 +112,7 @@ export function useModelPicker(
           setState('error')
         })
     },
-    [activateModel, isAcceptingTransitions, onPersistenceError]
+    [activateModel, isAcceptingTransitions, onPersistenceError, setState]
   )
 
   const load = useCallback(async () =>
@@ -121,13 +125,13 @@ export function useModelPicker(
     setState('loading')
     setErrorTitle('Failed to load models')
     setError('')
+    setNotice('')
 
     try
     {
       const client = createInferenceClient(host)
-      const loadedModels = sortModels(
-        await client.listModels(controller.signal)
-      )
+      const listed = await client.listModelsByBackend(controller.signal)
+      const loadedModels = sortModels(listed.models)
       if (
         controller.signal.aborted ||
         loadGeneration !== loadGenerationRef.current ||
@@ -136,13 +140,18 @@ export function useModelPicker(
       {
         return
       }
+      const ollamaNotice = listed.backends.ollama
+        ? ''
+        : listed.ollamaError !== undefined
+          ? toErrorMessage(listed.ollamaError)
+          : `Cannot reach Ollama at ${host}`
       const isReopening = Boolean(agent)
 
       if (!isReopening)
       {
         // a resumed session never moves to another model w/o being asked, even
-        // when only one is listed. an Ollama cloud model starts on its own only
-        // when it is the configured default
+        // when only one is listed; a lone hosted or cloud model starts on its
+        // own only when Ollama answered & cloud is the configured default
         const sessionKey =
           initialSession && modelLookupKey(initialSession.meta.model)
         const startModel = initialSession
@@ -150,6 +159,7 @@ export function useModelPicker(
               (loadedModel) => modelLookupKey(loadedModel.name) === sessionKey
             )
           : loadedModels.length === 1 &&
+              listed.backends.ollama &&
               (!isOllamaCloudModel(loadedModels[0]!) ||
                 resolvePreferredLocalModel(loadedModels))
             ? loadedModels[0]
@@ -167,6 +177,7 @@ export function useModelPicker(
           )
         : 0
 
+      setNotice(ollamaNotice)
       setModels(loadedModels)
       setSelectedIndex(currentModelIndex >= 0 ? currentModelIndex : 0)
       setState('ready')
@@ -198,6 +209,7 @@ export function useModelPicker(
     initialSession,
     isAcceptingTransitions,
     setSelectedIndex,
+    setState,
   ])
 
   useEffect(() =>
@@ -229,8 +241,10 @@ export function useModelPicker(
 
   const retry = useCallback(() =>
   {
-    void load()
-  }, [load])
+    // an earlier key of the read may have quit, which leaves the error up
+    if (stateRef.current === 'error' && !selectionPendingRef.current)
+      void load()
+  }, [load, stateRef])
 
   const moveSelection = useCallback(
     (offset: number) =>
@@ -245,9 +259,9 @@ export function useModelPicker(
   const selectCurrent = useCallback(() =>
   {
     const selected = models[selectedIndexRef.current]
-    if (!selected) return
+    if (!selected || stateRef.current !== 'ready') return
     chooseModel(selected.name, agent ? null : initialSession)
-  }, [agent, chooseModel, initialSession, models, selectedIndexRef])
+  }, [agent, chooseModel, initialSession, models, selectedIndexRef, stateRef])
 
   const shutdown = useCallback(() =>
   {
@@ -257,6 +271,8 @@ export function useModelPicker(
 
   const escape = useCallback(() =>
   {
+    // an earlier key of the read already chose or closed
+    if (stateRef.current === 'hidden') return
     if (agent)
     {
       loadAbortRef.current?.abort()
@@ -264,14 +280,17 @@ export function useModelPicker(
       setState('hidden')
       return
     }
+    // the list stays up while Coral quits, so a later key must not choose
+    selectionPendingRef.current = true
     void shutdown()
-  }, [agent, shutdown])
+  }, [agent, setState, shutdown, stateRef])
 
   return {
     state,
     visible: state !== 'hidden',
     errorTitle,
     error,
+    notice,
     models,
     selectedIndex,
     reopen,

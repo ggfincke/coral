@@ -42,17 +42,15 @@ export function buildEditorArgs(command: string, filePath: string): string[]
   return [...parts.slice(1), ...(needsWaitFlag ? ['-w'] : []), filePath]
 }
 
-// editors append a final newline; on a one-line draft that newline would turn
-// the next Enter into a paste confirmation, so drop exactly one when nothing
-// else in the result wraps. multi-line results are kept verbatim
+// editors append a final newline; normalize CRLF/CR to LF and drop a single
+// trailing newline on one-line drafts so Enter does not trigger paste confirm
 export function normalizeEditorResult(text: string): string
 {
-  const trimmed = text.endsWith('\r\n')
-    ? text.slice(0, -2)
-    : text.endsWith('\n')
-      ? text.slice(0, -1)
-      : text
-  return trimmed.includes('\n') ? text : trimmed
+  const normalized = text.replace(/\r\n?/g, '\n')
+  const trimmed = normalized.endsWith('\n')
+    ? normalized.slice(0, -1)
+    : normalized
+  return trimmed.includes('\n') ? normalized : trimmed
 }
 
 // an empty or unchanged result cancels: the caller keeps the pre-editor draft

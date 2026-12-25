@@ -36,26 +36,50 @@ def check_issue(issue: Issue, work: Path) -> dict:
     raise_if_stopped()
     out = work / "checks" / issue.id
     done = out / "check.json"
-    if saved := load_json(done):
+    saved = load_json(done)
+    if (
+        saved
+        and saved.get("id") == issue.id
+        and _same_image(saved, issue)
+        and saved.get("problems") == []
+        and isinstance(saved.get("evidence"), dict)
+    ):
         return saved
     problems, evidence = _probe(issue, work, out / "probe")
     # the slow part, so each step runs only while the issue still looks usable
     if not problems:
         evidence["fix"] = []
         for number in range(1, GOLD_RUNS + 1):
-            fixed = _graded(issue, issue.row["patch"], out / f"fix-{number}")
+            fixed = _graded(
+                issue, issue.row["patch"], out / f"fix-{number}", want="resolved"
+            )
             evidence["fix"].append(f"{fixed.verdict}: {fixed.detail}")
             if fixed.verdict != "resolved":
                 problems.append("the real fix does not pass every time")
                 break
     if not problems:
-        untouched = _graded(issue, "", out / "no-change")
+        untouched = _graded(issue, "", out / "no-change", want="failed")
         evidence["no change"] = f"{untouched.verdict}: {untouched.detail}"
         if untouched.verdict != "failed":
             problems.append(f"the unchanged repo is {untouched.verdict}")
-    result = {"id": issue.id, "problems": problems, "evidence": evidence}
+    result = {
+        "id": issue.id,
+        "image": issue.image,
+        "problems": problems,
+        "evidence": evidence,
+    }
+    # a failed check runs again in full, so a flaky fix never passes in pieces.
+    # its result stays on disk as evidence
+    if problems:
+        for graded in out.glob("*/grade.json"):
+            graded.unlink()
     save_json(done, result)
     return result
+
+
+# older results name no image; the pinned ones have not changed since
+def _same_image(saved: dict, issue: Issue) -> bool:
+    return saved.get("image", issue.image) == issue.image
 
 
 # return added lines long enough to identify a patch
@@ -80,15 +104,15 @@ def telling_lines(patch: str) -> list[str]:
 
 
 # grade a patch, or return the result an interrupted check already has
-def _graded(issue: Issue, patch: str, out: Path) -> Grade:
+def _graded(issue: Issue, patch: str, out: Path, *, want: str) -> Grade:
     saved = load_json(out / "grade.json")
     if (
         saved
-        and set(saved) == {"verdict", "detail"}
-        and isinstance(saved["verdict"], str)
-        and isinstance(saved["detail"], str)
+        and _same_image(saved, issue)
+        and saved.get("verdict") == want
+        and isinstance(saved.get("detail"), str)
     ):
-        return Grade(**saved)
+        return Grade(saved["verdict"], saved["detail"])
     return grade(issue, patch, out)
 
 
@@ -127,8 +151,11 @@ def _probe(issue: Issue, work: Path, out: Path) -> tuple[list[str], dict]:
         problems.append("the image is not at the issue's base commit")
     if saved("surviving-commits.txt"):
         problems.append("the fix is still in the Git history")
-    in_base = saved("lines-in-base.txt")
-    elsewhere = saved("lines-found.txt")
+    in_base = set(saved("lines-in-base.txt").splitlines())
+    # rg ends each path w/ a NUL, so a file name never counts as a leaked line
+    elsewhere = {
+        line.partition("\0")[2] for line in saved("lines-found.txt").split("\n")
+    }
     leaked = {}
     # judged apart, because a long test file would hide a short leaked fix
     for part in ("patch", "test_patch"):

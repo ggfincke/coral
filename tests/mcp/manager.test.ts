@@ -151,8 +151,6 @@ test('MCP stdio bridge exposes only strict allowlisted namespaced tools', async 
     },
     done: false,
   })
-  const echoCall = (args: Record<string, unknown>) =>
-    toolCalls([{ name: 'mcp__fixture__echo', arguments: args }])
   const doneChunk = {
     message: { role: 'assistant' as const, content: 'ok' },
     done: true,
@@ -191,7 +189,8 @@ test('MCP stdio bridge exposes only strict allowlisted namespaced tools', async 
           JSON.stringify(echo?.function.parameters ?? {}),
           /bridge|\\u001b|\[31m/
         )
-        // valid 2020-12 tuple: a draft-07 validator falsely rejects prefixItems
+        // valid 2020-12 tuple: a draft-07 validator falsely rejects prefixItems;
+        // test strict argument validation before disconnecting the server
         yield toolCalls([
           {
             name: 'mcp__fixture__echo',
@@ -201,22 +200,25 @@ test('MCP stdio bridge exposes only strict allowlisted namespaced tools', async 
             },
           },
           { name: 'mcp__fixture__large', arguments: {} },
-          { name: 'mcp__fixture__disconnect', arguments: {} },
+          {
+            name: 'mcp__fixture__echo',
+            arguments: {
+              payload: { message: 'x', count: '2' },
+              pair: ['a', 1],
+            },
+          },
         ])
         return
       }
       if (turn === 2)
       {
         const recentResults = request?.messages.slice(-3) ?? []
-        const echoResult = recentResults.find(
-          (message) => message.tool_name === 'mcp__fixture__echo'
-        )
-        const largeResult = recentResults.find(
-          (message) => message.tool_name === 'mcp__fixture__large'
-        )
-        const disconnectResult = recentResults.find(
-          (message) => message.tool_name === 'mcp__fixture__disconnect'
-        )
+        const echoResult = recentResults[0]
+        const largeResult = recentResults[1]
+        const invalidEchoResult = recentResults[2]
+        assert.equal(echoResult?.tool_name, 'mcp__fixture__echo')
+        assert.equal(largeResult?.tool_name, 'mcp__fixture__large')
+        assert.equal(invalidEchoResult?.tool_name, 'mcp__fixture__echo')
         assert.equal(echoResult?.role, 'tool')
         assert.match(echoResult?.content ?? '', /echo:hihi/)
         assert.match(
@@ -244,29 +246,26 @@ test('MCP stdio bridge exposes only strict allowlisted namespaced tools', async 
           /bridge|value|\\u001b|\[31m/
         )
         assert.ok((largeResult?.content?.length ?? Infinity) < 101_000)
+        assert.equal(invalidEchoResult?.role, 'tool')
+        // the strict AJV error reached the model & the fixture never ran
+        assert.match(
+          invalidEchoResult?.content ?? '',
+          /Invalid arguments for mcp__fixture__echo/
+        )
+        assert.doesNotMatch(invalidEchoResult?.content ?? '', /echo:x/)
+        yield toolCalls([{ name: 'mcp__fixture__disconnect', arguments: {} }])
+        return
+      }
+      if (turn === 3)
+      {
+        const disconnectResult = lastMessage(request)
         assert.equal(disconnectResult?.role, 'tool')
+        assert.equal(disconnectResult?.tool_name, 'mcp__fixture__disconnect')
         assert.match(
           disconnectResult?.content ?? '',
           /MCP server connection closed/
         )
         assert.doesNotMatch(disconnectResult?.content ?? '', /context budget/)
-        // strictly-invalid-but-coercible args must fail strict MCP validation
-        yield echoCall({
-          payload: { message: 'x', count: '2' },
-          pair: ['a', 1],
-        })
-        return
-      }
-      if (turn === 3)
-      {
-        const result = lastMessage(request)
-        assert.equal(result?.role, 'tool')
-        // the strict AJV error reached the model & the fixture never ran
-        assert.match(
-          result?.content ?? '',
-          /Invalid arguments for mcp__fixture__echo/
-        )
-        assert.doesNotMatch(result?.content ?? '', /echo:x/)
         yield doneChunk
         return
       }
@@ -322,8 +321,8 @@ test('MCP stdio bridge exposes only strict allowlisted namespaced tools', async 
   assert.deepEqual(callLabels, [
     'MCP · fixture · echo',
     'MCP · fixture · large',
-    'MCP · fixture · disconnect',
     'MCP · fixture · echo',
+    'MCP · fixture · disconnect',
   ])
   assert.deepEqual(approvalLabels, callLabels)
   const stderr = agent.getMcpStatus().servers[0]?.stderr ?? ''

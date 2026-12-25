@@ -10,11 +10,14 @@ import {
   mkdirSync,
   openSync,
   readFileSync,
+  readlinkSync,
+  realpathSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs'
-import { basename, dirname, join } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { isPlainObject } from './guards.js'
 import { ensureParentDir } from './fs.js'
 import { isPidAbsent } from './process-identity.js'
@@ -82,12 +85,24 @@ export function writeJsonFile(path: string, value: unknown): void
   replaceJsonFile(path, value)
 }
 
-// write a user-chosen output path as a 0600 file. missing parents get default
-// permissions and an existing parent keeps its mode, since it may be a repo root
-export function writeUserJsonFile(path: string, value: unknown): void
+// the file a user-chosen output path ends up writing, w/ its folder created.
+// missing parents get default permissions and an existing parent keeps its mode,
+// since it may be a repo root. a link is followed, even to a missing file
+export function resolveUserFile(path: string): string
 {
   mkdirSync(dirname(path), { recursive: true })
-  replaceJsonFile(path, value)
+  const target = statSync(path, { throwIfNoEntry: false })
+  if (target && !target.isFile()) throw new Error(`not a regular file: ${path}`)
+  if (!lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) return path
+  return target
+    ? realpathSync(path)
+    : resolveUserFile(resolve(realpathSync(dirname(path)), readlinkSync(path)))
+}
+
+// write a user-chosen output path as a 0600 file
+export function writeUserJsonFile(path: string, value: unknown): void
+{
+  replaceJsonFile(resolveUserFile(path), value)
 }
 
 export interface StagedJsonFile

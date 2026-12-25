@@ -64,6 +64,18 @@ import {
 import type { ContextProfile } from '../config/calibration.js'
 import { resolveMemoryBudget } from '../config/memory-budget.js'
 
+/**
+ * Signals a client-facing model control or context-capacity refusal.
+ */
+export class ModelConfigurationError extends Error
+{
+  constructor(message: string)
+  {
+    super(message)
+    this.name = 'ModelConfigurationError'
+  }
+}
+
 export type { CompactionResult } from './state/compaction.js'
 export type { AgentInferenceClient } from './inference-client.js'
 export type { RequestBudgetBreakdown } from './request/budget.js'
@@ -112,6 +124,7 @@ import {
 } from './loop/edit-verification.js'
 import {
   cloneUndoTodoChange,
+  MAX_UNDO_TURNS,
   type UndoFileChange,
   type UndoResult,
   type UndoTodoChange,
@@ -132,6 +145,7 @@ import {
 import {
   FileNoticePlacement,
   RequestPlanner,
+  type PlacedFileNotice,
   type PreparedModelRequest,
   type SystemPromptPlan,
 } from './loop/request-planner.js'
@@ -150,6 +164,7 @@ import {
 import {
   TurnContextAssembler,
   type CapturedTurn,
+  type GatheredFileNotice,
   type TurnInput,
 } from './request/turn-context.js'
 import { TypeScriptCodeIntel } from '../lsp/client.js'
@@ -164,6 +179,7 @@ import {
   assertRequestBudget,
   calibratePromptScale,
   cutByContextWindow,
+  namePromptCap,
   observedPromptScale,
   promptAteReserve,
   replyTokenLimit,
@@ -407,6 +423,8 @@ export class Agent
   private requestPlanner: RequestPlanner
   private readonly toolRounds: ToolRoundExecutor
   private acceptedTurn?: ActiveAcceptedTurn
+  // the running turn's undo record so far, for a save in the middle of it
+  private activeTurnUndo?: () => UndoTurn | null
   // self-check edits after a clean completion (warn-only); off by default
   private verifyEdits: boolean
   // set while the setting came from the project file, which a cloned repo
@@ -424,6 +442,10 @@ export class Agent
   private readonly skills: SkillIndex
   private readonly userInstructions: string
   private readonly projectContext: boolean
+  private readonly promptMode: Pick<
+    AgentOptions,
+    'interactive' | 'allowGitMutations'
+  >
   private readonly activeRuns = new Set<Promise<AgentRunOutcome>>()
   private disposePromise?: Promise<void>
 
@@ -463,6 +485,10 @@ export class Agent
     this.skills = options.skills ?? EMPTY_SKILL_INDEX
     this.userInstructions = options.userInstructions ?? ''
     this.projectContext = options.projectContext ?? true
+    this.promptMode = {
+      interactive: options.interactive,
+      allowGitMutations: options.allowGitMutations,
+    }
     this.toolsConfig = options.toolsConfig ?? resolveToolsConfig(this.cwd)
     // bind skill to this Agent's index; with nothing installed it is omitted
     // rather than advertised as a tool that can only fail
@@ -533,7 +559,8 @@ export class Agent
 
     this.subagentRunner =
       options.readOnlySubagentRunner ??
-      ((prompt, signal) => this.runReadOnlySubagent(prompt, signal))
+      ((prompt, signal, gitContext) =>
+        this.runReadOnlySubagent(prompt, signal, gitContext))
     this.toolRounds = new ToolRoundExecutor({
       cwd: this.cwd,
       ollamaHost: this.baseUrl ?? DEFAULT_OLLAMA_HOST,
@@ -541,8 +568,12 @@ export class Agent
       subagentRunner: this.subagentRunner,
       codeIntel: this.codeIntel,
       todoState: this.todoState,
-      observeFile: (path, content) =>
-        this.turnContext.observeFile(path, content),
+      observeFile: (path, content, refresh) =>
+        this.turnContext.observeFile(path, content, refresh),
+      observeLines: (shown) => this.turnContext.observeFileLines(shown),
+      matchesSeen: (path, content) =>
+        this.turnContext.matchesSeenFile(path, content),
+      forgetFile: (path) => this.turnContext.forgetFile(path),
     })
 
     // keep client model tracking in sync with model-specific chat requests
@@ -552,7 +583,7 @@ export class Agent
   // create one read-only child with borrowed integration resources; it gets a
   // bare prompt (no project file, skills, or standing instructions) because
   // each delegation pays its own cold prefill
-  private createReadOnlySubagent(): Agent
+  private createReadOnlySubagent(gitContext: boolean): Agent
   {
     return new Agent(this.model, this.baseUrl, this.cwd, {
       inferenceClient: this.client,
@@ -574,6 +605,10 @@ export class Agent
       codeIntel: this.codeIntel,
       mcpMode: 'off',
       projectContext: false,
+      interactive: false,
+      turnContext: gitContext
+        ? undefined
+        : { buildGitContext: async () => null },
     })
   }
 
@@ -588,10 +623,11 @@ export class Agent
   // run a bounded read-only subagent and close its local scope
   private async runReadOnlySubagent(
     prompt: string,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    gitContext = true
   ): Promise<SubagentResult>
   {
-    const sub = this.createReadOnlySubagent()
+    const sub = this.createReadOnlySubagent(gitContext)
     const transcript: OllamaMessage[] = []
     sub.transcript = transcript
 
@@ -667,7 +703,8 @@ export class Agent
     const subagentPromptLimit = this.promptLimitFor(this.effectiveContextWindow)
     const result = await this.subagentRunner(
       buildVerifyPrompt(request, diffs, subagentPromptLimit),
-      signal
+      signal,
+      false
     )
 
     if (result.aborted) return null
@@ -801,6 +838,7 @@ export class Agent
   {
     this.assertNoAcceptedTurn('restore messages')
     this.turnContext.clearFileObservations()
+    this.fileNotices.clear()
     this.lastAcceptedRequestBudget = undefined
     this.state.restoreMessages(savedMessages)
   }
@@ -852,6 +890,7 @@ export class Agent
   ): void
   {
     this.assertNoAcceptedTurn('restore undo history')
+    this.turnContext.clearFileUndoHistory()
     this.state.restoreUndoStack(undoStack, redoStack)
   }
 
@@ -878,10 +917,36 @@ export class Agent
     )
   }
 
-  // serialize both stacks through one clone boundary
+  // serialize both stacks through one clone boundary. during a turn, add its
+  // finished rounds as finalizeActiveTurn would, so their edits can be undone
   exportUndoStateForPersistence(): { undo: UndoTurn[]; redo: UndoTurn[] }
   {
-    return this.state.exportUndoState()
+    const settled = this.state.exportUndoState()
+    const active = this.activeTurnUndo?.()
+    return active
+      ? { undo: [...settled.undo, active].slice(-MAX_UNDO_TURNS), redo: [] }
+      : settled
+  }
+
+  // the record finalizeActiveTurn would store now, or null when it would not
+  private previewTurnUndo(
+    anchor: ConversationMessageAnchor,
+    fileChanges: readonly UndoFileChange[],
+    todoTracker: TodoChangeTracker
+  ): UndoTurn | null
+  {
+    const startIndex = this.state.indexOf(anchor)
+    if (startIndex < this.state.getFrozenPrefixLength()) return null
+    const messages = this.state.getMessages().slice(startIndex)
+    const todoChange = finalizedTodoChange(todoTracker)
+    return {
+      startIndex,
+      endIndex: startIndex + messages.length,
+      userMessage: messages[0]!.content,
+      messages,
+      changes: fileChanges.map((change) => ({ ...change })),
+      ...(todoChange ? { todoChange } : {}),
+    }
   }
 
   async undoLastTurn(signal?: AbortSignal): Promise<UndoResult>
@@ -889,7 +954,19 @@ export class Agent
     if (this.acceptedTurn)
       return { ok: false, message: 'Cannot undo during an active turn' }
     const result = await this.replay.undoLastTurn(signal)
-    if (result.ok) this.lastAcceptedRequestBudget = undefined
+    if (result.ok)
+    {
+      this.lastAcceptedRequestBudget = undefined
+      this.fileNotices.clear()
+      this.turnContext.replayFileObservations('undo')
+    }
+    else if (
+      this.state.getUndoStack().length === 0 &&
+      this.state.getRedoStack().length === 0
+    )
+    {
+      this.turnContext.clearFileUndoHistory()
+    }
     return result
   }
 
@@ -898,7 +975,19 @@ export class Agent
     if (this.acceptedTurn)
       return { ok: false, message: 'Cannot redo during an active turn' }
     const result = await this.replay.redoLastTurn(signal)
-    if (result.ok) this.lastAcceptedRequestBudget = undefined
+    if (result.ok)
+    {
+      this.lastAcceptedRequestBudget = undefined
+      this.fileNotices.clear()
+      this.turnContext.replayFileObservations('redo')
+    }
+    else if (
+      this.state.getUndoStack().length === 0 &&
+      this.state.getRedoStack().length === 0
+    )
+    {
+      this.turnContext.clearFileUndoHistory()
+    }
     return result
   }
 
@@ -908,7 +997,12 @@ export class Agent
   {
     if (this.acceptedTurn) return null
     const removed = this.state.truncateToTurn(startIndex)
-    if (removed !== null) this.lastAcceptedRequestBudget = undefined
+    if (removed !== null)
+    {
+      this.lastAcceptedRequestBudget = undefined
+      this.fileNotices.clear()
+      this.turnContext.clearFileUndoHistory()
+    }
     return removed
   }
 
@@ -1047,11 +1141,20 @@ export class Agent
     signal?.throwIfAborted()
     this.assertNoAcceptedTurn('compact')
 
-    const result = await this.compactor.forceCompact(
-      this.compactionRuntime(),
-      signal
-    )
-    if (result) this.lastAcceptedRequestBudget = undefined
+    const result = await this.compactor
+      .forceCompact(this.compactionRuntime(), signal)
+      .catch((error: unknown) =>
+      {
+        if (error instanceof PromptOverflowError)
+          error.message = namePromptCap(error.message, this.getContextCap())
+        throw error
+      })
+    if (result)
+    {
+      this.lastAcceptedRequestBudget = undefined
+      this.fileNotices.clear()
+      this.turnContext.clearFileUndoHistory()
+    }
     return result
   }
 
@@ -1109,7 +1212,8 @@ export class Agent
     const compactSignal = signal
       ? AbortSignal.any([signal, this.lifecycleAbort.signal])
       : this.lifecycleAbort.signal
-    const rollback = this.state.guardManualSummary()
+    const rollbackState = this.state.guardManualSummary()
+    const rollbackFileUndo = this.turnContext.guardFileUndoHistory()
     const outcome = await this.compactor.forceCompactOutcome(
       this.compactionRuntime(),
       compactSignal
@@ -1117,7 +1221,17 @@ export class Agent
     if (outcome.status === 'replaced')
     {
       this.lastAcceptedRequestBudget = undefined
-      return { ...outcome, rollback }
+      this.fileNotices.clear()
+      this.turnContext.clearFileUndoHistory()
+      return {
+        ...outcome,
+        rollback: () =>
+        {
+          if (!rollbackState()) return false
+          rollbackFileUndo()
+          return true
+        },
+      }
     }
     return outcome
   }
@@ -1127,6 +1241,13 @@ export class Agent
     return this.compactor.estimateContextTokens(
       this.toolCatalog.definitionTokens
     )
+  }
+
+  // current prompt ceiling under this Agent's window, caps, and prompt scale
+  getPromptLimit(): number
+  {
+    if (this.contextWindowSize <= 0) return 0
+    return this.promptLimitFor(this.contextWindowSize)
   }
 
   private cloneBudget(
@@ -1252,6 +1373,7 @@ export class Agent
   {
     this.sessionCosts.reset()
     this.turnContext.clearFileObservations()
+    this.fileNotices.clear()
     this.resetTokenUsage()
     this.state.resetCompactionMetrics()
   }
@@ -1456,9 +1578,13 @@ export class Agent
       change?.thinking !== undefined &&
       !thinkingChoices.includes(String(change.thinking))
     )
-      throw new Error('Unsupported thinking value for this model')
+      throw new ModelConfigurationError(
+        'Unsupported thinking value for this model'
+      )
     if (profile && !profileChoices.includes(profile))
-      throw new Error('This profile is not available for the installed model')
+      throw new ModelConfigurationError(
+        'This profile is not available for the installed model'
+      )
 
     const maxPrompt = resolved ? resolved.maxPromptTokens : this.maxPromptTokens
     const contextWindow = resolved
@@ -1494,7 +1620,7 @@ export class Agent
           contextWindow < this.contextWindowSize ||
           budget.promptLimit < this.promptLimitFor(this.contextWindowSize))
       )
-        throw new Error(
+        throw new ModelConfigurationError(
           `Current conversation needs ~${budget.promptTokens} tokens, but only ${budget.promptLimit} fit. Compact now on the current model, then retry.`
         )
       if (changingModel) await this.switchModel(requestedModel, signal)
@@ -1871,6 +1997,7 @@ export class Agent
       supplementalBudget: supplementalBudgetForWindow(
         this.effectiveContextWindow
       ),
+      ...this.promptMode,
     })
   }
 
@@ -1942,7 +2069,22 @@ export class Agent
 
   private replaceSystemPrompt(systemContent: string): void
   {
+    if (this.state.getSystemContent() !== systemContent)
+    {
+      this.fileNotices.clear()
+    }
     this.state.replaceSystemMessage(systemContent)
+  }
+
+  // drop placed notices & re-align file undo stacks when compaction rewrites history
+  private handleCompactionResult(): void
+  {
+    this.fileNotices.clear()
+    // a summary inside a turn keeps the turns that can still be undone
+    this.turnContext.trimFileUndoHistory(
+      this.state.getUndoStack().length,
+      this.state.getRedoStack().length
+    )
   }
 
   // give explicit current-turn attachments half of the flexible prompt space
@@ -1991,7 +2133,7 @@ export class Agent
     minimumMessages: readonly OllamaMessage[]
     anchor: ConversationMessageAnchor
     cleanContent: string
-    fileChanges: OllamaMessage | null
+    fileNotices: readonly OllamaMessage[]
     callbacks: CompactionCallbacks
     earlyCompaction: { blocked: boolean }
     signal?: AbortSignal
@@ -2002,7 +2144,7 @@ export class Agent
       minimumMessages,
       anchor,
       cleanContent,
-      fileChanges,
+      fileNotices,
       callbacks,
       earlyCompaction,
       signal,
@@ -2025,7 +2167,7 @@ export class Agent
         tools: this.toolCatalog.ollamaTools,
         assistantMessage,
         minimumResultMessages: minimumMessages,
-        fileChanges,
+        fileNotices,
         historyCompactionAvailable,
       })
 
@@ -2252,12 +2394,15 @@ export class Agent
       : this.lifecycleAbort.signal
     const runAnchor = accepted.anchor
     const userMessage = accepted.handle.input.content
+    this.turnContext.startFileTurn()
     // collect diffs from edit-producing tools for the self-check
     const editDiffs: EditDiff[] = []
     // work since the last self-check; w/o any it would only repeat its answer
     let uncheckedWork = false
     const fileChanges: UndoFileChange[] = []
     const todoChange: TodoChangeTracker = { before: null, after: null }
+    this.activeTurnUndo = () =>
+      this.previewTurnUndo(runAnchor, fileChanges, todoChange)
     const cutReply = new CutReply()
     // store what the user has seen as one message, held pieces included
     const savePartial = (piece: ReplyText) =>
@@ -2274,16 +2419,22 @@ export class Agent
           undoRecorded = true
           // every exit saves a reply that was still being continued
           savePartial({ content: '', thinking: '' })
-          this.state.finalizeActiveTurn(
+          const { recorded } = this.state.finalizeActiveTurn(
             runAnchor,
             fileChanges,
             finalizedTodoChange(todoChange)
           )
+          this.turnContext.finishFileTurn(recorded)
         }
       }
       finally
       {
-        if (this.acceptedTurn === accepted) this.acceptedTurn = undefined
+        // the terminal callback may already have started the next turn
+        if (this.acceptedTurn === accepted)
+        {
+          this.acceptedTurn = undefined
+          this.activeTurnUndo = undefined
+        }
       }
     }
     const finish = (
@@ -2364,6 +2515,7 @@ export class Agent
         onStart: events.onCompactionStart,
         onResult: (result) =>
         {
+          this.handleCompactionResult()
           doomLoop.noteCompaction(this.state.getMessages())
           events.onCompaction?.(result)
         },
@@ -2420,7 +2572,7 @@ export class Agent
         let doneReason: string | undefined
         let toolCalls: OllamaToolCall[] = []
         let providerState: ProviderState | undefined
-        let fileChangeContext: OllamaMessage | null = null
+        let sentFileNotices: readonly OllamaMessage[] = []
         // the window, not the output cap, ended this reply
         let windowCut = false
         // a window cut that replanning w/ the measured prompt size can fix
@@ -2430,7 +2582,19 @@ export class Agent
 
         try
         {
-          fileChangeContext = await this.turnContext.gatherFileChanges(signal)
+          const emptyGathered: GatheredFileNotice = {
+            message: null,
+            covered: new Map(),
+            deliveredDeleted: [],
+            hasStaleFiles: false,
+          }
+          // keep a cut continuation on its exact prefix; new notices wait until it settles
+          let gatheredFiles = cutReply.pending
+            ? emptyGathered
+            : await this.turnContext.gatherFileChanges(
+                signal,
+                this.fileNotices.coveredFor(this.state.getMessages())
+              )
           signal.throwIfAborted()
           const activeMessage = this.state.getMessage(runAnchor)
           if (!activeMessage)
@@ -2457,9 +2621,18 @@ export class Agent
                 content: pendingContent,
               })
           const heldReply = cutReply.requestMessages(this.renderer)
+          const carriedNoticeTokens = this.fileNotices
+            .activeFor(this.state.getMessages())
+            .reduce(
+              (total, notice) => total + estimateMessageTokens(notice.message),
+              0
+            )
           // the Git snapshot is stored w/ the turn, so only these stay volatile
           const volatileTokens =
-            (fileChangeContext ? estimateMessageTokens(fileChangeContext) : 0) +
+            carriedNoticeTokens +
+            (gatheredFiles.message
+              ? estimateMessageTokens(gatheredFiles.message)
+              : 0) +
             pendingAttachmentTokens +
             estimateModelRequestMessagesTokens(heldReply)
 
@@ -2479,14 +2652,22 @@ export class Agent
 
           let preparedRequest: PreparedModelRequest | null = null
           let historyCompactionAvailable = true
-          let fileChangesAt = 0
+          let plannedNewNotice: {
+            at: number
+            message: OllamaMessage
+            covered: ReadonlyMap<string, string>
+          } | null = null
           while (!preparedRequest)
           {
             // compaction can await inference while external edits keep arriving
             if (refreshFileChanges)
             {
-              fileChangeContext =
-                await this.turnContext.gatherFileChanges(signal)
+              gatheredFiles = cutReply.pending
+                ? emptyGathered
+                : await this.turnContext.gatherFileChanges(
+                    signal,
+                    this.fileNotices.coveredFor(this.state.getMessages())
+                  )
               signal.throwIfAborted()
               refreshFileChanges = false
             }
@@ -2499,10 +2680,23 @@ export class Agent
             }
 
             const storedMessages = this.state.getMessages()
-            fileChangesAt = this.fileNotices.indexFor(
-              fileChangeContext,
-              storedMessages
-            )
+            const activeNotices = this.fileNotices.activeFor(storedMessages)
+            plannedNewNotice = gatheredFiles.message
+              ? {
+                  at: storedMessages.length,
+                  message: gatheredFiles.message,
+                  covered: gatheredFiles.covered,
+                }
+              : null
+            const candidateNotices: PlacedFileNotice[] = plannedNewNotice
+              ? [
+                  ...activeNotices,
+                  {
+                    at: plannedNewNotice.at,
+                    message: plannedNewNotice.message,
+                  },
+                ]
+              : [...activeNotices]
             const plan = this.requestPlanner.planModelRequest({
               contextWindow: this.effectiveContextWindow,
               storedMessages,
@@ -2510,8 +2704,8 @@ export class Agent
               cleanActiveContent: userMessage,
               baseSystemContent: this.baseSystemContent,
               tools: this.toolCatalog.ollamaTools,
-              fileChanges: fileChangeContext,
-              fileChangesAt,
+              fileNotices: candidateNotices,
+              hasStaleFiles: gatheredFiles.hasStaleFiles,
               heldReply,
               ...(attachmentsCommitted
                 ? {}
@@ -2536,6 +2730,11 @@ export class Agent
                   : this.relaxPromptScale())
               )
               {
+                if (refusals > 0)
+                {
+                  this.fileNotices.clear()
+                  refreshFileChanges = true
+                }
                 continue
               }
               preparedRequest = plan.request
@@ -2566,14 +2765,12 @@ export class Agent
 
           const requestMessages = preparedRequest.messages
           const requestBudget = preparedRequest.budget
+          sentFileNotices = preparedRequest.fileNotices.map(
+            (notice) => notice.message
+          )
           this.lastRequestBudget = requestBudget
           assertRequestBudget(requestBudget)
           signal.throwIfAborted()
-          this.fileNotices.record(
-            fileChangeContext,
-            fileChangesAt,
-            requestMessages
-          )
 
           // keep the stored snapshot equal to what this request sends, so a
           // budget degrade does not make later requests diverge from it
@@ -2624,6 +2821,25 @@ export class Agent
             }
           }
 
+          // lock notice positions & drop delivered deletions once the request is accepted
+          let fileNoticesCommitted = false
+          const commitFileNotices = () =>
+          {
+            if (fileNoticesCommitted) return
+            fileNoticesCommitted = true
+            const keptFull = this.fileNotices.record({
+              sent: preparedRequest!.fileNotices,
+              newNotice: plannedNewNotice,
+              storedMessages: this.state.getMessages(),
+            })
+            if (keptFull && plannedNewNotice)
+            {
+              this.turnContext.acknowledgeDeletedFiles(
+                gatheredFiles.deliveredDeleted
+              )
+            }
+          }
+
           // capture the accepted plan right before inference so rejected attempts
           // cannot overwrite it
           this.lastAcceptedRequestBudget = requestBudget
@@ -2649,6 +2865,7 @@ export class Agent
           ))
           {
             if (signal?.aborted) break
+            commitFileNotices()
 
             const rawThinking = chunk.message.thinking
             const rawContent = chunk.message.content ?? ''
@@ -2754,6 +2971,7 @@ export class Agent
               })
             }
           }
+          if (!signal?.aborted) commitFileNotices()
         }
         catch (err)
         {
@@ -2797,8 +3015,13 @@ export class Agent
               err instanceof PromptOverflowError)
           )
           {
-            return fail(cutReply.error(), 'length_limit')
+            return fail(
+              cutReply.error(undefined, this.getContextCap()),
+              'length_limit'
+            )
           }
+          if (err instanceof PromptOverflowError)
+            err.message = namePromptCap(err.message, this.getContextCap())
           // record undo for prior mutations without signaling clean completion
           return fail(toError(err))
         }
@@ -2870,7 +3093,10 @@ export class Agent
           }
 
           if (!held && fullContent) savePartial(piece)
-          return fail(cutReply.error(windowCut), 'length_limit')
+          return fail(
+            cutReply.error(windowCut, this.getContextCap()),
+            'length_limit'
+          )
         }
 
         // earlier pieces of a continued reply rejoin here, so it is stored &
@@ -2881,7 +3107,10 @@ export class Agent
         // the model had nothing to add, so the reply stays cut
         if (continuing && toolCalls.length === 0 && !fullContent.trim())
         {
-          return fail(cutReply.error(), 'length_limit')
+          return fail(
+            cutReply.error(undefined, this.getContextCap()),
+            'length_limit'
+          )
         }
 
         overflowRetried = false
@@ -2960,6 +3189,7 @@ export class Agent
             onStart: events.onCompactionStart,
             onResult: (result) =>
             {
+              this.handleCompactionResult()
               compactedDuringReserve = true
               events.onCompaction?.(result)
             },
@@ -2972,7 +3202,7 @@ export class Agent
               minimumMessages: preparedToolRound.minimumResultMessages,
               anchor: runAnchor,
               cleanContent: userMessage,
-              fileChanges: fileChangeContext,
+              fileNotices: sentFileNotices,
               callbacks: reserveCallbacks,
               earlyCompaction,
               signal,
@@ -3173,6 +3403,8 @@ export class Agent
         {
           return finish('stopped')
         }
+        // before the doom prompt, which can stay open for a long time
+        events.onToolRound?.()
         // pause for user confirmation when the interactive loop shows a stuck pattern
         if (doomTrip && events.onDoomLoop)
         {

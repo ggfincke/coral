@@ -11,6 +11,7 @@ import {
   buildCompactedMessages,
   buildCompactionPrompt,
   buildTurnSummaryMessage,
+  COMPACTION_INSTRUCTIONS,
   DEFAULT_COMPACTION_CONFIG,
   estimateMessageTokens,
   estimateTotalTokens,
@@ -18,10 +19,10 @@ import {
   hasFitHeadroom,
   pruneMinimumTokens,
   pruneTargetTokens,
+  readTurnSummary,
   shouldCompactByTotal,
   shouldPrune,
   stripThinkingForCompaction,
-  TURN_SUMMARY_MARKER,
   type CompactionCause,
   type CompactionConfig,
   type CompactionResult,
@@ -36,6 +37,7 @@ export type {
 import {
   DEFAULT_MAX_HISTORY,
   HISTORY_TRIM_WATERMARK,
+  MAX_ROOMY_HISTORY,
   type ConversationMessageAnchor,
   type ConversationState,
   type ConversationSummaryCommit,
@@ -50,7 +52,11 @@ import {
   estimateModelRequestMessageTokens,
   estimateRequestFramingTokens,
 } from '../request/projection.js'
-import { ellipsize } from '../../utils/ellipsize.js'
+import {
+  ellipsize,
+  trimLeadingLowSurrogate,
+  trimTrailingHighSurrogate,
+} from '../../utils/ellipsize.js'
 import { toError } from '../../utils/errors.js'
 
 // in-turn compaction shrinks the turn to this share of the room that fixed
@@ -81,6 +87,49 @@ const COMPACTION_SYSTEM_PROMPT =
 
 // a commit found history changed since its plan was made
 const STALE_HISTORY_REASON = 'The conversation changed during compaction'
+
+// storing it would clear undo & break the cache for a longer prompt
+const LONG_SUMMARY_REASON =
+  'The summary was not shorter than the messages it would replace'
+
+// how a text that has to shrink loses its middle
+interface CutStyle
+{
+  marker: string
+  // cut between lines, or between words of a very long line
+  wholeLines: boolean
+}
+
+const TRANSCRIPT_CUT: CutStyle = {
+  marker: '\n\n[older transcript middle omitted to fit budget]\n\n',
+  wholeLines: false,
+}
+
+const SUMMARY_CUT: CutStyle = {
+  marker: '\n\n[middle of this summary omitted to fit the context window]\n\n',
+  wholeLines: true,
+}
+
+// both ends of a text around a cut, never half a character
+function textEnds(
+  text: string,
+  headChars: number,
+  tailChars: number,
+  wholeLines: boolean
+): { head: string; tail: string }
+{
+  const head = trimTrailingHighSurrogate(text.slice(0, headChars))
+  const tail = trimLeadingLowSurrogate(text.slice(text.length - tailChars))
+  if (!wholeLines) return { head, tail }
+  // a break that would cost more than half of an end is not used
+  const headEnd = ['\n', ' ']
+    .map((mark) => head.lastIndexOf(mark))
+    .find((end) => end > head.length / 2)
+  const tailStart = ['\n', ' ']
+    .map((mark) => tail.indexOf(mark) + 1)
+    .find((start) => start > 0 && start < tail.length / 2)
+  return { head: head.slice(0, headEnd), tail: tail.slice(tailStart) }
+}
 
 // a summary request either produced text or failed w/ a reportable cause. the
 // reason is fixed wording, since a transport error can quote model output
@@ -219,17 +268,24 @@ interface HardFitAttempt extends HardFitCompactionOptions
   startTokens: number
   // a summarizer that failed once is not asked again in this attempt
   summaryFailed: boolean
+  // the summarizer worked, but what it wrote did not fit
+  summaryTooLarge?: boolean
   // text of a summary the output limit cut, until a drop uses it as its note
   partialSummary?: string
   operation: CompactionOperation
   // the request fits as it is, so a lost server only ends the attempt
   optional?: boolean
+  // the turn's own rounds gave what they could, so older history may go
+  roundsTried?: boolean
 }
 
 // * Coordinate compaction inference, state plans, and event snapshots
 export class CompactionCoordinator
 {
   private config: CompactionConfig
+  // the turn whose earlier history no summary could shorten; that history
+  // cannot change before the turn ends, so it is not summarized again
+  private unshortenedBefore?: ConversationMessageAnchor
 
   constructor(
     private readonly state: ConversationState,
@@ -320,14 +376,19 @@ export class CompactionCoordinator
     }
   }
 
-  // when the stored count passes the cap, trim once to the watermark,
-  // cutting at a turn start, so the request prefix changes only at this crossing
+  // past the cap, trim once to the watermark at a turn start, so the request
+  // prefix changes only at this crossing. a mostly empty window keeps more,
+  // since the model has to read its history again after a trim
   enforceHistoryLimit(
     runtime: CompactionRuntime,
     callbacks?: CompactionCallbacks
   ): boolean
   {
-    if (this.state.getMessageCount() <= DEFAULT_MAX_HISTORY) return false
+    const roomy =
+      this.estimateContextTokens(runtime.toolDefinitionTokens) <=
+      pruneTargetTokens(this.config)
+    const cap = roomy ? MAX_ROOMY_HISTORY : DEFAULT_MAX_HISTORY
+    if (this.state.getMessageCount() <= cap) return false
     const transition = this.state.trimToMax(HISTORY_TRIM_WATERMARK)
     if (transition.afterMessages === transition.beforeMessages) return false
     const operation = new CompactionOperation(callbacks)
@@ -415,14 +476,22 @@ export class CompactionCoordinator
       mode: 'automatic',
       config: this.config,
     })
-    if (!prepared) return false
+    // not even an empty summary would free anything
+    if (!prepared || !this.shortensHistory(prepared, '')) return false
 
-    const outcome = await this.buildSummary(
+    let outcome = await this.buildSummary(
       prepared.messages,
       runtime,
       operation,
       signal
     )
+    if (
+      outcome.status === 'ok' &&
+      !this.shortensHistory(prepared, outcome.summary)
+    )
+    {
+      outcome = summaryFailure(LONG_SUMMARY_REASON)
+    }
     if (outcome.status === 'failed')
     {
       operation.noteFailure(outcome.reason)
@@ -552,11 +621,17 @@ export class CompactionCoordinator
       config: this.config,
     })
     const freed =
-      estimateTotalTokens(prepared?.messages ?? []) -
-      this.turnSummaryTokens(attempt)
+      (prepared?.replacedTokens ?? 0) - this.turnSummaryTokens(attempt)
     if (!prepared || freed < minFreedTokens) return
     const summary = await this.hardFitSummary(attempt, prepared.messages)
-    if (summary === null)
+    const tooLong = summary !== null && !this.shortensHistory(prepared, summary)
+    if (tooLong)
+    {
+      attempt.summaryFailed = true
+      attempt.summaryTooLarge = true
+      attempt.operation.noteFailure(LONG_SUMMARY_REASON)
+    }
+    if (summary === null || tooLong)
     {
       this.state.recordAutomaticSummaryFailure(prepared.plan)
       return
@@ -606,9 +681,16 @@ export class CompactionCoordinator
     }
 
     changed = (await this.compactOlderRounds(attempt)) || changed
+    attempt.roundsTried = true
+    // turns that no summary could shorten go before any frozen summary does
+    const unshortened = liveHistory && this.unshortenedBefore === attempt.anchor
+    if (unshortened && this.hardFitOverflow(attempt) > 0)
+    {
+      changed = (await this.compactHistoryBeforeTurn(attempt)) || changed
+    }
     // frozen summaries are given up only when nothing else is left
     if (
-      (!liveHistory || attempt.summaryFailed) &&
+      (!liveHistory || attempt.summaryFailed || unshortened) &&
       this.hardFitOverflow(attempt) > 0
     )
     {
@@ -691,7 +773,7 @@ export class CompactionCoordinator
     const prepared = this.state.prepareSummary({ mode: 'hard-fit' })
     if (!prepared) return false
 
-    const summary = await this.hardFitSummary(attempt, prepared.messages)
+    const summary = await this.shorterHistory(attempt, prepared)
     if (summary !== null)
     {
       const committed = this.state.commitSummary(
@@ -703,6 +785,9 @@ export class CompactionCoordinator
     }
 
     if (this.hardFitOverflow(attempt) <= 0) return false
+    // the turn's own rounds can still be summarized before anything is dropped
+    if (!attempt.roundsTried && this.unshortenedBefore === attempt.anchor)
+      return false
     // the last resort needs every token, so it leaves the short excerpt
     if (lastResort) attempt.partialSummary = undefined
     const excerptTokens = this.dropNoteTokens(attempt.budget)
@@ -723,7 +808,7 @@ export class CompactionCoordinator
     // a large cut summary must not block dropping live turns before handoffs go
     if (!dropped && note !== null && noteTokens > excerptTokens)
     {
-      note = this.fitPrompt(note, excerptTokens)
+      note = this.fitPrompt(note, excerptTokens, SUMMARY_CUT)
       noteTokens = excerptTokens
       dropped = prepareDrop(noteTokens)
     }
@@ -736,6 +821,35 @@ export class CompactionCoordinator
       ),
       'hard_fit'
     )
+  }
+
+  // a summary of the history before the turn; null when there is none that is
+  // shorter, which a healthy summarizer can also cause
+  private async shorterHistory(
+    attempt: HardFitAttempt,
+    prepared: PreparedConversationSummary
+  ): Promise<string | null>
+  {
+    if (this.unshortenedBefore === attempt.anchor) return null
+    if (this.shortensHistory(prepared, ''))
+    {
+      const summary = await this.hardFitSummary(attempt, prepared.messages)
+      if (summary === null || this.shortensHistory(prepared, summary))
+        return summary
+      attempt.operation.noteFailure(LONG_SUMMARY_REASON)
+    }
+    this.unshortenedBefore = attempt.anchor
+    return null
+  }
+
+  // whether the handoff that would be stored is shorter than what it replaces
+  private shortensHistory(
+    prepared: PreparedConversationSummary,
+    summary: string
+  ): boolean
+  {
+    const handoff = buildCompactedMessages([], summary, [])
+    return estimateTotalTokens(handoff) < prepared.replacedTokens
   }
 
   // a summary cut by the output limit says more than an excerpt, so a drop
@@ -754,7 +868,7 @@ export class CompactionCoordinator
     const room = Math.floor(
       this.historyRoom(attempt.budget) * IN_TURN_SUMMARY_SHARE
     )
-    const note = this.fitPrompt(text, room)
+    const note = this.fitPrompt(text, room, SUMMARY_CUT)
     if (note === null) return { note: null, noteTokens: excerptTokens }
     return {
       note,
@@ -811,10 +925,11 @@ export class CompactionCoordinator
       ...prepared.messages,
     ])
     if (summary === null) return false
-    const fitted = this.fitPrompt(summary, bodyLimit)
+    const fitted = this.fitPrompt(summary, bodyLimit, SUMMARY_CUT)
     if (fitted === null)
     {
       attempt.summaryFailed = true
+      attempt.summaryTooLarge = true
       return false
     }
     const committed = this.state.commitSummary(
@@ -852,13 +967,15 @@ export class CompactionCoordinator
       withEarlier.savedTokens >= this.hardFitOverflow(attempt)
     if (keepsEarlier)
     {
+      // the earlier summary's own reload line is part of its allowance
+      const rounds = withEarlier.messages.slice(1)
       const dropLimit = Math.max(
-        excerptTokens - this.turnSummarySkillsTokens(withEarlier.messages),
+        excerptTokens - this.turnSummarySkillsTokens(rounds),
         0
       )
       const committed = this.state.commitDrop(
         withEarlier.plan,
-        `${earlier!.text}\n\n${this.dropNote(withEarlier.messages.slice(1), dropLimit)}`
+        `${earlier!.text}\n\n${this.dropNote(rounds, dropLimit)}`
       )
       return this.reportHardFit(attempt, committed, 'in_turn') || changed
     }
@@ -866,7 +983,7 @@ export class CompactionCoordinator
     let dropped = this.prepareRounds(attempt, noteTokens)
     if (!dropped && note !== null && noteTokens > excerptTokens)
     {
-      note = this.fitPrompt(note, excerptTokens)
+      note = this.fitPrompt(note, excerptTokens, SUMMARY_CUT)
       noteTokens = excerptTokens
       dropped = this.prepareRounds(attempt, noteTokens)
     }
@@ -876,7 +993,7 @@ export class CompactionCoordinator
       0
     )
     const dropText =
-      (note !== null ? this.fitPrompt(note, dropLimit) : null) ??
+      (note !== null ? this.fitPrompt(note, dropLimit, SUMMARY_CUT) : null) ??
       this.dropNote(dropped.messages, dropLimit)
     const committed = this.state.commitDrop(dropped.plan, dropText)
     return this.reportHardFit(attempt, committed, 'in_turn') || changed
@@ -888,13 +1005,9 @@ export class CompactionCoordinator
   {
     const message =
       this.state.getMessages()[this.state.indexOf(attempt.anchor) + 1]
-    if (!message?.content.startsWith(TURN_SUMMARY_MARKER)) return null
-    const sep = message.content.indexOf('\n\n')
-    if (sep === -1) return null
-    return {
-      text: message.content.slice(sep + 2),
-      tokens: estimateMessageTokens(message),
-    }
+    const earlier = readTurnSummary(message)
+    if (!message || !earlier) return null
+    return { text: earlier.text, tokens: estimateMessageTokens(message) }
   }
 
   private prepareRounds(
@@ -987,12 +1100,16 @@ export class CompactionCoordinator
       attempt.operation.noteFailure(STALE_HISTORY_REASON)
       return false
     }
+    const trimReason =
+      attempt.summaryFailed && !attempt.summaryTooLarge
+        ? 'summary_failed'
+        : 'summary_too_large'
     this.resultForTransition(
       committed.transition,
       attempt.runtime,
       cause,
       attempt.operation,
-      committed.transition.type === 'trimmed' ? 'summary_failed' : undefined
+      committed.transition.type === 'trimmed' ? trimReason : undefined
     )
     return true
   }
@@ -1053,8 +1170,14 @@ export class CompactionCoordinator
     return result
   }
 
-  // preserve instructions and the newest transcript tail within the prompt
-  private fitPrompt(content: string, maxTokens: number): string | null
+  // keep both ends of a text within a token limit. its first keepChars are
+  // never cut; null means not even they & the marker fit
+  private fitPrompt(
+    content: string,
+    maxTokens: number,
+    style: CutStyle = TRANSCRIPT_CUT,
+    keepChars = 0
+  ): string | null
   {
     const fits = (candidate: string) =>
       estimateModelRequestMessageTokens({
@@ -1063,20 +1186,25 @@ export class CompactionCoordinator
       }) <= maxTokens
     if (fits(content)) return content
 
-    const marker = '\n\n[older transcript middle omitted to fit budget]\n\n'
-    if (!fits(marker)) return null
+    const opening = content.slice(0, keepChars)
+    const body = content.slice(keepChars)
     let low = 0
-    let high = content.length
-    let best = marker
+    let high = body.length
+    let best = `${opening}${style.marker}`
+    if (!fits(best)) return null
 
     while (low <= high)
     {
       const retained = Math.floor((low + high) / 2)
       const headChars = Math.min(Math.floor(retained / 3), 2_000)
       const tailChars = Math.max(retained - headChars, 0)
-      const candidate = `${content.slice(0, headChars)}${marker}${
-        tailChars > 0 ? content.slice(-tailChars) : ''
-      }`
+      const { head, tail } = textEnds(
+        body,
+        headChars,
+        tailChars,
+        style.wholeLines
+      )
+      const candidate = `${opening}${head}${style.marker}${tail}`
       if (fits(candidate))
       {
         best = candidate
@@ -1099,7 +1227,6 @@ export class CompactionCoordinator
   ): Promise<SummaryOutcome>
   {
     const cleaned = stripThinkingForCompaction(messagesToSummarize)
-    const fullPrompt = buildCompactionPrompt(cleaned)
     const capacity = requestBudgetCapacity(
       runtime.contextWindow,
       runtime.hostedOutputTokens,
@@ -1115,7 +1242,12 @@ export class CompactionCoordinator
       capacity.summaryPromptLimit -
       estimateModelRequestMessageTokens(systemMessage) -
       estimateRequestFramingTokens(2)
-    const compactionPrompt = this.fitPrompt(fullPrompt, promptTokens)
+    const compactionPrompt = this.fitPrompt(
+      buildCompactionPrompt(cleaned),
+      promptTokens,
+      TRANSCRIPT_CUT,
+      COMPACTION_INSTRUCTIONS.length
+    )
     if (compactionPrompt === null)
     {
       return summaryFailure(

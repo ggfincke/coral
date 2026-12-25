@@ -14,6 +14,7 @@ import {
 } from '../../utils/untrusted-text.js'
 import {
   keybindingInfos as sharedKeybindingInfos,
+  type KeybindingDisplayOptions,
   type KeybindingSummary,
 } from '../input/keybindings.js'
 import type { CommandSummary } from '../prompt/completion.js'
@@ -43,8 +44,9 @@ export interface SlashSkillResolution
   prompt: string
 }
 
-// parse one slash command from terminal input
-function parseCommand(input: string): ParsedCommand | null
+// parse one slash command from terminal input; paths & code comments (//, /*)
+// return null so App sends them as ordinary messages
+export function parseCommand(input: string): ParsedCommand | null
 {
   const trimmed = input.trim()
   if (!trimmed.startsWith('/')) return null
@@ -53,14 +55,12 @@ function parseCommand(input: string): ParsedCommand | null
   if (!withoutSlash) return null
 
   const nameEnd = withoutSlash.search(/\s/)
-  if (nameEnd === -1)
-  {
-    return { name: withoutSlash, args: '' }
-  }
+  const name = nameEnd === -1 ? withoutSlash : withoutSlash.slice(0, nameEnd)
+  if (!name || /^(?:\*|\S*\/)/.test(name)) return null
 
   return {
-    name: withoutSlash.slice(0, nameEnd),
-    args: withoutSlash.slice(nameEnd).trim(),
+    name,
+    args: nameEnd === -1 ? '' : withoutSlash.slice(nameEnd).trim(),
   }
 }
 
@@ -117,10 +117,15 @@ const helpCommand: Command = {
     }
 
     lines.push('', `${style('muted')('— keybindings')}`, '')
-    for (const binding of sharedKeybindingInfos())
+    const bindings = sharedKeybindingInfos(ctx.chordOverrides)
+    const keyWidth = Math.max(
+      8,
+      ...bindings.map((binding) => binding.keys.length)
+    )
+    for (const binding of bindings)
     {
       lines.push(
-        `  ${style('user')(binding.keys.padEnd(8))} ${style('muted')(binding.description)}`
+        `  ${style('user')(binding.keys.padEnd(keyWidth))} ${style('muted')(binding.description)}`
       )
     }
 
@@ -246,9 +251,12 @@ export function resolveSlashSkill(
   }
 }
 
-export function keybindingInfos(): KeybindingSummary[]
+export function keybindingInfos(
+  overrides?: ReadonlyMap<string, string>,
+  options?: KeybindingDisplayOptions
+): KeybindingSummary[]
 {
-  return sharedKeybindingInfos()
+  return sharedKeybindingInfos(overrides, options)
 }
 
 // dispatch slash input and report whether it was consumed

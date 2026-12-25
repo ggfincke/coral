@@ -35,7 +35,7 @@ export default defineConfig([
   // exclude nested worktrees, build output, reference projects & git-excluded local notes
   globalIgnores(['.claude', 'dist', 'reference', 'dev-docs']),
   {
-    files: ['**/*.{ts,tsx}'],
+    files: ['**/*.{ts,tsx,mts,cts}'],
     extends: [
       js.configs.recommended,
       tseslint.configs.recommended,
@@ -46,13 +46,16 @@ export default defineConfig([
     plugins,
   },
   {
-    files: ['**/*.{js,mjs,cjs}'],
+    files: ['**/*.{js,jsx,mjs,cjs}'],
     extends: [js.configs.recommended, prettierConfig],
-    languageOptions,
+    languageOptions: {
+      ...languageOptions,
+      parserOptions: { ecmaFeatures: { jsx: true } },
+    },
     plugins,
   },
   {
-    files: ['**/*.{ts,tsx,js,mjs,cjs}'],
+    files: ['**/*.{ts,tsx,mts,cts,js,jsx,mjs,cjs}'],
     plugins,
     rules: commentRules,
   },

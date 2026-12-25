@@ -27,10 +27,7 @@ function renderTodos(todos: TodoItem[]): string
 export const todoWriteTool: Tool = {
   name: 'todo_write',
   description:
-    'Record or update your task list for multi-step work. Pass the full list ' +
-    'each call — it replaces the previous one. Keep exactly one item ' +
-    'in_progress while you work it & mark it completed when done. Skip this ' +
-    'for simple single-step tasks.',
+    'Replace the session task list. Keep at most one item in_progress.',
   display: {
     label: 'Todo',
     summarize: (args) =>

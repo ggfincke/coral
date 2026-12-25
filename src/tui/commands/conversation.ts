@@ -1,32 +1,23 @@
 // src/tui/commands/conversation.ts
 // conversation-history, export, view-mode, and task-list commands
 
-import { homedir } from 'node:os'
-import { join, resolve, sep } from 'node:path'
+import { resolve } from 'node:path'
 import { writeFileSync } from 'node:fs'
 import type { CompactionResult } from '../../agent/agent.js'
 import { copyToClipboard, type ClipboardTarget } from '../../utils/clipboard.js'
 import { toErrorMessage } from '../../utils/errors.js'
+import { expandHome } from '../../utils/expand-home.js'
 import { pluralize } from '../../utils/pluralize.js'
 import { style } from '../theme.js'
 import { buildSessionMarkdown } from '../shell/export-markdown.js'
 import { lastAssistantText, lastCodeBlock } from '../shell/copy.js'
-import type { Command } from './contracts.js'
+import type { Command, CommandContext } from './contracts.js'
 import {
   formatManualCompactionResult,
   formatTodoList,
   formatUndoResult,
 } from './conversation-output.js'
 import { committedSaveWarning, systemBlock } from './output.js'
-
-// a leading ~ or ~/ in a typed path means the home directory, as in a shell
-function expandHome(path: string): string
-{
-  if (path === '~') return homedir()
-  if (path.startsWith('~/') || path.startsWith(`~${sep}`))
-    return join(homedir(), path.slice(2))
-  return path
-}
 
 // /clear command
 
@@ -36,6 +27,7 @@ const clearCommand: Command = {
   description: 'Clear conversation history & transcript',
   execute(_args, ctx)
   {
+    if (ctx.signal?.aborted) return
     const cleared = ctx.agent.clearHistory()
     ctx.clearSession()
     ctx.pushOutput(
@@ -104,6 +96,26 @@ const compactCommand: Command = {
 
 // undo and redo commands
 
+// an interrupted replay names itself; what follows the abort reason stays,
+// since a failed rollback leaves files half replayed
+function pushReplayFailure(
+  ctx: CommandContext,
+  label: 'Undo' | 'Redo',
+  message: string
+): void
+{
+  if (!ctx.signal?.aborted)
+  {
+    ctx.pushOutput(systemBlock(message))
+    return
+  }
+  const reason = toErrorMessage(ctx.signal.reason)
+  const rest = message.startsWith(reason)
+    ? message.slice(reason.length)
+    : `: ${message}`
+  ctx.pushTerminalOutput(systemBlock(`${label} interrupted${rest}`))
+}
+
 const undoCommand: Command = {
   name: 'undo',
   description:
@@ -114,7 +126,7 @@ const undoCommand: Command = {
     const result = await ctx.agent.undoLastTurn(ctx.signal)
     if (!result.ok)
     {
-      ctx.pushOutput(systemBlock(result.message))
+      pushReplayFailure(ctx, 'Undo', result.message)
       return
     }
 
@@ -137,7 +149,7 @@ const redoCommand: Command = {
     const result = await ctx.agent.redoLastTurn(ctx.signal)
     if (!result.ok)
     {
-      ctx.pushOutput(systemBlock(result.message))
+      pushReplayFailure(ctx, 'Redo', result.message)
       return
     }
 
@@ -413,6 +425,7 @@ const todoCommand: Command = {
 
     if (arg === 'clear')
     {
+      if (ctx.signal?.aborted) return
       ctx.agent.clearTodos()
       // flush the cleared list to disk so resume doesn't bring it back
       const saved = ctx.saveCurrentSession()

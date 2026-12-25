@@ -23,6 +23,12 @@ export interface VimKey
   return?: boolean
   backspace?: boolean
   delete?: boolean
+  leftArrow?: boolean
+  rightArrow?: boolean
+  upArrow?: boolean
+  downArrow?: boolean
+  home?: boolean
+  end?: boolean
 }
 
 export interface VimView
@@ -791,6 +797,18 @@ function cancelPending(state: VimState): void
   state.skipped = null
 }
 
+// unmodified arrows & Home/End act as Vim motions in NORMAL mode
+function motionForKey(key: VimKey): string | null
+{
+  if (key.leftArrow) return 'h'
+  if (key.rightArrow) return 'l'
+  if (key.upArrow) return 'k'
+  if (key.downArrow) return 'j'
+  if (key.home) return '0'
+  if (key.end) return '$'
+  return null
+}
+
 // the key as Vim writes it, for hints
 function keyName(key: VimKey): string
 {
@@ -798,6 +816,12 @@ function keyName(key: VimKey): string
   if (key.return || ch === '\n') return '<CR>'
   if (key.backspace) return '<BS>'
   if (key.delete) return '<Del>'
+  if (key.leftArrow) return '<Left>'
+  if (key.rightArrow) return '<Right>'
+  if (key.upArrow) return '<Up>'
+  if (key.downArrow) return '<Down>'
+  if (key.home) return '<Home>'
+  if (key.end) return '<End>'
   if (ch === ' ') return '<Space>'
   return /\S/.test(ch) ? ch : '<key>'
 }
@@ -889,11 +913,12 @@ function applyOperatorInput(
   key: VimKey
 ): void
 {
-  const ch = key.input ?? ''
+  const rawCh = key.input ?? ''
+  const ch = rawCh || motionForKey(key) || ''
   const scope = state.pendingObject
-  if (!scope && (ch === 'i' || ch === 'a'))
+  if (!scope && (rawCh === 'i' || rawCh === 'a'))
   {
-    state.pendingObject = ch
+    state.pendingObject = rawCh
     return
   }
   state.pendingOperator = null
@@ -901,26 +926,27 @@ function applyOperatorInput(
   const name = `${operator}${scope ?? ''}${keyName(key)}`
   if (scope)
   {
-    const object = ch === 'w' || ch === '"' || ch === "'" ? ch : openerOf(ch)
+    const object =
+      rawCh === 'w' || rawCh === '"' || rawCh === "'" ? rawCh : openerOf(rawCh)
     if (object) changeText(state, { operator, target: `${scope}${object}` })
     else
     {
-      const known = ch !== '' && MISSING_OBJECTS.includes(ch)
+      const known = rawCh !== '' && MISSING_OBJECTS.includes(rawCh)
       skipCommand(state, name, null, operator === 'c' && known)
     }
     return
   }
-  if (ch === operator) changeText(state, { operator, target: '' })
+  if (rawCh === operator) changeText(state, { operator, target: '' })
   else if (MOTION_TARGETS.includes(ch))
   {
     changeText(state, { operator, target: ch })
   }
   else
   {
-    // a key w/o input (Enter, Backspace, an arrow) is a motion too, but Delete
-    // only takes back a count
-    const known = !key.delete && MISSING_MOTIONS.includes(ch)
-    skipCommand(state, name, skipAfterMotion(ch), operator === 'c' && known)
+    // a key w/o input (Enter, Backspace) is a motion too, but Delete only
+    // takes back a count
+    const known = !key.delete && MISSING_MOTIONS.includes(rawCh)
+    skipCommand(state, name, skipAfterMotion(rawCh), operator === 'c' && known)
   }
 }
 
@@ -942,13 +968,15 @@ function applyNormalInput(state: VimState, key: VimKey): void
     skipCommand(state, `g${keyName(key)}`, skipAfterG(key.input ?? ''))
     return
   }
-  const ch = key.input && key.input.length > 0 ? key.input : null
-  if (ch && isCountKey(state, ch))
+  const rawCh = key.input && key.input.length > 0 ? key.input : null
+  if (rawCh && isCountKey(state, rawCh))
   {
     state.countPending = true
     return
   }
   state.countPending = false
+  // resolve navigation keys after count digits so Home is never eaten as '0'
+  const ch = rawCh ?? motionForKey(key)
   if (!ch)
   {
     // a key w/o input must not leave an operator armed for the next one

@@ -5,10 +5,12 @@ import {
   MAX_REQUEST_PROMPT_TOKENS,
   NUM_CTX_GRANULARITY,
   MIN_NUM_CTX,
+  envMaxPromptTokens,
   resolveContextConfig,
   type ContextProfileOption,
   type ResolvedContextWindow,
 } from '../../config/context.js'
+import { nonNegativeInteger } from '../../utils/guards.js'
 import { CHARS_PER_TOKEN, MAX_TOOL_OUTPUT_CHARS } from '../../utils/limits.js'
 
 export const MAX_RESPONSE_RESERVE_TOKENS = 16_384
@@ -32,6 +34,8 @@ export interface RequestBudgetCapacity
   promptLimit: number
   summaryResponseReserve: number
   summaryPromptLimit: number
+  // local prompt cap, set when it is what limits the prompt
+  promptCap?: number
 }
 
 export interface RequestBudgetCategories
@@ -74,6 +78,47 @@ const OVERFLOW_ACTIONS: Record<RequestBudgetOverflowCode, string> = {
     'the pending tool calls and minimum results cannot fit. No tools ran in this round. Shorten the request or raise the context limit.',
 }
 
+const PROMPT_CAP_SETTINGS = [
+  'CORAL_MAX_PROMPT_TOKENS',
+  'context.maxPromptTokens',
+]
+
+function addSentence(message: string, sentence: string): string
+{
+  return `${message}${message.endsWith('.') ? '' : '.'} ${sentence}`
+}
+
+// a window trimmed to its prompt cap grows only w/ that setting, so advice to
+// raise the window has to name it
+export function namePromptCap(
+  message: string,
+  cap?: { window: number; source: string }
+): string
+{
+  if (!cap || !PROMPT_CAP_SETTINGS.includes(cap.source)) return message
+  return addSentence(
+    message,
+    `The window is limited to ${cap.window} tokens by ${cap.source}.`
+  )
+}
+
+// name the setting behind a prompt cap, since a larger window does not lift it
+function addPromptCap(
+  message: string,
+  { promptCap }: RequestBudgetCapacity
+): string
+{
+  if (promptCap === undefined) return message
+  const setting =
+    envMaxPromptTokens() === promptCap
+      ? 'CORAL_MAX_PROMPT_TOKENS'
+      : 'context.maxPromptTokens'
+  return addSentence(
+    message,
+    `The prompt is capped at ${promptCap} tokens by ${setting}.`
+  )
+}
+
 // retain failed accounting so callers can report the exact rejected snapshot
 export class RequestBudgetError extends Error
 {
@@ -89,7 +134,12 @@ export class RequestBudgetError extends Error
   {
     const detail = `${breakdown.promptTokens}/${breakdown.promptLimit} prompt tokens`
     action ??= OVERFLOW_ACTIONS[code]
-    super(`Model request budget exceeded (${detail}): ${action}`)
+    super(
+      addPromptCap(
+        `Model request budget exceeded (${detail}): ${action}`,
+        breakdown
+      )
+    )
     this.name = 'RequestBudgetError'
     this.code = code
     this.breakdown = breakdown
@@ -108,15 +158,6 @@ const REQUEST_BUDGET_CATEGORIES: readonly RequestBudgetCategory[] = [
   'heldReply',
   'framing',
 ]
-
-export function nonNegativeInteger(value: number, label: string): number
-{
-  if (!Number.isFinite(value) || value < 0 || !Number.isInteger(value))
-  {
-    throw new RangeError(`${label} must be a non-negative integer`)
-  }
-  return value
-}
 
 function normalizedWindow(contextWindow: number): number
 {
@@ -193,6 +234,9 @@ export function requestBudgetCapacity(
     promptLimit,
     summaryResponseReserve,
     summaryPromptLimit,
+    ...(localPromptCap <= window - responseReserve
+      ? { promptCap: localPromptCap }
+      : {}),
   }
 }
 

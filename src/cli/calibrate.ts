@@ -91,12 +91,13 @@ async function calibrate(
   const client = new OllamaClient(options.host)
   if (options.model && parseModelRef(options.model).provider !== 'ollama')
     throw new Error(`${options.model} is hosted, so it uses no local memory.`)
-  const deps = { client, meter: systemMemoryMeter(), signal }
+  const memory = await resolveMemoryBudget()
+  const deps = { client, meter: systemMemoryMeter(memory.gpuBytes), signal }
   const setup = await prepareCalibration(
     deps,
     options.host,
     (installed) => options.model ?? startupModel(installed),
-    await resolveMemoryBudget()
+    memory
   )
   if (options.dryRun)
   {
@@ -332,7 +333,7 @@ function describeResult({ record, windows }: Measured): string
   if (record.accuracy?.capWindow)
   {
     lines.push(
-      `Answers got worse above ${windowName(record.accuracy.capWindow)}, so no profile goes higher.`
+      `Answers got worse at a larger window, so no profile goes above ${windowName(record.accuracy.capWindow)} (the highest checked window that kept its accuracy).`
     )
   }
   if (record.accuracySkipped)

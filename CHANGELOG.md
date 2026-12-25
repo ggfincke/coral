@@ -27,7 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   approvals are filled bands. The welcome screen has a new coral logo, stats
   sit under the message box with a context gauge, and long diff lines wrap
   instead of being cut. Terminals without truecolor, and the `adaptive` theme,
-  get outlines instead of fills.
+  get outlines and side bars instead of fills.
 - **Clearer approvals:** each choice sits on its own row and says exactly what
   it covers when there is room. The keys are the same.
 - **Saved sessions:** `--session`, `--resume`, and `/resume` refuse a session
@@ -75,6 +75,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Model choice:** the picker, ACP, and `coral calibrate` agree on the default
   model. Embedding models are hidden, and an Ollama cloud model starts on its own
   only when it is your default.
+- **Vi mode undo:** everything typed in one INSERT session undoes as one step,
+  except that text removed with `Ctrl+U` or `Ctrl+W` comes back on its own. Arrows,
+  `Home`, and `End` also work in NORMAL.
+- **Key names:** hints say `alt+`, or `option+` on macOS, instead of `meta+`.
+  `Ctrl+Alt` with a letter no longer edits the draft, and an override such as
+  `shift+a` that would block typing is refused. Hints, `/help`, and the command
+  palette show your overrides, and Coral reports broken ones at startup.
+- **`NO_COLOR`:** it now works in the terminal UI, and turns off bold and dim too.
+- **Command line values:** an empty option value such as `-C ""` is an error,
+  `coral calibrate` refuses two different models, and `coral models --details`
+  always prints JSON. Coral refuses to start on Node older than 24.
+- **Home folder:** `~` works in `CORAL_HOME` and `AGENTS_HOME`; state saved
+  earlier in a folder that is literally named `~` has to be moved by hand. An
+  empty or relative `HOME` stops Coral instead of using the project folder.
+- **Config files:** a `.coral.json` that is a pipe, a device, or larger than
+  1 MiB, or a project one that links outside the workspace, stops Coral.
+- **Ollama redirects:** Coral no longer follows them and names the target, so you
+  can set `--host` to it.
+- **Task planning:** `coral jobs plan` with a hosted model uses its configured
+  effort and may take up to 30 minutes. `plan` and `resume` read
+  `--prompt-file -` from stdin.
+- **`git_diff`:** without a path it stays inside the workspace folder, and a `ref`
+  that names a file outside it asks first.
+- **Permission commands:** `/permissions ask`, `yolo`, and `grants` refuse extra
+  words, and `revoke` takes one tool at a time.
 - **Unknown tool parameters:** a built-in tool that asks for approval refuses
   parameters it does not have, and the others say that they ignored them.
 - **Whitespace in names:** `write_file` refuses to create a file whose path
@@ -87,13 +112,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   overwrite each other's turns; the second one continues in a new session. A
   failed or refused model lookup, or a lost connection while history is being
   summarized, no longer drops the conversation or shrinks it to an 8,192-token
-  window.
+  window. If Coral is killed during a turn, the finished tool rounds are kept and
+  `/undo` still covers their edits.
 - **Saving:** sessions are flushed to disk before they replace the old file, a
   failed save names its cause, a damaged file is reported with its path, and
   many processes saving at once no longer hit a lock error. A session held by a
   crashed process can be opened again, also after the hostname changed. `/theme`
   and `/vim` no longer overwrite a `prefs.json` that has a typo, and Coral says
-  when a turn is too large to undo after a restart.
+  when a turn is too large to undo after a restart. Session files from a newer
+  Coral are refused instead of misread.
+- **Session titles:** a generated title that was cut off is not used, undoing the
+  first turn drops its title, and `/rename` removes line breaks and control codes.
+- **Context gauge:** it follows a reply, a cancel, `/new`, and a model switch, and
+  an idle Coral no longer wakes the CPU 12 times a second. `ctx low` shows at 80%
+  of the prompt limit, so it comes before Coral summarizes.
 - **Interrupted replies:** cancelling while history is summarized no longer drops
   the reply you already saw.
 - **Approvals:** typing a follow-up, or a paste that arrives in pieces, can no
@@ -101,21 +133,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   after half a second without typing. Pressing Esc during a permission check no
   longer lets the pending write run, and a small window says when an approval is
   waiting. The MCP launch prompt shows and warns about hidden characters.
+  `Super` and `Hyper` shortcuts no longer type or approve, and several keys that
+  arrive at once can no longer run a command after the one that closed its list.
 - **Approval contents:** approvals show the whole change, command, commit message,
   and MCP arguments, and say how large a change is when it is too large to diff.
-- **Queue and interrupts:** an interrupt no longer pauses an empty queue,
-  stopping a repeated call holds queued messages, an interrupted command keeps
-  the output it had, and Esc or Ctrl+C cancels a model switch instead of closing
-  Coral. Forking or `/resume` keeps the draft.
+  They also show a longer `bash` timeout, `-u` on a push, and why an edit will be
+  refused.
+- **Queue and interrupts:** an interrupt no longer pauses an empty queue, stopping
+  a repeated call holds queued messages, an interrupted command keeps the output
+  it had, and Esc or Ctrl+C cancels a model switch instead of closing Coral.
+  Forking or `/resume` keeps the draft, cancelling `/clear`, `/new`, or
+  `/todo clear` before it starts deletes nothing, and `/queue edit` refuses to
+  turn a message into a command.
 - **Full context:** Coral recovers when Ollama refuses a long prompt, shortens
   tool results that turn out larger than estimated, and no longer keeps a
   message that can never fit. `AGENTS.md` is no longer dropped when files change
-  on disk during a nearly full request.
+  on disk during a nearly full request. A summary longer than what it replaces is
+  not used, chats with many short messages keep up to 300 of them while the window
+  is mostly empty, and `/undo` still reaches earlier turns after Coral summarized
+  steps of the current one.
 - **Edits and undo:** `edit_file` keeps a file's own indentation, CRLF line
-  endings, and byte order mark. A failed edit or write puts the old text back,
-  and neither overwrites a file that changed since Coral read it. `/undo` and
-  `/redo` no longer overwrite changes made between two edits. Text that matches
-  at two overlapping places is refused, and a file keeps its last newline.
+  endings, and byte order mark. A failed edit or write puts the old text back, and
+  neither overwrites a file that changed since Coral read it or since you saw the
+  approval, also in `coral exec`. `/undo` and `/redo` no longer overwrite changes
+  made between two edits. Text that matches at two overlapping places is refused,
+  and a file keeps its last newline.
 - **Repeat guard:** commands that fail without output, such as a `grep` that
   finds nothing, no longer stop a run, and repeating a denied call now does.
   Commands that write files count as progress, and edits that keep undoing each
@@ -124,14 +166,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is reported as failed, with what it found so far.
 - **Tool calls written as text:** Coral runs every call a local model writes, in
   order, and no longer runs ones it only quotes as an example.
+- **Files that change on disk:** the model gets one notice per change, and reading
+  only a part of the file no longer clears it. Notices follow `/undo` and `/redo`,
+  and no longer cost the prompt cache.
+- **Long files:** `read_file` stops at a whole line and says where to continue,
+  instead of cutting out the middle. A failed tool call still reads as an error
+  when little room is left.
 - **Self-check:** `/verify` names the changed files, checks again only after new
   work, and handles long requests and non-Latin text.
+- **What the model is told:** read-only runs are no longer told how to edit or
+  commit, and long instruction files are cut at the end of a line. When the
+  workspace folder is gone, tools say so.
 - **Message box:** history, search, and completion no longer lose a draft, undo
   brings back a replaced one, pastes leave no control codes behind, and slash
   commands work when the prompt history cannot be saved. Deleting part of a
   collapsed paste removes all of it, keys typed quickly after Up or Down act on
   the recalled prompt, and file completion replaces the whole path. `Shift+Enter` works
-  inside tmux when `extended-keys` is on.
+  inside tmux when `extended-keys` is on. Text typed right after a double Enter is
+  kept, a pasted line works in history search, `/ls` picks `/sessions`, and `@`
+  says when a project has more than 5,000 files. A huge damaged history file or a
+  paste of thousands of brackets no longer stalls Coral.
+- **Keyboard input:** keys from Kitty's protocol, the number pad, `Ctrl+Space`,
+  `Alt` with punctuation, and `F1` to `F4` with modifiers are read correctly, and
+  late replies from the terminal no longer show up as typed text.
+- **Slash commands:** a message that starts with a file path or a code comment is
+  sent instead of failing as an unknown command. A command that has to wait for
+  the run to end says so and keeps the draft, and `/transcript` opens during a
+  run.
+- **`/raw`:** it prints each block once instead of the whole history on every key,
+  fits the width, shows notices while a tool runs, and keeps replies that arrive
+  while the editor is open.
 - **External editor:** a running turn keeps going while the editor is open,
   Ctrl+C in vi no longer quits Coral, Ctrl+Z no longer hangs the terminal, and
   `cursor`, `zed`, and `subl` work without a wait flag.
@@ -143,11 +207,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the terminal. `/export file` creates a file only you can read.
 - **Transcript:** huge diffs, replies, and reasoning, and very deeply nested
   Markdown, no longer end Coral with a stack overflow. Tool calls show up to two
-  rows of the command or path instead of 60 characters, and all of it in the
-  pager, MCP arguments included. A long one-line result collapses, resumed
-  sessions show the same tool labels as live ones, long reasoning no longer
-  slows the screen down, and lists and code blocks no longer flicker while they
-  stream.
+  rows of the command or path, with the file name kept, instead of 60 characters,
+  and all of it in the pager, MCP arguments included. A long one-line result
+  collapses, resumed sessions show the same tool labels as live ones, long
+  reasoning no longer slows the screen down, a notice during a tool call no longer
+  separates it from its output, and lists and code blocks no longer flicker while
+  they stream. Tabs no longer break tables, right-aligned columns line up, diffs
+  say when only line endings changed, and marks that relied on color also show
+  without it.
 - **Task list:** the active task stays visible after eight tasks are done.
 - **CRLF files:** diffs no longer end in a stray `\x0d`, and approvals no longer
   warn about hidden characters because of it.
@@ -155,14 +222,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   result, and a folder pattern such as `src/*.ts` now starts at `path`. Ignored
   files stay out whatever the pattern, also without a Git repository, and
   results name tracked files that an ignore rule hides. Your ripgrep config file
-  and very long lines no longer garble or hide matches.
+  and very long lines no longer garble or hide matches. Paths with brackets, such
+  as `app/[id]/page.tsx`, and accented names match, `$` works in CRLF files, and
+  `grep` lists matches in path order.
 - **`list_files` and `bash`:** one big folder no longer hides the ones after it,
   an unreadable folder is an error instead of "empty", and broken links show. A
   silent command says `(no output)`, and a result says when a background process
-  is still running.
+  is still running. Files named `build`, `target`, `dist`, or `coverage` are listed.
 - **Long output:** text cut to size keeps most of the budget when one line is
   very long, so a long error keeps its cause and `@` can attach part of a
-  minified file.
+  minified file. Accents, flags, and joined emoji are not split.
 - **Semantic search:** one file that cannot be embedded no longer breaks
   `search_code` and `/index` for the whole project, both work inside a
   Git-ignored folder, and a rebuild no longer embeds everything twice. A file
@@ -170,22 +239,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   embedding model changes its vector size.
 - **Code intelligence:** the first query waits for the project to load, so it no
   longer misses other files, and answers are no longer stale after a cancelled
-  query or a rewritten file.
+  query or a rewritten file. Columns are right on the first line of a file with a
+  byte order mark, and a UTF-16 file gets a clear error instead of breaking the
+  files that import it.
 - **MCP servers:** servers and their helpers are always stopped when Coral
   closes them, Escape ends a turn at once during a call, and large results no
   longer freeze Coral. One malformed tool no longer disables its server, and
   problems show in the transcript and in `coral exec` instead of only in `/mcp`.
+  A call to a stopped server says why and no longer asks first, and the text of a
+  server error is sent to the model once instead of twice.
 - **Hosted models:** one slow provider no longer blocks the model list, a
   replaced key works without a restart, an account without quota is told to
   check billing, tool calls from a declined reply no longer run, and cost
   estimates cover more models and cache writes. A Claude tool call with broken
   arguments fails alone instead of ending the turn, pruning old results keeps the
   prompt cache, and a malformed key is never printed in an error.
+- **Ollama connection:** errors name the real cause, such as a refused connection
+  or a bad host name, and a missing model comes with its `ollama pull` command. A
+  long or stalled error reply no longer hangs Coral, long prompts refused by the
+  MLX runner are compacted and tried again, and indexing waits while Ollama is
+  busy instead of failing after five minutes. When Ollama is down and a hosted key
+  is set, the picker, `/model`, and ACP say so instead of calling a local model
+  unknown.
 - **`coral calibrate`:** accuracy is checked on more Macs and models, replies
   cut at the token limit no longer look like lost accuracy, a window that stops
   fitting is no longer saved, and `safe` and `default` fall back to a measured
   window. Fewer model loads are needed, a GPU that the model does not use is
-  ignored, and a slow battery check no longer stops a run.
+  ignored, and a slow battery check or a clock change no longer stops a run.
+  Memory that runs low during later questions counts, embedding models are
+  refused, and the result no longer claims that every larger window did worse.
 - **Window size:** one failed model listing no longer makes Coral size a model
   as if it had no weights, a slow `nvidia-smi` no longer makes it size from
   system RAM without saying so, Ollama cloud models are not limited by local memory,
@@ -203,14 +285,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   against the time limit, and a container restart no longer keeps tasks from
   starting. Large checkouts are not cut off after a minute, `coral jobs diff`
   still shows changes that were committed, planning ends with a draft when its
-  reading budget runs out, and Coral says when no supervisor owns a task.
+  reading budget runs out, and Coral says when no supervisor owns a task. Planning
+  works in repositories with more than 70,000 files, tells the model when a file
+  was cut, and follows `.coral.md` and `CLAUDE.md` too. Cancelling works while a
+  task starts or its result is checked, a worker that cannot be stopped no longer
+  blocks the queue, and stopping the supervisor hands waiting tasks back to you.
+  Tasks with very many commands or a very long error settle with a reason, records
+  are much smaller while a task runs, and `coral jobs show` prints the flags that
+  `resume` still needs. A missing `/bin/ps` is named.
+- **`/jobs`:** editing a draft no longer leaves the terminal in a broken state,
+  errors that are over go away, long tool output is complete in the transcript tab,
+  and an idle panel no longer rereads everything every 1.5 seconds. Keys that
+  arrive with the one that closes it no longer start an action.
 - **Colors and cursor:** the message box shows its cursor when color is off, small
   headings are readable on light terminals, and themes look closer to themselves
   with 256 colors.
 - **Closed terminals and pipes:** `coral exec`, `coral acp`, and
   `coral calibrate` stop their running work and save their results when the
   terminal closes, and `| head -1` no longer prints a crash. `coral exec` exits
-  129 or 141 in those cases.
+  129 or 141 in those cases. The terminal UI saves the turn even if a command was
+  running, and leaves no command or MCP server behind.
 - **`coral exec`:** a second Ctrl+C no longer drops the result file, stopping at
   the round limit prints an error, an unusable `--result-file` fails before the
   model is called, and a named pipe as `--prompt-file` is refused instead of
@@ -224,17 +318,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   subagents and summaries, and `--model qwen3.8` finds `qwen3.8:latest`. Tool
   calls show when they start to run, options appear at session start, saved todos
   come back on resume, and long tool output and arguments are cut with a mark.
+  `coral acp` saves and exits when its input closes, even if the client stopped
+  reading, and saves a session again when its file was deleted or damaged. Errors
+  use codes that fit them, and a relative `cwd` is refused.
 - **Startup:** Coral starts faster in large projects on Linux, and
   `coral --resume` opens long sessions faster.
 - **`/diff` and Git tools:** a Git error is reported instead of being hidden
   behind partial output, Esc cancels a slow diff, changes outside a subfolder are
   not hidden, and Coral's own reads no longer block a commit. Warnings from a
-  successful commit or push are shown.
+  successful commit or push are shown. `git_log` with `oneline: false` returns the
+  full message, and `/status` names the commit of a detached checkout.
+- **`/undo` and `/redo`:** interrupting one says so, also when files could not be
+  put back, and `/redo` no longer brings back pruned tool results.
+- **Overlays:** Backspace on an empty filter keeps the selected row, the `/resume`
+  preview marks failed tool calls, and long errors wrap in the model picker. The
+  transcript pager handles keys that arrive together, underlines the current match
+  when color is off, and no longer stutters while the window is resized.
+- **Linked `prefs.json`:** `/theme` and `/vim` keep the link and write its target.
+- **Startup errors:** they are one line instead of a stack trace, and Coral exits
+  with code 1 when its screen crashes.
+- **Package size:** the npm package no longer ships source maps without sources.
 - **Notifications:** they say `turn failed` after an error, and none is sent for
-  a turn you interrupted.
+  a turn you interrupted. They pass through tmux when `allow-passthrough` is on.
+- **Terminal title:** Coral puts the old one back when it exits.
 
 ### Security
 
+- **Protected files:** on macOS and Windows, look-alike spellings of Coral's
+  control files count as protected. Changing a program or script that a configured
+  MCP server runs always asks.
 - **Ignored files:** files ignored by Git, such as `.env`, are no longer listed
   or indexed when Git fails in a repository, or when a plain folder has its own
   `.gitignore`.

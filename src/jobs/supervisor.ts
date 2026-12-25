@@ -8,11 +8,13 @@ import { createServer, type Socket } from 'node:net'
 import { hostname } from 'node:os'
 import { join } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
+import { setTimeout as delay } from 'node:timers/promises'
 import { writeJsonFile } from '../utils/json.js'
 import { toErrorMessage } from '../utils/errors.js'
 import {
   appendJobEvent,
   assertVisibleJobCommands,
+  formatJobError,
   isValidJobRecord,
   jobRecordPath,
   jobsDirectory,
@@ -155,27 +157,31 @@ function noteJobEvent(id: string, type: string, text: string): void
   }
 }
 
+const QUEUED_ENVIRONMENT_LOST_REASON =
+  'The task supervisor stopped before this task ran, so the environment of the shell that queued it is gone. Resume it from a shell with the intended environment.'
+const STOPPED_SUPERVISOR_REASON =
+  'The task supervisor was stopped. Resume explicitly to reconcile this task.'
+
 // consumedMs is the time the supervisor saw pass, when it watched the worker
-function accountInterrupted(
+function settleRunningJob(
   job: JobRecord,
+  status: 'interrupted' | 'cancelled',
   reason: string,
   consumedMs = 0
 ): void
 {
+  if (job.status !== 'running') return
   if (job.activeSince)
   {
     job.consumedMs = Math.max(job.consumedMs, consumedMs)
     delete job.activeSince
   }
-  if (job.status === 'running')
-  {
-    delete job.settledStatus
-    job.status = 'interrupted'
-    job.error = reason
-    // the event lands first so a viewer that sees the settled status has it
-    noteJobEvent(job.id, 'interrupted', reason)
-    writeJob(job)
-  }
+  delete job.settledStatus
+  job.status = status
+  job.error = reason
+  // the event lands first so a viewer that sees the settled status has it
+  noteJobEvent(job.id, status, reason)
+  writeJob(job)
 }
 
 // a problem confined to one task parks it for the user instead of stopping
@@ -185,8 +191,8 @@ function requireInput(job: JobRecord, reason: string): void
   delete job.activeSince
   delete job.settledStatus
   job.status = 'needs_input'
-  job.error = reason
-  noteJobEvent(job.id, 'needs_input', reason)
+  job.error = formatJobError(reason)
+  noteJobEvent(job.id, 'needs_input', job.error)
   writeJob(job)
 }
 
@@ -219,10 +225,48 @@ function readActiveWorker(path: string): ActiveWorker | undefined
   }
 }
 
+// the task whose cancel was accepted but had not finished, if any. the live
+// worker owns events.json, so the supervisor keeps the request in its own file
+function readCancelMark(path: string): string | undefined
+{
+  try
+  {
+    return (JSON.parse(readFileSync(path, 'utf8')) as { jobId?: string }).jobId
+  }
+  catch
+  {
+    return undefined
+  }
+}
+
+function recoverRunningJob(
+  job: JobRecord,
+  cancelledJobId: string | undefined,
+  reason: string
+): void
+{
+  if (job.status !== 'running') return
+  const cancelled = cancelledJobId === job.id
+  if (cancelled)
+    noteJobEvent(
+      job.id,
+      'cancel_requested',
+      'Cancellation was requested while the task was running.'
+    )
+  settleRunningJob(
+    job,
+    'interrupted',
+    cancelled
+      ? 'Cancellation was requested, but the task supervisor stopped before it finished. Resume explicitly to reconcile this task.'
+      : reason
+  )
+}
+
 async function recoverPreviousWorker(): Promise<void>
 {
   const paths = jobRuntimePaths()
   const active = readActiveWorker(paths.active)
+  const cancelledJobId = readCancelMark(paths.cancel)
   // stop the old worker before inspecting command journals it could still update
   if (active) await terminateOwnedGroup(active.owner)
   // a worker in another container cannot be seen or signalled from here
@@ -246,8 +290,9 @@ async function recoverPreviousWorker(): Promise<void>
       // listing still reports a damaged one
     }
     if (job)
-      accountInterrupted(
+      recoverRunningJob(
         job,
+        cancelledJobId,
         'The previous supervisor stopped. Resume explicitly to reconcile this task.'
       )
     rmSync(paths.active)
@@ -256,11 +301,13 @@ async function recoverPreviousWorker(): Promise<void>
   {
     if (job.status !== 'running') continue
     await cleanupJobProcesses(job.id)
-    accountInterrupted(
+    recoverRunningJob(
       job,
+      cancelledJobId,
       'Execution stopped without a settled task result. Resume explicitly to reconcile it.'
     )
   }
+  rmSync(paths.cancel, { force: true })
 }
 
 async function acquireSupervisor(): Promise<
@@ -315,6 +362,8 @@ function validEnvironment(value: unknown): value is Record<string, string>
   return entries.length <= 4096 && bytes <= 1024 * 1024
 }
 
+const MAX_INSTRUCTIONS_CHARS = 100_000
+
 function validateRequest(value: unknown): JobRequest
 {
   const request = value as JobRequest
@@ -355,8 +404,17 @@ function validateRequest(value: unknown): JobRequest
   }
   if (
     request.action === 'resume' &&
+    typeof request.instructions === 'string' &&
+    request.instructions.length > MAX_INSTRUCTIONS_CHARS
+  )
+  {
+    throw new Error(
+      `Continuation instructions are ${request.instructions.length} characters; the limit is ${MAX_INSTRUCTIONS_CHARS}.`
+    )
+  }
+  if (
+    request.action === 'resume' &&
     (typeof request.instructions !== 'string' ||
-      request.instructions.length > 100_000 ||
       request.instructions.includes('\0') ||
       (request.shellResolution !== undefined &&
         !['continue', 'retry'].includes(request.shellResolution)) ||
@@ -390,6 +448,8 @@ export async function runJobSupervisor(signal?: AbortSignal): Promise<void>
   const sockets = new Set<Socket>()
   let idle: ReturnType<typeof setTimeout> | undefined
   let forceStop: ReturnType<typeof setTimeout> | undefined
+  // ends the wait for a worker whose forced stop failed
+  let abandonWorker: ((error: unknown) => void) | undefined
   let budgetStop: ReturnType<typeof setInterval> | undefined
 
   // * when worker ownership or control state cannot be proved, stop taking
@@ -421,15 +481,58 @@ export async function runJobSupervisor(signal?: AbortSignal): Promise<void>
   {
     forceStop ??= setTimeout(() =>
     {
-      void terminateOwnedGroup(target).catch(failClosed)
+      void terminateOwnedGroup(target).catch((error: unknown) =>
+        abandonWorker?.(error)
+      )
     }, 5000)
   }
 
   const stopWorker = () =>
   {
+    // a worker told to stop before its identity is recorded would exit and
+    // look like a failed launch; drain stops it right after recording it
+    if (!activeOwner) return
     active?.send({ type: stopping ? 'shutdown' : 'cancel' }, () =>
     {})
-    if (activeOwner) scheduleForceStop(activeOwner)
+    scheduleForceStop(activeOwner)
+  }
+
+  // their environments die with this process, so waiting tasks go back to the
+  // user now instead of looking queued until some later command
+  const parkQueuedJobs = () =>
+  {
+    for (const job of listJobs())
+    {
+      if (job.status !== 'queued') continue
+      try
+      {
+        requireInput(job, QUEUED_ENVIRONMENT_LOST_REASON)
+      }
+      catch
+      {
+        // the next supervisor parks what could not be saved here
+      }
+    }
+  }
+
+  const settleStopped = (job: JobRecord, consumedMs = 0) =>
+  {
+    if (cancelRequested)
+      settleRunningJob(
+        job,
+        'cancelled',
+        'Task cancellation interrupted execution.',
+        consumedMs
+      )
+    else
+      settleRunningJob(
+        job,
+        'interrupted',
+        stopping
+          ? STOPPED_SUPERVISOR_REASON
+          : 'The worker exited before settling the task. Resume explicitly to inspect its changes.',
+        consumedMs
+      )
   }
 
   const drain = async () =>
@@ -464,13 +567,12 @@ export async function runJobSupervisor(signal?: AbortSignal): Promise<void>
       const environment = environments.get(job.id)
       if (!environment)
       {
-        requireInput(
-          job,
-          'The task supervisor restarted before this task ran, so the environment of the shell that queued it is gone. Resume it from a shell with the intended environment.'
-        )
+        requireInput(job, QUEUED_ENVIRONMENT_LOST_REASON)
         continue
       }
       environments.delete(job.id)
+      // an earlier run's cancel must not be read as one for this run
+      rmSync(paths.cancel, { force: true })
       job.status = 'running'
       job.activeSince = new Date().toISOString()
       writeJob(job)
@@ -498,6 +600,12 @@ export async function runJobSupervisor(signal?: AbortSignal): Promise<void>
       })
       void exited.catch(() =>
       {})
+      const abandoned = new Promise<never>((_resolve, reject) =>
+      {
+        abandonWorker = reject
+      })
+      void abandoned.catch(() =>
+      {})
       try
       {
         if (!child.pid)
@@ -513,25 +621,43 @@ export async function runJobSupervisor(signal?: AbortSignal): Promise<void>
           )
           continue
         }
-        activeOwner = await captureOwnedProcess(child.pid, token)
+        try
+        {
+          activeOwner = await captureOwnedProcess(child.pid, token)
+        }
+        catch (error)
+        {
+          // a worker that died before 'start' ran nothing, so only this task
+          // is affected; its exit may be reported a moment after ps misses it
+          const gone = await Promise.race([
+            exited.then(() => true),
+            delay(200, false, { ref: false }),
+          ])
+          if (!gone) throw error
+          settleStopped(readJob(job.id))
+          continue
+        }
         writeJsonFile(paths.active, { jobId: job.id, owner: activeOwner })
-        child.send({ type: 'start' }, () =>
-        {})
         // the worker enforces its own limit; this catches one that hangs, &
         // counts awake time like it does so host sleep is not charged
         let consumedMs = job.consumedMs
         const awakeMs = awakeTicker()
-        budgetStop = setInterval(() =>
-        {
-          consumedMs += awakeMs()
-          if (consumedMs < job.spec.activeTimeLimitMs + 1000 || forceStop)
-            return
-          child.send({ type: 'deadline' }, () =>
-          {})
-          if (activeOwner) scheduleForceStop(activeOwner)
-        }, JOB_HEARTBEAT_MS)
         if (stopping || cancelRequested) stopWorker()
-        const exitCode = await exited
+        else
+        {
+          child.send({ type: 'start' }, () =>
+          {})
+          budgetStop = setInterval(() =>
+          {
+            consumedMs += awakeMs()
+            if (consumedMs < job.spec.activeTimeLimitMs + 1000 || forceStop)
+              return
+            child.send({ type: 'deadline' }, () =>
+            {})
+            if (activeOwner) scheduleForceStop(activeOwner)
+          }, JOB_HEARTBEAT_MS)
+        }
+        const exitCode = await Promise.race([exited, abandoned])
         consumedMs += awakeMs()
         await terminateOwnedGroup(activeOwner)
         await cleanupJobProcesses(job.id)
@@ -550,7 +676,9 @@ export async function runJobSupervisor(signal?: AbortSignal): Promise<void>
                   (error: unknown) => toErrorMessage(error)
                 )
               : undefined
-          if (worktreeProblem)
+          // a cancel accepted during that check still counts
+          if (cancelRequested) settleStopped(settled, consumedMs)
+          else if (worktreeProblem)
             requireInput(
               settled,
               `The task finished, but its worktree failed verification: ${worktreeProblem}`
@@ -567,22 +695,7 @@ export async function runJobSupervisor(signal?: AbortSignal): Promise<void>
             writeJob(settled)
           }
         }
-        else if (cancelRequested && settled.status === 'running')
-        {
-          accountInterrupted(
-            settled,
-            'Task cancellation interrupted execution.',
-            consumedMs
-          )
-          settled.status = 'cancelled'
-          writeJob(settled)
-        }
-        else
-          accountInterrupted(
-            settled,
-            'The worker exited before settling the task. Resume explicitly to inspect its changes.',
-            consumedMs
-          )
+        else settleStopped(settled, consumedMs)
         rmSync(paths.active)
       }
       catch (error)
@@ -593,6 +706,10 @@ export async function runJobSupervisor(signal?: AbortSignal): Promise<void>
         if (activeOwner) await terminateOwnedGroup(activeOwner).catch(() =>
         {})
         else child.kill('SIGTERM')
+        // a worker that survives even this must not keep the process alive;
+        // active.json lets the next supervisor try again
+        if (child.connected) child.disconnect()
+        child.unref()
         noteJobEvent(
           job.id,
           'error',
@@ -605,6 +722,7 @@ export async function runJobSupervisor(signal?: AbortSignal): Promise<void>
         if (budgetStop) clearInterval(budgetStop)
         budgetStop = undefined
         forceStop = undefined
+        abandonWorker = undefined
         active = undefined
         activeId = undefined
         activeOwner = undefined
@@ -654,8 +772,12 @@ export async function runJobSupervisor(signal?: AbortSignal): Promise<void>
       )
   }
 
-  const handle = async (request: JobRequest): Promise<JobResponse> =>
+  // checked again after each wait: a request must not change a task once the
+  // supervisor is stopping or its client has given up and reported a failure
+  const refusal = (socket: Socket): JobResponse | undefined =>
   {
+    if (socket.destroyed)
+      return { ok: false, error: 'The client stopped waiting.' }
     if (blocked)
       return {
         ok: false,
@@ -663,6 +785,16 @@ export async function runJobSupervisor(signal?: AbortSignal): Promise<void>
       }
     if (stopping || retiring)
       return { ok: false, error: 'Task supervisor is stopping. Retry shortly.' }
+    return undefined
+  }
+
+  const handle = async (
+    request: JobRequest,
+    socket: Socket
+  ): Promise<JobResponse> =>
+  {
+    const refused = refusal(socket)
+    if (refused) return refused
     if (request.action === 'ping')
     {
       // clients ping before each request, so a pending idle shutdown must not
@@ -746,6 +878,14 @@ export async function runJobSupervisor(signal?: AbortSignal): Promise<void>
           throw new Error(
             'Task ownership is uncertain; cancellation was not sent.'
           )
+        try
+        {
+          writeJsonFile(paths.cancel, { jobId: job.id })
+        }
+        catch
+        {
+          // only a crash report needs it, so a full disk must not stop a cancel
+        }
         cancelRequested = true
         stopWorker()
       }
@@ -753,6 +893,8 @@ export async function runJobSupervisor(signal?: AbortSignal): Promise<void>
       {
         // unprovable leftovers block only this task's control, not the queue
         await cleanupJobProcesses(job.id)
+        const refusedNow = refusal(socket)
+        if (refusedNow) return refusedNow
         environments.delete(job.id)
         job.status = 'cancelled'
         persistControl(() => writeJob(job))
@@ -777,6 +919,8 @@ export async function runJobSupervisor(signal?: AbortSignal): Promise<void>
         )
       }
       await cleanupJobProcesses(job.id)
+      const refusedNow = refusal(socket)
+      if (refusedNow) return refusedNow
       // new words replace the old; w/o any, words no writable turn has
       // finished are still owed to the owner. empty marks a plain resume
       job.continuation = request.instructions.trim()
@@ -837,9 +981,11 @@ export async function runJobSupervisor(signal?: AbortSignal): Promise<void>
             ) as { token?: unknown; request?: unknown }
             if (message.token !== owner.token)
               throw new Error('Task control authentication failed.')
-            socket.end(
-              `${JSON.stringify(await handle(validateRequest(message.request)))}\n`
+            const response = await handle(
+              validateRequest(message.request),
+              socket
             )
+            socket.end(`${JSON.stringify(response)}\n`)
           }
           catch (error)
           {
@@ -889,6 +1035,7 @@ export async function runJobSupervisor(signal?: AbortSignal): Promise<void>
     await stopped
     await serial
     await queueRun
+    parkQueuedJobs()
   }
   finally
   {

@@ -164,7 +164,8 @@ function canonicalWorkspace(cwd: string): string
 {
   try
   {
-    return realpathSync(cwd)
+    // native gives the case on disk, so 'app' & 'App' are one folder on a Mac
+    return realpathSync.native(cwd)
   }
   catch
   {

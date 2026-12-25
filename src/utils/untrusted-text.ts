@@ -137,7 +137,11 @@ export function sanitizeUntrustedText(text: string): string
 
     const point = text.codePointAt(pos)!
     const char = String.fromCodePoint(point)
-    if (!isUnsafeTerminalControl(point)) sanitized += char
+    if (!isUnsafeTerminalControl(point))
+    {
+      // replace lone surrogates w/ U+FFFD so string-width matches terminal cells
+      sanitized += point >= 0xd800 && point <= 0xdfff ? '\ufffd' : char
+    }
     pos += char.length
   }
   return sanitized
