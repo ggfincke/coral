@@ -743,6 +743,7 @@ export class McpManager
           outputSchema,
           secretValues,
           schemaCompilers,
+          unavailableReason: () => this.sessionUnavailableError(session),
           invoke: (args, signal, bridgeResult) =>
             this.callTool(session, {
               name: rawName,
@@ -857,6 +858,7 @@ export class McpManager
     {
       if (this.closing || status.state !== 'ready') return
       status.state = 'failed'
+      status.availableTools = []
       status.message = transport.failure
         ? formatMcpStatusMessage(transport.failure, secretValues)
         : 'MCP server connection closed'
@@ -911,20 +913,27 @@ export class McpManager
     return result
   }
 
+  private sessionUnavailableError(session: McpSession): string | undefined
+  {
+    if (session.active && session.status.state === 'ready') return undefined
+    const detail = session.status.message
+      ? `: ${session.status.message}`
+      : ' for this session'
+    return `MCP server "${session.status.alias}" is unavailable${detail}. Do not retry calls to this server.`
+  }
+
   private callTool(session: McpSession, call: McpCall): Promise<ToolResult>
   {
     return this.enqueueCall(async () =>
     {
-      if (!session.active || session.status.state !== 'ready')
-      {
-        return {
-          output: '',
-          error: 'MCP server is unavailable for this session',
-        }
-      }
+      const unavailable = this.sessionUnavailableError(session)
+      if (unavailable) return { output: '', error: unavailable }
       if (call.signal?.aborted)
       {
-        this.stopSession(session, 'tool call interrupted')
+        this.stopSession(
+          session,
+          'tool call interrupted; server stopped for this session'
+        )
         throw new DOMException('Aborted', 'AbortError')
       }
       return this.runCall(session, call)
@@ -1000,6 +1009,7 @@ export class McpManager
     if (!session.active) return
     session.active = false
     session.status.state = 'stopped'
+    session.status.availableTools = []
     session.status.message = message
     void session.transport.close()
   }
@@ -1017,7 +1027,12 @@ export class McpManager
     for (const session of this.sessions)
     {
       session.active = false
-      if (session.status.state === 'ready') session.status.state = 'stopped'
+      session.status.availableTools = []
+      if (session.status.state === 'ready')
+      {
+        session.status.state = 'stopped'
+        session.status.message = 'server stopped for this session'
+      }
     }
     // an aborted startup settles at once & launches nothing more
     await this.initializePromise?.catch(() => undefined)

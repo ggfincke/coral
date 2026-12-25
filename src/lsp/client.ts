@@ -63,6 +63,16 @@ interface DiagnosticsAnswer
   inferredProject: boolean
 }
 
+function documentReadError(file: TextFileReadResult): string | undefined
+{
+  if (!file.ok) return file.message
+  if (file.utf16)
+  {
+    return `${file.path} is encoded as UTF-16; code_intel only supports UTF-8 files`
+  }
+  return undefined
+}
+
 class RequestTimeoutError extends Error
 {}
 
@@ -588,6 +598,27 @@ export class TypeScriptCodeIntel implements CodeIntelService
     )
   }
 
+  // tsserver skips re-reading a closed file whose opened text matched disk,
+  // so reload it from disk after closing an overlay that became UTF-16
+  private async reloadClosedDocument(
+    path: string,
+    connection: MessageConnection,
+    signal: AbortSignal
+  ): Promise<void>
+  {
+    this.assertConnection(connection, signal)
+    await controlledRequest(
+      (source) =>
+        this.tsserverCommand(connection, source, 'reload', { file: path }),
+      REQUEST_TIMEOUT_MS,
+      'Code intelligence reload',
+      signal
+    ).catch((error) =>
+    {
+      if (signal.aborted) throw error
+    })
+  }
+
   private async syncDocument(
     path: string,
     file: TextFileReadResult,
@@ -599,19 +630,28 @@ export class TypeScriptCodeIntel implements CodeIntelService
     this.assertConnection(connection, signal)
     const uri = pathToFileURL(path).href
     let current = this.documents.get(path)
-    if (!file.ok)
+    if (!file.ok || file.utf16)
     {
-      if (current) await this.closeDocument(path, connection, signal)
+      if (current)
+      {
+        await this.closeDocument(path, connection, signal)
+        if (file.ok) await this.reloadClosedDocument(path, connection, signal)
+      }
       // the server reads closed dependencies itself; only the target can fail
-      if (required) throw new Error(file.message)
+      if (required) throw new Error(documentReadError(file))
       return
     }
+
+    // ts.sys.readFile strips a leading UTF-8 BOM, so keep the LSP overlay aligned
+    const text = file.content.startsWith('\uFEFF')
+      ? file.content.slice(1)
+      : file.content
 
     // the language server & tsserver disagree on these line breaks, so a change
     // would leave old text behind; unknown text may hold them too
     if (
       current &&
-      current.content !== file.content &&
+      current.content !== text &&
       (current.content === undefined || /[\u2028\u2029]/.test(current.content))
     )
     {
@@ -629,18 +669,18 @@ export class TypeScriptCodeIntel implements CodeIntelService
             uri,
             languageId: codeIntelLanguageId(path),
             version: 1,
-            text: file.content,
+            text,
           },
         },
         signal,
         path,
         1,
-        () => this.documents.set(path, { version: 1, content: file.content })
+        () => this.documents.set(path, { version: 1, content: text })
       )
       return
     }
 
-    if (current.content !== file.content)
+    if (current.content !== text)
     {
       const next = current.version + 1
       await this.notifyDocument(
@@ -648,12 +688,12 @@ export class TypeScriptCodeIntel implements CodeIntelService
         'textDocument/didChange',
         {
           textDocument: { uri, version: next },
-          contentChanges: [{ text: file.content }],
+          contentChanges: [{ text }],
         },
         signal,
         path,
         next,
-        () => this.documents.set(path, { version: next, content: file.content })
+        () => this.documents.set(path, { version: next, content: text })
       )
     }
   }
@@ -828,7 +868,8 @@ export class TypeScriptCodeIntel implements CodeIntelService
 
     const target = await readRequiredTextFile(path, { signal })
     signal.throwIfAborted()
-    if (!target.ok && !this.started) throw new Error(target.message)
+    const targetError = documentReadError(target)
+    if (targetError && !this.started) throw new Error(targetError)
     await this.ensureStarted(signal)
     const connection = this.connection
     if (!connection)

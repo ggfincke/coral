@@ -589,7 +589,7 @@ export function formatToolResult(
   return callResult.isError
     ? {
         output,
-        error: `MCP server reported a tool error: ${ellipsize(output, MAX_TOOL_RESULT_ERROR_CHARS)}`,
+        error: 'MCP server reported a tool error',
       }
     : { output }
 }
