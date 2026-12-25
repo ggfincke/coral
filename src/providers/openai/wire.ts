@@ -28,6 +28,7 @@ import {
   INTERRUPTED_TOOL_RESULT,
   malformedArguments,
   orphanToolResultText,
+  StreamTextChannel,
   syntheticCallId,
 } from '../hosted-wire.js'
 
@@ -396,6 +397,25 @@ function checkTerminalStatus(response: Response): boolean
   throw new Error(
     `OpenAI response ended unfinished (${response.status ?? 'no status'})`
   )
+}
+
+// recover visible text when a response finished without streaming text deltas
+export function outputTextFrom(response: Response): string
+{
+  const channel = new StreamTextChannel()
+  const parts: string[] = []
+  response.output.forEach((item, outputIndex) =>
+  {
+    if (item.type !== 'message') return
+    item.content.forEach((part, contentIndex) =>
+    {
+      if (part.type === 'output_text' && part.text)
+      {
+        parts.push(channel.push(`${outputIndex}:${contentIndex}`, part.text))
+      }
+    })
+  })
+  return parts.join('')
 }
 
 // translate a finished response into Coral's single terminal stream chunk

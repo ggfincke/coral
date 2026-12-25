@@ -87,3 +87,70 @@ export function malformedArguments(
     [MALFORMED_TOOL_ARGUMENTS_KEY]: `${provider} sent malformed arguments for ${toolName}; the call was not run`,
   }
 }
+
+/**
+ * Tracks streamed text or thinking across provider content blocks so each new
+ * non-empty block starts after a paragraph break without adding extra blank lines.
+ */
+export class StreamTextChannel
+{
+  private activeKey: string | undefined
+  private pendingSeparator = false
+  private trailingNewlines = 0
+  private readonly emittedKeys = new Set<string>()
+
+  get emitted(): boolean
+  {
+    return this.emittedKeys.size > 0
+  }
+
+  hasEmitted(key: string): boolean
+  {
+    return this.emittedKeys.has(key)
+  }
+
+  // defer the separator until non-empty text arrives so empty blocks add nothing
+  startBlock(key: string): void
+  {
+    if (this.emitted) this.pendingSeparator = true
+    this.activeKey = key
+  }
+
+  // return text to yield, prefixed with a paragraph break when starting a new block
+  push(key: string, text: string): string
+  {
+    if (!text) return ''
+    if (
+      this.emitted &&
+      this.activeKey !== undefined &&
+      this.activeKey !== key
+    )
+    {
+      this.pendingSeparator = true
+    }
+    this.activeKey = key
+    this.emittedKeys.add(key)
+
+    let prefix = ''
+    if (this.pendingSeparator)
+    {
+      this.pendingSeparator = false
+      const leading = text.startsWith('\n\n')
+        ? 2
+        : text.startsWith('\n')
+          ? 1
+          : 0
+      prefix = '\n'.repeat(Math.max(0, 2 - this.trailingNewlines - leading))
+    }
+
+    const combined = prefix + text
+    if (combined.endsWith('\n\n')) this.trailingNewlines = 2
+    else if (combined.endsWith('\n'))
+    {
+      this.trailingNewlines =
+        combined.length === 1 ? Math.min(2, this.trailingNewlines + 1) : 1
+    }
+    else this.trailingNewlines = 0
+    return combined
+  }
+}
