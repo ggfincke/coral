@@ -17,6 +17,7 @@ import {
   shortenNewestResults,
   splitActiveTurn,
   splitForCompaction,
+  splitTurnsForDrop,
   type ActiveTurnSplitLimits,
   type CompactionConfig,
 } from './compaction.js'
@@ -105,6 +106,11 @@ export type PrepareConversationSummaryOptions =
     }
   | {
       mode: 'hard-fit'
+      // set to drop only the oldest turns; frozen summaries stay unless asked
+      drop?: Pick<
+        ActiveTurnSplitLimits,
+        'targetTokens' | 'replacementTokens'
+      > & { frozen: boolean }
     }
   | {
       mode: 'in-turn'
@@ -138,7 +144,6 @@ export type ConversationSummaryFailure =
   | {
       status: 'recorded'
       failureCount: number
-      transition?: ConversationTransition
     }
   | {
       status: 'stale'
@@ -192,6 +197,8 @@ interface SummaryPlanRecord
   // messages kept ahead of the summary; frozen for every mode but in-turn
   prefix: OllamaMessage[]
   toKeep: OllamaMessage[]
+  // surviving frozen summaries at the head of toKeep after a partial drop
+  keptFrozenCount: number
   // rounds an in-turn summary replaces
   droppedRounds: OllamaMessage[]
   activeMessage?: OllamaMessage
@@ -229,6 +236,8 @@ export class ConversationState
   private frozenPrefixLength = 1
   private activeAnchor?: ConversationMessageAnchor
   private compactFailureCount = 0
+  // stored tokens when repeated failures paused automatic summaries
+  private summariesPausedAt: number | null = null
   private compactionCount = 0
   private lastCompactedAt: string | null = null
   private undoStack: UndoTurn[] = []
@@ -361,6 +370,7 @@ export class ConversationState
     )
     this.messages = [currentSystem, ...nonSystem]
     this.frozenPrefixLength = countFrozenPrefix(this.messages)
+    this.summariesPausedAt = null
     this.clearUndoRedoStacks()
     this.rebuildTokenEstimate()
     this.touch()
@@ -383,6 +393,7 @@ export class ConversationState
     const cleared = Math.max(this.messages.length - 1, 0)
     this.messages = [systemMessage]
     this.frozenPrefixLength = 1
+    this.summariesPausedAt = null
     this.clearUndoRedoStacks()
     this.rebuildTokenEstimate()
     this.touch()
@@ -416,6 +427,7 @@ export class ConversationState
   resetCompactionMetrics(): void
   {
     this.compactFailureCount = 0
+    this.summariesPausedAt = null
     this.compactionCount = 0
     this.lastCompactedAt = null
     this.touch()
@@ -446,6 +458,9 @@ export class ConversationState
     const anchor = Object.freeze({}) as ConversationMessageAnchor
     messageAnchors.set(anchor, { owner: this, message })
     this.activeAnchor = anchor
+    // a new turn gives the summarizer another chance
+    this.compactFailureCount = 0
+    this.summariesPausedAt = null
     this.messages.push(message)
     this.estimatedTokenCount += estimateMessageTokens(message)
     this.touch()
@@ -574,6 +589,7 @@ export class ConversationState
     let toSummarize: OllamaMessage[]
     let toKeep: OllamaMessage[]
     let savedTokens = 0
+    let keptFrozenCount = 0
 
     if (options.mode === 'hard-fit')
     {
@@ -582,9 +598,24 @@ export class ConversationState
       if (!activeMessage) return null
       const activeIndex = this.messages.indexOf(activeMessage)
       if (activeIndex <= 1) return null
-      prefix = [this.messages[0]!]
-      toSummarize = this.messages.slice(1, activeIndex)
-      toKeep = this.messages.slice(activeIndex)
+      let from = 1
+      let keepFrom = activeIndex
+      if (options.drop)
+      {
+        if (!options.drop.frozen) from = this.frozenPrefixLength
+        const split = splitTurnsForDrop(
+          this.messages,
+          from,
+          activeIndex,
+          options.drop
+        )
+        if (!split) return null
+        ;({ keepFrom, savedTokens } = split)
+      }
+      keptFrozenCount = Math.max(this.frozenPrefixLength - keepFrom, 0)
+      prefix = this.messages.slice(0, from)
+      toSummarize = this.messages.slice(from, keepFrom)
+      toKeep = this.messages.slice(keepFrom)
     }
     else if (options.mode === 'in-turn')
     {
@@ -663,6 +694,7 @@ export class ConversationState
       mode: options.mode,
       prefix,
       toKeep,
+      keptFrozenCount,
       droppedRounds: options.mode === 'in-turn' ? toSummarize : [],
       activeMessage: this.activeAnchor
         ? this.resolveAnchor(this.activeAnchor)
@@ -719,6 +751,7 @@ export class ConversationState
     this.applySummary(record, summary)
     this.clearUndoRedoStacks()
     if (record.mode !== 'manual') this.compactFailureCount = 0
+    this.summariesPausedAt = null
     this.recordSuccessfulCompaction(compactedAt)
     this.touch()
 
@@ -752,6 +785,7 @@ export class ConversationState
 
     this.applySummary(record, note)
     if (record.mode === 'hard-fit') this.clearUndoRedoStacks()
+    this.summariesPausedAt = null
     this.touch()
     return {
       status: 'committed',
@@ -767,9 +801,17 @@ export class ConversationState
     }
   }
 
+  // true until history grows by growthTokens past the last repeated failure
+  automaticSummariesPaused(growthTokens: number): boolean
+  {
+    return (
+      this.summariesPausedAt !== null &&
+      this.estimatedTokenCount < this.summariesPausedAt + growthTokens
+    )
+  }
+
   recordAutomaticSummaryFailure(
-    plan: ConversationSummaryPlan,
-    maxHistory = DEFAULT_MAX_HISTORY
+    plan: ConversationSummaryPlan
   ): ConversationSummaryFailure
   {
     const record = this.consumeCurrentSummaryPlan(plan)
@@ -780,39 +822,12 @@ export class ConversationState
     }
 
     this.compactFailureCount++
-    if (this.compactFailureCount < MAX_COMPACT_FAILURES)
+    if (this.compactFailureCount >= MAX_COMPACT_FAILURES)
     {
-      this.touch()
-      return {
-        status: 'recorded',
-        failureCount: this.compactFailureCount,
-      }
+      this.summariesPausedAt = this.estimatedTokenCount
     }
-
-    const trimmed = this.trimInternal(maxHistory, record.activeMessage)
-    this.compactFailureCount = 0
     this.touch()
-    if (trimmed.removedCount === 0)
-    {
-      return {
-        status: 'recorded',
-        failureCount: 0,
-      }
-    }
-    const transition = this.makeTransition(
-      'trimmed',
-      record.beforeStoredTokens,
-      record.beforeMessages,
-      {
-        removedToolResults: trimmed.removedToolResults,
-        removedReasoning: trimmed.removedReasoning,
-      }
-    )
-    return {
-      status: 'recorded',
-      failureCount: 0,
-      transition,
-    }
+    return { status: 'recorded', failureCount: this.compactFailureCount }
   }
 
   pruneToolResults(
@@ -850,16 +865,20 @@ export class ConversationState
   // real growth instead of rewriting mid-history every round
   pruneToolResultsToTarget(
     compactedAt: string,
-    targetStoredTokens: number
+    targetStoredTokens: number,
+    minFreedTokens = 0
   ): ConversationTransition | null
   {
-    return this.commitPrune(compactedAt, (messages, activeIndex) =>
-      buildPrunedMessagesToTarget(
-        messages,
-        targetStoredTokens,
-        this.frozenPrefixLength,
-        activeIndex
-      )
+    return this.commitPrune(
+      compactedAt,
+      (messages, activeIndex) =>
+        buildPrunedMessagesToTarget(
+          messages,
+          targetStoredTokens,
+          this.frozenPrefixLength,
+          activeIndex
+        ),
+      minFreedTokens
     )
   }
 
@@ -868,7 +887,8 @@ export class ConversationState
     build: (
       messages: OllamaMessage[],
       activeIndex: number
-    ) => ReturnType<typeof buildPrunedMessages>
+    ) => ReturnType<typeof buildPrunedMessages>,
+    minFreedTokens = 0
   ): ConversationTransition | null
   {
     const beforeStoredTokens = this.estimatedTokenCount
@@ -885,6 +905,8 @@ export class ConversationState
       activeIndex
     )
     if (prunedCount === 0 && prunedThinking === 0) return null
+    const freed = beforeStoredTokens - estimateTotalTokens(prunedMessages)
+    if (freed < minFreedTokens) return null
 
     this.messages = prunedMessages
     this.rebuildTokenEstimate()
@@ -1080,7 +1102,9 @@ export class ConversationState
         summary,
         record.toKeep
       )
-      this.frozenPrefixLength = record.prefix.length + 1
+      // keep surviving frozen summaries inside the protected prefix
+      this.frozenPrefixLength =
+        record.prefix.length + 1 + record.keptFrozenCount
     }
     this.rehomeGitContext(gitContext)
     this.rebuildTokenEstimate()

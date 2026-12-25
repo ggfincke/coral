@@ -70,7 +70,7 @@ function readRounds(count: number): OllamaMessage[]
         { function: { name: 'read_file', arguments: { path: 'a.ts' } } },
       ],
     },
-    { role: 'tool', content: 'body', tool_name: 'read_file' },
+    { role: 'tool', content: 'body '.repeat(40), tool_name: 'read_file' },
   ]).flat()
 }
 

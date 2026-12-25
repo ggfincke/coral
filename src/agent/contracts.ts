@@ -3,6 +3,7 @@
 
 import type { ToolPermissions } from '../config/permissions.js'
 import type { McpConfigResolution } from '../config/mcp.js'
+import type { ToolsConfig } from '../config/tools.js'
 import type { CodeIntelService } from '../lsp/contracts.js'
 import type { SkillIndex } from '../skills/types.js'
 import type {
@@ -69,6 +70,8 @@ export interface ContextCap
   stale?: string
   // why a measurement for this model was not used
   ignored?: string
+  // why the window rests on system RAM instead of VRAM
+  probeFailure?: string
 }
 
 // settled turn status is reported independently of onDone and onError;
@@ -107,6 +110,8 @@ export interface AgentEvents
     callId: number,
     presentation?: ToolCallPresentation
   ) => void
+  // report that an announced call runs now, after any approval
+  onToolStart?: (callId: number) => void
   onToolResult: (
     name: string,
     result: string,
@@ -127,6 +132,8 @@ export interface AgentEvents
   ) => Promise<ToolApprovalDecision>
   // launch trust is separate from per-tool approval and is never automatic
   onMcpLaunchApproval?: (request: McpLaunchApprovalRequest) => Promise<boolean>
+  // surface MCP config issues, inactive servers, or dropped tools once per change
+  onMcpNotice?: (notices: string[]) => void
   // continue or stop after a stuck loop is detected
   onDoomLoop?: (message: string) => Promise<boolean>
   // report the warn-only post-edit self-check result
@@ -195,6 +202,8 @@ export interface AgentOptions
   verifyEdits?: boolean
   // override local and user tool policy for deterministic callers
   permissions?: ToolPermissions
+  // use a parent's tool settings instead of reading the config files again
+  toolsConfig?: ToolsConfig
   // share the interactive Agent's lazy LSP client with read-only subagents
   codeIntel?: CodeIntelService
   // select user-configured MCP capability policy for this Agent

@@ -2,7 +2,10 @@
 // execute one bounded tool-call round and collect its effects
 
 import type { ToolPermissions } from '../../config/permissions.js'
-import { getToolPolicy } from '../../config/permissions.js'
+import {
+  defaultToolPermissions,
+  getToolPolicy,
+} from '../../config/permissions.js'
 import type { CodeIntelService } from '../../lsp/contracts.js'
 import { parseModelRef } from '../../providers/model-ref.js'
 import type { ToolCatalog } from '../../tools/catalog.js'
@@ -13,7 +16,11 @@ import {
 import type { SubagentRunner } from '../../tools/subagent.js'
 import { capErrorMessage } from '../../tools/tool-output.js'
 import type { ToolExecutionContext, ToolResult } from '../../tools/tool.js'
-import { validateToolArgs } from '../../tools/validation.js'
+import {
+  unknownParameters,
+  unknownParametersError,
+  validateToolArgs,
+} from '../../tools/validation.js'
 import {
   MALFORMED_TOOL_ARGUMENTS_KEY,
   type OllamaMessage,
@@ -30,22 +37,37 @@ import {
   MAX_LOCAL_TOOL_OUTPUT_CHARS,
   MAX_TOOL_OUTPUT_CHARS,
   REJECTION_REASON_MAX_CHARS,
-  estimateUtf8Tokens,
 } from '../../utils/limits.js'
 import { normalizeToolName } from '../../utils/tool-name.js'
 import { sanitizeUntrustedText } from '../../utils/untrusted-text.js'
 import type { AgentEvents, ToolApprovalDecision } from '../contracts.js'
-import type { DoomLoopDetector, DoomLoopTrip } from './doom-loop.js'
+import {
+  storedToolArguments,
+  type DoomLoopDetector,
+  type DoomLoopTrip,
+} from './doom-loop.js'
 import type { EditDiff } from './edit-verification.js'
 import { estimateModelRequestMessageTokens } from '../request/projection.js'
 import { toolTruncationMarker, truncateToolText } from '../state/compaction.js'
 
-// bound echoed arguments without changing the full invocation sent to tools
-const MAX_STORED_TOOL_ARGUMENT_TOKENS = 2_048
 const TOOL_CALL_INTERRUPTED = 'Tool call interrupted'
 const TOOL_RESULT_OMITTED = '[tool result omitted to fit request budget]'
 const TOOL_RESULT_REDACTED_OMITTED =
   '[tool result omitted to fit request budget; redacted content was present]'
+
+// quoted text, escapes & comments, which can name a write w/o making one
+const SHELL_QUOTED = /'[^']*'|"(?:\\[^]|[^"\\])*"|\\[^]|(?<=^|[\s;|&(])#.*/g
+// a command line that plainly writes files; anything else, such as a test run
+// or a script, is no sign of progress so two commands still loop
+const SHELL_WRITE = new RegExp(
+  [
+    // a redirect to anything but another stream or a device
+    /(?:^|[^<>-])>>?\|?\s*(?!&|\/dev\/|[\s;|)(])\S/,
+    /(?:^|[;&|({\n]|\b(?:do|then|else|sudo)\s)\s*(?:(?:tee|patch|mv|cp|rm|mkdir|touch|truncate)\s|(?:sed|perl)\s(?:[^|;&\n]*\s)?(?:-[a-zA-Z]*i|--in-place)|git\s+(?:apply|checkout|switch|restore|reset|merge|rebase|cherry-pick|revert|clean|mv|rm|stash(?!\s+(?:list|show)\b))\b)/,
+  ]
+    .map((part) => part.source)
+    .join('|')
+)
 
 // built-ins whose successful calls change workspace or git state without always
 // emitting a ToolResult diff or undo change
@@ -121,7 +143,7 @@ export type ToolRoundExecution =
 
 export type ToolRoundEvents = Pick<
   AgentEvents,
-  'onToolCall' | 'onToolResult' | 'onToolApproval'
+  'onToolCall' | 'onToolStart' | 'onToolResult' | 'onToolApproval'
 >
 
 interface PreparedToolRoundRecord
@@ -184,6 +206,13 @@ function didMutateWorkspace(toolName: string, result: ToolResult): boolean
   )
 }
 
+function isPlainShellWrite(command: string): boolean
+{
+  return SHELL_WRITE.test(command.replace(SHELL_QUOTED, '""'))
+}
+
+const DEFAULT_PERMISSIONS = defaultToolPermissions()
+
 // the error an inference client left in place of unparseable arguments
 function malformedArgumentsError(
   args: Record<string, unknown>
@@ -214,13 +243,8 @@ function frozenToolCall(
 
 function storedToolCall(call: OllamaToolCall): OllamaToolCall
 {
-  const serialized = JSON.stringify(call.function.arguments)
-  if (
-    estimateUtf8Tokens(serialized).tokens <= MAX_STORED_TOOL_ARGUMENT_TOKENS
-  )
-  {
-    return frozenToolCall(call)
-  }
+  const args = storedToolArguments(call.function.arguments)
+  if (args === call.function.arguments) return frozenToolCall(call)
 
   return frozenToolCall({
     id: call.id,
@@ -228,11 +252,7 @@ function storedToolCall(call: OllamaToolCall): OllamaToolCall
     function: {
       index: call.function.index,
       name: call.function.name,
-      arguments: {
-        _coral_notice:
-          'tool arguments omitted from history after execution to fit context',
-        keys: Object.keys(call.function.arguments),
-      },
+      arguments: args,
     },
   })
 }
@@ -584,7 +604,9 @@ export class ToolRoundExecutor
         {
           results = await Promise.all(
             batch.map((item) =>
-              this.executeTool(
+            {
+              input.events.onToolStart?.(item.id)
+              return this.executeTool(
                 input.catalog,
                 item.name,
                 item.args,
@@ -592,7 +614,7 @@ export class ToolRoundExecutor
                 input.outcome,
                 input.signal
               )
-            )
+            })
           )
         }
         catch (error)
@@ -699,6 +721,28 @@ export class ToolRoundExecutor
         continue
       }
 
+      // a dropped parameter can turn a safe change into a wrong one, so a tool
+      // that asks by default never runs w/ one, whatever its policy is now
+      const isDynamic =
+        input.catalog.getProfile(invocation.name)?.source === 'dynamic'
+      const unknown = isDynamic ? [] : unknownParameters(tool, invocation.args)
+      if (
+        unknown.length > 0 &&
+        getToolPolicy(DEFAULT_PERMISSIONS, invocation.name) !== 'always_allow'
+      )
+      {
+        input.outcome.reliability.validationFailures++
+        this.recordToolOutcome({
+          invocation,
+          result: toolError(unknownParametersError(tool, unknown)),
+          budget: input.budget,
+          events: input.events,
+          doomLoop: input.doomLoop,
+          outcome: input.outcome,
+        })
+        continue
+      }
+
       if (policy === 'require_approval')
       {
         let decision: ToolApprovalDecision
@@ -750,6 +794,7 @@ export class ToolRoundExecutor
       }
 
       if (interrupted(invocation)) break
+      input.events.onToolStart?.(invocation.id)
       const result = await this.executeTool(
         input.catalog,
         invocation.name,
@@ -871,7 +916,16 @@ export class ToolRoundExecutor
         this.buildToolExecutionContext(allowOutsideWorkspace, signal)
       )
       if (result.repaired) outcome.reliability.editRepairs++
-      return result
+      const isDynamic = catalog.getProfile(toolName)?.source === 'dynamic'
+      const unknown = isDynamic ? [] : unknownParameters(tool, toolArgs)
+      if (unknown.length === 0) return result
+      const note = `(Ignored unknown parameters: ${unknown.join(', ')})`
+      return result.error
+        ? { ...result, error: `${result.error}\n${note}` }
+        : {
+            ...result,
+            output: result.output ? `${result.output}\n\n${note}` : note,
+          }
     }
     catch (error)
     {
@@ -1031,6 +1085,10 @@ export class ToolRoundExecutor
       }
     }
 
+    const shellWrite =
+      input.invocation.name === 'bash' &&
+      !input.result.error?.trim() &&
+      isPlainShellWrite(String(input.invocation.args.command ?? ''))
     const trip =
       input.trackDoom === false
         ? null
@@ -1039,7 +1097,9 @@ export class ToolRoundExecutor
             input.invocation.args,
             input.result.error,
             {
-              mutated: didMutateWorkspace(input.invocation.name, input.result),
+              mutated:
+                didMutateWorkspace(input.invocation.name, input.result) ||
+                shellWrite,
               output: input.result.output,
               denied: input.denied,
             }

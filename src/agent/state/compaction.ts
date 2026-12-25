@@ -25,6 +25,10 @@ const PRUNE_PROTECT_COUNT = 6
 // result per round rewrites mid-history & forfeits the prefix cache every time
 const PRUNE_TARGET = 0.5
 
+// an automatic prune must free this share of context, or the next round only
+// repeats it & rewrites mid-history for almost nothing
+const PRUNE_MIN_FREED = 0.05
+
 // a batch prune never gives up the newest results below this count
 const PRUNE_MIN_PROTECT_COUNT = 2
 
@@ -48,7 +52,7 @@ export const FROZEN_SUMMARY_MARKER = '[Conversation handoff'
 
 // opens the summary that stands in for older rounds of the active turn. it is
 // ordinary history on restore, so it must not match FROZEN_SUMMARY_MARKER
-const TURN_SUMMARY_MARKER = '[Earlier steps of this turn were compacted'
+export const TURN_SUMMARY_MARKER = '[Earlier steps of this turn were compacted'
 
 // transcript text for a turn summary; the model-facing handoff stays hidden
 const TURN_SUMMARY_DISPLAY = 'Earlier steps of this turn were compacted'
@@ -275,6 +279,9 @@ export function pruneToolResults(
     thinkingIndices.slice(-PRUNE_PROTECT_THINKING_COUNT)
   )
 
+  const isSmaller = (pruned: OllamaMessage, original: OllamaMessage) =>
+    estimateMessageTokens(pruned) < estimateMessageTokens(original)
+
   let prunedCount = 0
   let prunedThinking = 0
   const prunedMessages: OllamaMessage[] = []
@@ -299,8 +306,16 @@ export function pruneToolResults(
         tool_name: msg.tool_name,
       }
 
-      prunedMessages.push(prunedMsg)
-      prunedCount++
+      // skip when the marker would not shrink the stored result
+      if (isSmaller(prunedMsg, msg))
+      {
+        prunedMessages.push(prunedMsg)
+        prunedCount++
+      }
+      else
+      {
+        prunedMessages.push(msg)
+      }
     }
     else
     {
@@ -319,8 +334,21 @@ export function pruneToolResults(
         {
           pruned.content = '[reasoning pruned]'
         }
-        prunedMessages.push(pruned)
-        prunedThinking++
+        // drop opaque providerState when it does not grow the estimate;
+        // plain reasoning must strictly shrink
+        const keepsSavings =
+          isSmaller(pruned, msg) ||
+          (msg.providerState !== undefined &&
+            estimateMessageTokens(pruned) <= estimateMessageTokens(msg))
+        if (keepsSavings)
+        {
+          prunedMessages.push(pruned)
+          prunedThinking++
+        }
+        else
+        {
+          prunedMessages.push(msg)
+        }
       }
       else
       {
@@ -338,6 +366,14 @@ export function pruneTargetTokens(
 ): number
 {
   return Math.floor(config.contextWindow * PRUNE_TARGET)
+}
+
+// least an automatic prune has to free to be worth the cache it breaks
+export function pruneMinimumTokens(
+  config: CompactionConfig = DEFAULT_COMPACTION_CONFIG
+): number
+{
+  return Math.max(1, Math.floor(config.contextWindow * PRUNE_MIN_FREED))
 }
 
 // drop every stored Git snapshot except the newest outside the frozen prefix;
@@ -685,7 +721,8 @@ export interface ActiveTurnSplitLimits
   targetTokens: number
   // allowance for the message that replaces the dropped rounds
   replacementTokens: number
-  // the newest stored round holds results the model has not read yet
+  // the newest stored round holds results the model has not read yet; when
+  // false, a pending reply that is not stored yet is the newest round
   keepNewestRound: boolean
 }
 
@@ -702,7 +739,7 @@ export function splitActiveTurn(
   {
     if (messages[i]!.role === 'assistant') cuts.push(i)
   }
-  const rounds = cuts.length
+  const rounds = cuts.length + (limits.keepNewestRound ? 0 : 1)
   if (!limits.keepNewestRound) cuts.push(messages.length)
 
   let best: { keepFrom: number; savedTokens: number } | null = null
@@ -710,18 +747,41 @@ export function splitActiveTurn(
   let next = activeIndex + 1
   for (const [index, keepFrom] of cuts.entries())
   {
+    // past the recent rounds, cut only as deep as the request needs
+    const fits =
+      limits.requiredTokens <= 0 ||
+      (best !== null && best.savedTokens >= limits.requiredTokens)
+    if (fits && rounds - index < MIN_RECENT_ROUNDS) break
     for (; next < keepFrom; next++)
     {
       savedTokens += estimateMessageTokens(messages[next]!)
     }
     if (savedTokens <= 0) continue
-    // past the recent rounds, cut only as deep as the request needs
-    const fits = best !== null && best.savedTokens >= limits.requiredTokens
-    if (fits && rounds - index < MIN_RECENT_ROUNDS) break
     best = { keepFrom, savedTokens }
     if (savedTokens >= limits.targetTokens) break
   }
   return best
+}
+
+// pick where the turns kept by a drop start: the oldest go first, whole, until
+// the target is met. the last cut is everything before the active turn
+export function splitTurnsForDrop(
+  messages: readonly OllamaMessage[],
+  from: number,
+  activeIndex: number,
+  limits: Pick<ActiveTurnSplitLimits, 'targetTokens' | 'replacementTokens'>
+): { keepFrom: number; savedTokens: number } | null
+{
+  let savedTokens = -limits.replacementTokens
+  for (let i = from; i < activeIndex; i++)
+  {
+    savedTokens += estimateMessageTokens(messages[i]!)
+    const next = i + 1
+    if (next < activeIndex && messages[next]!.role !== 'user') continue
+    if (next < activeIndex && savedTokens < limits.targetTokens) continue
+    return savedTokens > 0 ? { keepFrom: next, savedTokens } : null
+  }
+  return null
 }
 
 // build the message that stands in for older rounds of the active turn;
