@@ -53,8 +53,7 @@ scripts are never read or executed by this tool.
 ## Discovery and precedence
 
 Each package directory needs a `SKILL.md` with YAML-like `name` and
-`description` frontmatter. A value may wrap onto indented lines, and `description` may be a `>` or `|` block scalar. Names use letters, digits, `.`, `_`, and `-`, and
-identity is ASCII case-insensitive while authored casing remains visible.
+`description` frontmatter. A value may wrap onto indented lines, and `description` may be a `>` or `|` block scalar. Names start with an ASCII letter or digit, continue with ASCII letters, digits, `.`, `_`, or `-`, are at most 128 characters long, and have ASCII case-insensitive identity while authored casing remains visible.
 
 Precedence is:
 

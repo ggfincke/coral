@@ -5,6 +5,5 @@
     "rootDir": ".",
     "sourceMap": false
   },
-  "include": ["tests/**/*.ts", "tests/**/*.tsx"],
-  "exclude": ["node_modules", "dist", "reference"]
+  "include": ["tests/**/*.ts", "tests/**/*.tsx"]
 }

@@ -1,6 +1,7 @@
 // src/utils/truncate-output.ts
 // shared output truncation: item-count caps and char-budget line-boundary cuts
 
+import { truncationGuidance } from '../types/tool-result.js'
 import {
   trimLeadingLowSurrogate,
   trimTrailingHighSurrogate,
@@ -41,7 +42,7 @@ export class ItemPage
     }
   }
 
-  // the page as `truncateOutput` formats it, with a Showing-N-of-M note
+  // format retained lines, with a Showing-N-of-M note when any were omitted
   finish(): string
   {
     this.endLine()
@@ -84,24 +85,11 @@ export class ItemPage
   }
 }
 
-// truncate newline-delimited output to a max number of non-empty lines/items
-export function truncateOutput(
-  raw: string,
-  maxItems: number,
-  label: string
-): string
-{
-  return new ItemPage(maxItems, label).append(raw).finish()
-}
-
-const DEFAULT_TRUNCATION_GUIDANCE =
-  'narrow the scope (e.g. diff a specific path) to see the rest'
-
 // shared marker after a head-truncated tool or MCP result
 export function truncationFooter(
   omitted: number,
   total: number,
-  guidance: string | null = DEFAULT_TRUNCATION_GUIDANCE
+  guidance: string | null = truncationGuidance()
 ): string
 {
   const base = `[output truncated: ${omitted} of ${total} chars omitted`
@@ -141,7 +129,7 @@ export function truncateToLineBoundary(
 
 // keep a bounded head+tail of oversized output for in-memory display; the
 // middle is genuinely gone (mirrors the session persistence ceiling's spirit)
-export interface BoundedOutput
+interface BoundedOutput
 {
   text: string
   omittedChars: number

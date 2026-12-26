@@ -412,11 +412,11 @@ export function verifySessionLeaseOwnership(
 // serialize revision read/replace cycles with lease acquisition and release.
 // every save shares this one lock, so the action has to stay short
 export function withSessionWriteLock<T>(
-  ownership: SessionLeaseOwnership | undefined,
-  action: () => T,
-  refuseLeaseForSessionId?: string
+  target: SessionLeaseOwnership | string,
+  action: () => T
 ): T
 {
+  const sessionId = typeof target === 'string' ? target : target.sessionId
   let acting = false
   try
   {
@@ -425,24 +425,21 @@ export function withSessionWriteLock<T>(
     {
       const run = database.transaction(() =>
       {
-        if (ownership)
+        if (typeof target === 'string') clearRecoverableLease(database, target)
+        else
         {
-          const row = leaseRow(database, ownership.sessionId)
+          const row = leaseRow(database, sessionId)
           if (
-            row?.owner_token !== ownership.ownerToken ||
-            row.runtime_id !== ownership.runtimeId
+            row?.owner_token !== target.ownerToken ||
+            row.runtime_id !== target.runtimeId
           )
           {
             throw new SessionPersistenceError(
               'lease_not_owned',
-              `Provider does not own session ${ownership.sessionId}`,
-              { sessionId: ownership.sessionId }
+              `Provider does not own session ${sessionId}`,
+              { sessionId }
             )
           }
-        }
-        else if (refuseLeaseForSessionId)
-        {
-          clearRecoverableLease(database, refuseLeaseForSessionId)
         }
         acting = true
         const result = action()
@@ -459,7 +456,6 @@ export function withSessionWriteLock<T>(
   catch (error)
   {
     if (error instanceof SessionPersistenceError) throw error
-    const sessionId = ownership?.sessionId ?? refuseLeaseForSessionId
     if (acting) throw sessionWriteError(error, sessionId)
     throw new SessionPersistenceError(
       'lease_failed',

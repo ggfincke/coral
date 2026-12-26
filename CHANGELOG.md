@@ -19,6 +19,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Meta+Z` anywhere. History search opens from INSERT.
 - **Moving a session:** `coral --session <id> -C <dir>` and ACP `session/resume`
   move a session whose folder was renamed or deleted.
+- **ACP model controls:** a local model that supports them gets a thinking
+  setting (`coral.thinking`) and, with more than one calibrated window, a
+  context profile (`coral.contextProfile`). A change that cannot fit the current
+  conversation is refused.
+- **ACP session details:** a client that asks for them gets the context budget,
+  reply timings, and turn usage and cost, and can compact a session on request.
+- **`coral models --details <names...>`:** prints capabilities and context sizing
+  for up to 32 models, always as JSON.
+- **`coral jobs --version`:** prints the version, like the other commands. `-V`
+  works too.
 
 ### Changed
 
@@ -75,8 +85,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to be cut to excerpts, so small windows summarize more often. When no summary
   can be made, it drops only as much as needed and keeps earlier handoffs.
 - **Model choice:** the picker, ACP, and `coral calibrate` agree on the default
-  model. Embedding models are hidden, and an Ollama cloud model starts on its own
-  only when it is your default.
+  model. Embedding models are hidden, also in `coral models`, and an Ollama cloud
+  model starts on its own only when it is your default.
 - **Vi mode undo:** everything typed in one INSERT session undoes as one step,
   except that text removed with `Ctrl+U` or `Ctrl+W` comes back on its own. Arrows,
   `Home`, and `End` also work in NORMAL.
@@ -86,8 +96,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   palette show your overrides, and Coral reports broken ones at startup.
 - **`NO_COLOR`:** it now works in the terminal UI, and turns off bold and dim too.
 - **Command line values:** an empty option value such as `-C ""` is an error,
-  `coral calibrate` refuses two different models, and `coral models --details`
-  always prints JSON. Coral refuses to start on Node older than 24.
+  and `coral calibrate` refuses two different models. Coral refuses to start on
+  Node older than 24.
 - **Home folder:** `~` works in `CORAL_HOME` and `AGENTS_HOME`; state saved
   earlier in a folder that is literally named `~` has to be moved by hand. An
   empty or relative `HOME` stops Coral instead of using the project folder.
@@ -100,6 +110,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `--prompt-file -` from stdin.
 - **`git_diff`:** without a path it stays inside the workspace folder, and a `ref`
   that names a file outside it asks first.
+- **Command hints:** `ollama` commands suggested by `search_code`, `/index`, and
+  `coral calibrate` name the host Coral uses, and task messages print full
+  `coral jobs` commands. `/mcp` says to restart Coral after a config change,
+  `/keybindings` shows the real path of `prefs.json`, and `ctx low` suggests
+  `/compact` only when there is enough to summarize.
 - **Permission commands:** `/permissions ask`, `yolo`, and `grants` refuse extra
   words, and `revoke` takes one tool at a time.
 - **Unknown tool parameters:** a built-in tool that asks for approval refuses
@@ -299,7 +314,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   blocks the queue, and stopping the supervisor hands waiting tasks back to you.
   Tasks with very many commands or a very long error settle with a reason, records
   are much smaller while a task runs, and `coral jobs show` prints the flags that
-  `resume` still needs. A missing `/bin/ps` is named.
+  `resume` still needs. A missing `/bin/ps` is named. `coral jobs plan` in a
+  repository without commits says to make one first.
 - **`/jobs`:** editing a draft no longer leaves the terminal in a broken state,
   errors that are over go away, long tool output is complete in the transcript tab,
   and an idle panel no longer rereads everything every 1.5 seconds. Keys that

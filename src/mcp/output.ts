@@ -47,7 +47,7 @@ function serializedSecret(value: string): string
   return json.length >= 2 ? json.slice(1, -1) : ''
 }
 
-export function normalizedSecrets(secretValues: readonly string[]): string[]
+function normalizedSecrets(secretValues: readonly string[]): string[]
 {
   const values = new Set<string>()
   for (const value of secretValues)
@@ -62,15 +62,22 @@ export function normalizedSecrets(secretValues: readonly string[]): string[]
   return [...values].sort((left, right) => right.length - left.length)
 }
 
+// retain enough raw text to match a forwarded value across stderr chunks
+export function prepareDiagnosticRedactor(secretValues: readonly string[])
+{
+  const secrets = normalizedSecrets(secretValues)
+  return {
+    longestSecret: secrets[0]?.length ?? 0,
+    redact: (text: string) => redactSecrets(sanitizeDiagnostic(text), secrets),
+  }
+}
+
 export function redactDiagnostic(
   text: string,
   secretValues: readonly string[]
 ): string
 {
-  return redactSecrets(
-    sanitizeDiagnostic(text),
-    normalizedSecrets(secretValues)
-  )
+  return prepareDiagnosticRedactor(secretValues).redact(text)
 }
 
 // replace each pre-normalized secret; short values only match as whole tokens

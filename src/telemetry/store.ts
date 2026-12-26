@@ -137,7 +137,6 @@ function loadTelemetryEvents(path: string): TelemetryEvent[]
     return []
   }
 
-  const seen = new Set<string>()
   const events: TelemetryEvent[] = []
   for (const file of files)
   {
@@ -146,13 +145,9 @@ function loadTelemetryEvents(path: string): TelemetryEvent[]
     if (!TELEMETRY_EVENT_ID_PATTERN.test(id)) continue
 
     const value = readJsonObjectFile(join(dir, file))
-    if (!isTelemetryEvent(value) || value.id !== id || seen.has(value.id))
-    {
-      continue
-    }
+    if (!isTelemetryEvent(value) || value.id !== id) continue
     const reliability = readReliability(value.reliability)
     if (!reliability) continue
-    seen.add(value.id)
     events.push({ ...value, reliability })
   }
   return events

@@ -10,7 +10,7 @@ Coral reads JSON from two files, environment variables, and CLI flags. Mutable s
 | ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
 | `~/.coral.json`           | `permissions`, `tools`, `context`, `providers`, `ollama`, `skills`, `mcp` only. Always in your home folder; `HOME` must be an absolute path |
 | `<workspace>/.coral.json` | `permissions`, `tools`, `retrieval`, `context`, `verify` only                                                                               |
-| `CORAL_HOME/prefs.json`   | UI prefs; the code writes `theme` and `vim`                                                                                                 |
+| `CORAL_HOME/prefs.json`   | UI prefs; reads `theme`, `vim`, `notifications`, and `keybindings` (the code writes `theme` and `vim`)                                      |
 
 Unknown top-level keys are ignored. User file ignores `retrieval` / `verify` even if present. Project file ignores `mcp` even if present.
 
@@ -22,21 +22,21 @@ Numeric `context.maxNumCtx` is still clamped to supported token bounds later. St
 
 ## Precedence
 
-| Concern          | Winner                                                                                                                                                    |
-| ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Tool policy      | Built-in defaults ← user `permissions` (may loosen defaults) ← project `permissions` (**tighten only**)                                                   |
-| Local prompt cap | `CORAL_MAX_PROMPT_TOKENS` (integer `> 0`) **replaces** `context.maxPromptTokens`; project can lower the user value (or the model's default), not raise it |
-| Context ceiling  | `CORAL_NUM_CTX` (integer `> 0`) **replaces** `context.maxNumCtx`; project `context.maxNumCtx` can tighten user `context.maxNumCtx` but cannot raise it    |
-| Context profile  | `CORAL_CONTEXT_PROFILE` (known value) else user `ollama.contextProfile` else `default`; project files are ignored                                         |
-| Embedding model  | `CORAL_EMBEDDING_MODEL` (nonempty trimmed) else project `retrieval.embeddingModel` else `nomic-embed-text`                                                |
-| Tool profile     | User + project `tools.disabled` union; project `tools.localTask` and `tools.localGitWrite` override user; default `false`                                 |
-| Verify           | Project `verify.enabled` boolean (Ollama models only); otherwise `false`                                                                                  |
-| MCP servers      | User `mcp` only                                                                                                                                           |
-| Theme            | `--theme` > `prefs.json` > `coral-light` when the terminal reports a light background, else `coral-reef`                                                  |
-| Ollama host      | `--host` else `http://localhost:11434` (not `OLLAMA_HOST`)                                                                                                |
-| Model            | `--model` else resumed session's model else picker, which starts on user `ollama.defaultModel`                                                            |
-| Think requests   | `--no-think` else on                                                                                                                                      |
-| Permission mode  | `--yolo` else ask                                                                                                                                         |
+| Concern          | Winner                                                                                                                                                                                                |
+| ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Tool policy      | Built-in defaults ← user `permissions` (may loosen defaults) ← project `permissions` (**tighten only**)                                                                                               |
+| Local prompt cap | `CORAL_MAX_PROMPT_TOKENS` (integer `> 0`) **replaces** `context.maxPromptTokens`; project can lower the user value (or the model's default), not raise it                                             |
+| Context ceiling  | `CORAL_NUM_CTX` (integer `> 0`) **replaces** `context.maxNumCtx`; project `context.maxNumCtx` can tighten user `context.maxNumCtx` but cannot raise it                                                |
+| Context profile  | `CORAL_CONTEXT_PROFILE` (known value) else user `ollama.contextProfile` else `default`; project files are ignored                                                                                     |
+| Embedding model  | `CORAL_EMBEDDING_MODEL` (nonempty trimmed) else project `retrieval.embeddingModel` else `nomic-embed-text`                                                                                            |
+| Tool profile     | User + project `tools.disabled` union; project `tools.localTask` and `tools.localGitWrite` override user; default `false`                                                                             |
+| Verify           | Project `verify.enabled` boolean (Ollama models only); otherwise `false`                                                                                                                              |
+| MCP servers      | User `mcp` only                                                                                                                                                                                       |
+| Theme            | `--theme` > `prefs.json` > `coral-light` when the terminal reports a light background, else `coral-reef`                                                                                              |
+| Ollama host      | `--host` else `http://localhost:11434` (not `OLLAMA_HOST`)                                                                                                                                            |
+| Model            | TUI: `--model` else resumed session's model else picker (starts on user `ollama.defaultModel`); ACP: `session/resume` keeps the saved session's model and `--model` sets the new-session default only |
+| Think requests   | `--no-think` else on                                                                                                                                                                                  |
+| Permission mode  | `--yolo` else ask                                                                                                                                                                                     |
 
 Project policy rank: `always_allow` < `require_approval` < `always_deny`. A clone can deny `bash`; it cannot silently make a user-gated tool `always_allow`. Unknown tool names (including `mcp__…` you have not set) default to `require_approval`.
 
@@ -46,15 +46,15 @@ Project policy rank: `always_allow` < `require_approval` < `always_deny`. A clon
 
 Coral does **not** live-reload JSON on an existing Agent:
 
-| Section                      | When resolved                                                  |
-| ---------------------------- | -------------------------------------------------------------- |
-| Permissions + tools + verify | Agent construction                                             |
-| MCP config snapshot          | Interactive session hook mount (app start)                     |
-| Local prompt cap             | With the context window                                        |
-| Context window               | First need for this Agent/model; `/model` re-resolves          |
-| Retrieval / embedding        | Whenever an indexer is constructed (`search_code` or `/index`) |
+| Section                      | When resolved                                                                                                                                               |
+| ---------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Permissions + tools + verify | Agent construction                                                                                                                                          |
+| MCP config snapshot          | Interactive session hook mount (app start)                                                                                                                  |
+| Local prompt cap             | With the context window                                                                                                                                     |
+| Context window               | First need for this Agent/model; `/model` re-resolves                                                                                                       |
+| Retrieval / embedding        | Whenever an indexer is constructed (`search_code` or `/index`), and during context sizing (first need and `/model`) to gate `search_code` for Ollama models |
 
-`/new` and `/clear` keep the same Agent, so they do **not** re-read `.coral.json`. Restart Coral (or replace the Agent via resume/model flows that construct a new one) to pick up permission file edits. When `/mcp` lists at least one server, the footer says `Config changes require a new Coral session.`
+`/new` and `/clear` keep the same Agent. `/model` switches models in place, re-evaluates context limits and checks embedding availability for local models. To pick up changes to `permissions`, `tools` or `verify`, restart Coral or replace the Agent by resuming or forking a session. Restart Coral to apply MCP configuration changes. `/new` keeps the current MCP configuration.
 
 Empty `mcp: {}` (object without a `servers` object) yields issue `mcp.servers must be an object`. Working directory for launches is always your home folder; there is no `launchCwd` JSON field.
 
@@ -313,15 +313,25 @@ Coral-owned reads in `src/`:
 | `CORAL_MAX_PROMPT_TOKENS` | Used only when it is a whole decimal number `> 0`; anything else (`128k`, `1e5`) is ignored. Otherwise falls back to user `context.maxPromptTokens` (or the model's default), lowered by a smaller project value. Local models only; bounded by the window minus response reserve                                                            |
 | `CORAL_CONTEXT_PROFILE`   | `safe`, `default`, or `aggressive`. Overrides user `ollama.contextProfile` for models with a [measured window](#measured-windows). An empty or unknown value is ignored                                                                                                                                                                      |
 | `CORAL_EMBEDDING_MODEL`   | Trimmed nonempty wins over project embedding model                                                                                                                                                                                                                                                                                           |
-| `ANTHROPIC_API_KEY`       | Enables `anthropic/<id>` models and lists them in the picker. Read when models are first listed or a hosted model is first used, and again after the provider rejects it                                                                                                                                                                     |
-| `OPENAI_API_KEY`          | Enables `openai/<id>` models and lists them in the picker. Read when models are first listed or a hosted model is first used, and again after the provider rejects it                                                                                                                                                                        |
+| `CORAL_REDUCED_MOTION`    | `1`, `true`, or `yes` (case-insensitive) asks for calmer TUI rendering (same as `TERM=dumb`)                                                                                                                                                                                                                                                 |
+| `CORAL_KITTY_KEYBOARD`    | `1` opts in to the Kitty keyboard protocol in the TUI (off by default)                                                                                                                                                                                                                                                                       |
+| `CORAL_HYPERLINKS`        | `1` opts in to OSC 8 file hyperlinks in the TUI (ignored when `SSH_CONNECTION` is set)                                                                                                                                                                                                                                                       |
+| `ANTHROPIC_API_KEY`       | Enables `anthropic/<id>` models and lists them when models are listed; re-read after the provider rejects it (see below)                                                                                                                                                                                                                     |
+| `OPENAI_API_KEY`          | Enables `openai/<id>` models and lists them when models are listed; re-read after the provider rejects it (see below)                                                                                                                                                                                                                        |
 | `AGENTS_HOME`             | Shared Agents directory; defaults to `~/.agents`. A leading `~` is your home folder, and a relative value resolves against it. Personal skills use `skills/`, and standing instructions use `AGENTS.md`                                                                                                                                      |
 
 On Linux, hosted credentials can also be stored in the desktop keyring with
 `secret-tool`, using attributes `application coral` and `provider anthropic` or
 `provider openai`. Environment variables take precedence over keyring entries.
 
-No other `CORAL_*` variables are read by the product. Coral does not read `OLLAMA_HOST`, `ANTHROPIC_BASE_URL`, or `OPENAI_BASE_URL`; hosted requests always go to the official APIs.
+When either hosted key is available (in the environment or Linux keyring), Coral
+contacts that provider's model-list endpoint before any hosted model is selected
+(no prompt or workspace code is sent): in the startup model picker, `/model`,
+`coral models`, and ACP `session/new`, `session/resume`, and model/control
+config changes (`model`, `coral.thinking`, `coral.contextProfile`). ACP
+`coral.runtime-mode` and `coral.effort` updates skip model listing. Context sizing and task planning restrict model lists to Ollama. Looking up an individual hosted model can still request metadata from its provider.
+
+No other user-configured `CORAL_*` variables are read by the product (`CORAL_JOB_PROCESS_TOKEN` is set internally by the durable-task supervisor on spawned processes to track owned process groups). Coral does not read `OLLAMA_HOST`, `ANTHROPIC_BASE_URL`, or `OPENAI_BASE_URL`; hosted requests always go to the official APIs.
 `AGENTS_HOME` is separate from `CORAL_HOME` and is not relocated with it.
 
 MCP `passEnv` names are read from `process.env` at launch. **Unset** names disable that server for the session. An empty string is not treated as missing.
@@ -336,9 +346,10 @@ Default root: `~/.coral`. Directories `0o700`, session/trust/index files typical
 
 | Path                                            | Contents                                                                                                              |
 | ----------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
-| `sessions/<8hex>.json`                          | Authoritative conversations, todos, bounded undo/redo                                                                 |
+| `sessions/<8hex>.json`                          | Authoritative conversations, `sessionCost`, todos, bounded undo/redo                                                  |
+| `sessions/leases.sqlite`                        | Exclusive owner-token leases for active ACP sessions and serialized session write lock (`0o600`)                      |
 | `history.jsonl`                                 | Append-only prompt history; navigation uses newest 500 valid rows                                                     |
-| `prefs.json`                                    | Whole-file last-writer-wins; `theme`                                                                                  |
+| `prefs.json`                                    | Whole-file last-writer-wins; reads `theme`, `vim`, `notifications`, and `keybindings` (writes `theme` and `vim`)      |
 | `telemetry.d/<uuid>.json`                       | Immutable per-Agent-lifetime reliability counters                                                                     |
 | `eval-telemetry.d/<uuid>.json`                  | Eval harness only (`npm run eval -- --save-telemetry`), not the interactive CLI                                       |
 | `eval-runs/<timestamp>-<id>.jsonl`              | Eval harness only: the finished reps of a run in progress, removed once its report prints                             |
@@ -351,7 +362,7 @@ Default root: `~/.coral`. Directories `0o700`, session/trust/index files typical
 
 Durable tasks also use `jobs/control/` for their locks and a private directory, `/tmp/coral-jobs-<uid>-<hash>/`, for the control socket and a launch log while the supervisor starts; one supervisor serves each `CORAL_HOME`.
 
-Multiple Coral processes may share one `CORAL_HOME`. Session discovery scans files (a stale index cannot hide a session). Same session ID: the second process to save continues under a new ID. Telemetry deltas and per-launch trust avoid unrelated lost updates. Preferences are whole-file LWW. History is not rewritten on ordinary reads.
+Multiple Coral processes may share one `CORAL_HOME`. Session discovery scans files (a stale index cannot hide a session). Same session ID: while another process holds an active lease in `sessions/leases.sqlite` (an open ACP session), saves and renames for that ID are **refused** (`session_in_use`); otherwise, if another Coral process saved that ID since this process loaded or last wrote it (`session_changed`), the TUI leaves the file on disk untouched and saves its own conversation under a new ID. Telemetry deltas and per-launch trust avoid unrelated lost updates. Preferences are whole-file LWW. History is not rewritten on ordinary reads.
 
 Retrieval uses SQLite WAL and a bounded busy wait. Older `retrieval/v2/spaces/<64-hex>.sqlite` and `<64-hex>.chunks-v2.sqlite` files remain untouched; current Coral builds a separate cache on the first search or `/index`. Coral does not delete old caches while another process might have them open. Opening an index removes the rows of task worktrees and eval workspaces that no longer exist. To drop indexes: quit every Coral, then remove files under `CORAL_HOME/retrieval/`.
 

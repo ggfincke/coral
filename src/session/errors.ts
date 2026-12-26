@@ -48,7 +48,7 @@ export class SessionPersistenceError extends Error
 // a failed file write, w/ the system's own reason such as a full disk
 export function sessionWriteError(
   error: unknown,
-  sessionId?: string
+  sessionId: string
 ): SessionPersistenceError
 {
   return new SessionPersistenceError(

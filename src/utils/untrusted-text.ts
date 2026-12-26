@@ -29,10 +29,7 @@ function isInvisibleFormatChar(code: number): boolean
 
 function isHiddenChar(code: number): boolean
 {
-  return (
-    (isUnsafeTerminalControl(code) && code !== 0x09 && code !== 0x0a) ||
-    isInvisibleFormatChar(code)
-  )
+  return isUnsafeTerminalControl(code) || isInvisibleFormatChar(code)
 }
 
 function isCsiIntermediate(char: string | undefined): boolean

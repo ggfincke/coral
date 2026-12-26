@@ -312,24 +312,20 @@ function writeSessionData(
   const staged = stageSession(id, path, encoded.data)
   try
   {
-    withSessionWriteLock(
-      lease,
-      () =>
+    withSessionWriteLock(lease ?? id, () =>
+    {
+      check?.()
+      const cache = cacheForDirectory(dirname(path))
+      try
       {
-        check?.()
-        const cache = cacheForDirectory(dirname(path))
-        try
-        {
-          staged.commit()
-        }
-        finally
-        {
-          cache.entries.delete(path)
-          cache.generation++
-        }
-      },
-      lease ? undefined : id
-    )
+        staged.commit()
+      }
+      finally
+      {
+        cache.entries.delete(path)
+        cache.generation++
+      }
+    })
   }
   finally
   {

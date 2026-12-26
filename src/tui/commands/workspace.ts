@@ -247,7 +247,8 @@ const indexCommand: Command = {
           formatIndexError(
             failure.embeddingModel,
             failure.message,
-            failure.missingModel
+            failure.missingModel,
+            ctx.host
           )
         )
       )

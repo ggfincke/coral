@@ -393,7 +393,6 @@ function controller(
     listModels?: (
       signal?: AbortSignal
     ) => Promise<import('../../src/types/inference.js').Model[]>
-    loadSession?: typeof loadSession
     saveTurn?: typeof saveProviderSession
     saveMetadata?: typeof saveProviderSessionMetadata
     retryTurn?: typeof retryProviderSessionSave

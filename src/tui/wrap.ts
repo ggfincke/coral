@@ -69,13 +69,15 @@ export function center(line: string, width: number): string
   return ' '.repeat(leftPad) + line + ' '.repeat(rightPad)
 }
 
-// soft-wrap opts (break on spaces, keep leading/trailing space) shared by
-// markdown folding
-export const SOFT_WRAP_OPTIONS = {
-  hard: false,
-  trim: false,
-  wordWrap: true,
-} as const
+// wrap w/o losing a character; words wider than a row break across rows
+export function foldExact(text: string, width: number): string[]
+{
+  return wrapAnsi(text, Math.max(width, 1), {
+    hard: true,
+    trim: false,
+    wordWrap: true,
+  }).split('\n')
+}
 
 // normalize formatted content before viewport slicing so every row is counted
 export function physicalLines(lines: string[], width: number): string[]
@@ -94,14 +96,7 @@ export function physicalLines(lines: string[], width: number): string[]
       out.push(line)
       continue
     }
-    for (const wrapped of wrapAnsi(line, maxWidth, {
-      hard: true,
-      trim: false,
-      wordWrap: true,
-    }).split('\n'))
-    {
-      out.push(wrapped)
-    }
+    for (const wrapped of foldExact(line, maxWidth)) out.push(wrapped)
   }
   return out
 }

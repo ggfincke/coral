@@ -4,7 +4,6 @@
 import { createHash } from 'node:crypto'
 import { join } from 'node:path'
 import { coralHomePath } from '../utils/coral-home.js'
-import { isPlainObject } from '../utils/guards.js'
 import { readJsonObjectFile, writeJsonFile } from '../utils/json.js'
 
 const TRUST_FILE_VERSION = 1
@@ -24,16 +23,12 @@ export interface McpLaunchDescriptor
   yoloTools: string[]
 }
 
-interface McpTrustEntry
-{
-  fingerprint: string
-  approvedAt: string
-}
-
-interface McpTrustSidecar extends McpTrustEntry
+interface McpTrustSidecar
 {
   version: number
   alias: string
+  fingerprint: string
+  approvedAt: string
 }
 
 // one record per approved launch, so approving a server under one PATH does not
@@ -49,26 +44,17 @@ function legacySidecarPath(alias: string): string
   return join(coralHomePath('mcp-trust.d'), `${alias}.json`)
 }
 
-function isTrustEntry(value: unknown): value is McpTrustEntry
+function isTrustSidecar(
+  value: Record<string, unknown>,
+  alias: string
+): boolean
 {
   return (
-    isPlainObject(value) &&
+    value.version === TRUST_FILE_VERSION &&
+    value.alias === alias &&
     typeof value.fingerprint === 'string' &&
     FINGERPRINT_PATTERN.test(value.fingerprint) &&
     typeof value.approvedAt === 'string'
-  )
-}
-
-function isTrustSidecar(
-  value: unknown,
-  alias: string
-): value is McpTrustSidecar
-{
-  return (
-    isPlainObject(value) &&
-    value.version === TRUST_FILE_VERSION &&
-    value.alias === alias &&
-    isTrustEntry(value)
   )
 }
 
@@ -80,7 +66,11 @@ function sidecarApproves(
 ): boolean
 {
   const value = readJsonObjectFile(path)
-  return isTrustSidecar(value, alias) && value.fingerprint === fingerprint
+  return (
+    value !== undefined &&
+    isTrustSidecar(value, alias) &&
+    value.fingerprint === fingerprint
+  )
 }
 
 export function fingerprintMcpLaunch(descriptor: McpLaunchDescriptor): string

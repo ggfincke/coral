@@ -22,12 +22,13 @@ import {
   type MemoryKind,
 } from '../config/memory-budget.js'
 import { resolvePreferredLocalModel } from '../config/model-controls.js'
+import { resolveStartupModel } from '../config/startup-model.js'
 import { OllamaClient } from '../ollama/client.js'
 import { parseModelRef } from '../providers/model-ref.js'
 import { formatElapsed } from '../tui/shell/metrics.js'
 import type { Model } from '../types/inference.js'
 import { formatBytes } from '../utils/bytes.js'
-import { toErrorMessage } from '../utils/errors.js'
+import { ollamaCommandHint, toErrorMessage } from '../utils/errors.js'
 import { sanitizeUntrustedText } from '../utils/untrusted-text.js'
 import type { CliOptions } from './args.js'
 import { onClosedOutput } from './closed-output.js'
@@ -96,7 +97,7 @@ async function calibrate(
   const setup = await prepareCalibration(
     deps,
     options.host,
-    (installed) => options.model ?? startupModel(installed),
+    (installed) => options.model ?? startupModel(installed, options.host),
     memory
   )
   if (options.dryRun)
@@ -149,10 +150,13 @@ function finish(
 }
 
 // the model a plain coral launch would offer first
-function startupModel(installed: readonly Model[]): string
+function startupModel(installed: readonly Model[], host: string): string
 {
   const model = resolvePreferredLocalModel(installed)
-  if (!model) throw new Error('No installed model found. Run: ollama pull')
+  if (!model)
+    throw new Error(
+      `No local chat model found. Run ${ollamaCommandHint('pull', resolveStartupModel(), host)}.`
+    )
   return model
 }
 
@@ -232,7 +236,7 @@ function describeProgress(
     case 'window dropped':
       return `${windowName(event.window)} dropped during its questions: ${event.reason}`
     case 'left loaded':
-      return `Left ${event.running} loaded, since this run cannot prove it loaded it. Run ollama stop to unload it.`
+      return `Left ${event.running} loaded because another client may be using Ollama. Only unload when idle. ${event.stopHint}`
   }
 }
 

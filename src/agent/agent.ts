@@ -25,7 +25,7 @@ import { EMPTY_SKILL_INDEX, type SkillIndex } from '../skills/types.js'
 import { type SubagentResult, type SubagentRunner } from '../tools/subagent.js'
 import { DEFAULT_OLLAMA_HOST } from '../ollama/host.js'
 import { isMissingShowRoute } from '../ollama/client.js'
-import { modelLookupKey } from '../ollama/model-name.js'
+import { matchesModelName } from '../ollama/model-name.js'
 import { resolveRetrievalConfig } from '../retrieval/config.js'
 import {
   buildSystemPrompt,
@@ -112,11 +112,7 @@ import {
   ACTION_NUDGE_MESSAGE,
 } from './loop/response-repair.js'
 import { CutReply, type ReplyText } from './loop/cut-reply.js'
-import {
-  DoomLoopDetector,
-  describeDoomLoop,
-  type DoomLoopTrip,
-} from './loop/doom-loop.js'
+import { DoomLoopDetector, describeDoomLoop } from './loop/doom-loop.js'
 import {
   buildVerifyPrompt,
   buildVerifyReprompt,
@@ -187,7 +183,7 @@ import {
   observedPromptScale,
   promptAteReserve,
   replyTokenLimit,
-  requestBudgetCapacity,
+  requestBudgetOverflowCode,
   RequestBudgetError,
   effectiveWindow,
   effectiveProfiles,
@@ -231,6 +227,17 @@ const LOCAL_GIT_WRITE_TOOLS: ReadonlySet<string> = new Set([
 
 // any of these at the cwd root marks a project the TypeScript server can serve
 const TS_PROJECT_MARKERS = ['tsconfig.json', 'jsconfig.json', 'package.json']
+
+const EMPTY_TOKEN_USAGE = {
+  timedPromptTokens: 0,
+  timedCompletionTokens: 0,
+  promptTokens: 0,
+  completionTokens: 0,
+  promptEvalDurationNs: 0,
+  evalDurationNs: 0,
+  cachedPromptTokens: 0,
+  droppedThinkingBlocks: 0,
+}
 
 function mergeReliabilityStats(
   base: ReliabilityStats | undefined,
@@ -382,7 +389,7 @@ export class Agent
   // set once /api/tags is known to lack the embedding model search_code needs
   private embeddingModelMissing = false
   // derive lookup, schemas, names, and token cost from one immutable profile
-  private toolCatalog!: ToolCatalog
+  private toolCatalog: ToolCatalog
   private maxIterations?: number
   // hosted output cap from model metadata; undefined means a local model
   private hostedOutputTokens?: number
@@ -401,14 +408,7 @@ export class Agent
   // accepted model choices, so a lookup that began before one cannot undo it
   private modelChoices = 0
   private contextResolutionAbort?: AbortController
-  private timedPromptTokens = 0
-  private timedCompletionTokens = 0
-  private totalPromptTokens = 0
-  private totalCompletionTokens = 0
-  private totalPromptEvalDurationNs = 0
-  private totalEvalDurationNs = 0
-  private totalCachedPromptTokens = 0
-  private totalDroppedThinkingBlocks = 0
+  private tokenUsage = { ...EMPTY_TOKEN_USAGE }
   // pinned window sent as options.num_ctx, held constant so Ollama does not
   // reload the runner per session; 0 until resolved
   private contextWindowSize = 0
@@ -518,7 +518,7 @@ export class Agent
         tool.name === 'skill' ? createSkillTool(this.skills) : tool
       )
     this.permissions = options.permissions ?? resolvePermissions(this.cwd)
-    this.wireToolCatalog()
+    this.toolCatalog = this.createToolCatalog()
     this.maxIterations = options.maxIterations
     this.verifyEditsFromProject = options.verifyEdits === undefined
     this.verifyEdits =
@@ -885,10 +885,7 @@ export class Agent
   }): void
   {
     this.lifecycleAbort.signal.throwIfAborted()
-    if (this.acceptedTurn)
-    {
-      throw new Error('Cannot restore compaction metrics during an active turn')
-    }
+    this.assertNoAcceptedTurn('restore compaction metrics')
     this.state.restoreSuccessfulCompactionMetrics(metrics)
   }
 
@@ -1110,6 +1107,7 @@ export class Agent
     // stage fallible derivations before the synchronous model commit; the
     // prompt is rebuilt anyway, so the root listing refreshes w/ it
     const catalog = this.createToolCatalog([], nextModel)
+    const { maxPromptTokens } = resolveContextConfig(this.contextCwd)
     this.rootSummary = undefined
     this.fileNotices.clear()
     const nextSystem = this.buildSystemPair(
@@ -1130,8 +1128,9 @@ export class Agent
     this.nativeWindow = undefined
     this.thinkingOverride = this.contextProfile = undefined
     this.thinkMode = this.initialThinking
+    this.maxPromptTokens = maxPromptTokens
     this.requestPlanner = new RequestPlanner(
-      undefined,
+      maxPromptTokens,
       this.thinkMode !== false
     )
     this.toolCatalog = catalog
@@ -1140,10 +1139,6 @@ export class Agent
     this.renderer = undefined
     this.contextCap = undefined
     this.lastAcceptedRequestBudget = undefined
-    this.setMaxPromptTokens(
-      resolveContextConfig(this.contextCwd).maxPromptTokens
-    )
-    this.requestPlanner.setHostedOutputTokens(undefined)
     this.setPromptScale(1)
     this.lowestPromptScale = undefined
 
@@ -1387,18 +1382,19 @@ export class Agent
     timedCompletionTokens?: number
   }): void
   {
-    this.totalPromptTokens += usage.promptTokens
-    this.totalCompletionTokens += usage.completionTokens
-    this.totalCachedPromptTokens += usage.cachedPromptTokens ?? 0
-    this.totalDroppedThinkingBlocks += usage.droppedThinkingBlocks ?? 0
+    const totals = this.tokenUsage
+    totals.promptTokens += usage.promptTokens
+    totals.completionTokens += usage.completionTokens
+    totals.cachedPromptTokens += usage.cachedPromptTokens ?? 0
+    totals.droppedThinkingBlocks += usage.droppedThinkingBlocks ?? 0
     if (
       usage.promptEvalDurationNs &&
       Number.isFinite(usage.promptEvalDurationNs) &&
       usage.promptEvalDurationNs > 0
     )
     {
-      this.totalPromptEvalDurationNs += usage.promptEvalDurationNs
-      this.timedPromptTokens += usage.timedPromptTokens ?? usage.promptTokens
+      totals.promptEvalDurationNs += usage.promptEvalDurationNs
+      totals.timedPromptTokens += usage.timedPromptTokens ?? usage.promptTokens
     }
     if (
       usage.evalDurationNs &&
@@ -1406,45 +1402,20 @@ export class Agent
       usage.evalDurationNs > 0
     )
     {
-      this.totalEvalDurationNs += usage.evalDurationNs
-      this.timedCompletionTokens +=
+      totals.evalDurationNs += usage.evalDurationNs
+      totals.timedCompletionTokens +=
         usage.timedCompletionTokens ?? usage.completionTokens
     }
   }
 
-  getTokenUsage(): {
-    timedPromptTokens: number
-    timedCompletionTokens: number
-    promptTokens: number
-    completionTokens: number
-    promptEvalDurationNs: number
-    evalDurationNs: number
-    cachedPromptTokens: number
-    droppedThinkingBlocks: number
-  }
+  getTokenUsage(): typeof EMPTY_TOKEN_USAGE
   {
-    return {
-      timedPromptTokens: this.timedPromptTokens,
-      timedCompletionTokens: this.timedCompletionTokens,
-      promptTokens: this.totalPromptTokens,
-      completionTokens: this.totalCompletionTokens,
-      promptEvalDurationNs: this.totalPromptEvalDurationNs,
-      evalDurationNs: this.totalEvalDurationNs,
-      cachedPromptTokens: this.totalCachedPromptTokens,
-      droppedThinkingBlocks: this.totalDroppedThinkingBlocks,
-    }
+    return { ...this.tokenUsage }
   }
 
-  // reset usage after undo or redo so /status matches live history
   resetTokenUsage(): void
   {
-    this.timedPromptTokens = this.timedCompletionTokens = 0
-    this.totalPromptTokens = 0
-    this.totalCompletionTokens = 0
-    this.totalPromptEvalDurationNs = 0
-    this.totalEvalDurationNs = 0
-    this.totalCachedPromptTokens = 0
-    this.totalDroppedThinkingBlocks = 0
+    this.tokenUsage = { ...EMPTY_TOKEN_USAGE }
   }
 
   resetSessionMetrics(): void
@@ -1814,19 +1785,7 @@ export class Agent
   // prompt ceiling for a window under this Agent's output and prompt caps
   private promptLimitFor(window: number): number
   {
-    return requestBudgetCapacity(
-      window,
-      this.hostedOutputTokens,
-      this.maxPromptTokens,
-      this.thinkMode !== false,
-      this.promptScale
-    ).promptLimit
-  }
-
-  private setMaxPromptTokens(tokens: number | undefined): void
-  {
-    this.maxPromptTokens = tokens
-    this.requestPlanner.setMaxPromptTokens(tokens)
+    return this.requestPlanner.promptLimitFor(window)
   }
 
   private setPromptScale(scale: number): void
@@ -1958,18 +1917,10 @@ export class Agent
 
   private embeddingModelListed(models: readonly Model[]): boolean
   {
-    const key = modelLookupKey(resolveRetrievalConfig(this.cwd).embeddingModel)
+    const { embeddingModel } = resolveRetrievalConfig(this.cwd)
     return models.some((candidate) =>
-      [candidate.name, candidate.model].some(
-        (name) => typeof name === 'string' && modelLookupKey(name) === key
-      )
+      matchesModelName(candidate, embeddingModel)
     )
-  }
-
-  // rebuild the immutable tool snapshot after dynamic changes
-  private wireToolCatalog(dynamicTools: readonly Tool[] = []): void
-  {
-    this.toolCatalog = this.createToolCatalog(dynamicTools)
   }
 
   private refreshTools(): void
@@ -2082,9 +2033,9 @@ export class Agent
   // build the system prompt with the same wiring at construction and switch
   private buildSystemContent(
     model: string,
-    projectContextBudget = this.projectContextBudget(this.contextWindowSize),
-    catalog: ToolCatalog = this.toolCatalog,
-    projectContextSnapshot = this.captureProjectContext(projectContextBudget),
+    projectContextBudget: number,
+    catalog: ToolCatalog,
+    projectContextSnapshot: ProjectContextSnapshot,
     window = this.effectiveContextWindow
   ): string
   {
@@ -2680,8 +2631,6 @@ export class Agent
         let windowCut = false
         // a window cut that replanning w/ the measured prompt size can fix
         let replanCut = false
-        // retain the first doom-loop trip from this round
-        let doomTrip: DoomLoopTrip | null = null
 
         try
         {
@@ -3043,17 +2992,17 @@ export class Agent
                 doneReason,
                 promptTokens,
                 completionTokens,
-                totalPromptTokens: this.totalPromptTokens,
-                totalCompletionTokens: this.totalCompletionTokens,
+                totalPromptTokens: this.tokenUsage.promptTokens,
+                totalCompletionTokens: this.tokenUsage.completionTokens,
                 contextTokens: requestBudget.promptTokens,
                 cachedPromptTokens,
                 cacheWriteTokens: chunk.cache_write_count,
-                totalCachedPromptTokens: this.totalCachedPromptTokens,
+                totalCachedPromptTokens: this.tokenUsage.cachedPromptTokens,
                 promptEvalDurationNs,
                 evalDurationNs,
                 ...(loadDurationNs !== undefined ? { loadDurationNs } : {}),
-                totalPromptEvalDurationNs: this.totalPromptEvalDurationNs,
-                totalEvalDurationNs: this.totalEvalDurationNs,
+                totalPromptEvalDurationNs: this.tokenUsage.promptEvalDurationNs,
+                totalEvalDurationNs: this.tokenUsage.evalDurationNs,
                 ...(firstTokenMs !== undefined ? { firstTokenMs } : {}),
                 ...(firstThinkingMs !== undefined ? { firstThinkingMs } : {}),
                 ...(firstContentMs !== undefined ? { firstContentMs } : {}),
@@ -3468,7 +3417,6 @@ export class Agent
         this.reliabilityStats.validationFailures +=
           outcome.reliability.validationFailures
         this.reliabilityStats.editRepairs += outcome.reliability.editRepairs
-        if (outcome.doomTrip && !doomTrip) doomTrip = outcome.doomTrip
 
         const toolResults = [...outcome.toolResults]
         const projectRound = () =>
@@ -3506,15 +3454,12 @@ export class Agent
         {
           saveSpoken()
           this.lastRequestBudget = projectedRound
-          try
-          {
-            assertRequestBudget(projectedRound)
-          }
-          catch (err)
-          {
-            return fail(toError(err))
-          }
-          return fail(new Error('Tool result exceeded its request budget'))
+          return fail(
+            new RequestBudgetError(
+              requestBudgetOverflowCode(projectedRound),
+              projectedRound
+            )
+          )
         }
         this.pushMessages([assistantMessage, ...toolResults])
         if (compactedDuringReserve)
@@ -3534,14 +3479,14 @@ export class Agent
         // before the doom prompt, which can stay open for a long time
         events.onToolRound?.()
         // pause for user confirmation when the interactive loop shows a stuck pattern
-        if (doomTrip && events.onDoomLoop)
+        if (outcome.doomTrip && events.onDoomLoop)
         {
           this.reliabilityStats.doomLoopTrips++
           let proceed: boolean
           try
           {
             proceed = await raceAbort(
-              events.onDoomLoop(describeDoomLoop(doomTrip)),
+              events.onDoomLoop(describeDoomLoop(outcome.doomTrip)),
               signal
             )
           }

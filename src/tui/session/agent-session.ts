@@ -553,7 +553,6 @@ export class SessionTitleGenerator
   offer(
     meta: SessionMeta,
     model: string,
-    signal?: AbortSignal,
     numCtx?: number,
     client = this.dependencies.client
   ): void
@@ -578,19 +577,16 @@ export class SessionTitleGenerator
     const sampledTitle = stored.meta.title
     void this.cancel()
     const controller = new AbortController()
-    const titleSignal = signal
-      ? AbortSignal.any([signal, controller.signal])
-      : controller.signal
     const task = requestSessionTitle(
       client,
       model,
       exchange,
-      titleSignal,
+      controller.signal,
       numCtx
     )
       .then((title) =>
       {
-        if (!title || titleSignal.aborted) return
+        if (!title || controller.signal.aborted) return
         // re-check right before applying: renames mid-flight always win
         const current = loadSession(meta.id)
         if (!current || current.meta.title !== sampledTitle) return

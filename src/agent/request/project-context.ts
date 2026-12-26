@@ -6,7 +6,6 @@ import { basename, dirname, join, relative } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 import { createIgnoredEntrySet } from '../../shared/ignored-entries.js'
 import {
-  compareProjectTreeEntries,
   formatProjectTreeEntryName,
   shouldIncludeProjectTreeEntry,
 } from '../../shared/project-tree.js'
@@ -212,7 +211,7 @@ function formatRootSummary(cwd: string, root: RootEntry[] | null): string
   }
   const visible = root
     .filter((entry) => shouldIncludeProjectTreeEntry(entry, IGNORED_ENTRIES))
-    .sort(compareProjectTreeEntries)
+    .sort((a, b) => a.name.localeCompare(b.name))
   const entries = visible.slice(0, MAX_ROOT_ENTRIES).map(formatRootEntryName)
   const suffix = visible.length > MAX_ROOT_ENTRIES ? ' (truncated)' : ''
   const summary = entries.length > 0 ? entries.join(', ') : '(empty)'
@@ -353,25 +352,9 @@ export function renderProjectContext(
   options: ProjectContextOptions = {}
 ): string
 {
-  const maxTotalChars = totalCharBudget(options)
-  if (maxTotalChars === 0 || snapshot.files.length === 0) return ''
-
-  const sections: string[] = []
-  let used = 0
-  // charge formatting and truncation markers against the same cap
-  for (const file of snapshot.files)
-  {
-    const separator = sections.length > 0 ? 2 : 0
-    const remaining = maxTotalChars - used - separator
-    if (remaining <= 0) break
-    const rendered = renderContextFile(file, remaining)
-    if (!rendered.text) break
-    sections.push(rendered.text)
-    used += separator + rendered.text.length
-    if (rendered.truncated) break
-  }
-
-  return sections.join('\n\n')
+  // capture stops at the first instruction file it can load
+  const file = snapshot.files.at(0)
+  return file ? renderContextFile(file, totalCharBudget(options)).text : ''
 }
 
 // gather available project context into one bounded block

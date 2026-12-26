@@ -3,7 +3,8 @@
 
 import {
   isEmbeddingOnlyModel,
-  resolveModelControls,
+  resolveHostedModelControls,
+  resolveLocalModelControls,
   resolvePreferredLocalModel,
   sortLocalChatModels,
   type ContextProfile,
@@ -156,10 +157,7 @@ export async function collectModelInventory(
   const readRunning =
     options.readRunning ??
     ((abortSignal?: AbortSignal) =>
-      readOllamaRunningModels(host, abortSignal, {
-        timeoutMs: PS_TIMEOUT_MS,
-        ttlMs: 0,
-      }))
+      readOllamaRunningModels(host, abortSignal, PS_TIMEOUT_MS))
 
   const [listed, running] = await Promise.all([
     listByBackend(requestSignal),
@@ -274,10 +272,7 @@ export async function collectModelDetails(
     const readRunning =
       options.readRunning ??
       ((abortSignal?: AbortSignal) =>
-        readOllamaRunningModels(host, abortSignal, {
-          timeoutMs: PS_TIMEOUT_MS,
-          ttlMs: 0,
-        }))
+        readOllamaRunningModels(host, abortSignal, PS_TIMEOUT_MS))
 
     const [tagsResult, psResult] = await Promise.all([
       listOllama(batchSignal).then(
@@ -341,12 +336,12 @@ export async function collectModelDetails(
             reason: 'Embedding models cannot be used for chat',
           }
         }
-        if (ollamaError !== undefined)
+        if (ollamaError !== undefined || !ollamaModels || !memoryPromise)
         {
           return {
             name,
             provenance: 'unavailable',
-            reason: ollamaError,
+            reason: ollamaError ?? 'Unable to inspect Ollama models',
           }
         }
 
@@ -373,7 +368,7 @@ export async function collectModelDetails(
           return entry
         }
 
-        const controls = await resolveModelControls(
+        const controls = await resolveLocalModelControls(
           {
             model: name,
             cwd: options.cwd,
@@ -413,11 +408,10 @@ export async function collectModelDetails(
       }
 
       // only the caller's cancel ends the batch; a slow lookup marks its model
-      const controls = await resolveModelControls(
+      const controls = await resolveHostedModelControls(
         {
           model: name,
           cwd: options.cwd,
-          host,
           showModel: (target) => showHosted(target, itemSignal),
         },
         signal

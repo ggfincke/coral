@@ -59,8 +59,8 @@ export function formatAutoCompactionResult(result: CompactionResult): string
   if (result.type === 'pruned')
   {
     const savedTokens = result.beforeTokens - result.afterTokens
-    const toolResults = result.prunedResults ?? 0
-    const reasoning = result.prunedThinking ?? 0
+    const toolResults = result.removedToolResults ?? 0
+    const reasoning = result.removedReasoning ?? 0
     const details = [
       ...(toolResults > 0 || reasoning === 0
         ? [pluralize(toolResults, 'old tool result')]

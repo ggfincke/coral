@@ -4,6 +4,16 @@
 // prefix that marks a failed call in stored history; history keeps no flag
 const STORED_TOOL_ERROR_PREFIX = 'Error: '
 
+// keep overflow advice consistent when a tool or a later history pass cuts a result
+export function truncationGuidance(toolName?: string): string
+{
+  if (toolName === 'read_file')
+    return 'use offset and limit to read a smaller range'
+  if (toolName === 'git_diff')
+    return 'narrow the scope (e.g. diff a specific path) to see the rest'
+  return 'narrow the scope or request a smaller range to see the rest'
+}
+
 // stored tool message text: the error first, then any output the tool produced
 export function formatStoredToolResult(
   output: string,

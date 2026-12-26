@@ -10,35 +10,35 @@ TUI labels (Read, Write, Shell, …) are display only.
 
 ## Catalog at a glance
 
-| Name          | Default policy   | Path gate            | Subagent | Parallel | Approval notes                      |
-| ------------- | ---------------- | -------------------- | -------- | -------- | ----------------------------------- |
-| `read_file`   | always_allow     | `path`               | yes      | yes      | Outside workspace still prompts     |
-| `write_file`  | require_approval | `path`               | no       | no       | Outside workspace: not undoable     |
-| `edit_file`   | require_approval | `path`               | no       | no       | Exact match; optional `replace_all` |
-| `grep`        | always_allow     | `path` (default `.`) | yes      | yes      | Needs `rg`                          |
-| `glob`        | always_allow     | `path` (default `.`) | yes      | yes      | Needs `rg`                          |
-| `list_files`  | always_allow     | `path` (default `.`) | yes      | yes      | Tree, depth cap 5                   |
-| `search_code` | always_allow     | no                   | yes      | no       | Local embedding index               |
-| `skill`       | always_allow     | no                   | yes      | yes      | Discovered instruction files only   |
-| `code_intel`  | always_allow     | `path`               | yes      | no       | TS/JS LSP                           |
-| `bash`        | require_approval | no                   | no       | no       | Not sandboxed                       |
-| `git_status`  | always_allow     | no                   | yes      | yes      |                                     |
-| `git_diff`    | always_allow     | `path`, `ref`        | yes      | yes      |                                     |
-| `git_log`     | always_allow     | `path`               | yes      | yes      |                                     |
-| `git_add`     | require_approval | `paths`              | no       | no       |                                     |
-| `git_commit`  | require_approval | no                   | no       | no       | Staged only                         |
-| `git_switch`  | require_approval | no                   | no       | no       |                                     |
-| `git_push`    | require_approval | no                   | no       | no       | 5 min timeout                       |
-| `task`        | always_allow     | no                   | no       | no       | Spawns read-only child              |
-| `todo_write`  | always_allow     | no                   | no       | no       | Primary session only                |
+| Name          | Default policy   | Path gate            | Subagent | Parallel | Approval notes                                         |
+| ------------- | ---------------- | -------------------- | -------- | -------- | ------------------------------------------------------ |
+| `read_file`   | always_allow     | `path`               | yes      | yes      | Outside workspace still prompts                        |
+| `write_file`  | require_approval | `path`               | no       | no       | Outside workspace: not undoable                        |
+| `edit_file`   | require_approval | `path`               | no       | no       | Exact match; optional `replace_all`                    |
+| `grep`        | always_allow     | `path` (default `.`) | yes      | yes      | Needs `rg`                                             |
+| `glob`        | always_allow     | `path` (default `.`) | yes      | yes      | Needs `rg`                                             |
+| `list_files`  | always_allow     | `path` (default `.`) | yes      | yes      | Tree, depth cap 5                                      |
+| `search_code` | always_allow     | no                   | yes      | no       | Local embedding index                                  |
+| `skill`       | always_allow     | no                   | no       | yes      | Discovered instruction files only; in `exec` read-only |
+| `code_intel`  | always_allow     | `path`               | yes      | no       | TS/JS LSP                                              |
+| `bash`        | require_approval | no                   | no       | no       | Not sandboxed                                          |
+| `git_status`  | always_allow     | no                   | yes      | yes      |                                                        |
+| `git_diff`    | always_allow     | `path`, `ref`        | yes      | yes      |                                                        |
+| `git_log`     | always_allow     | `path`               | yes      | yes      |                                                        |
+| `git_add`     | require_approval | `paths`              | no       | no       |                                                        |
+| `git_commit`  | require_approval | no                   | no       | no       | Staged only                                            |
+| `git_switch`  | require_approval | no                   | no       | no       |                                                        |
+| `git_push`    | require_approval | no                   | no       | no       | 5 min timeout                                          |
+| `task`        | always_allow     | no                   | no       | no       | Spawns read-only child                                 |
+| `todo_write`  | always_allow     | no                   | no       | no       | Primary session only                                   |
 
 Ollama models do not get `task`, `git_add`, `git_commit`, `git_switch`, or `git_push` by default; see [Tool profiles](configuration.md#tool-profiles) for `tools.localTask` and `tools.localGitWrite`. They also do not get `search_code` while its embedding model is not pulled.
 
-Subagent set: the ten `yes` rows under Subagent. `coral exec --permission-profile read-only` uses that same set. `workspace-write` adds `write_file`, `edit_file`, `bash` only.
+Subagent set: the nine `yes` rows under Subagent (read-only `task` subagents omit `skill` and the skill catalog to keep their prompt bare). `coral exec --permission-profile read-only` uses those nine tools plus `skill` when skills are installed. `workspace-write` adds `write_file`, `edit_file`, `bash` only.
 
 A built-in tool that asks for approval by default refuses parameters it does not have before it asks. The others ignore them and say so in the result.
 
-Ripgrep timeout 15s. `grep` and `glob` read rg output as it streams and keep only the lines they show, at most 5 MiB of text; the rest is counted, so a large result returns the first hits and the real total. Git default timeout 10s except `git_add`, `git_commit`, `git_switch`, and `git_push` (5 min, since they run hooks or filters). Tool results fed to the model are capped at about 100,000 characters.
+Ripgrep timeout 15s. `grep` and `glob` read rg output as it streams and keep only the lines they show, at most 5 MiB of text; the rest is counted, so a large result returns the first hits and the real total. Git default timeout 10s except `git_add`, `git_commit`, `git_switch`, and `git_push` (5 min, since they run hooks or filters). Each tool result can use up to 40,000 characters for Ollama or 100,000 for hosted models. The remaining request budget can reduce either limit.
 
 ---
 
@@ -102,7 +102,7 @@ Each search refreshes the index (`refreshDeduped`). Snippets: at most 12 lines /
 
 Index path: `CORAL_HOME/retrieval/v2/spaces/<sha256>.chunks-v3.sqlite`. Space id is SHA-256 of a version string plus normalized Ollama host plus the embedding model's **manifest digest** from `/api/tags`. Missing/ambiguous digest fails closed (no reuse under a mutable tag). The chunker-version suffix isolates different chunk layouts. Older caches remain untouched; the first search or `/index` builds the new cache.
 
-Indexing limits: 2,000 files, 512 KiB per file, skip binaries, the `list_files` noise set, extra names `.coral` / `.coral-retrieval`, **reject symlinks**. Git repos use `git ls-files` (tracked files, plus untracked ones that are not ignored). Outside a repository, or in a folder that an outer repository ignores, `rg` lists the files and applies `.gitignore`. Any other git error fails the refresh and keeps the old index. Files in submodules and nested repositories are not indexed and do not show in the `@` picker; open that folder as the workspace to search it. When the index is incomplete, the result says so.
+Indexing limits: 2,000 files, 512 KiB per file, skip binaries, the `list_files` noise set (except tracked files under `build/`, `dist/`, `target/`, and `coverage/` in Git repos, which stay indexed), extra names `.coral` / `.coral-retrieval`, **reject symlinks**. Git repos use `git ls-files` (tracked files, plus untracked ones that are not ignored). Outside a repository, or in a folder that an outer repository ignores, `rg` lists the files and applies `.gitignore`. Any other git error fails the refresh and keeps the old index. Files in submodules and nested repositories are not indexed and do not show in the `@` picker; open that folder as the workspace to search it. When the index is incomplete, the result says so.
 
 TS/JS chunks follow top-level statements, preserving fitting declarations and leading comments. Oversized class declarations split at direct member boundaries so fitting methods stay whole. Parsing supports `.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, and `.cjs`; it uses the existing TypeScript parser lazily, without type checking or a language server. Incomplete syntax can use recovered boundaries when they still cover the source safely.
 
@@ -122,8 +122,9 @@ name only a file under `references/`. Lookup uses the same ASCII case-folded
 identity as slash commands.
 
 The tool is offered only when at least one skill is installed. It is
-read-only, parallel-safe, and available to read-only subagents. It
-never reads `scripts/` or executes package files. Missing, escaping,
+read-only and parallel-safe; `coral exec --permission-profile read-only`
+includes it, while read-only `task` subagents omit it (and the skill catalog)
+to keep their prompt bare. It never reads `scripts/` or executes package files. Missing, escaping,
 non-regular, and files over 1 MiB fail closed. Discovery, precedence, and
 collision diagnostics are documented in [Skills](skills.md).
 
@@ -135,7 +136,7 @@ collision diagnostics are documented in [Skills](skills.md).
 
 Coral offers this tool when the working directory contains `tsconfig.json`, `jsconfig.json`, or `package.json`. It uses the bundled `typescript-language-server`. **Required:** `operation` (`definition` | `references` | `hover` | `diagnostics`), `path`. Position ops need 1-based integer `line` and `character` ≥ 1 (UTF-16). Diagnostics needs path only. Unsupported path: `code_intel supports .ts, .tsx, .mts, .cts, .js, .jsx, .mjs, and .cjs files`. UTF-16 files are refused too. No service: `code_intel is unavailable in this session`.
 
-The server starts on first use, is shared with `task` subagents, and stops after 5 idle minutes or when the owning Agent disposes. Timeouts: 30s startup, 15s requests, 5s diagnostics (15s for the first answer after a start). `references` covers only the projects the server has loaded; use `grep` for a workspace-wide check. Diagnostics start with a note when no `tsconfig.json` or `jsconfig.json` includes the file. Other languages, code actions, rename, and workspace-wide diagnostics are out of scope. See [Architecture](architecture.md).
+The server starts on first use, is shared with `task` subagents, and stops after 5 idle minutes or when the owning Agent disposes. Timeouts: 30s startup, 15s requests, 5s diagnostics (15s for the first answer after a start). `references` covers only the projects the server has loaded; use `grep` for a workspace-wide check. Diagnostics start with a note when no `tsconfig.json` or `jsconfig.json` includes the file. The workspace path gate checks only `path`; if a workspace file or its `tsconfig.json` / `jsconfig.json` imports or references TS, JS, or JSON files outside the workspace, the language server still loads them, so `hover`, `diagnostics`, `definition`, and `references` on an in-workspace file can surface types (including literal constant values), diagnostics, or paths from those imported files without another prompt (see [Permissions](permissions.md#workspace-path-gate)). Other languages, code actions, rename, and workspace-wide diagnostics are out of scope. See [Architecture](architecture.md).
 
 ---
 
@@ -151,13 +152,13 @@ Every call starts in the session cwd, so a `cd` or `export` does not carry over.
 
 ## Git
 
-Refs/paths starting with `-` are rejected so git does not treat them as options. Pathspecs starting with `:` (pathspec magic) are rejected, and `path` / `paths` go through the workspace path gate. Every call disables `core.fsmonitor` and refuses a bare repository found in the current folder (`safe.bareRepository=explicit`); a worktree of a bare repository works. Read-only calls never download: in a partial clone, a diff or log that needs a missing object fails and says so. Read-only calls (status, diff, log, and Coral's own git context) also turn off every hook (`core.hooksPath` and each event a config-defined `hook.*` names) and blank every `filter.*` driver in the repository's own config; a config too large to override that way makes the read fail instead. Filter drivers defined in a submodule's own config are not covered and can still run when status or diff recurse into it. Durable tasks (`coral jobs`) run git on the source repo with fsmonitor and hooks off but filter drivers on, so a configured `clean` filter there still runs. Task git never prompts on the terminal, and only the worktree checkout may download missing objects. Read-only calls take no index lock, so they cannot get in the way of a commit. Diffs always cover the whole repository, whatever `diff.relative` says, and add `--no-ext-diff --no-textconv --no-color` and show submodules in the short form, and logs `--no-color --no-show-signature`. Hooks and filter drivers still run for the approval-gated `git_add`, `git_commit`, `git_switch`, and `git_push`, so repo config can run commands there. Those four run without a terminal and with `GPG_TTY` empty, so a credential, host-key, or passphrase prompt fails instead of waiting; use a credential helper, ssh-agent, or a GUI pinentry. A gpg-agent that already knows a terminal from its own startup can still draw a terminal pinentry there. A timeout stops their hooks too. `git_push` refuses a remote with `mirror = true` or a push refspec led by `+` or `:` (with no remote given, any such remote, and the error says to pass `remote`), and refuses when it cannot read those settings.
+Refs, branches, remotes, and `git_add` paths starting with `-` are rejected so git does not treat them as options; `git_diff` and `git_log` pass `path` after `--`, so file names starting with `-` are accepted there. Pathspecs starting with `:` (pathspec magic) are rejected, and `path` / `paths` go through the workspace path gate. Every call disables `core.fsmonitor` and refuses a bare repository found in the current folder (`safe.bareRepository=explicit`); a worktree of a bare repository works. Read-only calls never download: in a partial clone, a diff or log that needs a missing object fails and says so. Read-only calls (status, diff, log, and Coral's own git context) also turn off every hook (`core.hooksPath` and each event a config-defined `hook.*` names) and blank every `filter.*` driver in the repository's own config; a config too large to override that way makes the read fail instead. Filter drivers defined in a submodule's own config are not covered and can still run when status or diff recurse into it. Durable tasks (`coral jobs`) run git on the source repo with fsmonitor and hooks off but filter drivers on, so a configured `clean` filter there still runs. Task git never prompts on the terminal, and only the worktree checkout may download missing objects. Read-only calls take no index lock, so they cannot get in the way of a commit. Coral overrides `diff.relative`, disables external diffs, text conversion and color, and shows submodules in short form. Logs use `--no-color --no-show-signature`. Hooks and filter drivers still run for the approval-gated `git_add`, `git_commit`, `git_switch`, and `git_push`, so repo config can run commands there. Those four run without a terminal and with `GPG_TTY` empty, so a credential, host-key, or passphrase prompt fails instead of waiting; use a credential helper, ssh-agent, or a GUI pinentry. A gpg-agent that already knows a terminal from its own startup can still draw a terminal pinentry there. A timeout stops their hooks too. `git_push` refuses a remote with `mirror = true` or a push refspec led by `+` or `:` (with no remote given, any such remote, and the error says to pass `remote`), and refuses when it cannot read those settings.
 
 ### Read
 
 - **`git_status`** — optional `short` (default **true**) → `git status --short` vs `git status`. Short output prints names as they are on disk, relative to the session folder, so they can be passed to `git_add`.
 - **`git_diff`** — optional `staged`, `stat`, `ref`, `path`. Uses `--staged`, `--stat`, optional ref, `-- path`. Without `path` it covers the workspace folder only, also inside a larger repository. A `ref` that names a file outside the workspace, such as `HEAD:../other/a.ts`, needs approval like `path`. Output cut off by the buffer or a timeout is an error, not a partial diff. Outside a usable repository it fails instead of comparing files.
-- **`git_log`** — optional `count` (default **10**, a whole number from 1), `oneline` (default **true**), `ref`, `path`. With `oneline: false` it shows the full hash, author, date, and message.
+- **`git_log`** — optional `count` (default **10**, a whole number from 1), `oneline` (default **true**), `ref`, `path`. Without `path` it shows repository-wide history, even from a nested workspace. With `oneline: false` it shows the full hash, author, date, and message.
 
 ### Mutation (always approval-gated by default)
 
@@ -176,11 +177,11 @@ Refs/paths starting with `-` are rejected so git does not treat them as options.
 
 Delegate bounded research. **Required:** nonempty `prompt` after trim (`task requires a non-empty prompt`; the child sees **only** this, not the parent conversation). Optional `description` (3–5 words) is the TUI summary only — **not** forwarded.
 
-Child: 24 tool-round cap; read-only tools listed above; no MCP; no `todo_write`; denies unexpected approval-gated tools; shares LSP and `num_ctx`. Returns a final report. Hitting the round cap, repeating the same call, or an interrupt is reported as an error, with what the child found so far. Interrupt/`Esc` aborts the child via the run signal.
+Child: 24 tool-round cap; the nine read-only subagent tools listed above; no `skill`; no MCP; no `todo_write`; denies unexpected approval-gated tools; shares LSP and `num_ctx`. Returns a final report. Hitting the round cap, repeating the same call, or an interrupt is reported as an error, with what the child found so far. Interrupt/`Esc` aborts the child via the run signal.
 
 ### `todo_write`
 
-Replace the whole list each call. **Required:** `todos` array of `{ content, status }` where status is `pending` | `in_progress` | `completed`. **At most** one `in_progress` (zero is allowed). Empty list: `Cleared the task list`. Glyphs: `[ ]` `[~]` `[x]` in `/todo` text; the live panel uses `○` `●` `✓`.
+Replace the whole list each call. **Required:** `todos` array of `{ content, status }` where status is `pending` | `in_progress` | `completed`. **At most** one `in_progress` (zero is allowed). Empty list: `Cleared the task list`. Glyphs: `[ ]` `[~]` `[x]` in the `todo_write` tool result; `/todo` and the live panel use `○` `●` `✓`.
 
 `/todo` and `/todo clear` are the user-facing views. State is per primary Agent and persisted with the session. Undo restores todo snapshots when the turn recorded a change.
 

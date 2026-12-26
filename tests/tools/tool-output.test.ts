@@ -8,7 +8,7 @@ import {
   MAX_TOOL_OUTPUT_CHARS,
   MAX_ERROR_MESSAGE_CHARS,
 } from '../../src/utils/limits.js'
-import { truncateOutput } from '../../src/utils/truncate-output.js'
+import { ItemPage } from '../../src/utils/truncate-output.js'
 
 describe('capToolOutput / capErrorMessage', () =>
 {
@@ -37,14 +37,14 @@ describe('capToolOutput / capErrorMessage', () =>
   })
 })
 
-describe('truncateOutput', () =>
+describe('ItemPage', () =>
 {
   test('truncates past the limit with the default Showing-N-of-M suffix', () =>
   {
-    assert.equal(truncateOutput('a\nb\nc', 5, 'files'), 'a\nb\nc')
-    assert.equal(truncateOutput('a\n\nb', 5, 'files'), 'a\nb')
+    assert.equal(new ItemPage(5, 'files').append('a\nb\nc').finish(), 'a\nb\nc')
+    assert.equal(new ItemPage(5, 'files').append('a\n\nb').finish(), 'a\nb')
     assert.equal(
-      truncateOutput('a\nb\nc\nd', 2, 'matches'),
+      new ItemPage(2, 'matches').append('a\nb\nc\nd').finish(),
       'a\nb\n\n(Showing 2 of 4 matches — use a more specific pattern to narrow results)'
     )
   })

@@ -33,7 +33,6 @@ export interface BuiltIndexer
   indexer: ProjectIndexer
   store: IndexStore
   embeddingModel: string
-  embeddingSpace: EmbeddingSpace
 }
 
 export type RetrievalBuildFailureKind = 'missing_model' | 'build'
@@ -112,7 +111,6 @@ export async function buildIndexer(
       indexer,
       store,
       embeddingModel: config.embeddingModel,
-      embeddingSpace,
     }
   }
   catch (err)

@@ -391,7 +391,7 @@ describe('ConversationState', () =>
     const undoBeforePrune = state.getUndoStack()
     const pruned = state.pruneToolResults('2026-07-18T01:00:00.000Z', 0)
     assert.equal(pruned?.type, 'pruned')
-    assert.equal(pruned?.prunedResults, 2)
+    assert.equal(pruned?.removedToolResults, 2)
     assert.deepEqual(state.getUndoStack(), undoBeforePrune)
     assert.deepEqual(state.getCompactionMetrics(), {
       failureCount: 1,
@@ -698,8 +698,8 @@ describe('ConversationState', () =>
     const transition = state.pruneToolResults('2026-08-16T00:00:00.000Z', 1)
     const pruned = state.getMessages()
 
-    assert.equal(transition?.prunedResults, 3)
-    assert.equal(transition?.prunedThinking, 2)
+    assert.equal(transition?.removedToolResults, 3)
+    assert.equal(transition?.removedReasoning, 2)
     assert.equal(transition?.beforeStoredTokens, beforeTokens)
     assert.equal(transition?.afterStoredTokens, estimateTotalTokens(pruned))
     assert.equal(transition?.beforeMessages, beforeMessages)

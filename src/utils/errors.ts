@@ -13,8 +13,15 @@ export function toErrorMessage(err: unknown): string
   return toError(err).message
 }
 
-// append the standard ollama pull hint when base already carries the error
-export function withPullHint(base: string, model: string, sep: string): string
+// Coral's --host can differ from the Ollama CLI's default. keep shell syntax
+// from a configured or server-supplied model name out of the suggested command
+export function ollamaCommandHint(
+  action: 'pull' | 'stop',
+  model: string,
+  host?: string
+): string
 {
-  return `${base}${sep}If the model is missing, run: ollama pull ${model}`
+  const name = /^\w[\w.:/-]*$/.test(model) ? model : '<model>'
+  const target = host ? `\`${host}\`` : "Coral's Ollama URL (--host)"
+  return `\`ollama ${action} ${name}\` with OLLAMA_HOST set to ${target}`
 }

@@ -1,6 +1,6 @@
 # CLI reference
 
-`coral --help` lists interactive options, `exec`, `acp`, and `skills`. Use `coral help exec` or `coral exec --help` for headless help, and `coral help acp` or `coral acp --help` for protocol help. Help and version exit before loading Agent or Ink. Version comes from `package.json` and works on all entry paths. Root help ends with a pointer to `coral jobs --help`.
+`coral --help` lists interactive options, `exec`, `acp`, `models`, `calibrate`, and `skills`. Use `coral help exec` or `coral exec --help` for headless help, and `coral help acp` or `coral acp --help` for protocol help. Except for `coral jobs`, help and version exit before loading Agent or Ink. Version comes from `package.json`, and `--version` or `-V` works with every command. Root help ends with a pointer to `coral jobs --help`.
 
 ## Interactive: `coral [options] [prompt]`
 
@@ -16,7 +16,7 @@ An initial positional prompt is submitted exactly once after model/session start
 
 | Option                | Behavior                                                                                                                                                      |
 | --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `-m, --model <model>` | Select an Ollama tag; overrides a resumed session's model when supplied                                                                                       |
+| `-m, --model <model>` | Select an Ollama tag, `anthropic/<id>`, or `openai/<id>`; overrides a resumed session's model when supplied                                                   |
 | `--host <url>`        | Ollama host, default `http://localhost:11434`; HTTP(S), without userinfo, query, or fragment                                                                  |
 | `--no-think`          | Disable reasoning requests; default on                                                                                                                        |
 | `-C, --cwd <path>`    | Existing workspace directory; filters `--resume` and `--sessions` when supplied                                                                               |
@@ -74,9 +74,13 @@ Every listed tool is set to `always_allow` inside the profile unless user or pro
 **`none`:** no tools, no MCP startup, and no conversation writes. This profile
 overrides `--mcp`.
 
-**`read-only`** (same set as read-only subagents):
+**`read-only`:**
 
-`read_file`, `grep`, `glob`, `list_files`, `search_code`, `code_intel`, `git_status`, `git_diff`, `git_log`
+`read_file`, `grep`, `glob`, `list_files`, `search_code`, `code_intel`, `git_status`, `git_diff`, `git_log`, and `skill` when Coral discovers any [skills](skills.md)
+
+Coral hides `search_code` for local models when Ollama’s model list shows the embedding model is missing. If listing fails, the tool stays available.
+`code_intel` needs a `tsconfig.json`, `jsconfig.json`, or `package.json` in the
+project root.
 
 **`workspace-write`:** those plus `write_file`, `edit_file`, `bash`.
 
@@ -108,6 +112,36 @@ Result object:
 Result-file write failures set `error` to `failed to write result file: …`, or append it after `; ` if an Agent error already exists, and force `status: failed`. Errors are also written to stderr.
 
 `stream-json` `usage` events carry Agent `TokenUsage` (**camelCase**: `promptTokens`, `completionTokens`, `promptEvalDurationNs`, `evalDurationNs`, …). The final result object's `usage` field is **snake_case** as listed above.
+
+---
+
+## List models: `coral models`
+
+`coral models` prints one chat model per line: local Ollama models, then hosted
+ones for each provider with an API key. Embedding models are left out. It does
+not run a model.
+
+| Option                 | Behavior                                                          |
+| ---------------------- | ----------------------------------------------------------------- |
+| `--host <url>`         | Ollama host                                                       |
+| `--json`               | Print the preferred model, the backends that answered, and models |
+| `--details <names...>` | Print capabilities and context sizing for these models, as JSON   |
+
+With `--json`, a hosted model that takes effort levels has an `effort` object
+with its `levels` and, when there is one, its `default`. Other models have no
+`effort`.
+
+An empty list is not an error. Text output then prints nothing on stdout and
+`No chat models found.` on stderr, `--json` prints an empty `models` array, and
+the exit code is 0. When no backend answers, Coral prints
+`Cannot list Coral models: …` and exits 1.
+
+`--details` trims the names, drops duplicates, and inspects the first 32. A note
+on stderr says when it left some out. If a model cannot be sized, its entry has
+`"provenance": "unavailable"` and a `reason`. The command still exits 0.
+Hosted models can return built-in limits even when the provider rejects the key.
+Check `backends` in `coral models --json` for availability. `-C` selects the workspace whose context
+settings apply, and a folder that does not exist exits 1.
 
 ---
 

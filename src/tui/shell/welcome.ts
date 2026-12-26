@@ -159,7 +159,7 @@ function paintLogo(grid: readonly string[]): string[]
   return rows
 }
 
-function shortenCwd(cwd: string): string
+export function shortenCwd(cwd: string): string
 {
   const home = userHome()
   if (cwd === home) return '~'

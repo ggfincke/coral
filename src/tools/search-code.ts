@@ -18,7 +18,7 @@ import {
   type SearchHit,
 } from '../retrieval/types.js'
 import { formatAttachedFileBlock } from '../utils/attached-file.js'
-import { withPullHint } from '../utils/errors.js'
+import { ollamaCommandHint } from '../utils/errors.js'
 
 const MAX_SNIPPET_LINES = 12
 const MAX_SNIPPET_CHARS = 1_200
@@ -89,13 +89,14 @@ function formatIndexGaps(stats: IndexStats | undefined): string
 function formatSearchError(
   embeddingModel: string,
   message: string,
-  missingModel: boolean
+  missingModel: boolean,
+  host: string
 ): string
 {
   const base = `search_code failed while using embedding model ${embeddingModel}: ${message}`
   if (!missingModel) return base
 
-  return withPullHint(base, embeddingModel, '. ')
+  return `${base}. If the model is missing, run ${ollamaCommandHint('pull', embeddingModel, host)}.`
 }
 
 export function createSearchCodeTool(dependencies: RetrievalDeps = {}): Tool
@@ -164,7 +165,8 @@ export function createSearchCodeTool(dependencies: RetrievalDeps = {}): Tool
           error: formatSearchError(
             failure.embeddingModel,
             failure.message,
-            failure.missingModel
+            failure.missingModel,
+            ollamaHost
           ),
         }
       }

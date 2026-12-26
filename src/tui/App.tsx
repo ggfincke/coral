@@ -640,10 +640,6 @@ export default function App({
     shutdown,
   ])
 
-  const maxOffsetRef = useRef(0)
-  const chatViewportHeightRef = useRef(6)
-  // prompt viewport geometry for the modal scroll keys
-  const promptViewportRef = useRef({ maxOffset: 0, pageSize: 1 })
   const currentCwd = agent?.getCwd() ?? cwd ?? getCwd()
 
   // say once per working dir and transcript which settings were ignored & which
@@ -812,10 +808,11 @@ export default function App({
         : pickerState === 'error'
           ? 'model unavailable'
           : `${models.length} models available`
-    keyHint =
-      pickerState === 'error'
-        ? `r retries · esc/ctrl+c ${agent ? 'returns' : 'quits'}`
-        : `enter selects · esc/ctrl+c ${agent ? 'returns' : 'quits'}`
+    const dismiss = `esc/ctrl+c ${agent ? 'returns' : 'quits'}`
+    if (pickerState === 'loading') keyHint = dismiss
+    else if (pickerState === 'error') keyHint = `r retries · ${dismiss}`
+    else if (!models.length) keyHint = `r reloads · ${dismiss}`
+    else keyHint = `enter selects · ${dismiss}`
   }
   else if (promptActive)
   {
@@ -877,7 +874,9 @@ export default function App({
   if (exitArmed && showComposer) activityHint = 'ctrl+c again quits'
   const notices = [
     ...(stalled && isRunning ? ['no tokens'] : []),
-    ...(ctxLow ? ['ctx low — /compact'] : []),
+    ...(ctxLow
+      ? [agent.getMessageCount() >= 4 ? 'ctx low · /compact' : 'ctx low']
+      : []),
   ]
   const activityMark: Role = promptActive ? 'warning' : busy ? 'mark' : 'stem'
   const approvalPinnedRows = activePromptContent
@@ -1292,18 +1291,6 @@ export default function App({
     chatViewportHeight
   )
 
-  useEffect(() =>
-  {
-    maxOffsetRef.current = maxOffset
-  }, [maxOffset])
-
-  useEffect(() =>
-  {
-    promptViewportRef.current = promptRender
-      ? { maxOffset: promptRender.maxOffset, pageSize: promptRender.pageSize }
-      : { maxOffset: 0, pageSize: 1 }
-  }, [promptRender])
-
   // restart at the top whenever the prompt identity or width changes
   useEffect(() =>
   {
@@ -1312,11 +1299,6 @@ export default function App({
       setPromptScrollOffset(0)
     })
   }, [activePrompt, transcriptWidth])
-
-  useEffect(() =>
-  {
-    chatViewportHeightRef.current = chatViewportHeight
-  }, [chatViewportHeight])
 
   useEffect(() =>
   {
@@ -1408,7 +1390,8 @@ export default function App({
       // scroll keys work inside every modal prompt viewport
       if (activePrompt)
       {
-        const { maxOffset: promptMax, pageSize } = promptViewportRef.current
+        const promptMax = promptRender?.maxOffset ?? 0
+        const pageSize = promptRender?.pageSize ?? 1
         const step = key.pageUp || key.pageDown ? pageSize : 1
         if (key.upArrow || key.pageUp || key.wheelUp)
         {
@@ -2450,31 +2433,23 @@ export default function App({
   {
     stickyResult.current = null
     setScrollOffset((current) =>
-      clamp(
-        current + Math.max(chatViewportHeightRef.current - 1, 1),
-        0,
-        maxOffsetRef.current
-      )
+      clamp(current + Math.max(chatViewportHeight - 1, 1), 0, maxOffset)
     )
-  }, [])
+  }, [chatViewportHeight, maxOffset])
 
   const onPageDown = useCallback(() =>
   {
     stickyResult.current = null
     setScrollOffset((current) =>
-      clamp(
-        current - Math.max(chatViewportHeightRef.current - 1, 1),
-        0,
-        maxOffsetRef.current
-      )
+      clamp(current - Math.max(chatViewportHeight - 1, 1), 0, maxOffset)
     )
-  }, [])
+  }, [chatViewportHeight, maxOffset])
 
   const onJumpTop = useCallback(() =>
   {
     stickyResult.current = null
-    setScrollOffset(maxOffsetRef.current)
-  }, [])
+    setScrollOffset(maxOffset)
+  }, [maxOffset])
 
   const onJumpBottom = useCallback(() =>
   {
@@ -2487,24 +2462,24 @@ export default function App({
     stickyResult.current = null
     setScrollOffset((current) =>
       clamp(
-        current + Math.max(Math.floor(chatViewportHeightRef.current / 2), 1),
+        current + Math.max(Math.floor(chatViewportHeight / 2), 1),
         0,
-        maxOffsetRef.current
+        maxOffset
       )
     )
-  }, [])
+  }, [chatViewportHeight, maxOffset])
 
   const onHalfPageDown = useCallback(() =>
   {
     stickyResult.current = null
     setScrollOffset((current) =>
       clamp(
-        current - Math.max(Math.floor(chatViewportHeightRef.current / 2), 1),
+        current - Math.max(Math.floor(chatViewportHeight / 2), 1),
         0,
-        maxOffsetRef.current
+        maxOffset
       )
     )
-  }, [])
+  }, [chatViewportHeight, maxOffset])
 
   // ctrl+g shares terminal suspension with job control and restores the draft
   const handleOpenEditor = useCallback(
@@ -2553,18 +2528,14 @@ export default function App({
   const onScrollUp = useCallback(() =>
   {
     stickyResult.current = null
-    setScrollOffset((current) =>
-      clamp(current + SCROLL_LINES, 0, maxOffsetRef.current)
-    )
-  }, [])
+    setScrollOffset((current) => clamp(current + SCROLL_LINES, 0, maxOffset))
+  }, [maxOffset])
 
   const onScrollDown = useCallback(() =>
   {
     stickyResult.current = null
-    setScrollOffset((current) =>
-      clamp(current - SCROLL_LINES, 0, maxOffsetRef.current)
-    )
-  }, [])
+    setScrollOffset((current) => clamp(current - SCROLL_LINES, 0, maxOffset))
+  }, [maxOffset])
 
   const onToggleThinking = useCallback(() =>
   {

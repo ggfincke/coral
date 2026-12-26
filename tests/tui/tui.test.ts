@@ -805,8 +805,8 @@ test('compaction formatters clear undo history only for summarized results', () 
     afterMessages: 8,
     beforeTokens: 1200,
     afterTokens: 800,
-    prunedResults: 2,
-    prunedThinking: 3,
+    removedToolResults: 2,
+    removedReasoning: 3,
   }
 
   assert.ok(
@@ -1283,7 +1283,6 @@ test('dispatchCommand passes the command abort signal into /index', async () =>
     return {
       store,
       embeddingModel: 'test-embed',
-      embeddingSpace,
       indexer: {
         ensureIndexed: async () => ({
           totalFiles: 1,

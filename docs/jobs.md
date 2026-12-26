@@ -3,8 +3,10 @@
 `coral jobs` runs an approved coding task in its own Git worktree, in the
 background, on macOS and Linux. It needs `/bin/ps`, which small Linux images may
 lack (install `procps`). The task keeps running after you close the
-terminal or the TUI panel that started it. It never commits, pushes, or merges;
-you review the worktree yourself.
+terminal or the TUI panel that started it. Coral itself never commits, pushes,
+or merges and omits the Git write tools; the worker prompt instructs the model
+not to mutate Git, though `bash` has unsandboxed host shell access unless
+denied or disabled. You review the worktree yourself.
 
 This page is the full reference. The [README](../README.md#durable-coding-tasks)
 has a shorter walkthrough.
@@ -86,7 +88,8 @@ computer sleeps. Consumed time and repair attempts carry over to continuations.
 
 Workers get file, search, `code_intel`, `bash`, read-only Git, `todo_write`, and
 `skill` tools, all pre-approved unless user or project config sets one to
-`always_deny`. Project config is read from the worktree and from your checkout,
+`always_deny` (a configured `require_approval` does not override worker
+pre-approval; outside-workspace and protected-path writes are still rejected). Project config is read from the worktree and from your checkout,
 at the root and in the folder you planned from; a tool that any of them denies
 or disables stays off. Context limits come from your checkout. Like other
 surfaces, workers load `AGENTS_HOME/AGENTS.md` and the personal and project
@@ -98,13 +101,17 @@ bounded only by the task budget.
 
 ### Environment
 
-A task runs with the environment of the shell that started or resumed it
-(`PATH`, Node version, virtualenv, credentials), minus hosted API keys
-(`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `OPENAI_API_KEY`), not the environment of
-whichever shell launched the supervisor. The supervisor holds that environment
-in memory only; it is never written to task records. If the supervisor stops
-while a task is still queued, the environment is gone, so the task moves to
-`needs_input` and asks you to resume it from the intended shell.
+The supervisor starts each worker with the same Node executable it uses itself.
+The worker inherits the environment of the shell that started or resumed the
+task, including `PATH`, virtualenv settings and credentials. A hosted task can
+use the shell’s API keys. The supervisor holds that environment in memory
+only (it is never written to task records) until the worker launches. Setup, check,
+and Agent shell commands spawned by the worker run in a filtered child
+environment that removes hosted API keys (`ANTHROPIC_API_KEY`,
+`ANTHROPIC_AUTH_TOKEN`, `OPENAI_API_KEY`), though commands still run on the host
+as your OS user. If the supervisor stops while a task is still queued, the
+environment is gone, so the task moves to `needs_input` and asks you to resume
+it from the intended shell.
 
 For Python, use `uv run` in checks, or a setup command that installs the
 worktree into its own virtualenv. With an activated virtualenv that holds an
@@ -124,9 +131,13 @@ coral jobs diff <id>            # committed, staged, unstaged, and untracked cha
 Every `coral jobs` subcommand accepts `--json`.
 
 Each check or setup run is recorded with its command, attempt, result, and
-timing. A record keeps only the last 8 KiB of output; longer output is saved in
-full beside it as `output-<uuid>.log`, and `show` prints its path. An Agent shell
-command keeps only the last 2,048 characters in the record until its turn settles.
+timing. A record keeps only the last 8,192 characters of output; longer output
+is saved beside it as `output-<uuid>.log` up to the 1,048,576-character combined
+stdout/stderr command capture cap. The log keeps a prefix and the tail around
+an omitted-count marker. The marker and status notes can shorten the prefix.
+`show` prints the log path. An Agent
+shell command keeps only the last 2,048 characters in the record until its turn
+settles.
 
 ## Cancel and continue
 
@@ -135,11 +146,17 @@ coral jobs cancel <id>
 coral jobs resume <id> --instructions "Inspect the current changes and continue"
 ```
 
-Cancelling a running task waits for its owned processes to stop. A draft,
-queued, interrupted, or `needs_input` task is cancelled immediately.
+Cancelling a running task sends a cancel request and returns immediately while
+the task is still `running` (`cancellationPending: true` in `--json`); the
+supervisor waits for the worker and its owned process groups to stop in the
+background before settling the task as `cancelled` (use `coral jobs show <id>`
+to inspect settlement). A `draft`, `queued`, `interrupted`, or `needs_input`
+task is settled as `cancelled` immediately after cleaning up any remaining owned
+process records.
 
-`resume` works on `interrupted`, `needs_input`, `failed`, `cancelled`, and
-`ready_for_review` tasks while active time remains. It starts with a read-only
+`resume` works on approved `interrupted`, `needs_input`, `failed`, `cancelled`,
+and `ready_for_review` tasks while active time remains (a cancelled `draft` was
+never approved and cannot be resumed). It starts with a read-only
 reconciliation turn that inspects the actual files and diff, then continues
 with a writable implementation turn and the full check suite. Your instructions are added for that continuation; they are not part of the approved specification. They are kept until the writable turn finishes, so a plain `resume` after an interruption still uses them, and new instructions replace them.
 
@@ -187,7 +204,7 @@ See [Troubleshooting](troubleshooting.md#durable-tasks) for specific messages.
 | `CORAL_HOME/jobs/<id>/job.json`             | Task record: specification, approval, status, command results                              |
 | `CORAL_HOME/jobs/<id>/events.json`          | Bounded event log (2 MiB, 2,048 events)                                                    |
 | `CORAL_HOME/jobs/<id>/snapshot-<uuid>.json` | Conversation checkpoints, one per settled Agent turn                                       |
-| `CORAL_HOME/jobs/<id>/output-<uuid>.log`    | Full output of setup and check runs longer than 8 KiB                                      |
+| `CORAL_HOME/jobs/<id>/output-<uuid>.log`    | Captured output of setup and check runs longer than 8,192 chars (up to 1,048,576 chars)    |
 | `CORAL_HOME/jobs/<id>/processes/`           | Ownership journals for running commands                                                    |
 | `CORAL_HOME/jobs/<id>/worktree/`            | The task worktree, locked in the source repository                                         |
 | `CORAL_HOME/jobs/control/`                  | Supervisor and worker locks, supervisor identity, active-worker journal, unfinished cancel |
@@ -208,14 +225,17 @@ it.
 - **Approval protects honest clients.** The approval digest guarantees that the
   supervisor and worker run the specification you reviewed. It is not
   authentication: any process running as your user can write task records.
-- **No integration.** A task never commits, pushes, merges, or opens a pull
-  request.
+- **No integration.** Coral performs no automatic commits, pushes, merges, or
+  pull requests, and workers omit the Git write tools (`git_add`, `git_commit`,
+  `git_switch`, `git_push`). The worker prompt instructs the model not to mutate
+  Git or push, but `bash` has full host shell capability unless `bash` is set to
+  `always_deny` or disabled in config.
 
 ## Limitations
 
 - macOS and Linux only. Windows, container sandboxing, and automatic
   integration are not included.
-- `coral jobs` takes `--cwd` per subcommand; the global `-C` flag does not apply
-  to it.
+- Only `coral jobs plan` takes `--cwd` (the other subcommands read task records
+  from `CORAL_HOME`); the global `-C` flag does not apply to `coral jobs`.
 - There are no cleanup commands yet for retained worktrees, branches, and task
   directories.

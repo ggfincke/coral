@@ -9,7 +9,7 @@ import {
   toolResultCacheKey,
   toolResultExpansionRevision,
 } from './expansion.js'
-import { foldExact, foldText } from './markdown.js'
+import { foldText } from './markdown.js'
 import {
   renderAssistantMarkdown,
   renderStreamingMarkdown,
@@ -25,6 +25,7 @@ import { shimmerText } from './shimmer.js'
 import { getThemeGeneration, style, type Role } from '../theme.js'
 import {
   expandTabs,
+  foldExact,
   physicalLines,
   truncateLine,
   visibleWidth,

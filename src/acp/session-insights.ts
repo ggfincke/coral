@@ -204,8 +204,8 @@ export class SessionInsights
       cause: manual ? 'manual' : (trimReason ?? result?.cause ?? 'automatic'),
       before: result?.beforeTokens,
       after: result?.afterTokens,
-      results: result?.removedToolResults ?? result?.prunedResults,
-      reasoning: result?.removedReasoning ?? result?.prunedThinking,
+      results: result?.removedToolResults,
+      reasoning: result?.removedReasoning,
       removed: result
         ? Math.max(
             0,

@@ -53,6 +53,22 @@ export const JOB_OUTPUT_TAIL_CHARS = 8_192
 export const JOB_SHELL_OUTPUT_TAIL_CHARS = 2_048
 // the longest delay setTimeout honors, less the supervisor's settle margin
 export const MAX_JOB_ACTIVE_MS = 2_147_482_000
+
+export type ParsedJobActiveMinutes =
+  | { ok: true; minutes: number; ms: number }
+  | { ok: false; reason: 'invalid' | 'too_large' }
+
+// parse a positive minute budget with whole-millisecond precision under the timer cap
+export function parseJobActiveMinutes(raw: string): ParsedJobActiveMinutes
+{
+  if (!raw.trim()) return { ok: false, reason: 'invalid' }
+  const minutes = Number(raw)
+  const ms = minutes * 60_000
+  if (!Number.isFinite(minutes) || minutes <= 0 || !Number.isSafeInteger(ms))
+    return { ok: false, reason: 'invalid' }
+  if (ms > MAX_JOB_ACTIVE_MS) return { ok: false, reason: 'too_large' }
+  return { ok: true, minutes, ms }
+}
 // the longest shell command a record can hold as setup, check, or agent intent
 export const MAX_JOB_COMMAND_CHARS = 16_384
 export const MAX_JOB_UNSETTLED_SHELLS = 1_000

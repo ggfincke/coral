@@ -2,7 +2,10 @@
 // conversation compaction and summary shaping
 
 import { findUserTurnStarts } from '../../types/undo.js'
-import { parseStoredToolResult } from '../../types/tool-result.js'
+import {
+  parseStoredToolResult,
+  truncationGuidance,
+} from '../../types/tool-result.js'
 import type { OllamaMessage } from '../../types/inference.js'
 import {
   HANDOFF_HEADER,
@@ -103,10 +106,6 @@ export interface CompactionResult
   afterTokens: number
   beforeMessages: number
   afterMessages: number
-  // number of tool results replaced with markers
-  prunedResults?: number
-  // number of completed assistant reasoning fields removed
-  prunedThinking?: number
   // tool results removed by this transition (pruned in place or dropped with history)
   removedToolResults?: number
   // assistant reasoning fields removed by this transition
@@ -457,37 +456,43 @@ export function pruneToolResultsToTarget(
   return result
 }
 
-// notice left where the middle of a tool result was cut out
-export function toolTruncationMarker(
+// reserve room for the longest notice while the caller searches for a fit
+export function prepareToolTruncation(
   content: string,
-  toolName?: string
-): string
+  maxChars: number,
+  toolName?: string,
+  priorOmitted = 0
+)
 {
-  const redactionNote = content.includes('[redacted]')
-    ? '\n[redacted] content was present in omitted output'
-    : ''
-  if (toolName === 'skill')
-    return `\n[skill truncated, cannot page remaining text]${redactionNote}\n`
-  return (
-    `\n\n[output truncated from ${content.length} chars to fit request budget` +
-    ` — narrow the scope (e.g. diff a specific path) to see the rest]` +
-    `${redactionNote}\n\n`
+  const tag = '[redacted]'
+  const note = content.includes(tag) ? `\n${tag} marker in omitted output` : ''
+  const gap = toolName === 'skill' ? '\n' : '\n\n'
+  const marker =
+    toolName === 'skill'
+      ? '[skill truncated, cannot page remaining text]'
+      : `[output truncated from ${content.length + priorOmitted} chars to fit request budget. ${truncationGuidance(toolName)}]`
+  const maxRetainedChars = Math.max(
+    0,
+    Math.min(
+      content.length - 1,
+      maxChars - marker.length - note.length - 2 * gap.length
+    )
   )
-}
 
-// keep both ends of a tool result around its truncation notice
-export function truncateToolText(
-  content: string,
-  marker: string,
-  retainedChars: number
-): string
-{
-  const headChars = Math.ceil(retainedChars * 0.75)
-  const tailChars = Math.max(retainedChars - headChars, 0)
-  const head = trimTrailingHighSurrogate(content.slice(0, headChars))
-  const tail =
-    tailChars > 0 ? trimLeadingLowSurrogate(content.slice(-tailChars)) : ''
-  return `${head}${marker}${tail}`
+  function truncate(retainedChars = maxRetainedChars): string
+  {
+    const headChars = Math.ceil(retainedChars * 0.75)
+    const tailChars = retainedChars - headChars
+    const head = trimTrailingHighSurrogate(content.slice(0, headChars))
+    const tail = trimLeadingLowSurrogate(
+      content.slice(content.length - tailChars)
+    )
+    // a marker split by either cut also needs a replacement
+    const first = note ? content.indexOf(tag, head.length - tag.length + 1) : -1
+    const omitted = first >= 0 && first < content.length - tail.length
+    return head + gap + marker + (omitted ? note : '') + gap + tail
+  }
+  return { maxRetainedChars, truncate }
 }
 
 function shortenResult(
@@ -497,9 +502,12 @@ function shortenResult(
 {
   const { content } = message
   if (content.length <= maxChars) return message
-  const marker = toolTruncationMarker(content, message.tool_name)
-  const retained = Math.max(maxChars - marker.length, 0)
-  return { ...message, content: truncateToolText(content, marker, retained) }
+  const { truncate } = prepareToolTruncation(
+    content,
+    maxChars,
+    message.tool_name
+  )
+  return { ...message, content: truncate() }
 }
 
 // cut the largest results of the newest round to one shared length that frees
@@ -530,7 +538,8 @@ export function shortenNewestResults(
   return [...messages.slice(0, from), ...cut(low)]
 }
 
-// remove thinking blocks before sending messages to the summarizer
+// mark reasoning in summaries & drop notes without changing stored messages.
+// the transcript formatter reads neither thinking nor provider state
 export function stripThinkingForCompaction(
   messages: OllamaMessage[]
 ): OllamaMessage[]
@@ -539,15 +548,14 @@ export function stripThinkingForCompaction(
   {
     if (!msg.thinking) return msg
 
-    const rest = { ...msg }
-    delete rest.thinking
-
-    return {
-      ...rest,
+    const marked = {
+      ...msg,
       content: msg.content
         ? `[reasoning was used]\n${msg.content}`
         : '[reasoning was used]',
     }
+    delete marked.thinking
+    return marked
   })
 }
 

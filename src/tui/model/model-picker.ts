@@ -16,9 +16,10 @@ import type { Model } from '../../types/inference.js'
 import { formatBytes } from '../../utils/bytes.js'
 import { clamp } from '../../utils/clamp.js'
 import { toErrorMessage } from '../../utils/errors.js'
-import { selectionStyle, style } from '../theme.js'
+import { style } from '../theme.js'
 import { sanitizeUntrustedLine } from '../../utils/untrusted-text.js'
 import { padEnd, truncateLine, visibleWidth } from '../wrap.js'
+import { pickedRow } from '../palette/palette.js'
 
 // hosted & Ollama cloud models have no local weights to size
 function modelSizeLabel(model: Model): string
@@ -157,11 +158,13 @@ export function buildModelPickerLines(
       truncateLine(sanitizeUntrustedLine(model.name), nameWidth),
       nameWidth
     )
-    const row = truncateLine(
-      ` ${active ? '›' : ' '} ${active ? chalk.bold(name) : name}${size ? `  ${active ? size : style('muted')(size)}` : ''}`,
-      columns
+    lines.push(
+      pickedRow(
+        `${active ? chalk.bold(name) : name}${size ? `  ${active ? size : style('muted')(size)}` : ''}`,
+        active,
+        columns
+      )
     )
-    lines.push(active ? selectionStyle()(padEnd(row, columns)) : row)
   }
 
   if (countRows)

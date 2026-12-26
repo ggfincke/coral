@@ -355,7 +355,7 @@ test('pruning keeps every active-turn skill result and only the newest completed
 
   const activeTransition = state.pruneToolResults('2026-08-16T00:00:00.000Z', 0)
   const activeMessages = state.getMessages()
-  assert.equal(activeTransition?.prunedResults, 3)
+  assert.equal(activeTransition?.removedToolResults, 3)
   assert.match(activeMessages[2]!.content, /^\[tool result pruned/)
   assert.match(activeMessages[4]!.content, /^\[tool result pruned/)
   assert.equal(activeMessages[6]!.content, activeSkillOne)
@@ -368,7 +368,7 @@ test('pruning keeps every active-turn skill result and only the newest completed
     0
   )
   const completedMessages = state.getMessages()
-  assert.equal(completedTransition?.prunedResults, 1)
+  assert.equal(completedTransition?.removedToolResults, 1)
   assert.match(completedMessages[4]!.content, /^\[tool result pruned/)
   assert.match(completedMessages[6]!.content, /^\[tool result pruned/)
   assert.equal(completedMessages[8]!.content, activeSkillTwo)

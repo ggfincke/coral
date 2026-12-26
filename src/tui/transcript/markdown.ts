@@ -4,7 +4,6 @@
 import chalk from 'chalk'
 import { lexer, type Token, type Tokens } from 'marked'
 import stripAnsi from 'strip-ansi'
-import wrapAnsi from 'wrap-ansi'
 import { highlightCode } from './code-highlight.js'
 import { band, rule } from '../paint.js'
 import {
@@ -16,8 +15,8 @@ import {
 } from '../theme.js'
 import {
   expandTabs,
+  foldExact,
   padEnd,
-  SOFT_WRAP_OPTIONS,
   truncateLine,
   visibleWidth,
 } from '../wrap.js'
@@ -29,16 +28,7 @@ const MIN_WIDTH = 8
 // in the output, so copied text & search never see it
 const SPAN_PAD = '\u00a0'
 
-// wrap w/o losing a character; words wider than a row break across rows
-export function foldExact(text: string, width: number): string[]
-{
-  return wrapAnsi(text, Math.max(width, 1), {
-    ...SOFT_WRAP_OPTIONS,
-    hard: true,
-  }).split('\n')
-}
-
-// same for prose, where the space behind a full row must not indent the next
+// foldExact for prose: the space behind a full row must not indent the next
 export function foldText(text: string, width: number): string[]
 {
   return text

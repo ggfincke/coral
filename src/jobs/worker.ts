@@ -360,7 +360,6 @@ export async function executeJob(
   const startup = job.activeSince ? Date.now() - Date.parse(job.activeSince) : 0
   let consumedMs =
     job.consumedMs + Math.min(2 * JOB_HEARTBEAT_MS, Math.max(0, startup))
-  let deadlineExpired = false
   const deadline = new AbortController()
   const failureAbort = new AbortController()
   const signal = AbortSignal.any([
@@ -379,7 +378,6 @@ export async function executeJob(
       timer = setTimeout(armDeadline, activeLimitMs - consumedMs)
       return
     }
-    deadlineExpired = true
     deadline.abort(new Error('Task active execution budget exhausted'))
   }
   armDeadline()
@@ -869,7 +867,7 @@ export async function executeJob(
     agent = createAgent(
       job.snapshot
         ? durable(() => readJobSnapshot(id, job.snapshot!))
-        : restored
+        : undefined
     )
     const prompt = [
       `Objective: ${job.spec.objective}`,
@@ -929,14 +927,8 @@ export async function executeJob(
   catch (error)
   {
     if (durabilityBroken) throw error
-    job.status = deadlineExpired
-      ? 'needs_input'
-      : externalSignal?.aborted
-        ? 'cancelled'
-        : 'failed'
-    job.error = deadlineExpired
-      ? 'Task active execution budget exhausted'
-      : formatJobError(toError(error).message)
+    job.status = externalSignal?.aborted ? 'cancelled' : 'failed'
+    job.error = formatJobError(toError(error).message)
     return job
   }
   finally
@@ -957,7 +949,7 @@ export async function executeJob(
     clearTimeout(timer)
     if (!durabilityBroken)
     {
-      if (deadlineExpired)
+      if (deadline.signal.aborted)
       {
         job.status = 'needs_input'
         job.error = 'Task active execution budget exhausted'

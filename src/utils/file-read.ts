@@ -62,8 +62,6 @@ export interface TextFileReadFailure
   path: string
   reason: TextFileReadFailureReason
   message: string
-  size?: number
-  limit?: number
 }
 
 export type TextFileReadResult = TextFileReadSuccess | TextFileReadFailure
@@ -500,8 +498,6 @@ function oversizedFailure(path: string, size: number): TextFileReadFailure
     path,
     reason: 'oversized',
     message: `${path} is ${sizeLabel}, exceeds ${limitLabel} read limit`,
-    size,
-    limit: TEXT_FILE_READ_LIMIT_BYTES,
   }
 }
 

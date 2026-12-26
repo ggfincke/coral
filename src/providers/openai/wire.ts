@@ -98,14 +98,13 @@ export function supportsOpenAIReasoning(model: string): boolean
 
 export function isOpenAIChatModel(
   id: string,
-  shutdownDate?: string | null,
-  now = Date.now()
+  shutdownDate?: string | null
 ): boolean
 {
   if (!CHAT_MODEL.test(id) || NON_CHAT_MODEL.test(id)) return false
   if (!shutdownDate) return true
   const shutdown = Date.parse(shutdownDate)
-  return Number.isNaN(shutdown) || shutdown > now
+  return Number.isNaN(shutdown) || shutdown > Date.now()
 }
 
 export function toOpenAIModel(id: string): Model

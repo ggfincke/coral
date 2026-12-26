@@ -1,6 +1,6 @@
 # Permissions and approval
 
-Coral has **three different knobs**. Mixing them up is the usual source of confusion.
+Coral has **four different knobs**. Mixing them up is the usual source of confusion.
 
 | Knob                    | Values                                            | Where                                                                                                          |
 | ----------------------- | ------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
@@ -60,6 +60,8 @@ File/search/code-intel tools and `git_diff` / `git_log` / `git_add` that declare
 
 After you approve, that invocation may read/write the resolved path. Outside-workspace **writes/edits are not undoable**. The approval prompt says the call is outside the workspace and still shows the diff for an outside `write_file` / `edit_file`.
 
+For `code_intel`, the workspace path gate checks only the `path` argument. If a workspace file or its `tsconfig.json` / `jsconfig.json` imports or references TypeScript, JavaScript, or JSON files outside the workspace (for example a sibling package in a monorepo), `typescript-language-server` still loads them as part of the project, so `hover`, `diagnostics`, `definition`, and `references` on an in-workspace file can surface types (including literal constant values), diagnostics, or relative paths from those outside files without an additional approval prompt.
+
 ### Protected paths
 
 `write_file` and `edit_file` calls aimed at a protected path always ask in ask mode, even when the tool is `always_allow` or a session or workspace grant exists. Protected paths are any `.git` directory or file (judged on both the path given and its symlink-resolved target), any folder laid out as a git directory under another name (`HEAD` with `objects` and `refs`, or with `commondir`), `CORAL_HOME`, `AGENTS_HOME`, `~/.coral.json`, a `.coral.json` in any folder, the file the workspace's own `.coral.json` links to, and any file that an MCP server in `~/.coral.json` names as its command or as an argument, links included. The prompt labels the call protected and offers no `(a)` or `(p)`. A root that does not exist yet still matches when reached through a symlinked parent, a symlinked `HOME`, or the macOS `/System/Volumes/Data` spelling. On macOS and Windows the comparison ignores case, so `~/.Coral.json` counts too, and on Windows trailing dots and spaces in a name are ignored. Only a jobs worktree (`CORAL_HOME/jobs/<id>/worktree`) keeps its own files ordinary, except a `.coral.json` or a file of a configured MCP server; any other workspace inside or equal to one of these directories asks for every file write. ACP `auto-accept-edits` and its session grants never cover them; yolo and ACP `full-access` still allow them. `coral exec` and jobs reject them like any other approval.
@@ -116,7 +118,7 @@ On a tool approval, `(a)` approves and grants that tool identity, with **any arg
 
 ## Headless
 
-`coral exec` profiles force `always_allow` on their catalog tools (a configured `always_deny` still wins), then reject every `onToolApproval` / `onMcpLaunchApproval` / doom continue. Unexpected tools never run. `--mcp` only helps for already-trusted servers whose namespaced tools are `always_allow`. Details: [CLI](cli.md).
+`coral exec` profiles force `always_allow` on their built-in catalog tools: a configured `always_deny` still wins, whereas a configured `require_approval` does not override the profile's forced `always_allow` (outside-workspace and protected-path promotions still require approval and are rejected). Every `onToolApproval` / `onMcpLaunchApproval` / doom continue is rejected, so unexpected tools never run. For `--mcp`, configured per-tool policies (`always_allow`, `require_approval`, `always_deny`) still apply, so `--mcp` only runs tools from already-trusted servers whose namespaced tools are `always_allow`. Durable tasks (`coral jobs`) follow the same built-in rule for their worker catalog (`always_deny` wins; `require_approval` does not override worker pre-approval). Details: [CLI](cli.md), [Durable coding tasks](jobs.md).
 
 ---
 

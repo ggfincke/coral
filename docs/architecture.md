@@ -16,14 +16,14 @@ That loop — stream, tools, settle, repeat — is the product. Conversational Q
 
 Facts that follow from that:
 
-- **Inference is Ollama by default.** Bare model names go to the host you configure (`http://localhost:11434` by default). The only hosted options are `anthropic/<id>` (Anthropic Messages API) and `openai/<id>` (OpenAI Responses API), used only when you pick such a model and export `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`. Embeddings stay on Ollama.
+- **Inference is Ollama by default.** Bare model names go to the host you configure (`http://localhost:11434` by default), and `search_code` / `/index` sends chunks of up to 2,000 workspace files to that host for embedding. The only hosted options are `anthropic/<id>` (Anthropic Messages API) and `openai/<id>` (OpenAI Responses API): prompts and conversations go there only when you pick such a model, though whenever `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` is present in the environment or Linux keyring, Coral also contacts those APIs to list available models (no prompt or code sent) in the startup model picker, `/model`, `coral models`, and ACP `session/new`, `session/resume`, and model/control config changes (`model`, `coral.thinking`, `coral.contextProfile`; ACP `coral.runtime-mode` and `coral.effort` skip model listing). Embeddings stay on Ollama.
 - **No remote telemetry.** Reliability counters stay in files under `CORAL_HOME` (default `~/.coral`). Coral does not upload them.
 - **MCP is an extra data boundary you opt into.** Local stdio subprocesses you define in `~/.coral.json` may reach files, the host, or remote APIs according to _their_ behavior. Coral does not sandbox them.
 - **Coding agent, not chatbot wrapper.** The model sees a structured tool catalog, a system prompt that scopes the model to those tools, a Git snapshot per turn when the repository changed, optional `@` file attachments, and conversation history that Coral compact/prune/trims when the window fills.
 
 Coral currently targets **large local models** (the startup picker prefers `ollama.defaultModel`, else `orcarouter/Qwen4-35B-A3B-abliterated:latest`, when that tag is installed). Small models can run; prompts and tools are not dumbed down for them.
 
-Package version at the time of this writing is `0.15.0`. Node.js `>=24` is required. The supported install surface is the `coral` executable (from a source checkout: `npm run dev` or `npm start` after `npm run build`). There is no supported JavaScript API.
+Package version at the time of this writing is `0.18.0`. Node.js `>=24` is required. The supported install surface is the `coral` executable (from a source checkout: `npm run dev` or `npm start` after `npm run build`). There is no supported JavaScript API.
 
 ---
 
@@ -33,7 +33,7 @@ Package version at the time of this writing is `0.15.0`. Node.js `>=24` is requi
 - Not a remote-hosted service. Processes on your machine own the TUI, the Agent, tools, and local files. Durable tasks add a local background supervisor and worker process; nothing runs elsewhere.
 - Not a hostile-process sandbox. `bash` and MCP servers run as ordinary host processes. Headless permission profiles are **deterministic tool catalogs**, not isolation.
 - Not an IDE. TypeScript/JavaScript code intelligence is a bundled language-server tool (`code_intel`), not an editor.
-- Not a session sync or collaboration product. Sessions are whole-file JSON on disk; concurrent conversations on the same ID are split, not merged.
+- Not a session sync or collaboration product. Sessions are whole-file JSON on disk; an active ACP lease refuses concurrent saves (`session_in_use`), and unleased concurrent saves on the same ID are split to a new ID, not merged.
 - Not a plugin/extension host. Built-in tools are a static registry; the only dynamic tools are MCP tools you allowlist.
 
 ---
@@ -103,7 +103,7 @@ flowchart TB
 
 `src/ollama/client.ts` is the REST client. It streams `POST /api/chat` as NDJSON, lists models via `/api/tags`, resolves model metadata for context pinning, and (separately from the Agent chat loop) embeds text for semantic search.
 
-The Agent does not depend on that whole class. It consumes `AgentInferenceClient` in `src/agent/inference-client.ts`: `startKeepAlive`, `showModel`, `listModels`, `chatStream`. Production still does `new OllamaClient(baseUrl)` unless a test injects a double.
+The Agent does not depend on that whole class. It consumes `AgentInferenceClient` in `src/agent/inference-client.ts`: `startKeepAlive`, `showModel`, `listModels`, `chatStream`. Production constructs `createInferenceClient(baseUrl)` (`RoutingInferenceClient` in `src/providers/router.ts`), routing bare model names to `OllamaClient` and `anthropic/` or `openai/` refs to lazily loaded hosted clients, unless a test injects a double.
 
 Default host is `http://localhost:11434`. URLs must be `http` or `https`, with no credentials, query string, or fragment. Trailing slashes on the path are stripped.
 
@@ -134,7 +134,7 @@ It **delegates** work it must not own:
 | `ReplayCoordinator`     | Undo/redo across messages, files, and todos, fail-closed                                                             | Compaction                                              |
 | `McpToolScope`          | Mode, lazy manager identity, bootstrap, admission, retirement                                                        | Conversation state                                      |
 
-Public callbacks live on `AgentEvents` in `src/agent/contracts.ts` (`onToken`, `onThinking`, `onToolCall`, `onToolResult`, `onToolApproval`, `onMcpLaunchApproval`, `onDoomLoop`, `onVerification`, `onUsage`, `onAttachments`, `onCompactionStart`, `onCompaction`, `onDone`, `onError`). Semantics that are easy to misread: `onCompactionStart` is summarization-only (not prune); `onAttachments` fires only after the user message is committed with a materialization; `onUsage` is Ollama token counts plus nanosecond durations; `onVerification` is warn-only with one retry on FAIL.
+Public callbacks live on `AgentEvents` in `src/agent/contracts.ts` (`onToken`, `onThinking`, `onToolCall`, `onRetryBoundary`, `onToolSkipped`, `onToolStart`, `onToolResult`, `onToolRound`, `onToolApproval`, `onMcpLaunchApproval`, `onMcpNotice`, `onDoomLoop`, `onVerification`, `onUsage`, `onAnswer`, `onAttachments`, `onCompactionStart`, `onCompaction`, `onCompactionStop`, `onIterationLimit`, `onDone`, `onError`). Semantics that are easy to misread: `onCompactionStart` is summarization-only (not prune); `onCompactionStop` reports the single ending (`completed` / `cancelled` / `failed`) of an operation that started or replaced history (pruning alone has none); `onAnswer` fires when the last inference produced the accepted answer after retry checks; `onIterationLimit` fires when `maxIterations` is hit; `onAttachments` fires only after the user message is committed with a materialization; `onUsage` reports backend token counts (including cached tokens and hosted request cost when priced), nanosecond durations, and client-observed timings; `onVerification` is warn-only with one retry on FAIL.
 
 This layer exists so the TUI is not the source of truth for history, and so compaction/undo cannot commit stale work.
 
@@ -147,9 +147,9 @@ The Ink UI is not the Agent.
 - `useAgentTurn` projects Agent events into the transcript and run stage.
 - `useModelPicker` owns model discovery and selection presentation.
 - `App.tsx` retains terminal geometry, top-level input routing, modal composition, and rendering.
-- Built-in slash commands are four feature bundles plus `/help`, registered in a **fixed order** in `src/tui/commands/registry.ts`. Discovered skill winners extend completion and the palette, but built-ins keep precedence.
+- Built-in slash commands combine four feature bundles (`conversation`, `runtime`, `workspace`, `sessions`) plus `/help`, `/queue` (inline in `registry.ts`), `/jobs` (`src/tui/commands/jobs.ts`), and `/transcript` (`src/tui/commands/transcript.ts`), registered in a **fixed order** in `src/tui/commands/registry.ts`. Discovered skill winners extend completion and the palette, but built-ins keep precedence.
 
-`src/cli/args.ts` owns lightweight Commander parsing for both entry paths. `main.tsx` dispatches `jobs` to its own Commander program first, then lazily imports interactive or headless execution only after parsing; help/version exit before loading Agent or Ink. Root help lists `exec`, `acp`, and `skills`; `coral help <command>` works.
+`main.tsx` dispatches `jobs` to its own Commander program, which imports the worker and Agent even for help and version requests. For other commands, `src/cli/args.ts` parses the arguments before loading the selected implementation. Help and version requests on that path exit before loading Agent or Ink. Root help lists `exec`, `acp`, `models`, `calibrate`, and `skills` (plus an after-help line pointing to `coral jobs --help`); `coral help <command>` works.
 
 This layer exists so Ink/React can be swapped or tested without rewriting the Agent, and so only one turn, command, or transition runs at a time.
 
@@ -274,7 +274,7 @@ In order:
 
 - The **Git context** was gathered once before the first iteration and stored with the user message when it differs from the newest stored snapshot; every iteration resends it unchanged. If the cwd is not a git work tree, it is omitted.
 - **Compact if needed** (prune old tool results, then summarize; fail-twice trim; plus a message-count guard). See [Context](context.md).
-- `RequestPlanner.planModelRequest` builds the exact messages/tools payload. If it does not fit: compact git → drop git → hard-fit compaction (earlier history, then older rounds of the active turn) → strip project context → fit attachments. Overflow of protected history or fixed cost becomes a `RequestBudgetError` (`fixed_cost_overflow` or `history_overflow`) surfaced as `onError`.
+- `RequestPlanner.planModelRequest` builds the exact messages/tools payload. If it does not fit: compact git → drop git → hard-fit compaction (earlier history, then older rounds of the active turn) → strip project context → fit attachments. Overflow of protected history, fixed cost, or pending tool-round minimum results becomes a `RequestBudgetError` (`fixed_cost_overflow`, `history_overflow`, or `tool_round_overflow`) surfaced as `onError`.
 - `chatStream` to Ollama. `thinking` chunks → `onThinking`. `content` → `onToken`. `tool_calls` are merged by function index.
 
 ### 5. Tool settlement
@@ -292,8 +292,8 @@ The loop continues.
 
 - A tool-free assistant message ends the turn (after optional edit verification).
 - Interrupt (`Ctrl+C` / `Esc` during a run) aborts. Streamed assistant text is kept. If only reasoning streamed, Coral stores an assistant message with content `(interrupted)` and that thinking. If **neither** content nor thinking arrived, history is unchanged. The TUI still appends `Generation interrupted`.
-- Empty model turn (no content **and** no thinking): up to **2** stall nudges — _Your last turn was empty. Call a tool to make progress, or give your final answer as plain text._
-- Tool-shaped invalid text: **1** reprompt — _That looked like a tool call, but it wasn't valid…_
+- Empty or stalled model turn: up to **2** stall nudges — _Your last turn was empty. Call a tool to make progress, or give your final answer as plain text._ (or tool-free wording when no tools are active). On hosted models, empty means no content **and** no thinking; on local (Ollama) models, blank visible content triggers a stall nudge even when thinking is present. When tools are active on a local model, a reply ending by announcing an action without calling a tool also gets **1** unfinished-action nudge (counted under `stallNudges`).
+- Tool-shaped invalid text (local models with active tools): **1** reprompt — _That looked like a tool call, but it wasn't valid…_
 - If `RequestPlanner` still cannot fit after compacting and dropping Git context, it returns `needs_history_compaction` before touching project context. The Agent then runs **hard-fit** compaction, which prunes tool results, summarizes history before the active turn, then older rounds of the active turn (or drops them when no summary can be generated), and retries the plan. A budget that still does not fit is retried once with the lowest prompt scale seen, then becomes `RequestBudgetError`.
 - `finalizeActiveTurn` records an undo turn (messages, file changes, todo change), caps at 10, and **clears redo**.
 - `InteractiveSessionRuntime.checkpointTurn` saves finished tool rounds while the turn runs, at most once a second and without notices. `completeTurn` saves the session after that turn unless nothing changed (`persistence`: `saved` / `error` / `not_attempted`). The React adapter's `persistCurrent` (slash commands) skips when there are zero non-system messages **and** no bound session id (`status: 'empty'`). `stale` means the Agent is already closing.
@@ -332,7 +332,7 @@ One round:
 2. Coral validates names and JSON arguments. Name repair is lowercase + strip separators, not fuzzy matching. A call whose arguments are not a JSON object (hosted or Ollama) is answered with a per-call tool error and is never approved or run.
 3. Policy: `always_deny` → error to the model; `require_approval` → TUI prompt (or auto-true in yolo); `always_allow` → run, unless a workspace path escapes and is promoted, or a file write hits a protected path.
 4. Execute. Capture diffs for the TUI (not sent back to the model). Capture `change` / `todoChange` for undo.
-5. Bound the result (~100,000 characters) and, if needed, omit it to fit the next request.
+5. Bound the result (**40,000 characters** / 10,000 tokens for Ollama models; **100,000 characters** / 25,000 tokens for hosted models) and, if needed, omit it to fit the next request.
 6. Append assistant + tool messages. Repeat.
 
 If the model returns an empty turn, Coral injects a stall nudge (up to 2). If the text looks like a tool call but is not valid JSON, Coral reprompts once. Repeated identical calls or errors (3 in a window of 12) trip a **doom loop**: the TUI asks to continue (`y`) or stop (`n`); `coral exec` stops.
@@ -426,7 +426,11 @@ Timeouts: 30s startup, 15s requests, 5s diagnostics (15s for the first answer af
 flowchart TB
   argv["process.argv"]
   argv -->|argv2 jobs| jobs["src/cli/jobs.ts"]
-  argv -->|argv2 exec| exec["src/cli/exec.ts"]
+  argv -->|acp| acp["src/cli/acp.ts"]
+  argv -->|models| models["src/cli/models.ts"]
+  argv -->|calibrate| calibrate["src/cli/calibrate.ts"]
+  argv -->|skills| skills["src/cli/skills.ts"]
+  argv -->|exec| exec["src/cli/exec.ts"]
   argv -->|else| interactive["src/cli/interactive.tsx"]
   interactive --> launch["launchCliApp"]
   launch --> app["App.tsx"]
@@ -447,16 +451,17 @@ flowchart TB
 
 **Runtime retains:** the live Agent, generation numbers so stale events are ignored, session id/meta. Turn completion persistence is `'saved' | 'error' | 'not_attempted'`. Slash-command `SessionSaveResult` is `'saved' | 'empty' | 'error' | 'stale'`. SIGINT/SIGTERM are owned by the React hook plus `src/tui/shell/shutdown.ts`, not by the runtime class itself.
 
-Slash-command **order** is mixed across the four bundles (`help`, then conversation/runtime/workspace/sessions interleaved) and is fixed in `src/tui/commands/registry.ts`. `/help`, `/` completion, and the palette all use that order. Palette titles are canonical names (`/permissions`, not `/perm`).
+Slash-command **order** is mixed across the four bundles plus `/help`, `/queue`, `/jobs`, and `/transcript`, and is fixed in `src/tui/commands/registry.ts`. `/help`, `/` completion, and the palette all use that order. Palette titles are canonical names (`/permissions`, not `/perm`).
 
-**Headless** constructs an Agent with a profile tool list, always-reject approvals, `verifyEdits: false`, think left at Agent default (`true`), and `mcpMode: 'ask'` only if `--mcp` (still reject launch/tool prompts). It never calls the session store.
+**Headless** constructs an Agent with a profile tool list, always-reject approvals, `verifyEdits: false`, thinking on unless `--no-think` is set, and `mcpMode: 'ask'` only if `--mcp` (except `none`, which always keeps MCP off; approvals and launch prompts are still rejected). It never calls the session store.
 
-| Profile               | Tools (`always_allow` inside the profile)                                                                                                  |
-| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| `read-only` (default) | The nine `subagentSafe` tools: `read_file`, `grep`, `glob`, `list_files`, `search_code`, `code_intel`, `git_status`, `git_diff`, `git_log` |
-| `workspace-write`     | Those plus `write_file`, `edit_file`, `bash`                                                                                               |
+| Profile               | Tools (configured `always_deny` still wins)                                                                                                                                                                                      |
+| --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `none`                | None (`[]`); starts no MCP servers even with `--mcp`                                                                                                                                                                             |
+| `read-only` (default) | The ten `subagentSafe` tools (`subagentTools`): `read_file`, `grep`, `glob`, `list_files`, `search_code`, `skill` (omitted if no skills are discovered), `code_intel` (TS/JS projects only), `git_status`, `git_diff`, `git_log` |
+| `workspace-write`     | Those plus `write_file`, `edit_file`, `bash`                                                                                                                                                                                     |
 
-**In neither profile:** `git_add`, `git_commit`, `git_switch`, `git_push`, `task`, `todo_write`. Unexpected tools and every approval prompt are rejected. `--ephemeral` does nothing.
+**In none of the profiles:** `git_add`, `git_commit`, `git_switch`, `git_push`, `task`, `todo_write`. Unexpected tools and every approval prompt are rejected. `--ephemeral` does nothing.
 
 ---
 
@@ -464,7 +469,7 @@ Slash-command **order** is mixed across the four bundles (`help`, then conversat
 
 ```mermaid
 flowchart LR
-  snap["Agent snapshot: messages, todos, undo/redo, model, cwd, compaction hints"]
+  snap["Agent snapshot: messages, sessionCost, todos, undo/redo, model, cwd, compaction hints"]
   types["types.ts hydrated values"]
   codec["codec.ts validate / serialize"]
   store["store.ts atomic write + discover"]
@@ -478,13 +483,13 @@ flowchart LR
 
 **ID:** 8 lowercase hex characters (`randomBytes(4)`). Filename must match `meta.id`. Discovery scans `*.json`; a legacy `sessions/index.json` is not read or written.
 
-**Persisted:** `meta` (id, model, cwd, timestamps, title, non-system `messageCount`, optional compaction fields), messages (roles, content, optional display/thinking/tool fields/attachment report), todos, undo, redo.
+**Persisted:** `meta` (id, model, cwd, timestamps, title, non-system `messageCount`, optional compaction fields), messages (roles, content, optional display/thinking/tool fields/attachment report), `sessionCost` (hosted spend snapshot), todos, undo, redo.
 
 **Not persisted:** think flag, ask/yolo, `/verify` toggle, pinned `num_ctx`, Ollama token totals, reliability counters (those flush to telemetry files when an **interactive** Agent that produced a turn is closed), MCP processes, theme (prefs file), prompt history (separate JSONL).
 
 Restore keeps the **current** system prompt (this model, these tools), not the saved system message. Undo/redo stacks are restored when present. `/clear` unbinds **without** rewriting the file. `/new` saves first; on save `error`/`stale` it **does not** start a new conversation. There is no delete-session command.
 
-Writes are unique same-directory temp files then rename, mode `0o600`. Same-ID concurrent saves do not merge. Undo JSON in the session file is capped at **8 MiB**; aligned undo may omit redundant `messages` and rehydrate from history; redo always stores messages.
+Writes are unique same-directory temp files then rename, mode `0o600`, serialized under `CORAL_HOME/sessions/leases.sqlite`. If another process holds an active ACP lease on the session ID, saves and renames for that ID are **refused** (`session_in_use`). Otherwise, if another Coral process saved the same ID since this process loaded or last wrote it (`session_changed`), the TUI leaves the file on disk intact and continues under a new ID rather than merging. Undo JSON in the session file is capped at **8 MiB**; aligned undo may omit redundant `messages` and rehydrate from history; redo always stores messages.
 
 Secrets in edited files can be duplicated in undo snapshots. Treat `CORAL_HOME/sessions/` like the workspace.
 
@@ -498,7 +503,7 @@ Formula (`src/config/context.ts`):
 
 1. Read native context length from Ollama `showModel`.
 2. Estimate weights from `/api/tags` `size` (asked once more when the listing fails; still missing → 0, and the reason says the model size is unknown).
-3. Memory cap: `0.75 × total RAM − weights − 6 GiB` for KV on unified memory, or `total VRAM − weights − 4 GiB` when `nvidia-smi` reports a discrete GPU (`src/config/memory-budget.ts`). On a discrete GPU, weights at most 1.1× VRAM and a known KV estimate never get less than a 256 MiB KV budget, so a model that barely fits is never sized below one that overflows. The weight figure there leaves out the `qwen4exp` per-layer table, which stays in system RAM, when at least 3 GiB of VRAM remains. Sliding-window architectures (`gemma`, `gemma2`, `gemma3`, `gemma4`) and unknown KV dims are treated as KV-light and pin **native** after the weight check. Full-attention models divide remaining bytes by estimated f16 KV bytes/token (attention layers × KV heads × (key + value length), counting only every Nth layer when `<arch>.full_attention_interval` is set and summing a per-layer `head_count_kv` array) and round down to 1024.
+3. Memory cap: `0.75 × total RAM − weights − 6 GiB` for KV on unified memory, or `total VRAM − weights − 4 GiB` when `nvidia-smi` reports a discrete GPU (`src/config/memory-budget.ts`). On a discrete GPU, weights at most 1.1× VRAM and a known KV estimate never get less than a 256 MiB KV budget, so a model that barely fits is never sized below one that overflows. The weight figure there leaves out the `qwen4exp` per-layer table, which stays in system RAM, when at least 3 GiB of VRAM remains. Sliding-window architectures (`gemma`, `gemma2`, `gemma3`, `gemma4`) and unknown KV dims are treated as KV-light and pin **native** after the weight check. Full-attention models divide remaining bytes by estimated KV bytes/token (attention layers × KV heads × (key + value length) × KV element width from user-only `ollama.kvCacheType`: `f16` default at 2 bytes, `q8_0` at 34/32, or `q4_0` at 18/32; counting only every Nth layer when `<arch>.full_attention_interval` is set and summing a per-layer `head_count_kv` array) and round down to 1024.
    A [calibration record](configuration.md#measured-windows) for this model, server, and machine replaces the estimate (`src/config/calibration.ts`). `coral calibrate` writes it: `src/calibration/policy.ts` picks the next window from the trials so far, and `run.ts` loads the model and measures it.
 4. Raise the memory cap to `ollama.minNumCtx` from `~/.coral.json` (positive integer, user file only, local models) when it is larger.
 5. Apply user ceiling: `CORAL_NUM_CTX` if it parses as an integer `> 0`, else `context.maxNumCtx` (number only; strings ignored) from `~/.coral.json` or project `.coral.json`, the smaller when both set it.
@@ -512,14 +517,15 @@ The pin is what Ollama allocates for KV. **Request budgeting is a separate, tigh
 - Response reserve: about **1/8** of the window, capped at **16,384** tokens; with thinking on, at least `min(4,096, 25% of the window)`. Local replies may borrow unused window up to **8,192** tokens (`num_predict`).
 - Prompt limit: `window − responseReserve`, then capped at the local prompt cap (`context.maxPromptTokens`, default **57,344**), then divided by the observed prompt scale for local models. A 128k native pin does not mean Coral sends a 128k prompt.
 - Summary calls use a smaller response reserve (cap **8,192**).
-- Attachments may use up to half of the remaining flexible budget (1 MiB text per file, 64 files, **4 MiB** aggregate capture).
+- Attachments may use up to half of the remaining flexible budget, capped at **25,000 tokens (100,000 characters)** rendered (1 MiB text per file, 64 files). Aggregate capture is bounded to `min(1 MiB + 4 × rendered char allowance, 4 MiB)` — at most **1,448,576 bytes (~1.38 MiB)** inside `Agent`.
 
-Degrade order when the request does not fit: compact Git → drop Git (one line says the repository changed if an older snapshot is still in history) → hard-fit history compaction if allowed → strip project files from the system prompt → fit attachments. Overflow of protected history or fixed cost becomes `RequestBudgetError`:
+Degrade order when the request does not fit: compact Git → drop Git (one line says the repository changed if an older snapshot is still in history) → hard-fit history compaction if allowed → strip project files from the system prompt → fit attachments. Overflow of protected history, fixed cost, or a pending tool round becomes `RequestBudgetError`:
 
-| `code`                | Advice in the message                                                    |
-| --------------------- | ------------------------------------------------------------------------ |
-| `fixed_cost_overflow` | shorten the turn, disable optional MCP tools, or raise the context limit |
-| `history_overflow`    | start a new session, compact earlier, or raise the context limit         |
+| `code`                | Advice in the message                                                                                                              |
+| --------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| `fixed_cost_overflow` | shorten the turn, disable optional MCP tools, or raise the context limit                                                           |
+| `history_overflow`    | start a new session, compact earlier, or raise the context limit                                                                   |
+| `tool_round_overflow` | the pending tool calls and minimum results cannot fit. No tools ran in this round. Shorten the request or raise the context limit. |
 
 If `showModel` fails, the turn fails with that error, history is kept, and the next turn looks again. Coral falls back to **8192** only when the lookup works but reports no length, or when the server has no `/api/show`. Compaction uses **32,768** as a conservative window when the live pin is still unknown.
 
@@ -529,13 +535,13 @@ See [Context](context.md) for prune/summarize/`/compact`/`/undo` thresholds.
 
 ## CompactionCoordinator modes
 
-`src/agent/state/conversation.ts` exposes three `prepareSummary` modes. `CompactionCoordinator` (`src/agent/loop/compactor.ts`) is the only caller that commits them, and only if the state's revision still matches.
+`src/agent/state/conversation.ts` exposes four `prepareSummary` modes (`automatic`, `manual`, `hard-fit`, `in-turn`). `CompactionCoordinator` (`src/agent/loop/compactor.ts`) is the only caller that commits them, and only if the state's revision still matches.
 
 ```mermaid
 flowchart TD
   need["Need more room"]
-  need --> prune["automatic prune: old tool bodies"]
-  prune --> summarize["automatic summarize at 90%"]
+  need --> prune["automatic prune: old tool bodies & reasoning"]
+  prune --> summarize["automatic summarize at 90% of prompt limit"]
   summarize -->|2 failures| pause["pause until the turn ends or +5% history"]
   round["Tool round needs room"] --> early["early: prune, older turns, older rounds"]
   need --> hard["hard-fit: summarize between system and active turn"]
@@ -543,15 +549,22 @@ flowchart TD
   count["message count > 100, or 300 in a roomy window"] --> trimGuard["trim once to 70, cut at a turn start"]
 ```
 
-| Mode                    | When                                                                                 | What it keeps                                                                                                                                                                                           | Clears undo?                                      |
-| ----------------------- | ------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------- |
-| **automatic prune**     | ≥ 10 messages, estimated tokens > **75%** of the window, and at least **5%** to free | Newest **6** tool results; others become `[tool result pruned — toolName: preview, ~N tokens]`                                                                                                          | **No**                                            |
-| **automatic summarize** | ≥ 20 messages and tokens > **90%**                                                   | Newest **10** messages verbatim, plus at most **4** frozen `[Conversation handoff` summaries                                                                                                            | **Yes**                                           |
-| **early**               | A tool round has less free room than its results want                                | Nothing is dropped. Older turns use the automatic plan, then the older rounds of the active turn are summarized                                                                                         | **Yes** for older turns                           |
-| **hard-fit**            | Planner returned `needs_history_compaction`                                          | System + active turn; everything between is summarized                                                                                                                                                  | **Yes**, except for rounds inside the active turn |
-| **manual** (`/compact`) | User command                                                                         | Frozen prefix is **system only**, then the new handoff. TUI refuses when **non-system** messages < 4; `forceCompact` / `prepareSummary('manual')` refuse when **total** messages (including system) < 4 | **Yes**                                           |
+| Mode                    | When                                                                                                                        | What it keeps / replaces                                                                                                                                                                 | Clears undo?                                      |
+| ----------------------- | --------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------- |
+| **automatic prune**     | ≥ 10 messages, estimated tokens > **75%** of the scaled **request prompt limit**, and at least **5%** of that limit to free | Batch-prunes toward **50%** of the prompt limit: newest **6** down to **2** tool results, newest **1** reasoning block, and stale `gitContext` snapshots (see protections below)         | **No**                                            |
+| **automatic summarize** | ≥ 20 messages and estimated tokens > **90%** of the scaled **request prompt limit**                                         | Newest **10** messages verbatim, plus at most **4** frozen `[Conversation handoff` summaries (skipped if the summary would not shorten history)                                          | **Yes**                                           |
+| **early**               | A tool round has less free room than its results want (`makeResultRoom`)                                                    | Nothing is dropped. Prunes, then summarizes older turns (`automatic`) and/or older rounds of the active turn (`in-turn`)                                                                 | **Yes** for older turns                           |
+| **hard-fit**            | Planner returned `needs_history_compaction` (`compactHistoryForHardFit`)                                                    | Prunes, summarizes history before the active turn (`hard-fit`), then summarizes or drops older rounds of the active turn (`in-turn`), redoing frozen summaries last if still over budget | **Yes**, except for rounds inside the active turn |
+| **manual** (`/compact`) | User command                                                                                                                | Frozen prefix is **system only**, then the new handoff. TUI refuses when **non-system** messages < 4; `forceCompact` / `prepareSummary('manual')` refuse when **total** messages < 4     | **Yes**                                           |
 
-A separate **message-count guard** (`CompactionCoordinator.enforceHistoryLimit`) runs every model-request iteration after `compactIfNeeded`: if stored messages exceed 100, or 300 while the request uses at most half of the prompt limit, Coral trims once to at most **70** at the latest turn start that fits (long turns can leave fewer) while keeping the active turn whole, even when it alone exceeds 70, so the request prefix changes only at that crossing. Undo records of surviving turns are rebased, not cleared. Compaction and trim boundaries move backward to the owning assistant when a cutoff would split its tool results; an indivisible group can therefore exceed the target. Summary preparation returns a no-op when no complete group can be summarized. The count guard is independent of whether prune/summarize ran.
+**Pruning protections and savings rules** (`pruneToolResultsToTarget` in `src/agent/state/compaction.ts`, committed via `ConversationState.commitPrune`):
+
+- **Protected items:** starts by protecting the newest **6** tool results and steps down to as few as **2** (`PRUNE_MIN_PROTECT_COUNT`) to reach the 50% target, always keeping unseen newest-round tool results, the newest `skill` result, and active-turn `skill` results. Keeps the **newest 1** assistant reasoning block (`PRUNE_PROTECT_THINKING_COUNT = 1`).
+- **Tool results:** older results become `[tool result pruned — toolName: preview, ~N tokens]` only when the marker strictly shrinks the message's estimated token count.
+- **Assistant reasoning and `providerState`:** strips older `thinking` and `providerState.items`; when `providerState.phases` is present, keeps `phases` with `items: []` (otherwise deletes `providerState`); if no content or tool calls remain, replaces content with `[reasoning pruned]`. Plain reasoning is pruned only when it strictly shrinks the estimate, while opaque `providerState` is cleared whenever it does not grow the estimate.
+- **Git context:** clears stale stored `gitContext` snapshots outside the frozen prefix (keeping only the newest) in the same rewrite.
+
+A separate **message-count guard** (`CompactionCoordinator.enforceHistoryLimit`) runs every model-request iteration after `compactIfNeeded`: if stored messages exceed 100, or 300 while the request uses at most half of the prompt limit, Coral trims once to at most **70** at the oldest turn start that fits (long turns can leave fewer) while keeping the active turn whole, even when it alone exceeds 70, so the request prefix changes only at that crossing. Undo records of surviving turns are rebased, not cleared. Compaction and trim boundaries move backward to the owning assistant when a cutoff would split its tool results; an indivisible group can therefore exceed the target. Summary preparation returns a no-op when no complete group can be summarized. The count guard is independent of whether prune/summarize ran.
 
 `onCompactionStart` fires only before a **summarization** model call, not before prune. TUI notices include `Undo history cleared` whenever the change cleared it: a summary or a drop of history before the active turn. Prune, message-limit, and in-turn notices do not.
 
@@ -559,14 +572,15 @@ A separate **message-count guard** (`CompactionCoordinator.enforceHistoryLimit`)
 
 ## Constructor seams (not a provider matrix)
 
-`AgentOptions` includes four narrow injections. None of them is a plugin host or a second inference provider.
+`AgentOptions` includes five narrow injections. None of them is a plugin host or a second inference provider.
 
 | Option                   | Type                                                  | Why it exists                                                                                                                     |
 | ------------------------ | ----------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
-| `inferenceClient`        | `AgentInferenceClient`                                | Tests and causal doubles. Production: `OllamaClient`.                                                                             |
+| `inferenceClient`        | `AgentInferenceClient`                                | Tests and causal doubles. Production: `RoutingInferenceClient` via `createInferenceClient(baseUrl)`.                              |
 | `readOnlySubagentRunner` | `SubagentRunner`                                      | Share one runner between `task` and post-edit verification.                                                                       |
 | `mcpManagerFactory`      | `(mode: 'ask' \| 'yolo') => Promise<AgentMcpManager>` | Lazy SDK load + manager test doubles.                                                                                             |
 | `turnContext`            | `TurnContextDependencies`                             | Git and attachment I/O. Tests replace it; the self-check and the read-only phases of a task use it to leave out the Git snapshot. |
+| `skills`                 | `SkillIndex`                                          | Composition roots discover and inject skills; Agent never scans the home directory.                                               |
 
 Other options you can observe: `think` (CLI/TUI pass boolean; the type also allows `'low' \| 'medium' \| 'high'` but the interactive CLI does not), `tools`, `maxIterations`, `numCtx`, `verifyEdits`, `permissions`, `codeIntel`, `mcpMode`, `mcpConfig`, `todoState`.
 
@@ -578,43 +592,47 @@ Other options you can observe: `think` (CLI/TUI pass boolean; the type also allo
 
 Useful granularity for navigating behavior, not every file.
 
-| Path                            | Role                                                                                                                                                               |
-| ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `src/cli/`                      | `main.tsx` dispatch; `args.ts` shared Commander flags; `interactive.tsx` startup; `exec.ts` headless turn; `skills.ts` skill inspection; `app-launch.ts` Ink mount |
-| `src/cwd.ts`                    | Process workspace directory for tools                                                                                                                              |
-| `src/tui/App.tsx`               | Terminal chrome, input routing, modals                                                                                                                             |
-| `src/tui/session/`              | Runtime, React session hook, Agent bind/persist, `@` file catalog                                                                                                  |
-| `src/tui/commands/`             | Slash commands (conversation, runtime, workspace, sessions)                                                                                                        |
-| `src/tui/run/`                  | Turn projection, approval box, status line                                                                                                                         |
-| `src/tui/prompt/`               | Input, `@`/`/` completion, Emacs-style edit, history JSONL                                                                                                         |
-| `src/tui/model/`                | Picker; pins the startup model from `src/config/startup-model.ts`                                                                                                  |
-| `src/tui/input/`                | Keybindings, keypress                                                                                                                                              |
-| `src/tui/shell/`                | Shutdown coordinator, copy, welcome, screen frame, metrics                                                                                                         |
-| `src/tui/transcript/`           | Transcript, todo panel, markdown, sanitize                                                                                                                         |
-| `src/tui/palette/`              | Command palette                                                                                                                                                    |
-| `src/tui/jobs/`                 | `/jobs` task panel and its presentation                                                                                                                            |
-| `src/agent/agent.ts`            | Façade                                                                                                                                                             |
-| `src/agent/contracts.ts`        | Public events and options                                                                                                                                          |
-| `src/agent/inference-client.ts` | Transport seam                                                                                                                                                     |
-| `src/agent/mcp-scope.ts`        | Per-Agent MCP lifetime                                                                                                                                             |
-| `src/agent/loop/`               | Planner, tool rounds, compaction coordinator, doom loop, repair, verify                                                                                            |
-| `src/agent/state/`              | Conversation, compaction shaping, todos                                                                                                                            |
-| `src/agent/effects/`            | Undo/redo coordination and file replay                                                                                                                             |
-| `src/agent/request/`            | System prompt, budget, attachments, git/project context, projection                                                                                                |
-| `src/ollama/`                   | Host canonicalize, REST client, API errors                                                                                                                         |
-| `src/tools/`                    | Built-ins, catalog, registry, path policy                                                                                                                          |
-| `src/mcp/`                      | Manager, launch, trust, adapter, output, stdio bounds                                                                                                              |
-| `src/lsp/`                      | Bundled TypeScript language-server client                                                                                                                          |
-| `src/retrieval/`                | Semantic index, embeddings, SQLite spaces                                                                                                                          |
-| `src/session/`                  | Types, codec, store, resume, undo persist shaping                                                                                                                  |
-| `src/jobs/`                     | Durable task client, supervisor, worker, store, Git worktrees, process ownership                                                                                   |
-| `src/skills/`                   | Discovery, realpath confinement, case-folded precedence, immutable catalog                                                                                         |
-| `src/config/`                   | User/project JSON, permissions, MCP parse, context, verify, prefs                                                                                                  |
-| `src/calibration/`              | `coral calibrate`: window policy, question workload, memory readings, trials                                                                                       |
-| `src/telemetry/`                | Local reliability deltas                                                                                                                                           |
-| `src/shared/`                   | Workspace paths, project files/tree, ignored names                                                                                                                 |
-| `src/types/`                    | Inference, todos, undo, attachments                                                                                                                                |
-| `src/utils/`                    | `CORAL_HOME`, JSON IO, limits, git helpers                                                                                                                         |
+| Path                            | Role                                                                                                                                                                                                            |
+| ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `src/cli/`                      | `main.tsx` dispatch; `args.ts` shared Commander flags; `interactive.tsx` startup; `exec.ts` headless turn; `acp.ts`, `models.ts`, `calibrate.ts`, `jobs.ts`, `skills.ts` subcommands; `app-launch.ts` Ink mount |
+| `src/cwd.ts`                    | Process workspace directory for tools                                                                                                                                                                           |
+| `src/runtime/`                  | Framework-neutral `InteractiveSessionRuntime` shared by TUI and ACP                                                                                                                                             |
+| `src/acp/`                      | ACP connection controller, event projection, session insights, model/effort/runtime-mode config                                                                                                                 |
+| `src/tui/App.tsx`               | Terminal chrome, input routing, modals                                                                                                                                                                          |
+| `src/tui/session/`              | React session hook, runtime re-export, Agent bind/persist, `@` file catalog                                                                                                                                     |
+| `src/tui/commands/`             | Slash commands (conversation, runtime, workspace, sessions, jobs, transcript; `/help` and `/queue` in `registry.ts`)                                                                                            |
+| `src/tui/run/`                  | Turn projection, approval box, status line                                                                                                                                                                      |
+| `src/tui/prompt/`               | Input, `@`/`/` completion, Emacs-style edit, history JSONL                                                                                                                                                      |
+| `src/tui/model/`                | Picker; pins the startup model from `src/config/startup-model.ts`                                                                                                                                               |
+| `src/tui/input/`                | Keybindings, keypress                                                                                                                                                                                           |
+| `src/tui/shell/`                | Shutdown coordinator, copy, welcome, screen frame, metrics                                                                                                                                                      |
+| `src/tui/transcript/`           | Transcript, todo panel, markdown, sanitize                                                                                                                                                                      |
+| `src/tui/palette/`              | Command palette                                                                                                                                                                                                 |
+| `src/tui/jobs/`                 | `/jobs` task panel and its presentation                                                                                                                                                                         |
+| `src/agent/agent.ts`            | Façade                                                                                                                                                                                                          |
+| `src/agent/contracts.ts`        | Public events and options                                                                                                                                                                                       |
+| `src/agent/inference-client.ts` | Transport seam                                                                                                                                                                                                  |
+| `src/agent/mcp-scope.ts`        | Per-Agent MCP lifetime                                                                                                                                                                                          |
+| `src/agent/loop/`               | Planner, tool rounds, compaction coordinator, doom loop, repair, verify                                                                                                                                         |
+| `src/agent/state/`              | Conversation, compaction shaping, todos                                                                                                                                                                         |
+| `src/agent/effects/`            | Undo/redo coordination and file replay                                                                                                                                                                          |
+| `src/agent/request/`            | System prompt, budget, attachments, git/project context, projection                                                                                                                                             |
+| `src/ollama/`                   | Host canonicalize, REST client, API errors, running-model metadata                                                                                                                                              |
+| `src/providers/`                | `RoutingInferenceClient`, model refs, hosted pricing/config, lazy Anthropic/OpenAI adapters                                                                                                                     |
+| `src/inventory/`                | `coral models` inventory and per-model sizing/capability details                                                                                                                                                |
+| `src/tools/`                    | Built-ins, catalog, registry, path policy                                                                                                                                                                       |
+| `src/mcp/`                      | Manager, launch, trust, adapter, output, stdio bounds                                                                                                                                                           |
+| `src/lsp/`                      | Bundled TypeScript language-server client                                                                                                                                                                       |
+| `src/retrieval/`                | Semantic index, embeddings, SQLite spaces                                                                                                                                                                       |
+| `src/session/`                  | Types, codec, store, resume, undo persist shaping                                                                                                                                                               |
+| `src/jobs/`                     | Durable task client, supervisor, worker, store, Git worktrees, process ownership                                                                                                                                |
+| `src/skills/`                   | Discovery, realpath confinement, case-folded precedence, immutable catalog                                                                                                                                      |
+| `src/config/`                   | User/project JSON, permissions, MCP parse, context, verify, prefs                                                                                                                                               |
+| `src/calibration/`              | `coral calibrate`: window policy, question workload, memory readings, trials                                                                                                                                    |
+| `src/telemetry/`                | Local reliability deltas                                                                                                                                                                                        |
+| `src/shared/`                   | Workspace paths, project files/tree, ignored names                                                                                                                                                              |
+| `src/types/`                    | Inference, todos, undo, attachments                                                                                                                                                                             |
+| `src/utils/`                    | `CORAL_HOME`, JSON IO, limits, git helpers                                                                                                                                                                      |
 
 ---
 
@@ -624,13 +642,13 @@ These are Agent-loop features, not separate products:
 
 - **Name repair:** lowercase and strip non-alphanumerics so `Read_File` matches `read_file`. Unknown after that stays unknown.
 - **Cut replies** from local models: text cut off by the output limit is continued up to 2 times per turn and stored as one message. The held text and any continue instruction are request-only (`src/agent/loop/cut-reply.ts`).
-- **Stall nudges** (max 2) and **tool-call reprompts** (max 1) when the model emits empty or tool-shaped junk. Empty means no content **and** no thinking.
+- **Stall nudges** (max 2; hosted empty means no content **and** no thinking, while local Ollama models also nudge on reasoning-only replies with blank visible content, plus **1** unfinished-action nudge when tools are active) and **tool-call reprompts** (max 1, local models with active tools) when the model emits empty or tool-shaped junk.
 - **Doom loop** pause (interactive) or stop (exec): 3 identical calls **or** identical errors in a window of 12.
 - **`/verify`** — off by default; project `.coral.json` `verify.enabled: true` can turn it on for new Agents. After an edit-producing completion, a read-only subagent must answer `VERDICT: PASS` or `VERDICT: FAIL`. FAIL gets one model retry (`onVerification` is warn-only). Headless ignores this (`verifyEdits: false`).
 - **`/status`** shows estimated tokens, Ollama prompt/decode counts and speeds, compaction count, frozen-prefix coverage, and a Repairs line once **any** reliability counter is nonzero. On that line, `tool-call`, `nudge`, and `invalid-args` always appear (zeros included); `nameRepairs` is folded into `tool-call`; the last five labels appear only when nonzero.
 - **`/telemetry`** shows **lifetime** per-model counters from `CORAL_HOME/telemetry.d/` (written when an interactive Agent that produced a turn is closed). Not a network service.
 
-`onAttachments` fires only after the user message is committed with a materialization. `onUsage` reports Ollama token counts and nanosecond durations.
+`onAttachments` fires only after the user message is committed with a materialization. `onUsage` reports backend token counts (including cached tokens and hosted request cost when priced), nanosecond durations, and client-observed timings.
 
 ---
 
@@ -640,7 +658,7 @@ These names and strings are what a stuck session actually prints. They are not a
 
 | Surface                                                                                                                | Where it comes from                              |
 | ---------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------ |
-| `RequestBudgetError` (`fixed_cost_overflow` / `history_overflow`)                                                      | `src/agent/request/budget.ts` — `onError`        |
+| `RequestBudgetError` (`fixed_cost_overflow` / `history_overflow` / `tool_round_overflow`)                              | `src/agent/request/budget.ts` — `onError`        |
 | `OllamaApiError: {status} {body}`                                                                                      | `src/ollama/errors.ts`                           |
 | `OllamaModelIdentityError` (`missing` \| `ambiguous` \| `invalid_digest` \| `invalid_response`)                        | embedding-space digest checks                    |
 | `Agent already has an accepted turn`                                                                                   | second `acceptTurn` while one is live            |

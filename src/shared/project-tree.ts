@@ -1,5 +1,5 @@
 // src/shared/project-tree.ts
-// project tree filtering, sorting, and entry formatting
+// project tree filtering and entry formatting
 
 import { relative, sep } from 'node:path'
 import { isPathInsideProject } from '../utils/path-containment.js'
@@ -20,14 +20,6 @@ export function shouldIncludeProjectTreeEntry(
 {
   const isFile = !entry.isDir && !entry.isSymlink
   return isFile ? !isIgnoredFileName(entry.name) : !ignored.has(entry.name)
-}
-
-export function compareProjectTreeEntries(
-  left: ProjectTreeEntry,
-  right: ProjectTreeEntry
-): number
-{
-  return left.name.localeCompare(right.name)
 }
 
 export function formatProjectTreeEntryName(entry: ProjectTreeEntry): string

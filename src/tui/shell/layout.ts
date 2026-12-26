@@ -3,14 +3,13 @@
 
 import chalk from 'chalk'
 import { basename } from 'node:path'
-import wrapAnsi from 'wrap-ansi'
 import { rule, sprig } from '../paint.js'
 import { buildStatusLine } from '../run/status-line.js'
 import { style, type Role } from '../theme.js'
 import { sanitizeUntrustedText } from '../transcript/sanitize.js'
-import { padEnd, truncateLine, visibleWidth } from '../wrap.js'
+import { foldExact, padEnd, truncateLine, visibleWidth } from '../wrap.js'
 import { buildStats, type MetricValues } from './metrics.js'
-import { userHome } from '../../utils/coral-home.js'
+import { shortenCwd } from './welcome.js'
 
 export interface HeaderOptions
 {
@@ -38,13 +37,7 @@ export function buildHeaderLine(opts: HeaderOptions): string
   const right = model ? `${style('output')(model)}  ${permission}` : permission
   const leftBudget = Math.max(width - visibleWidth(right) - 2, 0)
   const cwd = sanitizeUntrustedText(opts.cwd).replace(/\s+/gu, ' ')
-  const home = userHome()
-  const shortened =
-    cwd === home
-      ? '~'
-      : cwd.startsWith(`${home}/`)
-        ? `~${cwd.slice(home.length)}`
-        : cwd
+  const shortened = shortenCwd(cwd)
   const pathBudget = Math.max(leftBudget - 7, 0)
   const workspace =
     visibleWidth(shortened) <= pathBudget
@@ -169,17 +162,12 @@ function buildStatusRows(
   const used = MARK_COLUMNS + visibleWidth(reserved)
   if (used > width)
   {
-    const wrap = (text: string, columns: number): string[] =>
-      wrapAnsi(text, Math.max(columns, 1), {
-        hard: true,
-        trim: false,
-        wordWrap: true,
-      }).split('\n')
-    if (density === 'bare') return { rows: wrap(line, width), overflow: hints }
+    if (density === 'bare')
+      return { rows: foldExact(line, width), overflow: hints }
     // the sprig goes before a row does
     const indent = density === 'tight' ? 0 : MARK_COLUMNS
-    const wrapped = wrap(line, width - indent)
-    const rows = wrap(reserved, width - indent).map(
+    const wrapped = foldExact(line, width - indent)
+    const rows = foldExact(reserved, width - indent).map(
       (_, index) =>
         (index ? ' '.repeat(indent) : indent ? mark : '') +
         (wrapped[index] ?? '')

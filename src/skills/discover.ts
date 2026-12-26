@@ -10,8 +10,11 @@ import {
 } from 'node:fs'
 import { isAbsolute, join, resolve } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
-import { ellipsize, excerpt, truncateUtf8 } from '../utils/ellipsize.js'
-import { readRegularFileSync } from '../utils/file-read.js'
+import { ellipsize, truncateUtf8 } from '../utils/ellipsize.js'
+import {
+  readRegularFileSync,
+  TEXT_FILE_READ_LIMIT_BYTES,
+} from '../utils/file-read.js'
 import { isPathInsideProject } from '../utils/path-containment.js'
 import { truncateToLineBoundary } from '../utils/truncate-output.js'
 import { flattenUntrustedText } from '../utils/untrusted-text.js'
@@ -39,7 +42,6 @@ export const USER_INSTRUCTIONS_READ_LIMIT_BYTES = 32_768
 export const USER_INSTRUCTIONS_TRUNCATED_MARKER =
   '\n... (AGENTS_HOME/AGENTS.md truncated)'
 const CATALOG_DESCRIPTION_MAX_CHARS = 400
-const SKILL_FILE_READ_LIMIT_BYTES = 1_048_576
 
 export const PERSONAL_SKILLS_HINT =
   'Personal skills live in AGENTS_HOME/skills (default ~/.agents/skills). Install with ggfincke-skills: python3 scripts/sync-skills.py --target agents  or  make sync'
@@ -51,19 +53,13 @@ export interface DiscoverSkillsOptions
 }
 
 export type SkillLoadResult =
-  { ok: true; content: string; path: string } | { ok: false; error: string }
+  { ok: true; content: string } | { ok: false; error: string }
 
 interface SkillRoot
 {
   source: SkillSource
   dir: string
   confinePackages: boolean
-}
-
-interface SkillFileRead
-{
-  content: string
-  path: string
 }
 
 function resolveDirectory(path: string): string | null
@@ -122,17 +118,17 @@ function skillRoots(options: DiscoverSkillsOptions): SkillRoot[]
 function readConfinedRegularFile(
   root: string,
   segments: readonly string[]
-): SkillFileRead | null
+): string | null
 {
   try
   {
     const read = readRegularFileSync(
       resolve(root, ...segments),
-      SKILL_FILE_READ_LIMIT_BYTES,
+      TEXT_FILE_READ_LIMIT_BYTES,
       root
     )
     if (read.truncated) return null
-    return { path: read.path, content: read.bytes.toString('utf-8') }
+    return read.bytes.toString('utf-8')
   }
   catch
   {
@@ -172,14 +168,14 @@ function recordFromPackage(
   {
     return { reason: 'links outside the project skill folder' }
   }
-  const loaded = readConfinedRegularFile(packageRoot, ['SKILL.md'])
-  if (!loaded)
+  const content = readConfinedRegularFile(packageRoot, ['SKILL.md'])
+  if (content === null)
   {
     return hasSkillFile(packageRoot)
       ? { reason: 'SKILL.md is unreadable, unsafe, or larger than 1 MiB' }
       : null
   }
-  const parsed = parseSkillFrontmatter(loaded.content)
+  const parsed = parseSkillFrontmatter(content)
   if (!parsed.ok) return { reason: parsed.reason }
   return { ...parsed.frontmatter, source: root.source, root: packageRoot }
 }
@@ -267,7 +263,7 @@ export interface SkillDisplayFields
 export function skillDisplayFields(record: SkillRecord): SkillDisplayFields
 {
   const field = (value: string, max: number): string =>
-    excerpt(flattenUntrustedText(value), max)
+    ellipsize(flattenUntrustedText(value), max)
   return {
     name: field(record.name, DISPLAY_NAME_MAX),
     source: field(record.source, DISPLAY_SOURCE_MAX),
@@ -279,8 +275,8 @@ export function skillDisplayFields(record: SkillRecord): SkillDisplayFields
 // one line per skipped package, for the same two surfaces
 export function formatSkippedSkill(skipped: SkippedSkill): string
 {
-  const path = excerpt(flattenUntrustedText(skipped.path), DISPLAY_ROOT_MAX)
-  const reason = excerpt(
+  const path = ellipsize(flattenUntrustedText(skipped.path), DISPLAY_ROOT_MAX)
+  const reason = ellipsize(
     flattenUntrustedText(skipped.reason),
     DISPLAY_DESCRIPTION_MAX
   )
@@ -289,7 +285,6 @@ export function formatSkippedSkill(skipped: SkippedSkill): string
 
 export interface FormatSkillCatalogOptions
 {
-  maxChars?: number
   maxBytes?: number
   // 0 lists names only
   descriptionMaxChars?: number
@@ -329,20 +324,13 @@ export function formatSkillCatalog(
     ...index.records.filter((record) => record.source !== 'user'),
   ]
 
-  if (options.maxChars === undefined && options.maxBytes === undefined)
+  if (options.maxBytes === undefined)
   {
     return records.map(formatRecord).join('\n')
   }
-  const maxChars =
-    options.maxChars === undefined
-      ? Number.POSITIVE_INFINITY
-      : Math.max(0, Math.floor(options.maxChars))
-  const maxBytes =
-    options.maxBytes === undefined
-      ? Number.POSITIVE_INFINITY
-      : Math.max(0, Math.floor(options.maxBytes))
+  const maxBytes = Math.max(0, Math.floor(options.maxBytes))
   const fits = (value: string): boolean =>
-    value.length <= maxChars && Buffer.byteLength(value, 'utf-8') <= maxBytes
+    Buffer.byteLength(value, 'utf-8') <= maxBytes
 
   const kept: string[] = []
   for (const record of records)
@@ -362,15 +350,13 @@ export function formatSkillCatalog(
   const omitted = index.size - kept.length
   const marker = omittedMarker(omitted)
   const prefix = kept.length > 0 ? `${kept.join('\n')}\n` : ''
-  const markerChars = Math.max(maxChars - prefix.length, 0)
   const markerBytes = Math.max(maxBytes - Buffer.byteLength(prefix, 'utf-8'), 0)
-  return `${prefix}${truncateUtf8(ellipsize(marker, markerChars), markerBytes)}`
+  return `${prefix}${truncateUtf8(marker, markerBytes)}`
 }
 
 export function loadUserInstructions(agentsHome: string): string
 {
   const path = join(agentsHome, 'AGENTS.md')
-  if (!existsSync(path)) return ''
   try
   {
     const read = readRegularFileSync(path, USER_INSTRUCTIONS_READ_LIMIT_BYTES)
@@ -438,7 +424,7 @@ export function loadSkillFile(
   {
     return { ok: false, error: `skill package is unreadable: ${record.root}` }
   }
-  let loaded: SkillFileRead | null
+  let content: string | null
   if (segments[0] === 'references')
   {
     const referencesRoot = resolveDirectory(join(root, 'references'))
@@ -449,15 +435,15 @@ export function loadSkillFile(
         error: 'skill references directory is missing or unsafe',
       }
     }
-    loaded = readConfinedRegularFile(referencesRoot, segments.slice(1))
+    content = readConfinedRegularFile(referencesRoot, segments.slice(1))
   }
   else
   {
-    loaded = readConfinedRegularFile(root, segments)
+    content = readConfinedRegularFile(root, segments)
   }
-  if (loaded) return { ok: true, ...loaded }
+  if (content !== null) return { ok: true, content }
   return {
     ok: false,
-    error: `skill file is missing, unsafe, non-regular, or exceeds ${SKILL_FILE_READ_LIMIT_BYTES} bytes: ${segments.join('/')}`,
+    error: `skill file is missing, unsafe, non-regular, or exceeds ${TEXT_FILE_READ_LIMIT_BYTES} bytes: ${segments.join('/')}`,
   }
 }

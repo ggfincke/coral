@@ -35,15 +35,12 @@ export function capToolOutput(
     const { head } = truncateToLineBoundary(output, headBudget)
     const tail = trimLeadingLowSurrogate(output.slice(-tailBudget))
     const omitted = Math.max(output.length - head.length - tail.length, 0)
-    const redactionNote = output.includes('[redacted]')
-      ? '\n[redacted] content present in omitted output'
-      : ''
     const footer = truncationFooter(
       omitted,
       output.length,
       options.truncationGuidance
     )
-    return `${head}\n\n${footer}${redactionNote}\n\n${tail}`
+    return `${head}\n\n${footer}\n\n${tail}`
   }
 
   const { head, omitted, truncated } = truncateToLineBoundary(output, budget)

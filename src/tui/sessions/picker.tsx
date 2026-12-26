@@ -14,9 +14,12 @@ import { toErrorMessage } from '../../utils/errors.js'
 import {
   filterPaletteEntries,
   formatPickerQuery,
+  pickedRow,
   reducePaletteInput,
   type PaletteEntry,
   type PaletteInputKey,
+  type PaletteInputResult,
+  type PaletteInputState,
 } from '../palette/palette.js'
 import { formatBlocksPlain } from '../transcript/plain.js'
 import { sanitizeUntrustedText } from '../transcript/sanitize.js'
@@ -26,7 +29,7 @@ import { useCoralInput } from '../input/use-coral-input.js'
 import { useLiveState } from '../input/use-live-state.js'
 import { appendDraftInput } from '../prompt/grapheme.js'
 import { InputCursor, type CursorPosition } from '../prompt/prompt-input.js'
-import { getThemeGeneration, selectionStyle, style } from '../theme.js'
+import { getThemeGeneration, style } from '../theme.js'
 import { padEnd, truncateLine, visibleWidth } from '../wrap.js'
 import { LineList } from '../components/line-list.js'
 
@@ -51,19 +54,9 @@ export interface SessionPickerLinesOptions
   themeGeneration?: number
 }
 
-export interface SessionPickerInputState
-{
-  query: string
-  selectedIndex: number
-}
-
+export type SessionPickerInputState = PaletteInputState
 export type SessionPickerInputKey = PaletteInputKey
-
-export interface SessionPickerInputResult
-{
-  handled: boolean
-  state: SessionPickerInputState
-}
+export type SessionPickerInputResult = PaletteInputResult
 
 // compact relative age for row display
 export function formatRelativeAge(updatedAt: string, now = Date.now()): string
@@ -187,7 +180,6 @@ const MAX_PREVIEW_CACHE_BYTES = 256 * 1024
 export class SessionPreviewLoader
 {
   private controller: AbortController | undefined
-  private generation = 0
   private cache: CachedSessionPreview | undefined
 
   constructor(private readonly readPreview = loadSessionPreview)
@@ -199,7 +191,6 @@ export class SessionPreviewLoader
   ): Promise<SessionPreviewTail | undefined>
   {
     this.cancel()
-    const generation = this.generation
     const controller = new AbortController()
     this.controller = controller
     if (this.cache?.id !== id) this.cache = undefined
@@ -212,7 +203,7 @@ export class SessionPreviewLoader
         knownRevision: sufficient ? cached.revision : undefined,
         signal: controller.signal,
       })
-      if (controller.signal.aborted || generation !== this.generation) return
+      if (controller.signal.aborted) return
       if (result.kind === 'unchanged') return cached?.tail
       if (result.kind === 'missing')
       {
@@ -239,7 +230,7 @@ export class SessionPreviewLoader
     }
     catch (error)
     {
-      if (controller.signal.aborted || generation !== this.generation) return
+      if (controller.signal.aborted) return
       throw error
     }
   }
@@ -248,7 +239,6 @@ export class SessionPreviewLoader
   {
     this.controller?.abort()
     this.controller = undefined
-    this.generation++
   }
 
   dispose(): void
@@ -322,11 +312,11 @@ function formatSessionRow(
   const titleWidth = Math.max(width - 3 - visibleWidth(suffix), 0)
   const shownTitle = padEnd(truncateLine(titleText, titleWidth), titleWidth)
   const styledTitle = selected ? chalk.bold(shownTitle) : shownTitle
-  const row = truncateLine(
-    ` ${selected ? '›' : ' '} ${styledTitle}${selected ? suffix : style('muted')(suffix)}`,
+  return pickedRow(
+    `${styledTitle}${selected ? suffix : style('muted')(suffix)}`,
+    selected,
     width
   )
-  return selected ? selectionStyle()(padEnd(row, width)) : row
 }
 
 export function buildSessionPickerLines(

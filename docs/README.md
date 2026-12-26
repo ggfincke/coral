@@ -7,7 +7,7 @@ Coral is pre-1.0. Interfaces, session files, and configuration can still change 
 ## Start here
 
 1. [Getting started](getting-started.md) — install, first session, default model and host.
-2. [CLI reference](cli.md) — interactive flags, `coral exec`, and `coral acp`.
+2. [CLI reference](cli.md) — interactive flags, `coral exec`, `models`, `calibrate`, `skills`, `acp`, and `jobs`.
 3. [TUI](tui.md) — slash commands, keys, pickers, approvals, `@` mentions.
 
 ## Configure and stay safe

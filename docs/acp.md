@@ -11,12 +11,18 @@ CORAL_HOME=/absolute/path/to/app-coral-home coral acp \
 ```
 
 The host is an existing Ollama endpoint; Coral does not download models. The
-model option sets the new-session default. Without it, a new session uses
+model option sets the new-session default only (`session/resume` keeps the saved
+session's model and ignores `--model`). Without it, a new session uses
 [`ollama.defaultModel`](configuration.md#default-model) or another installed
 local chat model, never an embedding model or a hosted one, and an Ollama cloud
-model only when it is that default. An unreachable Ollama is reported as such. `--no-think` turns thinking requests off
-and hides the `coral.effort` option. A local name without a tag means
-`:latest`, as in Ollama.
+model only when it is that default. An unreachable Ollama is reported as such.
+When `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` is available (env or Linux
+keyring), `session/new`, `session/resume`, and `session/set_config_option` for
+`model`, `coral.thinking`, or `coral.contextProfile` query the provider model
+lists (with no conversation or code sent); `coral.runtime-mode` and
+`coral.effort` update synchronously and skip model listing. `--no-think` turns
+thinking requests off and hides the `coral.effort` option. A local name without
+a tag means `:latest`, as in Ollama.
 The normal `coral` command still opens the current TUI. ACP dispatch does not
 load that TUI.
 
@@ -31,14 +37,37 @@ load that TUI.
   scope (inside or outside the workspace), or reject one call. Protected-path
   writes are labelled protected and offer no always option.
 - Pick a runtime mode with the `coral.runtime-mode` session config option, even
-  mid-turn; the next approval uses the new mode.
+  mid-turn; the next approval uses the new mode, and the update skips model
+  listing.
 - Pick reasoning effort for a hosted model with the `coral.effort` session
-  config option, even mid-turn. The next model request uses it. The list follows
-  reported model capabilities. Local models and known models without reasoning
-  controls omit the option. It starts at
-  the provider's `~/.coral.json` value and Coral does not save the choice.
-  Changing the model keeps it, and a change during a model switch or a
-  compaction is refused.
+  config option, even mid-turn; the next model request uses it, and the update
+  skips model listing. The list follows reported model capabilities. Local
+  models, known models without reasoning controls, and `--no-think` omit the
+  option. It starts at the provider's `~/.coral.json` value and Coral does not
+  save the choice. Changing the model keeps it, and a change during a model
+  switch or a compaction is refused.
+- Pick local Ollama model controls while idle with `coral.thinking` (`auto`
+  plus the model's reported thinking choices, omitted when the model exposes
+  none or on hosted models) and `coral.contextProfile` (`auto` plus distinct
+  calibrated `safe` / `default` / `aggressive` profiles when more than one
+  distinct window exists for the installed model). Choices populate once the
+  model's limits resolve and are announced via `config_option_update` if filled
+  in after setup.
+- Negotiate Coral extension capabilities by sending value `1` under
+  `clientCapabilities._meta` during `initialize` (Coral echoes enabled keys in
+  `agentCapabilities._meta`):
+  - `coral.dev/session`: publishes content-free session insights on
+    `usage_update._meta['coral.dev/session']` (budget breakdown, last reply
+    timings, turn usage/cost, compaction changes, native window, profile, and
+    cap source).
+  - `coral.dev/compact` (requires `coral.dev/session`): enables the
+    `_coral/compact` request (`{ sessionId }`, idle-only) to run manual
+    compaction, save the compacted snapshot (or roll back on save failure), and
+    emit `compaction_update` when `session.compaction` is advertised.
+  - `coral.dev/settings`: lets `session/set_config_option` for `model` include
+    `_meta['coral.dev/settings']` (`thinking`, `contextProfile`, `effort`) to
+    apply model and settings atomically, and exposes `auto` reset on
+    `coral.effort`.
 - Follow each tool call from `pending` through `in_progress`, when it starts to
   run, to `completed` or `failed`. Permission requests carry the full arguments.
   Updates shorten long arguments and mark them `truncated`, and long output keeps
@@ -47,8 +76,10 @@ load that TUI.
   turn already produced still arrive before its response, and any tool call it
   left open ends as `failed`.
 - Change the model while idle using session config options.
-- Resume an existing native session using `session/resume`, without replaying
-  its messages to the client. Saved todos arrive as one `plan` update. Close the session and release its resources.
+- Resume an existing native session using `session/resume`, keeping its saved
+  model (ignoring `--model`) without replaying its messages to the client. Saved
+  todos arrive as one `plan` update. Close the session and release its
+  resources.
 
 Runtime modes:
 
@@ -115,10 +146,11 @@ only completion exits successfully.
 ## Native session ownership
 
 Use a fresh `CORAL_HOME` for each app instance. ACP stores the same native JSON
-snapshots as the TUI (`meta`, `messages`, `todos`, `undo`, `redo`), with no separate
-transcript/provenance ledger. Legacy native snapshots remain readable. Resume
-requires the requested canonical working directory to match the saved one. Only
-when the saved folder is gone does the session move to the requested one.
+snapshots as the TUI (`meta`, `messages`, `sessionCost`, `todos`, `undo`,
+`redo`), with no separate transcript/provenance ledger. Legacy native snapshots
+remain readable. Resume requires the requested canonical working directory to
+match the saved one. Only when the saved folder is gone does the session move
+to the requested one.
 
 An ACP session holds an exclusive token-owned lease in
 `CORAL_HOME/sessions/leases.sqlite`. Native saves and renames check this lease;

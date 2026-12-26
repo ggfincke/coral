@@ -13,6 +13,8 @@ import { isSupervisorProvenGone } from '../../jobs/supervisor.js'
 import {
   jobSpecDigest,
   listJobRecords,
+  MAX_JOB_ACTIVE_MS,
+  parseJobActiveMinutes,
   parseJobSpec,
   readJob,
   readJobEvents,
@@ -22,6 +24,8 @@ import {
 import {
   canCancelJob,
   canContinueJob,
+  DEFAULT_JOB_ACTIVE_MS,
+  DEFAULT_JOB_REPAIRS,
   unsettledShellCommands,
   type JobEvent,
   type JobRecord,
@@ -39,9 +43,10 @@ import { useCoralInput } from '../input/use-coral-input.js'
 import { useLiveState } from '../input/use-live-state.js'
 import { runInExternalEditor } from '../prompt/editor-handoff.js'
 import PromptInput from '../prompt/prompt-input.js'
-import { selectionStyle, style } from '../theme.js'
+import { style } from '../theme.js'
 import type { ToolCallPresenter } from '../transcript/restored-blocks.js'
-import { padEnd, physicalLines, truncateLine } from '../wrap.js'
+import { pickedRow } from '../palette/palette.js'
+import { physicalLines, truncateLine } from '../wrap.js'
 import {
   hostedProviderLabel,
   JOB_TABS,
@@ -209,7 +214,6 @@ export default function JobPanel({
   const mounted = useRef(false)
   const actionActive = useRef(false)
   const actionAbort = useRef<AbortController | undefined>(undefined)
-  const pollGeneration = useRef(0)
   const knownRecords = useRef<KnownJobRecords>(new Map())
   // an edited spec that could not be saved, so `e` reopens it
   const keptEdit = useRef<
@@ -253,14 +257,12 @@ export default function JobPanel({
   // each mounted view has one joined poll, and stale diff reads cannot repaint it
   useEffect(() =>
   {
-    const generation = ++pollGeneration.current
     const controller = new AbortController()
     let timer: ReturnType<typeof setTimeout> | undefined
     let previousSnapshot: string | undefined
     let nextSupervisorCheck = 0
     let lastSupervisorGone = false
-    const accepts = () =>
-      !controller.signal.aborted && pollGeneration.current === generation
+    const accepts = () => !controller.signal.aborted
     async function poll()
     {
       try
@@ -471,17 +473,16 @@ export default function JobPanel({
       async (signal) =>
       {
         assertJobsPlatform()
-        const minutes = Number(fields.minutes)
+        const activeTime = parseJobActiveMinutes(fields.minutes)
         const repairs = Number(fields.repairs)
-        if (
-          !fields.minutes.trim() ||
-          !Number.isFinite(minutes) ||
-          minutes <= 0 ||
-          !Number.isSafeInteger(minutes * 60_000)
-        )
+        if (!activeTime.ok)
+        {
           throw new Error(
-            'Active minutes must resolve to a positive whole number of milliseconds.'
+            activeTime.reason === 'too_large'
+              ? `Active minutes must be at most ${MAX_JOB_ACTIVE_MS} milliseconds total.`
+              : 'Active minutes must resolve to a positive whole number of milliseconds.'
           )
+        }
         if (
           !fields.repairs.trim() ||
           !Number.isSafeInteger(repairs) ||
@@ -495,7 +496,7 @@ export default function JobPanel({
             host,
             objective: fields.objective,
             ...(fields.ref.trim() ? { ref: fields.ref.trim() } : {}),
-            activeTimeLimitMs: minutes * 60_000,
+            activeTimeLimitMs: activeTime.ms,
             maxRepairs: repairs,
           },
           {},
@@ -741,11 +742,11 @@ export default function JobPanel({
               ? '(current HEAD; requires a clean checkout)'
               : '(empty)')
           const label = selected ? chalk.bold(field.label) : field.label
-          const line = truncateLine(
-            ` ${selected ? '›' : ' '} ${label}: ${sanitizeUntrustedLine(value)}`,
+          return pickedRow(
+            `${label}: ${sanitizeUntrustedLine(value)}`,
+            selected,
             width
           )
-          return selected ? selectionStyle()(padEnd(line, width)) : line
         }),
         '',
         ...physicalLines(
@@ -870,11 +871,11 @@ export default function JobPanel({
             const statusText = orphaned
               ? `${job.status} (no live supervisor)`
               : `${job.status}${job.phase ? `/${job.phase}` : ''}`
-            const line = truncateLine(
-              ` ${selected ? '›' : ' '} ${id} · ${statusText} · ${sanitizeUntrustedLine(job.spec.objective)}`,
+            return pickedRow(
+              `${id} · ${statusText} · ${sanitizeUntrustedLine(job.spec.objective)}`,
+              selected,
               width
             )
-            return selected ? selectionStyle()(padEnd(line, width)) : line
           })
         : [truncateLine('No durable tasks yet. Press n to prepare one.', width)]
       : body.slice(shownOffset, shownOffset + bodyHeight)
@@ -931,8 +932,8 @@ export default function JobPanel({
               model,
               objective: '',
               ref: '',
-              minutes: '120',
-              repairs: '3',
+              minutes: String(DEFAULT_JOB_ACTIVE_MS / 60_000),
+              repairs: String(DEFAULT_JOB_REPAIRS),
             },
             field: 0,
             editing: false,
