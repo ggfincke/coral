@@ -68,18 +68,17 @@ export interface TextFileReadFailure
 
 export type TextFileReadResult = TextFileReadSuccess | TextFileReadFailure
 
-export interface TextFileReadOptions
+export interface TextFileReadOptions extends RegularFileOpenOptions
 {
   cwd?: string
-  // when set, the file's real path must stay inside this directory's real path
-  root?: string
-  signal?: AbortSignal
 }
 
 export interface RegularFileOpenOptions
 {
   // when set, the file's real path must stay inside this directory's real path
   root?: string
+  // bind previews & mutations to the checked target, even for identical files
+  expectedTarget?: string
   signal?: AbortSignal
 }
 
@@ -200,6 +199,13 @@ async function openCheckedFile(
   const before = await resolvePaths(path, options.root)
   signal?.throwIfAborted()
   confinedTarget(before.target, before.root)
+  if (
+    options.expectedTarget !== undefined &&
+    options.expectedTarget !== before.target
+  )
+  {
+    throw new RegularFileError(`${path} changed while opening`)
+  }
   const handle = await open(before.target, flags)
   try
   {
@@ -578,7 +584,7 @@ async function readTextFile(
   let file: OpenedRegularFile | undefined
   try
   {
-    file = await openRegularFile(path, { root: options.root, signal })
+    file = await openRegularFile(path, options)
     if (file.stats.size > TEXT_FILE_READ_LIMIT_BYTES)
     {
       return oversizedFailure(path, file.stats.size)

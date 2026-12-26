@@ -94,13 +94,18 @@ export function truncateOutput(
   return new ItemPage(maxItems, label).append(raw).finish()
 }
 
+const DEFAULT_TRUNCATION_GUIDANCE =
+  'narrow the scope (e.g. diff a specific path) to see the rest'
+
 // shared marker after a head-truncated tool or MCP result
-export function truncationFooter(omitted: number, total: number): string
+export function truncationFooter(
+  omitted: number,
+  total: number,
+  guidance: string | null = DEFAULT_TRUNCATION_GUIDANCE
+): string
 {
-  return (
-    `[output truncated: ${omitted} of ${total} chars omitted` +
-    ` — narrow the scope (e.g. diff a specific path) to see the rest]`
-  )
+  const base = `[output truncated: ${omitted} of ${total} chars omitted`
+  return guidance ? `${base} — ${guidance}]` : `${base}]`
 }
 
 interface LineBoundaryTruncation

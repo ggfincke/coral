@@ -23,6 +23,7 @@ import {
   sliceViewport,
 } from './transcript/transcript.js'
 import PromptInput, {
+  InputCursor,
   type PromptReset,
   type PromptSubmitKind,
 } from './prompt/prompt-input.js'
@@ -61,7 +62,13 @@ const QUEUE_PREVIEW_ROWS = 3
 const MAX_BOX_ROWS = 17
 import CommandPalette from './palette/command-palette.js'
 import { panelBottom, panelRow, panelTop, type Panel } from './paint.js'
-import { getThemeGeneration, inkColor, style, type Role } from './theme.js'
+import {
+  activeFills,
+  getThemeGeneration,
+  inkColor,
+  style,
+  type Role,
+} from './theme.js'
 import { expandTabs, physicalLines, visibleWidth } from './wrap.js'
 import {
   buildFrame,
@@ -109,6 +116,7 @@ import {
   reduceRejectReasonKey,
   renderPromptBox,
   resolveApprovalKey,
+  unmatchedKeyHint,
 } from './run/approval-box.js'
 import { clearTimerRef } from './run/clear-timer-ref.js'
 import { buildStatusLine, describeRunStage } from './run/status-line.js'
@@ -326,6 +334,11 @@ export default function App({
   const [commandRunning, setCommandRunning] = useState(false)
   // body scroll position inside the active approval/confirm prompt
   const [lockedPromptId, setLockedPromptId] = useState<number | null>(null)
+  // names the choices after a key the prompt does not take
+  const [choiceHint, setChoiceHint] = useState<{
+    promptId: number
+    text: string
+  } | null>(null)
   // rejection reason being typed for one tool prompt; keyed so it self-resets
   const [rejectReason, rejectReasonRef, setRejectReason] = useLiveState<{
     promptId: number
@@ -731,6 +744,7 @@ export default function App({
           promoted: activePrompt.promoted === true,
           protectedPath: activePrompt.protectedPath === true,
           previewOmitted: activePrompt.previewOmitted === true,
+          resolvedPath: activePrompt.resolvedPath,
         }
       )
     }
@@ -747,6 +761,7 @@ export default function App({
     [todos, transcriptWidth, themeGeneration]
   )
   const promptActive = Boolean(activePromptContent)
+  const promptLocked = promptActive && lockedPromptId === activePrompt?.id
   const reasonDraft =
     activePrompt?.kind === 'tool' && rejectReason?.promptId === activePrompt.id
       ? rejectReason.draft
@@ -787,7 +802,7 @@ export default function App({
   else if (sessionPickerVisible)
   {
     activity = 'resume session'
-    keyHint = 'enter resumes · esc cancels'
+    keyHint = 'esc cancels'
   }
   else if (pickerVisible)
   {
@@ -807,7 +822,11 @@ export default function App({
     keyHint =
       reasonDraft !== null
         ? 'enter rejects with reason · esc rejects · backspace on empty returns'
-        : (activePromptContent?.hint ?? '')
+        : choiceHint &&
+            choiceHint.promptId === activePrompt?.id &&
+            !promptLocked
+          ? choiceHint.text
+          : (activePromptContent?.hint ?? '')
     activity = 'waiting for your approval'
     elapsed = runElapsed
   }
@@ -923,7 +942,6 @@ export default function App({
       hints.push({ text: expandHint, columns: expandColumns })
     if (activityHint)
       hints.push({ text: activityHint, columns: visibleWidth(activityHint) })
-    const locked = promptActive && lockedPromptId === activePrompt?.id
     const pausedKeys = `${queued.entries.length} queued · paused · /queue resume`
     const queueEditKey = `${metaKeyLabel()}+backspace`
     const queueKeys = queued.paused
@@ -968,7 +986,7 @@ export default function App({
         : { mark: activityMark, text: activity, elapsed, notices },
       hints,
       keys: [
-        ...(locked ? ['Permission mode is locked during approval.'] : []),
+        ...(promptLocked ? ['Permission mode is locked during approval.'] : []),
         ...(keyHint ? [keyHint] : []),
         ...(showComposer ? [composerKeys] : []),
         ...(showQueue ? [queueKeys] : []),
@@ -1392,12 +1410,12 @@ export default function App({
       {
         const { maxOffset: promptMax, pageSize } = promptViewportRef.current
         const step = key.pageUp || key.pageDown ? pageSize : 1
-        if (key.upArrow || key.pageUp)
+        if (key.upArrow || key.pageUp || key.wheelUp)
         {
           setPromptScrollOffset((current) => Math.max(current - step, 0))
           return
         }
-        if (key.downArrow || key.pageDown)
+        if (key.downArrow || key.pageDown || key.wheelDown)
         {
           setPromptScrollOffset((current) =>
             Math.min(current + step, promptMax)
@@ -1455,6 +1473,15 @@ export default function App({
           const held = promptHeldRef.current
           holdPromptKeys()
           if (held) return
+        }
+        const unmatched =
+          activePromptContent && unmatchedKeyHint(activePromptContent, ch, key)
+        if (unmatched)
+        {
+          // the locked note beside it could cost the row the prompt needs
+          setLockedPromptId(null)
+          setChoiceHint({ promptId: activePrompt.id, text: unmatched })
+          return
         }
         if (action === 'abort') abortRun()
         else if (action === 'locked') setLockedPromptId(activePrompt.id)
@@ -1522,8 +1549,17 @@ export default function App({
           return
         }
 
-        if (key.upArrow) moveModelSelection(-1)
-        else if (key.downArrow) moveModelSelection(1)
+        if (
+          !models.length &&
+          ch.toLowerCase() === 'r' &&
+          !key.ctrl &&
+          !key.meta
+        )
+          reopenModelPicker()
+        else if (key.pageUp || key.pageDown)
+          moveModelSelection(key.pageUp ? -10 : 10)
+        else if (key.upArrow || key.wheelUp) moveModelSelection(-1)
+        else if (key.downArrow || key.wheelDown) moveModelSelection(1)
         else if (/^[jk]+$/.test(ch) && !key.ctrl && !key.meta)
         {
           // letters typed in one read arrive as one run
@@ -1558,18 +1594,19 @@ export default function App({
   )
 
   // slash-command list and project-file lookup for prompt autocomplete
+  const skillToolAvailable = agent?.hasTool('skill') ?? false
   const discoveredSkills = agent?.getSkills()
   const completionCommands = useMemo(
-    () => commandCompletions(discoveredSkills),
-    [discoveredSkills]
+    () => commandCompletions(discoveredSkills, skillToolAvailable),
+    [discoveredSkills, skillToolAvailable]
   )
   const paletteEntries = useMemo(
     () =>
       buildPaletteEntries(
-        commandInfos(discoveredSkills),
+        commandInfos(discoveredSkills, skillToolAvailable),
         keybindingInfos(chordOverrides)
       ),
-    [chordOverrides, discoveredSkills]
+    [chordOverrides, discoveredSkills, skillToolAvailable]
   )
   const refreshFiles = useCallback(
     () => refreshProjectFiles(currentCwd),
@@ -1732,7 +1769,11 @@ export default function App({
             const isSkill =
               parsed !== null &&
               agent !== null &&
-              resolveSlashSkill(edited, agent.getSkills())?.kind === 'skill'
+              resolveSlashSkill(
+                edited,
+                agent.getSkills(),
+                agent.hasTool('skill')
+              )?.kind === 'skill'
             if (parsed !== null && !isSkill)
             {
               print(
@@ -2106,7 +2147,11 @@ export default function App({
         const queuesAsTurn =
           parsed === null ||
           (agent !== null &&
-            resolveSlashSkill(trimmed, agent.getSkills())?.kind === 'skill')
+            resolveSlashSkill(
+              trimmed,
+              agent.getSkills(),
+              agent.hasTool('skill')
+            )?.kind === 'skill')
         if (queuesAsTurn)
         {
           const next = enqueueMessage(waiting, trimmed)
@@ -2159,7 +2204,11 @@ export default function App({
       if (parsed)
       {
         const skill = agent
-          ? resolveSlashSkill(trimmed, agent.getSkills())
+          ? resolveSlashSkill(
+              trimmed,
+              agent.getSkills(),
+              agent.hasTool('skill')
+            )
           : null
         if (skill?.kind === 'skill')
         {
@@ -2267,7 +2316,11 @@ export default function App({
       const text = next.message.text
       const skill =
         agent && text.trimStart().startsWith('/')
-          ? resolveSlashSkill(text.trim(), agent.getSkills())
+          ? resolveSlashSkill(
+              text.trim(),
+              agent.getSkills(),
+              agent.hasTool('skill')
+            )
           : null
       void runAgentTurn(skill?.kind === 'skill' ? skill.prompt : text, {
         historyRecorded: false,
@@ -2734,12 +2787,20 @@ export default function App({
     ]
   )
 
+  const frameX = terminalSize.columns > 2 ? 1 : 0
+  const innerX = frameX + (activeFills() ? 1 : 2)
+  const cursorVisible = !terminalSuspended && !terminalTooSmall && !pagerVisible
+  const origin = cursorVisible ? { x: frameX, y: frame.head.length } : undefined
+  const statusEnd =
+    frame.head.length +
+    (rawMode ? Number(chatViewportHeight > 0) : chatViewportHeight) +
+    frame.status.length
   return (
     <Box
       flexDirection="column"
       width={Math.max(terminalSize.columns, 1)}
       height={rawMode ? undefined : Math.max(terminalSize.rows, 1)}
-      paddingX={terminalSize.columns > 2 ? 1 : 0}
+      paddingX={frameX}
     >
       {rawMode && agent && rawFeed.key !== '' && (
         // keep mounted across overlays so closing one does not replay history;
@@ -2774,7 +2835,8 @@ export default function App({
       )}
       {pagerVisible && !terminalTooSmall && (
         <TranscriptPager
-          active
+          originX={frameX}
+          active={!terminalSuspended}
           width={transcriptLayoutWidth}
           height={Math.max(terminalSize.rows, 1)}
           transcript={{
@@ -2818,6 +2880,7 @@ export default function App({
             <LineList lines={visiblePicker} />
           ) : jobsOpen && agent ? (
             <JobPanel
+              origin={origin}
               active={!terminalTooSmall}
               width={transcriptWidth}
               height={paletteViewportHeight}
@@ -2830,6 +2893,7 @@ export default function App({
             />
           ) : paletteVisible ? (
             <CommandPalette
+              origin={origin}
               active={!terminalTooSmall}
               entries={paletteEntries}
               width={transcriptWidth}
@@ -2849,6 +2913,7 @@ export default function App({
             />
           ) : sessionPickerVisible ? (
             <SessionPicker
+              origin={origin}
               cwd={currentCwd}
               active={!terminalTooSmall}
               width={transcriptWidth}
@@ -2886,6 +2951,25 @@ export default function App({
           ) : null}
         </Box>
         <LineList lines={frame.status} />
+        {cursorVisible &&
+          promptActive &&
+          reasonDraft !== null &&
+          promptBoxLines.length >= 2 && (
+            <InputCursor
+              x={
+                innerX +
+                (reasonDraft
+                  ? visibleWidth(
+                      formatRejectReasonRow(
+                        reasonDraft,
+                        Math.max(transcriptWidth - 4, 1)
+                      )
+                    ) - 1
+                  : visibleWidth('reason › '))
+              }
+              y={statusEnd + promptBoxLines.length - 2}
+            />
+          )}
         {showComposer && visibleTodoLines.length > 0 && (
           <LineList lines={visibleTodoLines} />
         )}
@@ -2900,6 +2984,18 @@ export default function App({
           <LineList lines={[...queueLines, panelTop(composerPanel)]} />
           <Box height={allocatedPromptHeight} flexShrink={0} overflowY="hidden">
             <PromptInput
+              contentOrigin={
+                cursorVisible && showComposer
+                  ? {
+                      x: innerX + 2,
+                      y:
+                        statusEnd +
+                        visibleTodoLines.length +
+                        queueLines.length +
+                        1,
+                    }
+                  : undefined
+              }
               width={Math.max(transcriptWidth - 6, 1)}
               maxHeight={promptMaxHeight}
               allocatedHeight={allocatedPromptHeight}

@@ -24,6 +24,10 @@ export const MAX_STORED_TOOL_ARGUMENT_TOKENS = 2_048
 const DENIED_POLICY_RESULT =
   /^Error: Tool [^\n]+ is denied by permission policy$/
 const REJECTED_BY_USER_RESULT = 'Error: Tool call rejected by user'
+// shared message for non-interactive runs where no user can approve a call
+export const NON_INTERACTIVE_APPROVAL_ERROR =
+  'Tool call requires approval, which is unavailable in non-interactive mode'
+const NON_INTERACTIVE_APPROVAL_RESULT = `Error: ${NON_INTERACTIVE_APPROVAL_ERROR}`
 const INTERRUPTED_RESULT = 'Error: Tool call interrupted'
 const APPROVAL_FAILED_PREFIX = 'Error: Tool approval failed for '
 
@@ -248,6 +252,8 @@ function isDeniedResult(content: string): boolean
   return (
     content === REJECTED_BY_USER_RESULT ||
     content.startsWith(`${REJECTED_BY_USER_RESULT}: "`) ||
+    content === NON_INTERACTIVE_APPROVAL_RESULT ||
+    content.startsWith(`${NON_INTERACTIVE_APPROVAL_RESULT}: "`) ||
     DENIED_POLICY_RESULT.test(content)
   )
 }

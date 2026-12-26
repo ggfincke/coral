@@ -435,7 +435,12 @@ export function buildSystemPrompt(ctx: {
     )
   }
 
-  let prompt = `You are Coral, ${backendDescription(ctx.model)}. You help developers work with codebases by using only the tools provided & answering questions directly.
+  const capabilityLine =
+    ctx.catalog.tools.length > 0
+      ? 'You help developers work with codebases by using only the tools provided & answering questions directly.'
+      : 'You help developers work with codebases by answering questions directly.'
+
+  let prompt = `You are Coral, ${backendDescription(ctx.model)}. ${capabilityLine}
 
 Running model: ${ctx.model}
 

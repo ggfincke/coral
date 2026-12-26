@@ -102,7 +102,7 @@ Hosted model tuning lives only in the user file, so a cloned repository cannot r
 | `providers.<name>.effort`           | `low` \| `medium` \| `high` \| `xhigh` \| `max`                                    | `high`                       |
 | `providers.<name>.maxContextTokens` | number `>= 1` (floored, raised to at least 8,192), capped by the model's own limit | `200000`                     |
 
-Coral resends history on every turn, so `maxContextTokens` is effectively the per-turn cost ceiling. `--no-think` maps to effort `low` on Anthropic and `none` on OpenAI models that support it.
+Coral resends history on every turn, so `maxContextTokens` is effectively the per-turn cost ceiling. `--no-think` requests disabled thinking where available and otherwise uses the lowest supported setting up to `low`. Coral omits reasoning controls on known non-reasoning models. If a provider reports a limited set of effort levels, Coral chooses the highest supported level at or below the request and omits effort when none fits.
 
 Skills catalog preferences also live only in the user file:
 

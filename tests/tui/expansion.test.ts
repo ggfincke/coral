@@ -5,7 +5,6 @@ import { strict as assert } from 'node:assert'
 import { test } from 'node:test'
 import {
   isExpandableBlock,
-  isNewestToolResultExpanded,
   resolveToolResultView,
   toggleNewestToolResult,
   toolResultBudgetLines,
@@ -64,7 +63,7 @@ test('expandability matches a full line split at the budget edges', () =>
   assert.equal(isExpandableBlock(content(`${'x\n'.repeat(31)}`)), true)
 })
 
-test('toggle flips only the newest tool result & reports its state', () =>
+test('toggle flips only the newest tool result', () =>
 {
   const older = resultBlock('bash', 40)
   const newer = resultBlock('grep', 40)
@@ -74,11 +73,10 @@ test('toggle flips only the newest tool result & reports its state', () =>
     newer,
   ]
 
-  assert.equal(isNewestToolResultExpanded(blocks), false)
+  assert.equal(resolveToolResultView(newer).expanded, false)
 
   const toggled = toggleNewestToolResult(blocks)
   assert.equal(toggled, newer)
-  assert.equal(isNewestToolResultExpanded(blocks), true)
   // the older result is untouched
   assert.equal(resolveToolResultView(older).expanded, false)
 
@@ -89,7 +87,7 @@ test('toggle flips only the newest tool result & reports its state', () =>
 
   // second toggle collapses again
   toggleNewestToolResult(blocks)
-  assert.equal(isNewestToolResultExpanded(blocks), false)
+  assert.equal(resolveToolResultView(newer).expanded, false)
 })
 
 test('toggling w/o any tool results returns null', () =>

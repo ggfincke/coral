@@ -6,9 +6,16 @@ import {
   isOllamaCloudModel,
   sortChatModels,
 } from '../../config/model-controls.js'
+import {
+  HOSTED_PROVIDERS,
+  parseModelRef,
+  type HostedProvider,
+} from '../../providers/model-ref.js'
+import type { ListedModelsByBackend } from '../../providers/router.js'
 import type { Model } from '../../types/inference.js'
 import { formatBytes } from '../../utils/bytes.js'
 import { clamp } from '../../utils/clamp.js'
+import { toErrorMessage } from '../../utils/errors.js'
 import { selectionStyle, style } from '../theme.js'
 import { sanitizeUntrustedLine } from '../../utils/untrusted-text.js'
 import { padEnd, truncateLine, visibleWidth } from '../wrap.js'
@@ -26,6 +33,53 @@ export function sortModels(models: readonly Model[]): Model[]
   return sortChatModels(models)
 }
 
+// why a hosted provider offers no chat models; undefined when it lists some
+export function hostedListingGap(
+  provider: HostedProvider,
+  listed: ListedModelsByBackend
+): string | undefined
+{
+  const error = listed.hostedErrors?.[provider]
+  if (error !== undefined) return toErrorMessage(error)
+  if (!listed.backends[provider])
+  {
+    return `No API key is set for ${provider}/ models; set ${provider.toUpperCase()}_API_KEY and restart Coral`
+  }
+  return sortModels(listed.models).some(
+    (model) => parseModelRef(model.name).provider === provider
+  )
+    ? undefined
+    : `The ${provider}/ listing has no chat models`
+}
+
+// one line per backend that should have listed models but did not. a provider
+// w/o a key counts only when the session's own model needs it
+export function modelListNotice(
+  listed: ListedModelsByBackend,
+  host: string,
+  sessionModel?: string
+): string
+{
+  const lines: string[] = []
+  if (!listed.backends.ollama)
+  {
+    lines.push(
+      listed.ollamaError === undefined
+        ? `Cannot reach Ollama at ${host}`
+        : toErrorMessage(listed.ollamaError)
+    )
+  }
+  const needed = sessionModel && parseModelRef(sessionModel).provider
+  for (const provider of HOSTED_PROVIDERS)
+  {
+    const keyFound =
+      listed.backends[provider] || listed.hostedErrors?.[provider] !== undefined
+    const gap = hostedListingGap(provider, listed)
+    if (gap && (keyFound || provider === needed)) lines.push(gap)
+  }
+  return lines.map(sanitizeUntrustedLine).join('\n')
+}
+
 export function buildModelPickerLines(
   models: Model[],
   selectedIndex: number,
@@ -38,14 +92,19 @@ export function buildModelPickerLines(
   const columns = Math.max(Math.floor(width), 0)
   const rows = Math.max(Math.floor(height), 0)
   if (columns === 0 || rows === 0) return []
+  const reasons = notice ? notice.split('\n') : []
+  const noticeLine = (line: string) =>
+    style('warning')(sanitizeUntrustedLine(line))
 
   if (models.length === 0)
   {
     return [
       style('error').bold('No models found'),
-      ...(notice ? [style('warning')(sanitizeUntrustedLine(notice))] : []),
+      ...reasons.map(noticeLine),
       style('muted')(
-        'Pull an Ollama model, set ANTHROPIC_API_KEY or OPENAI_API_KEY, or pass --model.'
+        notice
+          ? 'Fix the problem above, pull an Ollama model, or pass --model.'
+          : 'Pull an Ollama model, set ANTHROPIC_API_KEY or OPENAI_API_KEY, or pass --model.'
       ),
     ]
       .slice(0, rows)
@@ -64,8 +123,15 @@ export function buildModelPickerLines(
       )
     )
   }
-  if (notice && rows >= 4)
-    lines.push(style('warning')(sanitizeUntrustedLine(notice)))
+  if (reasons.length > 0 && rows >= 4)
+  {
+    // rows the title, keys, one model, its count & its details already claim;
+    // reasons that do not fit beside them share the last notice row
+    const claimed = rows >= 8 ? 8 : rows >= 6 ? 5 : 4
+    const last = Math.max(rows - claimed, 1) - 1
+    const shown = [...reasons.slice(0, last), reasons.slice(last).join(' · ')]
+    lines.push(...shown.filter(Boolean).map(noticeLine))
+  }
   if (rows >= 8) lines.push('')
 
   const detailRows = rows >= 8 ? 3 : rows >= 5 ? 1 : 0

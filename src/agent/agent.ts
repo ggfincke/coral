@@ -54,13 +54,17 @@ import {
   type ConversationMessageAnchor,
 } from './state/conversation.js'
 import {
-  envMaxPromptTokens,
   MAX_REQUEST_PROMPT_TOKENS,
   MIN_NUM_CTX,
   resolveContextConfig,
   resolvePinnedContextWindow,
-  type ResolvedContextWindow,
 } from '../config/context.js'
+import {
+  formatControlOverflowMessage,
+  unsizedPromptLimit,
+  describeContextCap,
+} from '../config/model-controls.js'
+import { hostedEffortChoices } from '../providers/config.js'
 import type { ContextProfile } from '../config/calibration.js'
 import { resolveMemoryBudget } from '../config/memory-budget.js'
 
@@ -99,7 +103,7 @@ import {
 import {
   parseToolCallsFromContent,
   stripTrailingToolCallsFromContent,
-  STALL_NUDGE_MESSAGE,
+  stallNudgeMessage,
   MAX_STALL_NUDGES,
   looksLikeAttemptedToolCall,
   REPROMPT_MESSAGE,
@@ -308,7 +312,8 @@ function finalizedTodoChange(
 function collectSubagentText(
   messages: readonly OllamaMessage[],
   toolNames: readonly string[],
-  localModel: boolean
+  localModel: boolean,
+  deniedNames: readonly string[]
 ): string
 {
   let out = ''
@@ -332,7 +337,11 @@ function collectSubagentText(
     if (message.content === INTERRUPTED_REPLY_PLACEHOLDER) continue
     const content =
       localModel && message.tool_calls?.length
-        ? stripTrailingToolCallsFromContent(message.content, toolNames)
+        ? stripTrailingToolCallsFromContent(
+            message.content,
+            toolNames,
+            deniedNames
+          )
         : message.content
     append(content)
   }
@@ -364,6 +373,7 @@ export class Agent
   private thinkingChoices: readonly string[] = []
   private profileChoices: readonly ContextProfile[] = []
   private nativeWindow?: number
+  private effortLevels?: readonly HostedEffort[]
   // session override for the configured hosted effort; local models ignore it
   private effort?: HostedEffort
   // keep the instance toolset and Ollama schema separate for restricted subagents
@@ -391,6 +401,8 @@ export class Agent
   // accepted model choices, so a lookup that began before one cannot undo it
   private modelChoices = 0
   private contextResolutionAbort?: AbortController
+  private timedPromptTokens = 0
+  private timedCompletionTokens = 0
   private totalPromptTokens = 0
   private totalCompletionTokens = 0
   private totalPromptEvalDurationNs = 0
@@ -415,6 +427,7 @@ export class Agent
   private producedModels = new Set<string>()
   private readonly todoState: TodoState
   private readonly turnContext: TurnContextAssembler
+  private readonly customGitContext: boolean
   private readonly replay: ReplayCoordinator
   private readonly compactor: CompactionCoordinator
   // local prompt cap from config, or lifted by a measured window once resolved
@@ -504,6 +517,7 @@ export class Agent
       .map((tool) =>
         tool.name === 'skill' ? createSkillTool(this.skills) : tool
       )
+    this.permissions = options.permissions ?? resolvePermissions(this.cwd)
     this.wireToolCatalog()
     this.maxIterations = options.maxIterations
     this.verifyEditsFromProject = options.verifyEdits === undefined
@@ -512,6 +526,7 @@ export class Agent
     this.codeIntel = options.codeIntel ?? new TypeScriptCodeIntel(this.cwd)
     this.ownsCodeIntel = options.codeIntel === undefined
     this.todoState = options.todoState ?? new AgentTodoState()
+    this.customGitContext = options.turnContext?.buildGitContext !== undefined
     this.turnContext = new TurnContextAssembler(
       this.cwd,
       options.turnContext,
@@ -521,8 +536,6 @@ export class Agent
     // keep the interactive default in sync with explicitly selected sessions
     if (cwd) setCwd(this.cwd)
 
-    // load per-tool policies unless a caller injects them
-    this.permissions = options.permissions ?? resolvePermissions(this.cwd)
     // defer manager construction so no-MCP sessions do not load the SDK graph
     this.mcpScope = new McpToolScope({
       mode: options.mcpMode ?? 'off',
@@ -551,7 +564,22 @@ export class Agent
     this.baseSystemContent = initialSystem.baseContent
     this.state = new ConversationState(initialSystem.content)
     this.replay = new ReplayCoordinator(this.state, this.todoState, this.cwd)
-    this.compactor = new CompactionCoordinator(this.state, this.client)
+    this.compactor = new CompactionCoordinator(
+      this.state,
+      this.client,
+      undefined,
+      {
+        onSummaryUsage: (usage) =>
+        {
+          this.addUsage(usage)
+          if (usage.hosted && usage.succeeded && usage.model === this.model)
+            this.calibratePrompt(
+              { ...usage, promptTokens: usage.estimatedPromptTokens },
+              usage.promptTokens
+            )
+        },
+      }
+    )
     if (options.numCtx && options.numCtx > 0)
     {
       this.compactor.setPromptLimit(this.promptLimitFor(options.numCtx))
@@ -562,6 +590,7 @@ export class Agent
       ((prompt, signal, gitContext) =>
         this.runReadOnlySubagent(prompt, signal, gitContext))
     this.toolRounds = new ToolRoundExecutor({
+      interactive: options.interactive,
       cwd: this.cwd,
       ollamaHost: this.baseUrl ?? DEFAULT_OLLAMA_HOST,
       permissions: this.permissions,
@@ -673,7 +702,8 @@ export class Agent
         text: collectSubagentText(
           transcript,
           sub.toolCatalog.names,
-          !sub.isHostedModel()
+          !sub.isHostedModel(),
+          sub.toolCatalog.deniedNames
         ),
         error,
         aborted:
@@ -684,6 +714,11 @@ export class Agent
     }
     finally
     {
+      this.addUsage(sub.getTokenUsage())
+      this.reliabilityStats = mergeReliabilityStats(
+        this.reliabilityStats,
+        sub.getReliabilityStats()
+      )
       await sub.dispose()
     }
   }
@@ -1088,6 +1123,8 @@ export class Agent
 
     // reset context state because a different model uses a cold runner
     this.model = nextModel
+    this.effectiveProfile = undefined
+    this.effortLevels = undefined
     this.thinkingChoices = []
     this.profileChoices = []
     this.nativeWindow = undefined
@@ -1338,8 +1375,46 @@ export class Agent
       : undefined
   }
 
-  // expose accumulated Ollama token usage and model time
+  // keep throughput totals paired with the requests that reported timing
+  private addUsage(usage: {
+    promptTokens: number
+    completionTokens: number
+    cachedPromptTokens?: number
+    droppedThinkingBlocks?: number
+    promptEvalDurationNs?: number
+    evalDurationNs?: number
+    timedPromptTokens?: number
+    timedCompletionTokens?: number
+  }): void
+  {
+    this.totalPromptTokens += usage.promptTokens
+    this.totalCompletionTokens += usage.completionTokens
+    this.totalCachedPromptTokens += usage.cachedPromptTokens ?? 0
+    this.totalDroppedThinkingBlocks += usage.droppedThinkingBlocks ?? 0
+    if (
+      usage.promptEvalDurationNs &&
+      Number.isFinite(usage.promptEvalDurationNs) &&
+      usage.promptEvalDurationNs > 0
+    )
+    {
+      this.totalPromptEvalDurationNs += usage.promptEvalDurationNs
+      this.timedPromptTokens += usage.timedPromptTokens ?? usage.promptTokens
+    }
+    if (
+      usage.evalDurationNs &&
+      Number.isFinite(usage.evalDurationNs) &&
+      usage.evalDurationNs > 0
+    )
+    {
+      this.totalEvalDurationNs += usage.evalDurationNs
+      this.timedCompletionTokens +=
+        usage.timedCompletionTokens ?? usage.completionTokens
+    }
+  }
+
   getTokenUsage(): {
+    timedPromptTokens: number
+    timedCompletionTokens: number
     promptTokens: number
     completionTokens: number
     promptEvalDurationNs: number
@@ -1349,6 +1424,8 @@ export class Agent
   }
   {
     return {
+      timedPromptTokens: this.timedPromptTokens,
+      timedCompletionTokens: this.timedCompletionTokens,
       promptTokens: this.totalPromptTokens,
       completionTokens: this.totalCompletionTokens,
       promptEvalDurationNs: this.totalPromptEvalDurationNs,
@@ -1361,6 +1438,7 @@ export class Agent
   // reset usage after undo or redo so /status matches live history
   resetTokenUsage(): void
   {
+    this.timedPromptTokens = this.timedCompletionTokens = 0
     this.totalPromptTokens = 0
     this.totalCompletionTokens = 0
     this.totalPromptEvalDurationNs = 0
@@ -1371,6 +1449,8 @@ export class Agent
 
   resetSessionMetrics(): void
   {
+    this.foldCurrentReliability(this.model)
+    this.reliabilityStats = makeReliabilityStats()
     this.sessionCosts.reset()
     this.turnContext.clearFileObservations()
     this.fileNotices.clear()
@@ -1476,6 +1556,7 @@ export class Agent
   getModelControls()
   {
     return {
+      ...(this.effortLevels && { effortLevels: this.effortLevels }),
       thinking: this.thinkingOverride,
       contextProfile: this.contextProfile,
       ...(this.effectiveProfile
@@ -1492,6 +1573,9 @@ export class Agent
     selection: {
       thinking?: Agent['thinkMode']
       contextProfile?: ContextProfile
+      inheritedContextProfile?: boolean
+      canCompact?: boolean
+      effort?: HostedEffort
     },
     signal: AbortSignal
   ): Promise<void>
@@ -1506,6 +1590,9 @@ export class Agent
       model: string
       thinking?: Agent['thinkMode']
       contextProfile?: ContextProfile
+      inheritedContextProfile?: boolean
+      canCompact?: boolean
+      effort?: HostedEffort
     }
   ): Promise<number>
   {
@@ -1513,7 +1600,7 @@ export class Agent
     const choices = this.modelChoices
     const requestedModel = change?.model ?? original
     const changingModel = requestedModel !== original
-    const profile = change ? change.contextProfile : this.contextProfile
+    let profile = change ? change.contextProfile : this.contextProfile
     const mode = change
       ? (change.thinking ?? this.initialThinking)
       : this.thinkMode
@@ -1522,7 +1609,7 @@ export class Agent
     // gated on it w/o a second /api/tags request
     let listedModels: Model[] | undefined
     let lookupError: unknown
-    const resolved = await resolvePinnedContextWindow(
+    let resolved = await resolvePinnedContextWindow(
       {
         model: requestedModel,
         contextProfile: profile,
@@ -1570,7 +1657,7 @@ export class Agent
 
     const thinkingChoices: readonly string[] = metadata?.thinkingValues ?? []
     const profileChoices: readonly ContextProfile[] = resolved
-      ? effectiveProfiles(this.contextCwd, resolved, mode !== false).map(
+      ? effectiveProfiles(resolved, mode !== false).map(
           (entry) => entry.profile
         )
       : []
@@ -1581,11 +1668,51 @@ export class Agent
       throw new ModelConfigurationError(
         'Unsupported thinking value for this model'
       )
-    if (profile && !profileChoices.includes(profile))
+    if (
+      change?.effort &&
+      !hostedEffortChoices(
+        requestedModel,
+        metadata?.hosted?.effortLevels
+      )?.levels.includes(change.effort)
+    )
       throw new ModelConfigurationError(
-        'This profile is not available for the installed model'
+        'Unsupported reasoning effort for this model'
       )
-
+    const baselineLimit =
+      !changingModel && change && resolved && !this.contextWindowSize
+        ? unsizedPromptLimit(
+            resolved,
+            this.thinkMode !== false,
+            this.promptScale,
+            this.contextProfile
+          )
+        : this.promptLimitFor(this.effectiveContextWindow)
+    if (profile && !profileChoices.includes(profile))
+    {
+      if (
+        change &&
+        (!change.inheritedContextProfile ||
+          changingModel ||
+          profile !== this.contextProfile)
+      )
+        throw new ModelConfigurationError(
+          'This profile is not available for the installed model'
+        )
+      const fallback = resolved?.profileOptions?.find(
+        (option) => option.profile === 'default'
+      )
+      profile = fallback?.profile
+      if (resolved && fallback)
+        resolved = {
+          ...resolved,
+          contextWindow: fallback.window,
+          maxPromptTokens: fallback.maxPromptTokens,
+          activeProfile: fallback.profile,
+          capSource: !fallback.capped
+            ? 'measured, default profile'
+            : resolved.capSource,
+        }
+    }
     const maxPrompt = resolved ? resolved.maxPromptTokens : this.maxPromptTokens
     const contextWindow = resolved
       ? effectiveWindow(resolved, mode !== false)
@@ -1604,7 +1731,8 @@ export class Agent
     const system = this.buildSystemPair(
       requestedModel,
       this.projectContextBudget(contextWindow),
-      catalog
+      catalog,
+      contextWindow
     )
     const planner = new RequestPlanner(maxPrompt, mode !== false)
     planner.setPromptScale(changingModel ? 1 : this.promptScale)
@@ -1614,19 +1742,21 @@ export class Agent
     if (change)
     {
       const budget = this.measureIdle(planner, contextWindow, catalog, system)
-      if (
-        !budget.fits &&
-        (changingModel ||
-          contextWindow < this.contextWindowSize ||
-          budget.promptLimit < this.promptLimitFor(this.contextWindowSize))
-      )
+      if (!budget.fits && (changingModel || budget.promptLimit < baselineLimit))
         throw new ModelConfigurationError(
-          `Current conversation needs ~${budget.promptTokens} tokens, but only ${budget.promptLimit} fit. Compact now on the current model, then retry.`
+          formatControlOverflowMessage({
+            budget,
+            changingModel,
+            canCompact: change.canCompact,
+            compactableHistory: this.state.getMessageCount() >= 4,
+            cap:
+              resolved &&
+              describeContextCap(requestedModel, resolved, contextWindow),
+          })
         )
       if (changingModel) await this.switchModel(requestedModel, signal)
       this.modelChoices++
       this.thinkingOverride = change.thinking
-      this.contextProfile = profile
       this.lastAcceptedRequestBudget = undefined
     }
     this.embeddingModelMissing = missing
@@ -1634,7 +1764,13 @@ export class Agent
     this.thinkMode = mode
     this.thinkingChoices = thinkingChoices
     this.profileChoices = profileChoices
-    this.effectiveProfile = resolved?.activeProfile
+    this.contextProfile = profile
+    this.effortLevels = metadata?.hosted?.effortLevels
+    this.effectiveProfile =
+      resolved?.activeProfile &&
+      (profileChoices.includes(resolved.activeProfile)
+        ? resolved.activeProfile
+        : 'default')
     this.nativeWindow = resolved?.hostedNativeContext ?? resolved?.nativeContext
     this.renderer = metadata?.renderer
     this.requestPlanner = planner
@@ -1642,69 +1778,12 @@ export class Agent
     this.contextWindowSize = contextWindow
     this.hostedOutputTokens = resolved?.hostedOutputTokens
     this.contextCap = resolved
-      ? this.describeContextCap(resolved, contextWindow)
+      ? describeContextCap(requestedModel, resolved, contextWindow)
       : undefined
     this.compactor.setPromptLimit(this.promptLimitFor(contextWindow))
     this.baseSystemContent = system.baseContent
     this.replaceSystemPrompt(system.content)
     return contextWindow
-  }
-
-  // name what set the pinned window when that is not the model's own limit
-  private describeContextCap(
-    resolved: ResolvedContextWindow,
-    contextWindow: number
-  ): Omit<ContextCap, 'window'> | undefined
-  {
-    if (resolved.hostedOutputTokens !== undefined)
-    {
-      // resolved.nativeContext is already the provider-capped window, so a
-      // smaller pinned window means CORAL_NUM_CTX narrowed it further
-      const native = resolved.hostedNativeContext
-      if (native === undefined || native <= contextWindow) return undefined
-      return {
-        native,
-        source:
-          contextWindow < resolved.nativeContext
-            ? 'CORAL_NUM_CTX'
-            : `providers.${parseModelRef(this.model).provider}.maxContextTokens`,
-      }
-    }
-    const {
-      capSource,
-      staleMeasurement,
-      ignoredMeasurement,
-      memoryProbeFailure: probeFailure,
-    } = resolved
-    if (
-      contextWindow >= resolved.nativeContext &&
-      !capSource &&
-      !ignoredMeasurement &&
-      !probeFailure
-    )
-      return undefined
-    const native = resolved.nativeContext
-    // the prompt cap trimmed the window further, so it is the reason to name
-    if (contextWindow < resolved.contextWindow)
-    {
-      return {
-        native,
-        source:
-          envMaxPromptTokens() !== undefined
-            ? 'CORAL_MAX_PROMPT_TOKENS'
-            : 'context.maxPromptTokens',
-        stale: staleMeasurement,
-        ignored: ignoredMeasurement,
-        probeFailure,
-      }
-    }
-    return {
-      native,
-      source: capSource ?? 'memory estimate',
-      stale: staleMeasurement,
-      ignored: ignoredMeasurement,
-      probeFailure,
-    }
   }
 
   // hosted behavior follows the model ref; hostedOutputTokens only sizes the
@@ -1761,13 +1840,20 @@ export class Agent
   }
 
   private calibratePrompt(
-    budget: RequestBudgetBreakdown,
+    budget: Pick<
+      RequestBudgetBreakdown,
+      'hosted' | 'contextWindow' | 'promptTokens'
+    >,
     promptTokens: number
   ): void
   {
-    if (this.isHostedModel()) return
     const observed = observedPromptScale(budget, promptTokens)
     if (observed === undefined) return
+    if (budget.hosted)
+    {
+      this.setPromptScale(Math.max(this.promptScale, observed))
+      return
+    }
     this.lowestPromptScale = Math.min(
       this.lowestPromptScale ?? observed,
       observed
@@ -1805,6 +1891,7 @@ export class Agent
   // since no later count could ever bring it down. true when the limit moved
   private relaxPromptScale(): boolean
   {
+    if (this.isHostedModel()) return false
     const lowest = this.lowestPromptScale
     if (lowest === undefined || lowest >= this.promptScale) return false
     this.setPromptScale(lowest)
@@ -1814,13 +1901,17 @@ export class Agent
   // snapshot mutable Agent inputs for one compaction operation
   private compactionRuntime(): CompactionRuntime
   {
+    const currentScale = () => this.promptScale
     return {
       model: this.model,
       contextWindow: this.effectiveContextWindow,
       numCtx: this.contextWindowSize || undefined,
       hostedOutputTokens: this.hostedOutputTokens,
       maxPromptTokens: this.maxPromptTokens,
-      promptScale: this.promptScale,
+      get promptScale()
+      {
+        return currentScale()
+      },
       toolDefinitionTokens: this.toolCatalog.definitionTokens,
     }
   }
@@ -1833,6 +1924,11 @@ export class Agent
     )
   }
 
+  hasTool(name: string): boolean
+  {
+    return this.toolCatalog.has(name)
+  }
+
   private createToolCatalog(
     dynamicTools: readonly Tool[] = [],
     model = this.model,
@@ -1841,6 +1937,7 @@ export class Agent
   {
     const local = parseModelRef(model).provider === 'ollama'
     return new ToolCatalog({
+      permissions: this.permissions,
       // retain the source tools so a provider switch can restore them
       trustedTools: this.baseTools.filter(
         (tool) => !local || this.offeredLocally(tool.name, missing)
@@ -1895,6 +1992,8 @@ export class Agent
   {
     await this.mcpScope.bootstrap({
       maxDynamicToolTokens: this.dynamicToolTokenBudget(),
+      maxToolNameLength:
+        parseModelRef(this.model).provider === 'anthropic' ? 128 : undefined,
       signal,
       onLaunchApproval:
         this.mcpScope.getMode() === 'ask'
@@ -1963,7 +2062,8 @@ export class Agent
   private buildSystemPair(
     model: string,
     projectContextBudget: number,
-    catalog: ToolCatalog
+    catalog: ToolCatalog,
+    window = this.effectiveContextWindow
   ): { content: string; baseContent: string }
   {
     const snapshot = this.captureProjectContext(projectContextBudget)
@@ -1972,9 +2072,10 @@ export class Agent
         model,
         projectContextBudget,
         catalog,
-        snapshot
+        snapshot,
+        window
       ),
-      baseContent: this.buildSystemContent(model, 0, catalog, snapshot),
+      baseContent: this.buildSystemContent(model, 0, catalog, snapshot, window),
     }
   }
 
@@ -1983,7 +2084,8 @@ export class Agent
     model: string,
     projectContextBudget = this.projectContextBudget(this.contextWindowSize),
     catalog: ToolCatalog = this.toolCatalog,
-    projectContextSnapshot = this.captureProjectContext(projectContextBudget)
+    projectContextSnapshot = this.captureProjectContext(projectContextBudget),
+    window = this.effectiveContextWindow
   ): string
   {
     return buildSystemPrompt({
@@ -1994,9 +2096,7 @@ export class Agent
       projectContextSnapshot,
       skills: this.skills,
       userInstructions: this.userInstructions,
-      supplementalBudget: supplementalBudgetForWindow(
-        this.effectiveContextWindow
-      ),
+      supplementalBudget: supplementalBudgetForWindow(window),
       ...this.promptMode,
     })
   }
@@ -2158,7 +2258,17 @@ export class Agent
         throw new Error('Accepted turn is no longer present in Agent history')
       }
 
+      const wantedResultTokens = (budget: RequestBudgetBreakdown) =>
+        this.compactor.wantedResultTokens(
+          budget,
+          minimumMessages.length,
+          (this.isHostedModel()
+            ? MAX_TOOL_OUTPUT_CHARS
+            : MAX_LOCAL_TOOL_OUTPUT_CHARS) / CHARS_PER_TOKEN
+        )
       const plan = this.requestPlanner.reserveToolResults({
+        allowDropThinking: !this.isHostedModel(),
+        wantedResultTokens,
         contextWindow: this.effectiveContextWindow,
         storedMessages: this.state.getMessages(),
         activeIndex,
@@ -2171,25 +2281,19 @@ export class Agent
         historyCompactionAvailable,
       })
 
+      if (
+        (plan.withoutThinking || plan.kind === 'overflow') &&
+        this.relaxPromptScale()
+      )
+        continue
+      if (plan.withoutThinking) delete assistantMessage.thinking
       if (plan.kind === 'overflow')
       {
-        if (this.relaxPromptScale()) continue
         if (this.state.getSystemContent() !== plan.systemContent)
         {
           this.replaceSystemPrompt(plan.systemContent)
         }
 
-        // the pending message is still private to this round. drop only local
-        // reasoning so reservation, projection & commit use the same reply
-        if (
-          assistantMessage.thinking &&
-          !assistantMessage.providerState &&
-          !this.isHostedModel()
-        )
-        {
-          delete assistantMessage.thinking
-          continue
-        }
         this.lastRequestBudget = plan.budget
         throw new RequestBudgetError('tool_round_overflow', plan.budget)
       }
@@ -2207,19 +2311,14 @@ export class Agent
       {
         const { allowance, budget } = plan.reservation
         const freeTokens = allowance.remainingTokens
-        const wantedTokens = this.compactor.wantedResultTokens(
-          budget,
-          minimumMessages.length,
-          (this.isHostedModel()
-            ? MAX_TOOL_OUTPUT_CHARS
-            : MAX_LOCAL_TOOL_OUTPUT_CHARS) / CHARS_PER_TOKEN
-        )
+        const wantedTokens = wantedResultTokens(budget)
         if (
           !earlyCompaction.blocked &&
           historyCompactionAvailable &&
           freeTokens < wantedTokens
         )
         {
+          const previousScale = this.promptScale
           const early = await this.compactor.makeResultRoom({
             runtime: this.compactionRuntime(),
             anchor,
@@ -2232,7 +2331,7 @@ export class Agent
           signal?.throwIfAborted()
           if (early.summaryFailed) earlyCompaction.blocked = true
           historyCompactionAvailable = false
-          if (early.changed) continue
+          if (early.changed || previousScale !== this.promptScale) continue
         }
         return allowance
       }
@@ -2522,7 +2621,11 @@ export class Agent
         onStop: events.onCompactionStop,
       }
 
-      const turnGitContext = await this.turnContext.gatherGit(signal)
+      const hasTools = this.toolCatalog.names.length > 0
+      const turnGitContext =
+        hasTools || this.customGitContext
+          ? await this.turnContext.gatherGit(signal)
+          : null
       signal.throwIfAborted()
       // store the snapshot w/ its turn so later turns replay the same bytes;
       // an unchanged one is skipped because the newest stored copy still holds
@@ -2928,19 +3031,14 @@ export class Agent
                 )
               replanCut =
                 windowCut && promptAteReserve(requestBudget, promptTokens)
-              this.totalPromptTokens += promptTokens
-              this.totalCompletionTokens += completionTokens
-              this.totalCachedPromptTokens += cachedPromptTokens ?? 0
-              this.totalDroppedThinkingBlocks +=
-                chunk.dropped_thinking_count ?? 0
-              if (promptEvalDurationNs && promptEvalDurationNs > 0)
-              {
-                this.totalPromptEvalDurationNs += promptEvalDurationNs
-              }
-              if (evalDurationNs && evalDurationNs > 0)
-              {
-                this.totalEvalDurationNs += evalDurationNs
-              }
+              this.addUsage({
+                promptTokens,
+                completionTokens,
+                promptEvalDurationNs,
+                evalDurationNs,
+                cachedPromptTokens,
+                droppedThinkingBlocks: chunk.dropped_thinking_count,
+              })
               events.onUsage?.({
                 doneReason,
                 promptTokens,
@@ -3039,6 +3137,11 @@ export class Agent
 
         refusals = 0
         answerOnlyRound = false
+        if (doneReason === 'context_length')
+        {
+          savePartial(piece)
+          return fail(cutReply.error('context_length'), 'length_limit')
+        }
         if (doneReason === 'length')
         {
           // the count just calibrated the scale, so a replan leaves room to
@@ -3083,7 +3186,11 @@ export class Agent
             )
           if (
             held &&
-            !parseToolCallsFromContent(fullContent, this.toolCatalog.names)
+            !parseToolCallsFromContent(
+              fullContent,
+              this.toolCatalog.names,
+              this.toolCatalog.deniedNames
+            )
           )
           {
             answerOnlyRound = true
@@ -3128,7 +3235,8 @@ export class Agent
         {
           const repaired = parseToolCallsFromContent(
             fullContent,
-            this.toolCatalog.names
+            this.toolCatalog.names,
+            this.toolCatalog.deniedNames
           )
 
           if (repaired)
@@ -3136,7 +3244,8 @@ export class Agent
             toolCalls = repaired
             spoken = stripTrailingToolCallsFromContent(
               fullContent,
-              this.toolCatalog.names
+              this.toolCatalog.names,
+              this.toolCatalog.deniedNames
             )
             this.reliabilityStats.repairedToolCalls += repaired.length
           }
@@ -3233,11 +3342,17 @@ export class Agent
           {
             stallNudges++
             this.reliabilityStats.stallNudges++
-            this.pushMessage({ role: 'user', content: STALL_NUDGE_MESSAGE })
+            this.pushMessage({
+              role: 'user',
+              syntheticKind: 'retry',
+              content: stallNudgeMessage(hasTools),
+            })
+            events.onRetryBoundary?.()
             continue
           }
 
           if (
+            hasTools &&
             !actionNudged &&
             !this.isHostedModel() &&
             looksLikeUnfinishedAction(reply.content)
@@ -3245,12 +3360,18 @@ export class Agent
           {
             actionNudged = true
             this.reliabilityStats.stallNudges++
-            this.pushMessage({ role: 'user', content: ACTION_NUDGE_MESSAGE })
+            this.pushMessage({
+              role: 'user',
+              syntheticKind: 'retry',
+              content: ACTION_NUDGE_MESSAGE,
+            })
+            events.onRetryBoundary?.()
             continue
           }
 
           // reprompt a botched call that repair could not recover
           if (
+            hasTools &&
             reprompts < MAX_REPROMPTS &&
             !this.isHostedModel() &&
             reply.content.trim() &&
@@ -3259,7 +3380,12 @@ export class Agent
           {
             reprompts++
             this.reliabilityStats.reprompts++
-            this.pushMessage({ role: 'user', content: REPROMPT_MESSAGE })
+            this.pushMessage({
+              role: 'user',
+              syntheticKind: 'retry',
+              content: REPROMPT_MESSAGE,
+            })
+            events.onRetryBoundary?.()
             continue
           }
 
@@ -3295,8 +3421,10 @@ export class Agent
                 this.reliabilityStats.verifyReprompts++
                 this.pushMessage({
                   role: 'user',
+                  syntheticKind: 'retry',
                   content: buildVerifyReprompt(verdict.reason),
                 })
+                events.onRetryBoundary?.()
                 continue
               }
             }

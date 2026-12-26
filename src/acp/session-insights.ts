@@ -54,7 +54,10 @@ export function completeCost(costs?: SessionCostSnapshot)
     costs.historicalUsageUnknown ||
     !costs.entries.length ||
     costs.entries.some(
-      (entry) => entry.unpricedRequests || entry.missingUsageRequests
+      (entry) =>
+        entry.unpricedRequests ||
+        entry.missingUsageRequests ||
+        entry.partialRequests
     )
   )
     return undefined
@@ -92,8 +95,10 @@ function costSince(
       (old?.unpricedRequests ?? 0) +
       entry.missingUsageRequests -
       (old?.missingUsageRequests ?? 0)
-    unknown += uncounted
-    if (requests > uncounted) usd = (usd ?? 0) + entry.usd - (old?.usd ?? 0)
+    unknown +=
+      uncounted + (entry.partialRequests ?? 0) - (old?.partialRequests ?? 0)
+    const delta = entry.usd - (old?.usd ?? 0)
+    if (requests > uncounted || delta !== 0) usd = (usd ?? 0) + delta
   }
   return { usd, partial: usd !== undefined && unknown > 0 }
 }
@@ -143,6 +148,14 @@ function replyDetails(sample: TokenUsage)
   }
 }
 
+// the server's own prompt count; undefined when it sent none worth trusting
+export function measuredPromptTokens(sample: TokenUsage): number | undefined
+{
+  return !sample.missingPromptTokens && sample.promptTokens > 0
+    ? sample.promptTokens
+    : undefined
+}
+
 export class SessionInsights
 {
   private readonly generation = randomUUID()
@@ -152,6 +165,11 @@ export class SessionInsights
   private lastReply?: ReturnType<typeof replyDetails>
   private candidate?: ReturnType<typeof replyDetails>
   private answerRevision?: number
+  // server count of the accepted answer's prompt & reply. it describes the
+  // history only until the publish that ends the turn, so that one uses it up
+  private measuredTokens?: number
+  // whether the running turn's latest `used` is Coral's own estimate
+  private usedEstimated = true
   private missingInput = false
   private missingOutput = false
   private costAtStart?: SessionCostSnapshot
@@ -170,6 +188,7 @@ export class SessionInsights
 
   record(kind: ChangeKind, result?: CompactionResult, manual = false): void
   {
+    this.measuredTokens = undefined
     // clients validate the cause list & drop the whole update on a new value
     const trimReason =
       result?.trimReason === 'summary_too_large'
@@ -201,6 +220,8 @@ export class SessionInsights
   {
     this.changes.length = 0
     this.candidate = undefined
+    this.measuredTokens = undefined
+    this.usedEstimated = true
     this.costAtStart = this.agent.getSessionCost?.()
     this.reportedCost = { partial: false }
     this.missingInput = this.missingOutput = this.cachePartial = false
@@ -212,6 +233,14 @@ export class SessionInsights
     if (!this.candidate) return
     this.lastReply = this.candidate
     this.answerRevision = this.revision
+    const { inputTokens, outputTokens } = this.candidate
+    this.measuredTokens =
+      inputTokens !== undefined &&
+      inputTokens > 0 &&
+      outputTokens !== undefined &&
+      outputTokens > 0
+        ? inputTokens + outputTokens
+        : undefined
   }
 
   private snapshot()
@@ -221,6 +250,7 @@ export class SessionInsights
     {
       this.lastReply = undefined
       this.answerRevision = undefined
+      this.measuredTokens = undefined
       this.model = model
     }
     return {
@@ -241,6 +271,7 @@ export class SessionInsights
   observe(sample: TokenUsage, usage: Usage)
   {
     this.candidate = replyDetails(sample)
+    this.usedEstimated = measuredPromptTokens(sample) === undefined
     this.missingInput ||= !!sample.missingPromptTokens
     this.missingOutput ||= !!sample.missingCompletionTokens
     this.inputObserved ||= !sample.missingPromptTokens
@@ -272,6 +303,7 @@ export class SessionInsights
     return {
       [INSIGHTS_KEY]: {
         ...this.snapshot(),
+        usedEstimated: this.usedEstimated,
         turn: {
           inputTokens: this.inputObserved ? usage?.inputTokens : undefined,
           outputTokens: this.outputObserved ? usage?.outputTokens : undefined,
@@ -301,7 +333,10 @@ export class SessionInsights
       parseModelRef(snapshot.model).provider === 'ollama'
         ? undefined
         : completeCost(this.agent.getSessionCost?.())
-    const used = this.agent.getEstimatedTokens?.() ?? plan.promptTokens
+    const measured = this.measuredTokens
+    this.measuredTokens = undefined
+    const used =
+      measured ?? this.agent.getEstimatedTokens?.() ?? plan.promptTokens
     await client.notify(methods.client.session.update, {
       sessionId,
       update: {
@@ -312,6 +347,7 @@ export class SessionInsights
         _meta: {
           [INSIGHTS_KEY]: {
             ...snapshot,
+            usedEstimated: measured === undefined,
             budget: budgetDetails(plan),
             lastReply: this.lastReply,
             answerRevision: this.answerRevision,

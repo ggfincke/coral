@@ -37,7 +37,11 @@ A local reply can use more than its reserve. When the prompt leaves room, `num_p
 
 A local reply that still hits the limit after visible text, with no tool call in it, is continued at most twice per turn. Coral holds the text so far, sends it at the end of the next request with thinking off, and saves the joined text as one message. For models on Ollama's `qwen3.8` and `qwen4` renderers the held text is the last message, and the model writes straight on from it. Other models may start over, so they also get a short continue instruction, which is never saved and can cost a space or a few characters where the pieces meet. The held text counts against the prompt limit, so older history may be compacted to make room. If it still cannot fit, if a continuation adds nothing, or if the second one is cut too, Coral saves the joined text and the turn ends with the output-limit error. A cut tool call never runs and still ends the turn. Hosted replies are not continued.
 
+Before receiving the first response byte, Coral can retry a transient Ollama connection failure twice, after 500 ms and 1,500 ms. Once streaming starts it never replays the request.
+
 Ollama chat requests have no idle time limit, since a large uncached prompt can take many minutes before the first token. This covers agent turns, compaction summaries, session titles, and `coral jobs` planning, which keeps its own 10-minute cap. Cancelling still ends a request at once, and a host that disappears is caught by TCP keepalive after several minutes. An Ollama server that is reachable but stuck waits until you cancel. Model discovery, embeddings, and hosted requests keep their own timeouts.
+
+Coral uses reported hosted prompt counts, including cached tokens, to correct underestimates on later turns. Switching models resets the estimate.
 
 Hosted models (`anthropic/<id>`, `openai/<id>`) skip the memory math. Their window is the model's input limit capped by `providers.<name>.maxContextTokens` (default **200,000**) and then by `CORAL_NUM_CTX`; `context.maxNumCtx` does not apply. The local prompt cap does not apply either, the whole window is prompt budget, and the response reserve (up to **64,000**, within the model's output limit) is sent as `max_tokens` on top of it.
 
@@ -73,7 +77,7 @@ During `runInternal`, before a request:
 
 ### Room for tool results
 
-Before a tool round runs, Coral wants room for all of its results in full, up to a quarter of what history may use. When less is free, it prunes, then summarizes older turns, then summarizes the older rounds of the active turn. A step is skipped when it would free too little to be worth the cache it breaks. This never drops history: if a summary fails, the results are shortened to fit instead, and Coral does not try again in that turn.
+Before a tool round runs, Coral wants room for all of its results in full, up to a quarter of what history may use. When less is free, Coral first tries omitting the pending reply’s local reasoning. If it still needs space, it prunes, then summarizes older turns, then summarizes the older rounds of the active turn. A step is skipped when it would free too little to be worth the cache it breaks. This never drops history: if a summary fails, the results are shortened to fit instead, and Coral does not try again in that turn.
 
 ### Hard-fit compaction
 

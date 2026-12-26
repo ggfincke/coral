@@ -157,6 +157,10 @@ export interface ToolResultReservationInput extends RequestPlanningSnapshot
   // notices this round's request carried; they stay until history rewrites
   fileNotices?: readonly OllamaMessage[]
   historyCompactionAvailable: boolean
+  // the caller knows the model ref even when a pinned window lacks metadata
+  allowDropThinking?: boolean
+  // the threshold below which the caller would compact for result space
+  wantedResultTokens?: (budget: RequestBudgetBreakdown) => number
 }
 
 export interface ToolResultAllowanceSeed
@@ -483,6 +487,51 @@ export class RequestPlanner
   }
 
   reserveToolResults(
+    input: ToolResultReservationInput
+  ): ToolResultReservationPlan & { withoutThinking?: OllamaMessage }
+  {
+    const plan = this.planToolResults(input)
+    const { assistantMessage } = input
+    if (
+      !input.allowDropThinking ||
+      this.hostedOutputTokens !== undefined ||
+      assistantMessage.providerState ||
+      !assistantMessage.thinking
+    )
+      return plan
+
+    // try the private reply before committing a shorter system prompt or
+    // rewriting history, even when minimum results alone would still fit
+    const prepared = plan.kind === 'prepared' ? plan.reservation : undefined
+    if (
+      prepared &&
+      prepared.systemContent === input.storedMessages[0]!.content
+    )
+    {
+      const wanted = input.wantedResultTokens?.(prepared.budget) ?? 0
+      if (prepared.allowance.remainingTokens >= wanted) return plan
+    }
+
+    const withoutThinking = { ...assistantMessage }
+    delete withoutThinking.thinking
+    const retry = this.planToolResults({
+      ...input,
+      assistantMessage: withoutThinking,
+    })
+
+    // notice reservations can absorb all the savings on a tight round
+    if (
+      prepared &&
+      retry.kind === 'prepared' &&
+      retry.reservation.systemContent === prepared.systemContent &&
+      retry.reservation.allowance.remainingTokens <=
+        prepared.allowance.remainingTokens
+    )
+      return plan
+    return { ...retry, withoutThinking }
+  }
+
+  private planToolResults(
     input: ToolResultReservationInput
   ): ToolResultReservationPlan
   {

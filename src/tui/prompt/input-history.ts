@@ -217,7 +217,7 @@ export function appendHistoryEntry(entry: HistoryEntry): void
 
 // navigate up (older) in history
 export function computeNavigateUp(
-  entries: HistoryEntry[],
+  entries: readonly HistoryEntry[],
   currentIndex: number,
   currentInput: string,
   currentDraft: string
@@ -256,7 +256,7 @@ export function computeNavigateUp(
 
 // navigate down (newer) in history
 export function computeNavigateDown(
-  entries: HistoryEntry[],
+  entries: readonly HistoryEntry[],
   currentIndex: number,
   draft: string
 ): NavigationResult

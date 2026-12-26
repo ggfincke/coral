@@ -25,6 +25,25 @@ import {
 } from '../tui/commands/session-output.js'
 import { launchCliApp } from './app-launch.js'
 
+// React & react-reconciler choose their build while loading; restore NODE_ENV
+// right after so bash, MCP, editor & other child processes never inherit it
+async function loadInteractiveRuntime()
+{
+  const unset = process.env.NODE_ENV === undefined
+  if (unset) process.env.NODE_ENV = 'production'
+  try
+  {
+    const [{ createElement }, { render }, { default: App }] = await Promise.all(
+      [import('react'), import('ink'), import('../tui/App.js')]
+    )
+    return { createElement, render, App }
+  }
+  finally
+  {
+    if (unset) delete process.env.NODE_ENV
+  }
+}
+
 export async function runInteractiveCli(
   opts: CliOptions,
   releaseClosedOutput?: () => void
@@ -198,11 +217,7 @@ export async function runInteractiveCli(
     )
   }
   // loaded last, since session listing & resume errors need none of them
-  const [{ createElement }, { render }, { default: App }] = await Promise.all([
-    import('react'),
-    import('ink'),
-    import('../tui/App.js'),
-  ])
+  const { createElement, render, App } = await loadInteractiveRuntime()
   let stdin: NodeJS.ReadStream = process.stdin
   if (!themeChosen)
   {

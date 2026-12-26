@@ -26,6 +26,8 @@ export interface ToolResult
   error?: string
   // unified diff of a file change — TUI display only, never sent to the model
   diff?: string
+  // checked absolute target when a write or edit followed a link
+  resolvedPath?: string
   // reversible file mutation used by /undo; omitted when previous state is
   // unavailable or the tool did not change a file
   change?: UndoFileChange
@@ -81,6 +83,8 @@ export interface ToolExecutionContext
   forgetFile?: (path: string) => void
   // sha-256 digest of the file state shown in an approval preview (null = absent)
   previewHash?: string | null
+  // null for an unlinked preview, undefined when no target was approved
+  previewResolvedPath?: string | null
   // character cap applied by the loop to this call's output
   maxOutputChars?: number
   // whether the active catalog & policy expose bash to the model

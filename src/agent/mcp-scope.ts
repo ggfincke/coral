@@ -16,6 +16,7 @@ import type { AgentMcpManager, AgentMcpManagerFactory } from './contracts.js'
 
 export interface McpToolAdmission
 {
+  maxToolNameLength?: number
   maxDynamicToolTokens: number
   signal?: AbortSignal
   onLaunchApproval?: (request: McpLaunchApprovalRequest) => Promise<boolean>
@@ -269,6 +270,7 @@ export class McpToolScope
     try
     {
       tools = await manager.initialize({
+        maxToolNameLength: options.maxToolNameLength,
         signal,
         onLaunchApproval: mode === 'ask' ? options.onLaunchApproval : undefined,
       })

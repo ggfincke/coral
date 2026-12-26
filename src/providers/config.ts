@@ -6,7 +6,7 @@ import { loadUserConfig } from '../config/project-config.js'
 import { isPlainObject, positiveInteger } from '../utils/guards.js'
 import { execFileCommand } from '../utils/process.js'
 import type { HostedEffort } from '../types/inference.js'
-import type { HostedProvider } from './model-ref.js'
+import { parseModelRef, type HostedProvider } from './model-ref.js'
 
 export interface HostedProviderSettings
 {
@@ -35,6 +35,10 @@ export const HOSTED_EFFORTS: readonly HostedEffort[] = [
 ]
 
 const EFFORTS = new Set<string>(HOSTED_EFFORTS)
+// OpenAI documents reasoning settings for its reasoning models only, not these;
+// its model list reports no capabilities, so other names stay unknown
+const NON_REASONING_OPENAI =
+  /^gpt-4(?:o(?:-mini)?|\.1(?:-(?:mini|nano))?)(?:-\d{4}-\d{2}-\d{2})?$/
 // printable ASCII without whitespace; headers reject newlines and non-ASCII
 const INVALID_API_KEY_CHAR = /[^\x21-\x7e]/
 
@@ -102,6 +106,54 @@ export function configuredHostedEffort(provider: HostedProvider): HostedEffort
   return EFFORTS.has(normalized)
     ? (normalized as HostedEffort)
     : DEFAULT_HOSTED_EFFORT
+}
+
+// levels one model takes: what its provider reported, none for a known
+// non-reasoning model, & every level when nothing is known
+export function hostedEffortLevels(
+  provider: HostedProvider,
+  name: string,
+  reported?: readonly HostedEffort[]
+): readonly HostedEffort[]
+{
+  if (reported) return reported
+  return provider === 'openai' && NON_REASONING_OPENAI.test(name)
+    ? []
+    : HOSTED_EFFORTS
+}
+
+// the highest supported level that does not exceed the requested one; undefined
+// means send no effort, which leaves the depth to the provider's default
+export function supportedEffort(
+  requested: HostedEffort,
+  levels: readonly HostedEffort[]
+): HostedEffort | undefined
+{
+  const ceiling = HOSTED_EFFORTS.indexOf(requested)
+  return HOSTED_EFFORTS.findLast(
+    (level, index) => index <= ceiling && levels.includes(level)
+  )
+}
+
+export interface HostedEffortChoices
+{
+  // absent when the model takes nothing as low as the configured level
+  default?: HostedEffort
+  levels: readonly HostedEffort[]
+}
+
+// what a picker may offer for a model ref; undefined when it takes no effort
+export function hostedEffortChoices(
+  model: string,
+  reported?: readonly HostedEffort[]
+): HostedEffortChoices | undefined
+{
+  const { provider, name } = parseModelRef(model)
+  if (provider === 'ollama') return undefined
+  const levels = hostedEffortLevels(provider, name, reported)
+  if (levels.length === 0) return undefined
+  const effort = supportedEffort(configuredHostedEffort(provider), levels)
+  return { ...(effort ? { default: effort } : {}), levels }
 }
 
 // malformed provider fields fall back to defaults

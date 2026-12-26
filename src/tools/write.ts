@@ -4,7 +4,7 @@
 import { mkdir } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import type { Tool, ToolExecutionContext, ToolResult } from './tool.js'
-import { checkWorkspacePath } from '../shared/workspace-path.js'
+import { checkWritePath, formatWritePath } from '../shared/workspace-path.js'
 import { getCwd } from '../cwd.js'
 import { formatBytes } from '../utils/bytes.js'
 import { computeDiff } from '../utils/diff.js'
@@ -49,70 +49,18 @@ export const writeTool: Tool = {
     let path = rawPath
     try
     {
-      const allowed = await checkWorkspacePath(cwd, rawPath, allowOutside)
+      const allowed = await checkWritePath(
+        cwd,
+        rawPath,
+        allowOutside,
+        context?.previewResolvedPath
+      )
       if (!allowed.ok) return { output: '', error: allowed.error }
 
       path = allowed.path
-      // allow approved outside-workspace writes without undo capture
-      if (allowOutside)
-      {
-        // leave alone what can't be read back as text, since there is no undo
-        const existing = await readOptionalPreviousTextFile(path)
-        if (!existing.ok)
-        {
-          return {
-            output: '',
-            error: `Refusing to write ${path}: ${existing.message}`,
-          }
-        }
-        if (existing.lossy)
-        {
-          return {
-            output: '',
-            error: formatNotUtf8Refusal('write', path, context?.bashAvailable),
-          }
-        }
-        const stalePreview = previewMismatchError(
-          'write',
-          path,
-          existing.existed,
-          existing.content,
-          context?.previewHash
-        )
-        if (stalePreview) return { output: '', error: stalePreview }
-        if (
-          existing.existed &&
-          context?.matchesSeen?.(path, existing.content) === false
-        )
-        {
-          return {
-            output: '',
-            error: `Refusing to write ${path}: it changed since you last read it. Read all of it again, then write.`,
-          }
-        }
-        if (existing.existed)
-        {
-          await overwriteRegularFile(path, content, {
-            original: existing.content,
-          })
-        }
-        else
-        {
-          const error = outerWhitespaceError(rawPath)
-          if (error) return { output: '', error }
-          await mkdir(dirname(path), { recursive: true })
-          await createRegularFile(path, content)
-        }
-        context?.observeFile?.(path, content)
-        return {
-          output:
-            `Wrote ${formatBytes(contentBytes)} to ${path} ` +
-            `(not undoable (outside workspace))`,
-        }
-      }
 
       // refuse writes that cannot capture before and after snapshots for undo
-      if (contentBytes > TEXT_FILE_READ_LIMIT_BYTES)
+      if (!allowOutside && contentBytes > TEXT_FILE_READ_LIMIT_BYTES)
       {
         return {
           output: '',
@@ -125,14 +73,15 @@ export const writeTool: Tool = {
 
       const before = await readOptionalPreviousTextFile(path, {
         root: allowed.root,
+        expectedTarget: allowed.target,
       })
       if (!before.ok)
       {
         return {
           output: '',
-          error:
-            `Refusing to write ${path}: cannot capture undo snapshot ` +
-            `(${before.message})`,
+          error: allowOutside
+            ? `Refusing to write ${path}: ${before.message}`
+            : `Refusing to write ${path}: cannot capture undo snapshot (${before.message})`,
         }
       }
       // undo would restore lossy text, not the original bytes
@@ -167,6 +116,7 @@ export const writeTool: Tool = {
       {
         await overwriteRegularFile(path, content, {
           root: allowed.root,
+          expectedTarget: allowed.target,
           original: before.content,
         })
       }
@@ -174,15 +124,33 @@ export const writeTool: Tool = {
       {
         const error = outerWhitespaceError(rawPath)
         if (error) return { output: '', error }
-        await mkdir(dirname(path), { recursive: true })
+        await mkdir(dirname(allowed.target), { recursive: true })
         // a folder on the way may have become a link since the first check
-        const created = await checkWorkspacePath(cwd, path, false)
+        const created = await checkWritePath(
+          cwd,
+          rawPath,
+          allowOutside,
+          allowed.link.resolvedPath ?? null
+        )
         if (!created.ok) return { output: '', error: created.error }
-        await createRegularFile(path, content)
+        await createRegularFile(created.target, content)
       }
       context?.observeFile?.(path, content)
+      const display = formatWritePath(
+        allowed.requested,
+        allowed.link.resolvedPath
+      )
+      const output = `Wrote ${formatBytes(contentBytes)} to ${display}`
+      if (allowOutside)
+      {
+        return {
+          ...allowed.link,
+          output: `${output} (not undoable (outside workspace))`,
+        }
+      }
       return {
-        output: `Wrote ${formatBytes(contentBytes)} to ${path}`,
+        ...allowed.link,
+        output,
         diff: computeDiff(before.content, content) ?? undefined,
         change: {
           path,

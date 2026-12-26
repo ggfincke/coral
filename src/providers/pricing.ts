@@ -299,18 +299,42 @@ function rateCard(model: string): RateCard | undefined
   return table[model] ?? table[model.replace(SNAPSHOT_SUFFIX, '')]
 }
 
-// unsupported model/tier combinations stay unpriced instead of guessing a family rate
-export function estimateRequestCost(usage: BillingUsage): number | undefined
+export interface PricedAttempt
 {
-  const values = [
+  attempt: BillingUsage
+  validTokens: boolean
+  costUsd: number | undefined
+}
+
+export interface BillingPriceBreakdown
+{
+  serving: PricedAttempt
+  additional: PricedAttempt[]
+  completeUsd: number | undefined
+  incomplete: boolean
+}
+
+function tokenValues(usage: BillingUsage): number[]
+{
+  return [
     usage.inputTokens,
     usage.outputTokens,
     usage.cacheReadTokens,
     usage.cacheWriteShortTokens,
     usage.cacheWriteLongTokens,
   ]
-  if (values.some((value) => !Number.isSafeInteger(value) || value < 0))
-    return undefined
+}
+
+function hasValidTokens(values: readonly number[]): boolean
+{
+  return values.every((value) => Number.isSafeInteger(value) && value >= 0)
+}
+
+function estimateSingleAttempt(
+  usage: BillingUsage,
+  values: readonly number[]
+): number | undefined
+{
   const anthropic = usage.model.startsWith('anthropic/')
   const card = rateCard(usage.model)
   if (!card) return undefined
@@ -341,4 +365,43 @@ export function estimateRequestCost(usage: BillingUsage): number | undefined
     cost += (values[index]! * (rate ?? 0)) / 1_000_000
   }
   return cost
+}
+
+function priceAttempt(attempt: BillingUsage): PricedAttempt
+{
+  const values = tokenValues(attempt)
+  const validTokens = hasValidTokens(values)
+  const costUsd = validTokens
+    ? estimateSingleAttempt(attempt, values)
+    : undefined
+  return { attempt, validTokens, costUsd }
+}
+
+// price serving and declined attempts once at their own model, tier & threshold
+export function priceBillingUsage(usage: BillingUsage): BillingPriceBreakdown
+{
+  const extraAttempts = usage.additionalAttempts ?? []
+  const serving = priceAttempt(usage)
+  const additional = extraAttempts.map(priceAttempt)
+  let total = 0
+  let incomplete =
+    Boolean(usage.incomplete) ||
+    extraAttempts.some((attempt) => attempt.incomplete)
+  for (const item of [serving, ...additional])
+  {
+    if (item.costUsd === undefined) incomplete = true
+    else total += item.costUsd
+  }
+  return {
+    serving,
+    additional,
+    completeUsd: incomplete ? undefined : total,
+    incomplete,
+  }
+}
+
+// unsupported model/tier combinations or incomplete usage stay unpriced
+export function estimateRequestCost(usage: BillingUsage): number | undefined
+{
+  return priceBillingUsage(usage).completeUsd
 }

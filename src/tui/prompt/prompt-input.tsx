@@ -9,9 +9,10 @@ import {
   useRef,
   useState,
 } from 'react'
-import { usePaste } from 'ink'
+import { useCursor, usePaste, type CursorPosition } from 'ink'
 import { LineList } from '../components/line-list.js'
-import { style } from '../theme.js'
+import { inverse, style } from '../theme.js'
+import { visibleWidth } from '../wrap.js'
 import { useCoralInput } from '../input/use-coral-input.js'
 import { useLiveState } from '../input/use-live-state.js'
 import { buildKey, type CoralKey } from '../input/terminal-input.js'
@@ -95,6 +96,22 @@ import {
 } from './prompt-render.js'
 
 export type PromptSubmitKind = 'standard' | 'vim'
+export type { CursorPosition }
+
+function InkCursor(position: CursorPosition)
+{
+  useCursor().setCursorPosition(position)
+  return null
+}
+
+// Ink clears its shared position on unmount. let the previous field finish
+// that cleanup even if the newly focused field comes first in the tree
+export function InputCursor(position: CursorPosition)
+{
+  const [ready, setReady] = useState(false)
+  useLayoutEffect(() => queueMicrotask(() => setReady(true)), [])
+  return ready ? <InkCursor {...position} /> : null
+}
 
 export interface PromptReset
 {
@@ -114,6 +131,8 @@ export interface PromptInputProps
   onHeightChange?: (rows: number) => void
   // paint one composer row edge to edge, blank allocated rows included
   frameRow?: (row: string, index: number) => string
+  // first draft cell in the live Ink frame
+  contentOrigin?: CursorPosition
   filesCacheKey?: string
   completionCommands?: CommandSummary[]
   refreshFiles?: () => Promise<readonly string[] | ProjectFileSuggestions>
@@ -122,7 +141,7 @@ export interface PromptInputProps
   reset?: PromptReset
   // gets the draft w/ stored pastes expanded, like onSubmit
   onEscape: (value: string) => void
-  onInterrupt: () => void
+  onInterrupt: (value: string) => void
   onPageUp: () => void
   onPageDown: () => void
   onJumpTop: () => void
@@ -196,6 +215,7 @@ export default function PromptInput({
   width = 80,
   maxHeight = 17,
   allocatedHeight = maxHeight,
+  contentOrigin,
   onHeightChange,
   frameRow = (row) => row,
   filesCacheKey,
@@ -796,6 +816,7 @@ export default function PromptInput({
   const handlePaste = useCallback(
     (raw: string) =>
     {
+      if (editorBusyRef.current) return
       if (heldKeysRef.current)
       {
         heldKeysRef.current.push({ paste: raw })
@@ -901,10 +922,11 @@ export default function PromptInput({
     search.query,
     Math.max(1, contentWidth - searchLabel.length - searchActions.length - 3)
   )
+  const searchPrefix = `${searchLabel} '${searchQuery}`
   const hint = pasteRefusal
     ? pasteRefusal
     : search.active
-      ? `${searchLabel} '${searchQuery}'${searchActions}`
+      ? `${searchPrefix}'${searchActions}`
       : focus && pendingPasteConfirm
         ? `paste · ${viMode ? ':wq confirms, Enter sends' : 'Enter confirms, next Enter sends'}${droppedChars ? ` · ${droppedChars} chars dropped` : ''}`
         : viMode && viStatusHint
@@ -913,6 +935,16 @@ export default function PromptInput({
             ? `${droppedChars} pasted characters dropped · Ctrl+G to inspect`
             : null
   const hintRows = hint && rowBudget > 1 ? 1 : 0
+  const allocatedRows = Math.max(
+    1,
+    Math.min(rowBudget, Math.floor(allocatedHeight))
+  )
+  const visibleHintRows = hint && allocatedRows > 1 ? 1 : 0
+  const searchCursor =
+    search.active &&
+    !pasteRefusal &&
+    visibleHintRows > 0 &&
+    visibleWidth(searchPrefix) < contentWidth - 1
   const displayPlaceholder = displayValue.length === 0 && placeholder.length > 0
   const draft = useMemo(
     () =>
@@ -928,7 +960,7 @@ export default function PromptInput({
         0,
         contentWidth,
         Math.min(MAX_PROMPT_VIEW_ROWS, rowBudget - hintRows),
-        showCursor && focus
+        showCursor && focus && !searchCursor
       ),
     [
       contentWidth,
@@ -939,6 +971,7 @@ export default function PromptInput({
       placeholder,
       resolvedCursor.cursorOffset,
       rowBudget,
+      searchCursor,
       searchPreviewText,
       showCursor,
     ]
@@ -978,11 +1011,6 @@ export default function PromptInput({
 
   // the parent applies desired height on a later frame; keep the cursor visible
   // within its current allocation without segmenting the draft a second time
-  const allocatedRows = Math.max(
-    1,
-    Math.min(rowBudget, Math.floor(allocatedHeight))
-  )
-  const visibleHintRows = hint && allocatedRows > 1 ? 1 : 0
   const visibleDraftRows = Math.min(
     draft.rows.length,
     allocatedRows - visibleHintRows
@@ -1017,6 +1045,8 @@ export default function PromptInput({
   const handleInput = useCallback(
     function handleKey(input: string, key: CoralKey): void
     {
+      // an earlier key of this read handed the draft to the external editor
+      if (editorBusyRef.current) return
       if (heldKeysRef.current)
       {
         heldKeysRef.current.push({ input, key })
@@ -1037,7 +1067,7 @@ export default function PromptInput({
       if (key.ctrl && input === 'c')
       {
         if (searching) finishSearch(true)
-        onInterrupt()
+        onInterrupt(expandPastes(draftRef.current.value))
         return
       }
       // the App-lifetime terminal owner handles job-control input
@@ -1117,42 +1147,39 @@ export default function PromptInput({
       }
       if (binding === 'open-editor' && onOpenEditor)
       {
-        if (!editorBusyRef.current)
-        {
-          // a search left open would put its saved draft over the edit
-          if (searching) finishSearch(true)
-          editorBusyRef.current = true
-          const editorEpoch = resetEpochRef.current
-          void onOpenEditor(expandPastes(draftRef.current.value))
-            .then((edited) =>
+        // a search left open would put its saved draft over the edit
+        if (searching) finishSearch(true)
+        editorBusyRef.current = true
+        const editorEpoch = resetEpochRef.current
+        void onOpenEditor(expandPastes(draftRef.current.value))
+          .then((edited) =>
+          {
+            if (
+              edited !== null &&
+              mountedRef.current &&
+              editorEpoch === resetEpochRef.current
+            )
             {
-              if (
-                edited !== null &&
-                mountedRef.current &&
-                editorEpoch === resetEpochRef.current
+              commitEdit(
+                {
+                  value: edited,
+                  cursorOffset: edited.length,
+                  cursorWidth: 0,
+                },
+                'other'
               )
-              {
-                commitEdit(
-                  {
-                    value: edited,
-                    cursorOffset: edited.length,
-                    cursorWidth: 0,
-                  },
-                  'other'
-                )
-                if (edited.includes('\n') || shouldPlaceholderize(edited))
-                  setPendingPasteConfirm(true)
-              }
-              else if (edited !== null && mountedRef.current)
-              {
-                onEditorDiscarded?.()
-              }
-            })
-            .finally(() =>
+              if (edited.includes('\n') || shouldPlaceholderize(edited))
+                setPendingPasteConfirm(true)
+            }
+            else if (edited !== null && mountedRef.current)
             {
-              editorBusyRef.current = false
-            })
-        }
+              onEditorDiscarded?.()
+            }
+          })
+          .finally(() =>
+          {
+            editorBusyRef.current = false
+          })
         return
       }
 
@@ -1522,16 +1549,31 @@ export default function PromptInput({
 
   useCoralInput(handleInput, { isActive: focus })
 
+  const cursorVisible = focus && showCursor
+  const hintLine = fitPromptLine(hint ?? '', contentWidth)
+  const shownHint =
+    searchCursor && cursorVisible
+      ? searchPrefix + inverse("'") + hintLine.slice(searchPrefix.length + 1)
+      : hintLine
   const rows = [
     ...displayedDraft.map((row) =>
       displayPlaceholder ? style('muted')(row) : row
     ),
-    ...(visibleHintRows > 0
-      ? [style('muted')(fitPromptLine(hint ?? '', contentWidth))]
-      : []),
+    ...(visibleHintRows > 0 ? [style('muted')(shownHint)] : []),
     ...completionRows.map(renderCompletionRow),
   ]
   while (rows.length < allocatedRows) rows.push('')
 
-  return <LineList lines={rows.map(frameRow)} />
+  const column = searchCursor ? visibleWidth(searchPrefix) : draft.cursorCol
+  const row = searchCursor
+    ? displayedDraft.length
+    : draft.cursorRow - draftStart
+  return (
+    <>
+      <LineList lines={rows.map(frameRow)} />
+      {cursorVisible && contentOrigin && (
+        <InputCursor x={contentOrigin.x + column} y={contentOrigin.y + row} />
+      )}
+    </>
+  )
 }

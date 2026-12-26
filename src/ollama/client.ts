@@ -41,6 +41,7 @@ import {
   htmlTitle,
   isHtmlBody,
   isTlsErrorCode,
+  isTransientConnectionError,
   transportCause,
 } from '../utils/transport-errors.js'
 import { sanitizeUntrustedLine } from '../utils/untrusted-text.js'
@@ -63,6 +64,8 @@ const PRE_CONNECT_ERROR_CODES = new Set([
 const MAX_LOCATION_CHARS = 256
 const ERROR_BODY_TIMEOUT_MS = 1_500
 const DONE_DRAIN_TIMEOUT_MS = 100
+// bounded retry delays for transient chat connection drops before byte 1
+const CHAT_RETRY_DELAYS_MS = [500, 1_500] as const
 
 // the per-layer lookup table loads into system RAM on these architectures.
 // add one only after Ollama's load log shows it outside the GPU buffer
@@ -99,6 +102,13 @@ interface JsonRequestOptions
   body?: unknown
   signal?: AbortSignal
   untimed?: boolean
+}
+
+interface OpenedChatStream
+{
+  reader: ReadableStreamDefaultReader<Uint8Array>
+  firstChunk: Uint8Array | null
+  omitted: boolean
 }
 
 // a misbehaving host must not push megabytes of error text into messages
@@ -313,6 +323,48 @@ function throwLineTooLong(): never
 function formatConnectionError(baseUrl: string, detail: string): string
 {
   return `Cannot reach Ollama at ${baseUrl}: ${detail}`
+}
+
+function midStreamConnectionError(
+  baseUrl: string,
+  err: unknown
+): InferenceConnectionError
+{
+  const { detail } = transportCause(err)
+  const base = toErrorMessage(err)
+  const cause =
+    base === 'terminated' && detail ? detail : connectionErrorDetail(err)
+  return new InferenceConnectionError(
+    `${formatConnectionError(baseUrl, `connection closed mid-stream (${cause})`)} - the server may be down, or ` +
+      `the request may have exceeded the model's context or memory`,
+    { cause: err }
+  )
+}
+
+// sleep for a retry backoff while letting an abort signal end the wait immediately
+function waitForRetry(ms: number, signal?: AbortSignal): Promise<void>
+{
+  if (signal?.aborted)
+  {
+    return Promise.reject(
+      signal.reason ?? new DOMException('Aborted', 'AbortError')
+    )
+  }
+
+  return new Promise<void>((resolve, reject) =>
+  {
+    const onAbort = () =>
+    {
+      clearTimeout(timer)
+      reject(signal?.reason ?? new DOMException('Aborted', 'AbortError'))
+    }
+    const timer = setTimeout(() =>
+    {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
 }
 
 // a full local prompt can take over 15 minutes before the first byte, so chat
@@ -898,56 +950,144 @@ export class OllamaClient
     }
   }
 
-  // open a chat stream and fall back when think is unsupported
-  private async postChat(
+  // read until the first non-empty body chunk, clean EOF, abort, or read error
+  private async readFirstBodyChunk(
+    reader: ReadableStreamDefaultReader<Uint8Array>,
+    signal?: AbortSignal
+  ): Promise<
+    | { kind: 'aborted' }
+    | { kind: 'ready'; chunk: Uint8Array | null }
+    | { kind: 'error'; error: unknown }
+  >
+  {
+    try
+    {
+      while (true)
+      {
+        if (signal?.aborted)
+        {
+          await reader.cancel().catch(() =>
+          {})
+          reader.releaseLock()
+          return { kind: 'aborted' }
+        }
+        const { done, value } = await reader.read()
+        if (signal?.aborted)
+        {
+          await reader.cancel().catch(() =>
+          {})
+          reader.releaseLock()
+          return { kind: 'aborted' }
+        }
+        if (done) return { kind: 'ready', chunk: null }
+        if (value && value.byteLength > 0)
+        {
+          return { kind: 'ready', chunk: value }
+        }
+      }
+    }
+    catch (err)
+    {
+      await reader.cancel().catch(() =>
+      {})
+      reader.releaseLock()
+      if (signal?.aborted) throw err
+      return { kind: 'error', error: err }
+    }
+  }
+
+  // open a chat stream through its first body byte, retrying transient socket
+  // failures before byte 1 while preserving independent think fallback
+  private async openChatStream(
     request: ChatRequest,
     signal?: AbortSignal
-  ): Promise<Response>
+  ): Promise<OpenedChatStream | null>
   {
     const thinkSupport = this.getThinkSupport(request.model)
-    const includeThink =
+    let includeThink =
       request.think !== undefined && thinkSupport !== 'unsupported'
-    const initial = await this.chatFetch(
-      this.buildChatBody(request, includeThink),
-      signal
-    )
+    let fellBackWithoutThink = false
+    let retryIndex = 0
 
-    if (initial.ok)
+    while (true)
     {
-      if (includeThink)
+      let res: Response
+      try
       {
-        this.setThinkSupport(request.model, 'supported')
+        res = await this.chatFetch(
+          this.buildChatBody(request, includeThink),
+          signal
+        )
       }
-      return initial
+      catch (err)
+      {
+        if (
+          !signal?.aborted &&
+          retryIndex < CHAT_RETRY_DELAYS_MS.length &&
+          isTransientConnectionError(err)
+        )
+        {
+          await waitForRetry(CHAT_RETRY_DELAYS_MS[retryIndex++]!, signal)
+          continue
+        }
+        throw err
+      }
+
+      if (!res.ok)
+      {
+        const errorBody = await readErrorBody(res, signal)
+        const contentType = res.headers.get('content-type')
+        if (
+          includeThink &&
+          this.shouldRetryWithoutThink(res.status, errorBody)
+        )
+        {
+          includeThink = false
+          fellBackWithoutThink = true
+          continue
+        }
+        throwApiError(res.status, errorBody, contentType)
+      }
+
+      if (!res.body) throw new Error('No response body')
+      const reader = res.body.getReader()
+      const readResult = await this.readFirstBodyChunk(reader, signal)
+      if (readResult.kind === 'aborted') return null
+      if (readResult.kind === 'error')
+      {
+        if (
+          !signal?.aborted &&
+          retryIndex < CHAT_RETRY_DELAYS_MS.length &&
+          isTransientConnectionError(readResult.error)
+        )
+        {
+          await waitForRetry(CHAT_RETRY_DELAYS_MS[retryIndex++]!, signal)
+          continue
+        }
+        throw midStreamConnectionError(this.baseUrl, readResult.error)
+      }
+
+      if (readResult.chunk)
+      {
+        if (fellBackWithoutThink)
+        {
+          // cache unsupported only after the retry without think actually succeeds
+          this.setThinkSupport(request.model, 'unsupported')
+        }
+        else if (includeThink)
+        {
+          this.setThinkSupport(request.model, 'supported')
+        }
+      }
+
+      return {
+        reader,
+        firstChunk: readResult.chunk,
+        omitted:
+          request.think !== undefined &&
+          this.getThinkSupport(request.model) === 'unsupported',
+      }
     }
-
-    const initialError = await readErrorBody(initial, signal)
-    const initialType = initial.headers.get('content-type')
-    if (
-      !includeThink ||
-      !this.shouldRetryWithoutThink(initial.status, initialError)
-    )
-    {
-      throwApiError(initial.status, initialError, initialType)
-    }
-
-    const retry = await this.chatFetch(
-      this.buildChatBody(request, false),
-      signal
-    )
-
-    if (!retry.ok)
-    {
-      throwApiError(
-        retry.status,
-        await readErrorBody(retry, signal),
-        retry.headers.get('content-type')
-      )
-    }
-
-    // cache unsupported only after the retry without think actually succeeds
-    this.setThinkSupport(request.model, 'unsupported')
-    return retry
   }
 
   // remember the active model for explicit eviction callers
@@ -1327,52 +1467,52 @@ export class OllamaClient
     signal?: AbortSignal
   ): AsyncGenerator<ChatResponse>
   {
-    const res = await this.postChat(request, signal).catch((error: unknown) =>
-    {
-      throw withModelHint(error, request.model, this.baseUrl)
-    })
-    const omitted =
-      request.think !== undefined &&
-      this.getThinkSupport(request.model) === 'unsupported'
-    if (!res.body) throw new Error('No response body')
+    const opened = await this.openChatStream(request, signal).catch(
+      (error: unknown) =>
+      {
+        throw withModelHint(error, request.model, this.baseUrl)
+      }
+    )
+    if (!opened) return
 
-    const reader = res.body.getReader()
+    const { reader, firstChunk, omitted } = opened
     const decoder = new TextDecoder()
     // pieces of the unfinished line, joined once when its newline arrives
     const pending: string[] = []
     let pendingChars = 0
-    let eof = false
+    let eof = firstChunk === null
     let completed = false
     let hasTrailing = false
+    let nextValue: Uint8Array | undefined = firstChunk ?? undefined
 
     try
     {
-      while (true)
+      while (!eof)
       {
         if (signal?.aborted)
         {
           break
         }
 
-        const { done, value } = await reader.read().catch((err: unknown) =>
+        let value: Uint8Array
+        if (nextValue !== undefined)
         {
-          if (signal?.aborted) throw err
-          const { detail } = transportCause(err)
-          const base = toErrorMessage(err)
-          const cause =
-            base === 'terminated' && detail
-              ? detail
-              : connectionErrorDetail(err)
-          throw new InferenceConnectionError(
-            `${formatConnectionError(this.baseUrl, `connection closed mid-stream (${cause})`)} - the server may be down, or ` +
-              `the request may have exceeded the model's context or memory`,
-            { cause: err }
-          )
-        })
-        if (done)
+          value = nextValue
+          nextValue = undefined
+        }
+        else
         {
-          eof = true
-          break
+          const read = await reader.read().catch((err: unknown) =>
+          {
+            if (signal?.aborted) throw err
+            throw midStreamConnectionError(this.baseUrl, err)
+          })
+          if (read.done)
+          {
+            eof = true
+            break
+          }
+          value = read.value
         }
 
         const lines = decoder.decode(value, { stream: true }).split('\n')

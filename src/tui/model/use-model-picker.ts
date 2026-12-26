@@ -14,7 +14,7 @@ import type { Model } from '../../types/inference.js'
 import { clamp } from '../../utils/clamp.js'
 import { toErrorMessage } from '../../utils/errors.js'
 import { useLiveState } from '../input/use-live-state.js'
-import { sortModels } from './model-picker.js'
+import { modelListNotice, sortModels } from './model-picker.js'
 import type { InteractiveSession } from '../session/use-interactive-session.js'
 
 export type ModelPickerState = 'hidden' | 'loading' | 'ready' | 'error'
@@ -37,7 +37,7 @@ export interface ModelPickerController
   visible: boolean
   errorTitle: string
   error: string
-  // why part of the list is missing, or an empty string
+  // why part of the list is missing, one reason per line, or an empty string
   notice: string
   models: Model[]
   selectedIndex: number
@@ -140,11 +140,6 @@ export function useModelPicker(
       {
         return
       }
-      const ollamaNotice = listed.backends.ollama
-        ? ''
-        : listed.ollamaError !== undefined
-          ? toErrorMessage(listed.ollamaError)
-          : `Cannot reach Ollama at ${host}`
       const isReopening = Boolean(agent)
 
       if (!isReopening)
@@ -159,6 +154,7 @@ export function useModelPicker(
               (loadedModel) => modelLookupKey(loadedModel.name) === sessionKey
             )
           : loadedModels.length === 1 &&
+              !modelListNotice(listed, host) &&
               listed.backends.ollama &&
               (!isOllamaCloudModel(loadedModels[0]!) ||
                 resolvePreferredLocalModel(loadedModels))
@@ -177,7 +173,13 @@ export function useModelPicker(
           )
         : 0
 
-      setNotice(ollamaNotice)
+      setNotice(
+        modelListNotice(
+          listed,
+          host,
+          agent?.getModel() ?? initialSession?.meta.model
+        )
+      )
       setModels(loadedModels)
       setSelectedIndex(currentModelIndex >= 0 ? currentModelIndex : 0)
       setState('ready')

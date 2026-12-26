@@ -3,18 +3,14 @@
 
 import { existsSync, realpathSync, type BigIntStats } from 'node:fs'
 import { lstat, readlink, realpath, stat } from 'node:fs/promises'
-import {
-  basename,
-  dirname,
-  isAbsolute,
-  join,
-  relative,
-  resolve,
-  sep,
-} from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { resolveMcpConfig } from '../config/mcp.js'
-import { resolveWorkspacePath } from '../shared/workspace-path.js'
+import {
+  canonicalPath,
+  type CanonicalPath,
+  resolveWorkspacePath,
+} from '../shared/workspace-path.js'
 import { agentsHomePath } from '../utils/agents-home.js'
 import { coralHomePath, userHome } from '../utils/coral-home.js'
 import { revisionPaths } from '../utils/git.js'
@@ -179,47 +175,6 @@ function isInsideProtectedRoot(
     isJobWorktree(foldedRoots[0], foldedCwd) &&
     isPathInsideProject(foldedCwd, foldedPath)
   )
-}
-
-interface CanonicalPath
-{
-  // real path of the nearest existing entry at or above the path
-  anchor: string
-  // anchor joined with the missing tail
-  path: string
-}
-
-function isAbsentEntry(err: unknown): boolean
-{
-  const code = (err as NodeJS.ErrnoException).code
-  return code === 'ENOENT' || code === 'ENOTDIR'
-}
-
-// realpath of the nearest existing entry plus the missing tail, so a path that
-// does not exist yet keeps its name under its real parent; a dangling link or
-// unreadable entry yields null
-async function canonicalPath(path: string): Promise<CanonicalPath | null>
-{
-  const tail: string[] = []
-  let current = path
-  while (true)
-  {
-    try
-    {
-      await lstat(current)
-      break
-    }
-    catch (err)
-    {
-      if (!isAbsentEntry(err)) return null
-    }
-    const parent = dirname(current)
-    if (parent === current) return null
-    tail.unshift(basename(current))
-    current = parent
-  }
-  const anchor = await realpath(current).catch(() => null)
-  return anchor === null ? null : { anchor, path: join(anchor, ...tail) }
 }
 
 function sameEntry(

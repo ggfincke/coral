@@ -31,8 +31,11 @@ import {
 import { coralConfigIssues } from '../config/permissions.js'
 import { AgentTodoState } from '../agent/state/todos.js'
 import { modelLookupKey } from '../ollama/model-name.js'
-import { parseModelRef, type HostedProvider } from '../providers/model-ref.js'
-import { createInferenceClient } from '../providers/router.js'
+import { parseModelRef } from '../providers/model-ref.js'
+import {
+  createInferenceClient,
+  type ListedModelsByBackend,
+} from '../providers/router.js'
 import {
   InteractiveSessionRuntime,
   type InteractiveLifetimeAgent,
@@ -145,11 +148,7 @@ interface CoralAcpControllerDependencies
     signal?: AbortSignal,
     options?: ListModelsOptions
   ) => Promise<Model[]>
-  // why a hosted provider listed no models; undefined once it answers
-  hostedListingError: (
-    provider: HostedProvider,
-    signal?: AbortSignal
-  ) => Promise<string | undefined>
+  listByBackend?: (signal?: AbortSignal) => Promise<ListedModelsByBackend>
   createRuntimeIdentity: () => ProcessSessionRuntimeIdentity
   acquireLease: typeof acquireSessionLease
   createSession: typeof createProviderSession
@@ -355,16 +354,9 @@ export class CoralAcpController
         defaultCreateAgent(options, model, cwd, restored),
       listModels: (signal, listOptions) =>
         client.listModels(signal, listOptions),
-      hostedListingError: async (provider, signal) =>
-      {
-        const { backends, hostedErrors } =
-          await client.listModelsByBackend(signal)
-        if (backends[provider]) return undefined
-        const error = hostedErrors?.[provider]
-        return error === undefined
-          ? `No API key is set for ${provider}/ models`
-          : boundedDiagnostic(error)
-      },
+      listByBackend: dependencies.listModels
+        ? undefined
+        : (signal) => client.listModelsByBackend(signal),
       createRuntimeIdentity: createSessionRuntimeIdentity,
       acquireLease: acquireSessionLease,
       createSession: createProviderSession,
@@ -551,20 +543,55 @@ export class CoralAcpController
     return binding
   }
 
-  private async listAvailableModels(
-    signal?: AbortSignal
-  ): Promise<{ models: Model[]; names: string[] }>
+  private checkListing(model: string, listing?: ListedModelsByBackend): void
   {
-    const models = await this.dependencies.listModels(signal)
+    if (!listing) return
+    const { provider } = parseModelRef(model)
+    if (provider === 'ollama')
+    {
+      if (listing.ollamaError) throw listing.ollamaError
+      return
+    }
+    const error = listing.hostedErrors?.[provider]
+    if (error !== undefined)
+      throw coralAcpError('invalid_session', boundedDiagnostic(error))
+    if (!listing.backends[provider])
+      throw coralAcpError(
+        'invalid_session',
+        `No API key is set for ${provider}/ models`
+      )
+    if (
+      !listing.models.some(
+        (entry) => parseModelRef(entry.name).provider === provider
+      )
+    )
+      throw coralAcpError(
+        'invalid_session',
+        `The ${provider}/ listing has no chat models`
+      )
+  }
+
+  private async listAvailableModels(signal?: AbortSignal)
+  {
+    const listing = await this.dependencies.listByBackend?.(signal)
+    const models =
+      listing?.models ?? (await this.dependencies.listModels(signal))
     const names = availableModelNames(models)
     if (names.length === 0)
     {
+      if (this.options.model) this.checkListing(this.options.model, listing)
+      const errors = Object.values(listing?.hostedErrors ?? {}).map(
+        boundedDiagnostic
+      )
+      if (listing?.ollamaError)
+        errors.push(boundedDiagnostic(listing.ollamaError))
       throw coralAcpError(
         'invalid_session',
-        'No Ollama chat models are installed and no hosted API key is set'
+        errors.join(' ') ||
+          'No chat models are available from the configured backends'
       )
     }
-    return { models, names }
+    return { models, names, listing }
   }
 
   private async modelNames(signal?: AbortSignal): Promise<string[]>
@@ -575,7 +602,8 @@ export class CoralAcpController
   private async selectedNewModel(
     models: readonly Model[],
     names: readonly string[],
-    signal: AbortSignal
+    signal: AbortSignal,
+    listing?: ListedModelsByBackend
   ): Promise<string>
   {
     const configured = this.options.model
@@ -593,20 +621,11 @@ export class CoralAcpController
             modelLookupKey(name) === key
         )
         if (listed) return listed
-        // surface an Ollama outage instead of reporting a local model as unknown
-        await this.dependencies.listModels(signal, { localOnly: true })
+        if (!listing)
+          await this.dependencies.listModels(signal, { localOnly: true })
         signal.throwIfAborted()
       }
-      else
-      {
-        // a refused key or no network hides the model; that is not a wrong name
-        const reason = await this.dependencies.hostedListingError(
-          provider,
-          signal
-        )
-        signal.throwIfAborted()
-        if (reason) throw coralAcpError('invalid_session', reason)
-      }
+      this.checkListing(configured, listing)
       if (isEmbeddingOnlyModel(configured))
       {
         throw invalidAcpParams(
@@ -619,7 +638,9 @@ export class CoralAcpController
     if (!preferred)
     {
       // surface an Ollama outage instead of silently picking a hosted or cloud model
-      await this.dependencies.listModels(signal, { localOnly: true })
+      if (listing?.ollamaError) throw listing.ollamaError
+      if (!listing)
+        await this.dependencies.listModels(signal, { localOnly: true })
       signal.throwIfAborted()
       throw coralAcpError(
         'invalid_session',
@@ -643,7 +664,8 @@ export class CoralAcpController
         : buildEffortConfigOption(
             agent.getModel(),
             effort,
-            this.settingsEnabled
+            this.settingsEnabled,
+            agent.getModelControls?.().effortLevels
           )
     return [
       buildModelConfigOption(agent.getModel(), names),
@@ -847,9 +869,9 @@ export class CoralAcpController
       this.phase = 'binding'
       assertBaselineSessionRequest(request)
       const cwd = canonicalDirectory(request.cwd)
-      const { models, names } = await this.listAvailableModels(signal)
+      const { models, names, listing } = await this.listAvailableModels(signal)
       signal.throwIfAborted()
-      const model = await this.selectedNewModel(models, names, signal)
+      const model = await this.selectedNewModel(models, names, signal, listing)
       // build the Agent first so a construction failure leaves no session file
       const agent = this.dependencies.createAgent(model, cwd, undefined)
       const runtimeIdentity = this.dependencies.createRuntimeIdentity()
@@ -1481,11 +1503,14 @@ export class CoralAcpController
   private async selectedConfigModel(
     request: acp.SetSessionConfigOptionRequest,
     names: readonly string[],
-    signal: AbortSignal
+    signal: AbortSignal,
+    listing?: ListedModelsByBackend
   ): Promise<string>
   {
     const requested = requestedModelFromConfigOption(request)
+    if (!names.includes(requested)) this.checkListing(requested, listing)
     if (
+      !listing &&
       !names.includes(requested) &&
       parseModelRef(requested).provider === 'ollama'
     )
@@ -1518,11 +1543,11 @@ export class CoralAcpController
         handle,
         async () =>
         {
-          const names = await this.modelNames(signal)
+          const { names, listing } = await this.listAvailableModels(signal)
           const agent = handle.agent
           const model = isControl(request.configId)
             ? agent.getModel()
-            : await this.selectedConfigModel(request, names, signal)
+            : await this.selectedConfigModel(request, names, signal, listing)
           binding.modelNames = [...names]
           const changed = model !== agent.getModel()
           const hasSettings = request._meta?.[SETTINGS_KEY] !== undefined
@@ -1550,7 +1575,11 @@ export class CoralAcpController
             if (controls.effort) this.assertEffortApplies()
             try
             {
-              await agent.configureModel(model, controls, signal)
+              await agent.configureModel(
+                model,
+                { ...controls, canCompact: this.compactEnabled },
+                signal
+              )
             }
             catch (error)
             {
@@ -1662,7 +1691,9 @@ export class CoralAcpController
     const effort = selectedEffort(
       request,
       binding.agent.getModel(),
-      this.settingsEnabled
+      this.settingsEnabled,
+      binding.agent.getModelControls?.().effortLevels,
+      binding.effort
     )
     binding.effort = effort
     binding.agent.setEffort(effort)

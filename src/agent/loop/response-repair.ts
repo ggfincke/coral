@@ -10,6 +10,15 @@ import { normalizeToolName } from '../../utils/tool-name.js'
 export const STALL_NUDGE_MESSAGE =
   'Your last turn was empty. Call a tool to make progress, or give your final answer as plain text.'
 
+// inject when a turn ends empty and the active catalog offers no tools
+export const TOOL_FREE_STALL_NUDGE_MESSAGE =
+  'Your last turn was empty. Give your final answer as plain text.'
+
+export function stallNudgeMessage(hasTools: boolean): string
+{
+  return hasTools ? STALL_NUDGE_MESSAGE : TOOL_FREE_STALL_NUDGE_MESSAGE
+}
+
 export const ACTION_NUDGE_MESSAGE =
   'Your last response ended by announcing an action without calling a tool. ' +
   'Carry out that action with a tool now, or give your final answer if the task is complete. ' +
@@ -51,14 +60,35 @@ const CALL_KEY_PROBE = /"(?:name|arguments|parameters|args|input)"\s*:/
 // keys that models use for the tool of a call
 const TOOL_KEY_PATTERN = /"(?:name|tool|function)"\s*:\s*"([^"]+)"/g
 
-// where a run of JSON values can begin: an opening token, an object or a list
-const RUN_START_PATTERN = /<\|?tool_call\|?>|\{(?=\s*["}])|\[(?=\s*[[{])/gi
+// where a run of JSON values can begin: a fence, an opening token, or JSON
+const RUN_START_PATTERN =
+  /(?<!`)`{3,}|(?<!~)~{3,}|<\|?tool_call\|?>|\{(?=\s*["}])|\[(?=\s*[[{])/gi
 
-// what may stand between two calls: space, template tokens & code fences
-const SEPARATOR_PATTERN = /(?:\s|<\|?\/?tool_call\|?>|```[\w-]*)+/iy
+// what may stand between two calls: whitespace and template wrapper tokens
+const SEPARATOR_PATTERN = /(?:\s|<\|?\/?tool_call\|?>)+/iy
 
-// a code fence, w/ or w/o a language tag, that ends the text
-const TRAILING_FENCE_PATTERN = /```[\w-]*\s*$/
+// same-line opening fence tag before inline JSON (preserves single-line fences)
+const INLINE_FENCE_TAG_PATTERN = /[ \t]*(?:[\w./+-]+)?[ \t]*/y
+const FENCE_INFO_PATTERN = /[^\n`]*\n/y
+
+// closing fence tail: only horizontal spaces to end-of-line or end-of-text
+const CLOSING_FENCE_TAIL_PATTERN = /^[ \t]*(?:\r?\n|$)/
+
+// line-start CommonMark opening or closing fence
+const LINE_FENCE_PATTERN = /^ {0,3}(`{3,}|~{3,})([^\r\n]*)$/
+
+// mid-line unclosed backtick fence at the end of a prefix
+const MIDLINE_OPEN_FENCE_PATTERN = /(?<!`)(`{3,})[^\r\n`]*$/
+
+// keys allowed on a standalone call-shaped object (excluding plain data)
+const DIRECT_CALL_KEYS = new Set([
+  'name',
+  'arguments',
+  'parameters',
+  'type',
+  'id',
+])
+const WRAPPED_CALL_KEYS = new Set(['type', 'id', 'function'])
 
 // how much text failed reads may cover before the search gives up. each opening
 // bracket can be read to the end, so a model stuck on `[` would freeze Coral
@@ -71,12 +101,14 @@ interface JsonRun
   // first character after the run & its trailing separators
   end: number
   values: unknown[]
-  // start offset of each value in the original text
+  // start offset of each value (or its enclosing opening fence) in the text
   starts: number[]
   // characters read after the run in search of one more value
   failedChars: number
   // a template token stands around or between the values
   tagged: boolean
+  // every value in this run was enclosed in a matching code fence
+  fenced: boolean
 }
 
 // detect likely tool-call content without treating ordinary prose as a call
@@ -85,6 +117,7 @@ export function looksLikeAttemptedToolCall(
   toolNames: readonly string[]
 ): boolean
 {
+  if (toolNames.length === 0) return false
   let text = ''
   let from = 0
   for (const run of readJsonRuns(content))
@@ -101,40 +134,52 @@ export function looksLikeAttemptedToolCall(
 // them would hide the lost ones from the model
 export function parseToolCallsFromContent(
   content: string,
-  toolNames: readonly string[]
+  toolNames: readonly string[],
+  deniedToolNames: readonly string[] = []
 ): OllamaToolCall[] | null
 {
-  return findTrailingToolCalls(content, toolNames)?.calls ?? null
+  return (
+    findTrailingToolCalls(content, toolNames, deniedToolNames)?.calls ?? null
+  )
 }
 
 // remove a trailing text tool call that parseToolCallsFromContent recovered,
 // keeping any prose or findings written ahead of it
 export function stripTrailingToolCallsFromContent(
   content: string,
-  toolNames: readonly string[]
+  toolNames: readonly string[],
+  deniedToolNames: readonly string[] = []
 ): string
 {
-  const found = findTrailingToolCalls(content, toolNames)
+  const found = findTrailingToolCalls(content, toolNames, deniedToolNames)
   if (!found) return content
-  // also drop an opening code fence that belonged only to the call block
-  return content
-    .slice(0, found.start)
-    .replace(/(?:^|\n)```[\w-]*[ \t]*\n?\s*$/, '')
-    .trimEnd()
+  return content.slice(0, found.start).trimEnd()
 }
 
 function findTrailingToolCalls(
   content: string,
-  toolNames: readonly string[]
+  toolNames: readonly string[],
+  deniedToolNames: readonly string[]
 ): { calls: OllamaToolCall[]; start: number } | null
 {
+  if (toolNames.length === 0) return null
   const known = knownNames(toolNames)
+  const recognized =
+    deniedToolNames.length > 0
+      ? knownNames([...toolNames, ...deniedToolNames])
+      : known
   const run = readJsonRuns(content).at(-1)
   if (!run || run.end < content.length) return null
 
-  const found = runCallsWithStart(run, known)
-  // an earlier call w/ text after it may be an example or a real one
-  if (!found || attemptsCall(content.slice(0, run.start), known)) return null
+  const found = runCallsWithStart(run, known, recognized)
+  if (!found) return null
+
+  const prefix = content.slice(0, found.start)
+  // reject calls inside an unclosed outer fence or preceded by another call
+  if (hasUnclosedFence(prefix) || attemptsCall(prefix, recognized, true))
+  {
+    return null
+  }
   return found
 }
 
@@ -146,19 +191,59 @@ function knownNames(toolNames: readonly string[]): ReadonlySet<string>
 // a fenced block w/ prose on both sides shows a call instead of making it
 function isQuotedExample(content: string, run: JsonRun): boolean
 {
-  if (run.end === content.length) return false
-  const before = content.slice(0, run.start).trimEnd()
-  const lastLine = before.lastIndexOf('\n') + 1
-  const fence = TRAILING_FENCE_PATTERN.exec(before.slice(lastLine))
   return (
-    fence !== null &&
-    before.slice(0, lastLine + fence.index).trim() !== '' &&
-    TRAILING_FENCE_PATTERN.test(content.slice(run.start, run.end))
+    run.fenced &&
+    run.end < content.length &&
+    content.slice(0, run.start).trim() !== '' &&
+    content.slice(run.end).trim() !== ''
   )
 }
 
+// true when prefix opens a code fence that is still unclosed at its end
+function hasUnclosedFence(prefix: string): boolean
+{
+  let open: { char: string; len: number } | null = null
+  const lines = prefix.trimEnd().split(/\r?\n/)
+  for (let i = 0; i < lines.length; i++)
+  {
+    const line = lines[i]!
+    const match = LINE_FENCE_PATTERN.exec(line)
+    if (!open)
+    {
+      if (match)
+      {
+        const marker = match[1]!
+        const info = match[2]!
+        if (marker[0] === '~' || !info.includes('`'))
+        {
+          open = { char: marker[0]!, len: marker.length }
+        }
+      }
+      else if (i === lines.length - 1)
+      {
+        const mid = MIDLINE_OPEN_FENCE_PATTERN.exec(line)
+        if (mid) open = { char: '`', len: mid[1]!.length }
+      }
+    }
+    else if (
+      match &&
+      match[1]![0] === open.char &&
+      match[1]!.length >= open.len &&
+      match[2]!.trim() === ''
+    )
+    {
+      open = null
+    }
+  }
+  return open !== null
+}
+
 // find a call in the text, whether its JSON is valid or broken
-function attemptsCall(text: string, known: ReadonlySet<string>): boolean
+function attemptsCall(
+  text: string,
+  known: ReadonlySet<string>,
+  includeCallShaped = false
+): boolean
 {
   let rest = ''
   let from = 0
@@ -167,7 +252,9 @@ function attemptsCall(text: string, known: ReadonlySet<string>): boolean
     if (run.tagged) return true
     if (
       !isNameList(run.values) &&
-      run.values.some((v) => holdsCall(v, known))
+      run.values.some(
+        (v) => holdsCall(v, known) || (includeCallShaped && isCallShaped(v))
+      )
     )
     {
       return true
@@ -213,6 +300,7 @@ function readJsonRun(text: string, start: number): JsonRun
     starts: [],
     failedChars: 0,
     tagged: false,
+    fenced: true,
   }
   while (true)
   {
@@ -222,16 +310,125 @@ function readJsonRun(text: string, start: number): JsonRun
     run.tagged ||= WRAPPER_TOKEN_PROBE.test(separator)
 
     const valueStart = run.end
+    const fenced = readFencedValues(text, valueStart)
+    if (fenced)
+    {
+      if (run.values.length === 0 && !run.tagged) run.start = fenced.start
+      run.values.push(...fenced.values)
+      run.starts.push(...fenced.starts)
+      run.tagged ||= fenced.tagged
+      run.end = fenced.end
+      continue
+    }
+
     const { end, closed } = jsonEnd(text, valueStart)
     const value = closed ? tryParseJson(text.slice(valueStart, end)) : undefined
     if (value === undefined)
     {
       run.failedChars = end - valueStart
+      if (run.values.length === 0) run.fenced = false
       return run
     }
     run.values.push(value)
     run.starts.push(valueStart)
+    run.fenced = false
     run.end = end
+  }
+}
+
+interface FencedValues
+{
+  start: number
+  end: number
+  values: unknown[]
+  starts: number[]
+  tagged: boolean
+}
+
+// read one matched fenced block containing only JSON values & wrapper tokens;
+// jsonEnd skips inner backticks inside JSON strings so nested fences survive
+function readFencedValues(text: string, start: number): FencedValues | null
+{
+  const char = text[start]
+  if (char !== '`' && char !== '~') return null
+  if (start > 0 && text[start - 1] === char) return null
+
+  let fenceLen = 0
+  while (text[start + fenceLen] === char) fenceLen++
+  if (fenceLen < 3) return null
+
+  let lineStart = start
+  while (
+    lineStart > 0 &&
+    (text[lineStart - 1] === ' ' || text[lineStart - 1] === '\t')
+  )
+    lineStart--
+  const atLineStart = lineStart === 0 || text[lineStart - 1] === '\n'
+  if (char === '~' && !atLineStart) return null
+  const blockStart = atLineStart ? lineStart : start
+  const afterFence = start + fenceLen
+  // never treat the first inline call as a language tag and execute only its siblings
+  INLINE_FENCE_TAG_PATTERN.lastIndex = afterFence
+  INLINE_FENCE_TAG_PATTERN.exec(text)
+  const inlineStart = INLINE_FENCE_TAG_PATTERN.lastIndex
+  if (['{', '[', '<'].includes(text[inlineStart] ?? ''))
+  {
+    return parseFencedBody(text, blockStart, inlineStart, char, fenceLen)
+  }
+  FENCE_INFO_PATTERN.lastIndex = afterFence
+  const end =
+    char === '~'
+      ? text.indexOf('\n', afterFence) + 1
+      : FENCE_INFO_PATTERN.exec(text) && FENCE_INFO_PATTERN.lastIndex
+  return end ? parseFencedBody(text, blockStart, end, char, fenceLen) : null
+}
+
+function parseFencedBody(
+  text: string,
+  blockStart: number,
+  bodyStart: number,
+  char: string,
+  fenceLen: number
+): FencedValues | null
+{
+  let cursor = bodyStart
+  const values: unknown[] = []
+  const starts: number[] = []
+  let tagged = false
+
+  while (true)
+  {
+    SEPARATOR_PATTERN.lastIndex = cursor
+    const sep = SEPARATOR_PATTERN.exec(text)?.[0] ?? ''
+    cursor += sep.length
+    tagged ||= WRAPPER_TOKEN_PROBE.test(sep)
+
+    const valueStart = cursor
+    const { end, closed } = jsonEnd(text, valueStart)
+    const value = closed ? tryParseJson(text.slice(valueStart, end)) : undefined
+    if (value === undefined) break
+
+    values.push(value)
+    starts.push(values.length === 1 ? blockStart : valueStart)
+    cursor = end
+  }
+
+  if (values.length === 0) return null
+
+  let closeLen = 0
+  while (text[cursor + closeLen] === char) closeLen++
+  if (closeLen < fenceLen) return null
+
+  const afterClose = cursor + closeLen
+  const tail = CLOSING_FENCE_TAIL_PATTERN.exec(text.slice(afterClose))
+  if (!tail) return null
+
+  return {
+    start: blockStart,
+    end: afterClose + tail[0].length,
+    values,
+    starts,
+    tagged,
   }
 }
 
@@ -268,7 +465,8 @@ function jsonEnd(
 // read a whole run as calls, or null when any part of it is something else
 function runCallsWithStart(
   run: JsonRun,
-  known: ReadonlySet<string>
+  known: ReadonlySet<string>,
+  recognized: ReadonlySet<string>
 ): { calls: OllamaToolCall[]; start: number } | null
 {
   if (run.tagged)
@@ -278,11 +476,39 @@ function runCallsWithStart(
   }
   if (isNameList(run.values)) return null
 
-  // plain data may stand right before the first call
-  const first = run.values.findIndex((value) => holdsCall(value, known))
+  // plain data may stand right before the first call, but a denied/call-shaped
+  // entry must never be skipped to partially execute a later allowed call
+  const first = run.values.findIndex(
+    (value) => holdsCall(value, recognized) || isCallShaped(value)
+  )
   if (first === -1) return null
   const calls = normalizeCalls(run.values.slice(first), known)
   return calls ? { calls, start: run.starts[first] ?? run.start } : null
+}
+
+// true for an unmistakable tool-call payload even when its tool name is denied
+function isCallShaped(value: unknown): boolean
+{
+  if (Array.isArray(value))
+  {
+    return value.length > 0 && value.some(isCallShaped)
+  }
+  if (!isPlainObject(value) || isToolDefinition(value)) return false
+  if (Array.isArray(value.tool_calls))
+  {
+    return value.tool_calls.some(isCallShaped)
+  }
+  const wrapped = isPlainObject(value.function) ? value.function : undefined
+  const shape = wrapped ?? value
+  if (typeof shape.name !== 'string' || !shape.name.trim()) return false
+  const hasArgsKey = 'arguments' in shape || 'parameters' in shape
+  if (!hasArgsKey) return false
+  if (coerceArguments(shape.arguments ?? shape.parameters) === null)
+  {
+    return false
+  }
+  const allowedKeys = wrapped ? WRAPPED_CALL_KEYS : DIRECT_CALL_KEYS
+  return Object.keys(value).every((key) => allowedKeys.has(key))
 }
 
 // a list of bare names is a list of tools, not of calls

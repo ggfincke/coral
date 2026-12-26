@@ -3,9 +3,10 @@
 
 import { realpathSync } from 'node:fs'
 import { lstat, realpath, stat } from 'node:fs/promises'
-import { dirname, join, relative } from 'node:path'
+import { basename, dirname, join, relative } from 'node:path'
 import { resolvePath } from '../cwd.js'
 import { isPathInsideProject } from '../utils/path-containment.js'
+import { revealUntrustedText } from '../utils/untrusted-text.js'
 
 export interface ResolvedWorkspacePath
 {
@@ -21,6 +22,8 @@ export interface WorkspacePathCheck
   // set when the path was confined to the workspace; later opens pass it as
   // their root so a link swapped in after this check fails closed
   root?: string
+  // the full target checked for confinement, including any missing tail
+  target?: string
 }
 
 // a leading ~ is never shell-expanded here, so it would name a literal dir
@@ -44,21 +47,29 @@ function isAbsentEntry(err: unknown): boolean
   return code === 'ENOENT' || code === 'ENOTDIR'
 }
 
-// real path of the nearest entry at or above path; lstat counts a dangling
-// link as present, so it (or any error but an absent entry) yields null and
-// callers fail closed instead of checking a parent
-export async function realpathNearestEntry(
-  path: string
-): Promise<string | null>
+export interface CanonicalPath
 {
+  // real path of the nearest existing entry at or above the path
+  anchor: string
+  // anchor joined with the missing tail
+  path: string
+}
+
+// lstat counts a dangling link as present, so it fails closed instead of
+// falling back to its parent. missing files keep their names under the anchor
+export async function canonicalPath(
+  path: string
+): Promise<CanonicalPath | null>
+{
+  const tail: string[] = []
   let current = path
   while (true)
   {
     try
     {
       await lstat(current)
-      // the entry exists; a dangling link fails realpath & stays null
-      return await realpathIfExists(current)
+      const anchor = await realpathIfExists(current)
+      return anchor === null ? null : { anchor, path: join(anchor, ...tail) }
     }
     catch (err)
     {
@@ -67,6 +78,7 @@ export async function realpathNearestEntry(
 
     const parent = dirname(current)
     if (parent === current) return null
+    tail.unshift(basename(current))
     current = parent
   }
 }
@@ -142,7 +154,7 @@ export async function checkWorkspacePath(
 
   const [realCwd, realTarget] = await Promise.all([
     realpathIfExists(cwd),
-    realpathNearestEntry(resolved.path),
+    canonicalPath(resolved.path),
   ])
 
   // fail closed when real paths cannot prove the target remains in the
@@ -158,7 +170,7 @@ export async function checkWorkspacePath(
         : `Cannot resolve ${resolved.path} inside the workspace (dangling symlink or unreadable path)`,
     }
   }
-  if (!isPathInsideProject(realCwd, realTarget))
+  if (!isPathInsideProject(realCwd, realTarget.anchor))
   {
     return {
       ok: false,
@@ -167,5 +179,62 @@ export async function checkWorkspacePath(
     }
   }
 
-  return { ok: true, path: resolved.path, root: cwd }
+  return { ok: true, path: resolved.path, root: cwd, target: realTarget.path }
+}
+
+// approval and execution share the same target, even for an approved outside
+// write. keep the workspace spelling for undo & the request spelling for display
+export async function checkWritePath(
+  cwd: string,
+  rawPath: string | undefined,
+  allowOutsideWorkspace: boolean,
+  previewResolvedPath?: string | null
+)
+{
+  const allowed = await checkWorkspacePath(cwd, rawPath, allowOutsideWorkspace)
+  if (!allowed.ok) return { ok: false as const, error: allowed.error }
+  const { path, root } = allowed
+  const target = allowed.target ?? (await canonicalPath(path))?.path
+  if (!target)
+  {
+    return {
+      ok: false as const,
+      error: `Cannot resolve ${formatWritePath(path)}`,
+    }
+  }
+  const requested = resolvePath(rawPath ?? '.', cwd)
+  const resolvedPath = target === requested ? null : target
+  if (
+    previewResolvedPath !== undefined &&
+    previewResolvedPath !== resolvedPath
+  )
+  {
+    return {
+      ok: false as const,
+      error: `Refusing to change ${formatWritePath(requested)}: target changed since the preview.`,
+    }
+  }
+  return {
+    ok: true as const,
+    path,
+    root,
+    target,
+    requested,
+    link: resolvedPath ? { resolvedPath } : {},
+  }
+}
+
+// keep filenames on one row without hiding control or formatting characters
+export function formatWritePath(
+  requested: string,
+  resolvedPath?: string
+): string
+{
+  const show = (path: string) =>
+    revealUntrustedText(
+      /\p{Cc}| -> |^\s|\s$/u.test(path) ? JSON.stringify(path) : path
+    )
+  return resolvedPath
+    ? `${show(requested)} -> ${show(resolvedPath)}`
+    : show(requested)
 }

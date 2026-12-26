@@ -6,10 +6,7 @@ import { SessionPersistenceError } from '../../session/errors.js'
 import { isSessionDirectory } from '../../session/resume.js'
 import { Agent } from '../../agent/agent.js'
 import type { AgentInferenceClient } from '../../agent/inference-client.js'
-import {
-  isPruneMarker,
-  TURN_SUMMARY_MARKER,
-} from '../../agent/state/compaction.js'
+import { isPruneMarker } from '../../agent/state/compaction.js'
 import { AgentTodoState } from '../../agent/state/todos.js'
 import { SessionCostTracker } from '../../agent/session-cost.js'
 import type { McpConfigResolution } from '../../config/mcp.js'
@@ -29,6 +26,7 @@ import {
 } from '../../session/types.js'
 import { discoverSkills, loadUserInstructions } from '../../skills/discover.js'
 import type { OllamaMessage } from '../../types/inference.js'
+import { syntheticKindOf } from '../../types/synthetic-messages.js'
 import { findUserTurnStarts, type UndoTurn } from '../../types/undo.js'
 import { toErrorMessage } from '../../utils/errors.js'
 import { ellipsize } from '../../utils/ellipsize.js'
@@ -302,8 +300,7 @@ function forkCompactionMetrics(
         (message.role === 'tool' && isPruneMarker(message.content)) ||
         (message.role === 'assistant' &&
           message.content === '[reasoning pruned]') ||
-        (message.role === 'user' &&
-          message.content.startsWith(TURN_SUMMARY_MARKER))
+        syntheticKindOf(message) === 'summary'
     )
   if (!hasCompactedPrefix)
   {
@@ -485,7 +482,11 @@ export async function requestSessionTitle(
       if (signal?.aborted) return null
       text += chunk.message.content ?? ''
       // a cut title is worse than the first prompt it would replace
-      if (chunk.done_reason === 'length') return null
+      if (
+        chunk.done_reason === 'length' ||
+        chunk.done_reason === 'context_length'
+      )
+        return null
     }
   }
   catch

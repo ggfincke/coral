@@ -46,6 +46,7 @@ import { normalizeToolName } from '../../utils/tool-name.js'
 import { sanitizeUntrustedText } from '../../utils/untrusted-text.js'
 import type { AgentEvents, ToolApprovalDecision } from '../contracts.js'
 import {
+  NON_INTERACTIVE_APPROVAL_ERROR,
   storedToolArguments,
   type DoomLoopDetector,
   type DoomLoopTrip,
@@ -91,6 +92,7 @@ declare const preparedToolRoundBrand: unique symbol
 
 export interface ToolRoundExecutorOptions
 {
+  interactive?: boolean
   cwd: string
   ollamaHost: string
   permissions: ToolPermissions
@@ -154,7 +156,11 @@ export type ToolRoundExecution =
 
 export type ToolRoundEvents = Pick<
   AgentEvents,
-  'onToolCall' | 'onToolStart' | 'onToolResult' | 'onToolApproval'
+  | 'onToolCall'
+  | 'onToolStart'
+  | 'onToolSkipped'
+  | 'onToolResult'
+  | 'onToolApproval'
 >
 
 interface PreparedToolRoundRecord
@@ -169,6 +175,7 @@ interface ToolInvocation
   name: string
   args: Record<string, unknown>
   presentation: ReturnType<ToolCatalog['presentationFor']>
+  durationMs?: number
 }
 
 interface MutableToolResultRoundBudget
@@ -401,6 +408,7 @@ export function normalizeApprovalDecision(decision: ToolApprovalDecision): {
   approved: boolean
   reason?: string
   previewHash?: string | null
+  previewResolvedPath?: string | null
 }
 {
   if (typeof decision === 'boolean') return { approved: decision }
@@ -408,7 +416,13 @@ export function normalizeApprovalDecision(decision: ToolApprovalDecision): {
   {
     return decision.previewHash === undefined
       ? { approved: true }
-      : { approved: true, previewHash: decision.previewHash }
+      : {
+          approved: true,
+          previewHash: decision.previewHash,
+          ...(decision.previewResolvedPath !== undefined && {
+            previewResolvedPath: decision.previewResolvedPath,
+          }),
+        }
   }
   const reason = ellipsize(
     sanitizeUntrustedText(decision.reason ?? '')
@@ -429,6 +443,7 @@ export function rejectionError(reason?: string): string
 // coordinate one exact catalog snapshot without owning conversation history
 export class ToolRoundExecutor
 {
+  private readonly interactive: boolean
   private readonly cwd: string
   private readonly ollamaHost: string
   private readonly permissions: ToolPermissions
@@ -442,6 +457,7 @@ export class ToolRoundExecutor
 
   constructor(options: ToolRoundExecutorOptions)
   {
+    this.interactive = options.interactive !== false
     this.cwd = options.cwd
     this.ollamaHost = options.ollamaHost
     this.permissions = options.permissions
@@ -562,6 +578,7 @@ export class ToolRoundExecutor
 
       await this.dispatch({
         calls: input.round.calls,
+        storedCalls: input.round.storedCalls,
         catalog: record.catalog,
         budget,
         events: input.events,
@@ -593,6 +610,7 @@ export class ToolRoundExecutor
 
   private async dispatch(input: {
     calls: readonly OllamaToolCall[]
+    storedCalls: readonly OllamaToolCall[]
     catalog: ToolCatalog
     budget: MutableToolResultRoundBudget
     events: ToolRoundEvents
@@ -677,19 +695,17 @@ export class ToolRoundExecutor
         try
         {
           results = await Promise.all(
-            batch.map((item) =>
-            {
-              input.events.onToolStart?.(item.id)
-              return this.executeTool({
+            batch.map((invocation) =>
+              this.executeTool({
                 catalog: input.catalog,
-                toolName: item.name,
-                toolArgs: item.args,
+                invocation,
+                events: input.events,
                 allowOutsideWorkspace: false,
                 maxOutputChars: input.budget.maxOutputChars,
                 outcome: input.outcome,
                 signal: input.signal,
               })
-            })
+            )
           )
         }
         catch (error)
@@ -740,7 +756,12 @@ export class ToolRoundExecutor
       {
         this.recordToolOutcome({
           invocation,
-          result: toolError(`Unknown tool: ${invocation.name}`),
+          result: toolError(
+            input.catalog.deniedNames.includes(invocation.name)
+              ? `Tool ${invocation.name} is denied by permission policy`
+              : `Unknown tool: ${invocation.name}`
+          ),
+          denied: input.catalog.deniedNames.includes(invocation.name),
           budget: input.budget,
           events: input.events,
           doomLoop: input.doomLoop,
@@ -832,6 +853,7 @@ export class ToolRoundExecutor
         continue
       }
 
+      let previewResolvedPath: string | null | undefined
       let previewHash: string | null | undefined
       if (policy === 'require_approval')
       {
@@ -872,7 +894,11 @@ export class ToolRoundExecutor
         {
           this.recordToolOutcome({
             invocation,
-            result: toolError(rejectionError(normalized.reason)),
+            result: toolError(
+              this.interactive || normalized.reason
+                ? rejectionError(normalized.reason)
+                : NON_INTERACTIVE_APPROVAL_ERROR
+            ),
             budget: input.budget,
             events: input.events,
             doomLoop: input.doomLoop,
@@ -882,17 +908,18 @@ export class ToolRoundExecutor
           continue
         }
         previewHash = normalized.previewHash
+        previewResolvedPath = normalized.previewResolvedPath
       }
 
       if (interrupted(invocation)) break
-      input.events.onToolStart?.(invocation.id)
       const result = await this.executeTool({
         catalog: input.catalog,
-        toolName: invocation.name,
-        toolArgs: invocation.args,
+        invocation,
+        events: input.events,
         allowOutsideWorkspace: crossesWorkspace,
         maxOutputChars: input.budget.maxOutputChars,
         previewHash,
+        previewResolvedPath,
         outcome: input.outcome,
         signal: input.signal,
       })
@@ -909,6 +936,9 @@ export class ToolRoundExecutor
     if (input.signal?.aborted) input.outcome.aborted = true
     if (!input.outcome.aborted) return
 
+    // only the unannounced tail needs new cards. keep the same bounded args
+    // as history, & settle every result before notifying the host
+    const firstSkipped = toolIndex
     while (toolIndex < input.calls.length)
     {
       const pending = input.calls[toolIndex]!
@@ -920,6 +950,16 @@ export class ToolRoundExecutor
         )
       )
       toolIndex++
+    }
+    for (let index = firstSkipped; index < toolIndex; index++)
+    {
+      const call = input.storedCalls[index]!.function
+      input.events.onToolSkipped?.(
+        call.name,
+        call.arguments,
+        index,
+        TOOL_CALL_INTERRUPTED
+      )
     }
   }
 
@@ -970,6 +1010,7 @@ export class ToolRoundExecutor
     maxOutputChars: number
     bashAvailable: boolean
     previewHash?: string | null
+    previewResolvedPath?: string | null
     signal?: AbortSignal
   }): ToolExecutionContext
   {
@@ -984,58 +1025,89 @@ export class ToolRoundExecutor
       matchesSeen: this.matchesSeen,
       forgetFile: this.forgetFile,
       previewHash: input.previewHash,
+      previewResolvedPath: input.previewResolvedPath,
       maxOutputChars: input.maxOutputChars,
       bashAvailable: input.bashAvailable,
       signal: input.signal,
     }
   }
 
-  private async executeTool(input: {
+  private executeTool(input: {
     catalog: ToolCatalog
-    toolName: string
-    toolArgs: Record<string, unknown>
+    invocation: ToolInvocation
+    events: ToolRoundEvents
     allowOutsideWorkspace: boolean
     maxOutputChars: number
     previewHash?: string | null
+    previewResolvedPath?: string | null
     outcome: MutableToolRoundOutcome
     signal?: AbortSignal
   }): Promise<ToolResult>
   {
     const {
       catalog,
-      toolName,
-      toolArgs,
+      invocation,
       allowOutsideWorkspace,
       maxOutputChars,
       previewHash,
+      previewResolvedPath,
       outcome,
       signal,
     } = input
+    const { name: toolName, args: toolArgs } = invocation
+    const failed = (error: unknown) =>
+      toolError(
+        signal?.aborted
+          ? TOOL_CALL_INTERRUPTED
+          : `Tool execution failed for ${toolName}: ${toErrorMessage(error)}`
+      )
     // file tools do not watch the signal, so nothing may start after an abort
-    if (signal?.aborted) return toolError(TOOL_CALL_INTERRUPTED)
+    if (signal?.aborted)
+      return Promise.resolve(toolError(TOOL_CALL_INTERRUPTED))
+    const tool = catalog.get(toolName)!
+    let validation
     try
     {
-      const tool = catalog.get(toolName)!
-      const validation = validateToolArgs(tool, toolArgs)
-      if (!validation.ok)
-      {
-        outcome.reliability.validationFailures++
-        return toolError(validation.error)
-      }
+      validation = validateToolArgs(tool, toolArgs)
+    }
+    catch (error)
+    {
+      return Promise.resolve(failed(error))
+    }
+    if (!validation.ok)
+    {
+      outcome.reliability.validationFailures++
+      return Promise.resolve(toolError(validation.error))
+    }
 
-      const bashAvailable =
-        catalog.has('bash') &&
-        getToolPolicy(this.permissions, 'bash') !== 'always_deny'
-      const result = await tool.execute(
-        validation.args,
-        this.buildToolExecutionContext({
-          allowOutsideWorkspace,
-          maxOutputChars,
-          bashAvailable,
-          previewHash,
-          signal,
-        })
-      )
+    const bashAvailable =
+      catalog.has('bash') &&
+      getToolPolicy(this.permissions, 'bash') !== 'always_deny'
+    const context = this.buildToolExecutionContext({
+      allowOutsideWorkspace,
+      maxOutputChars,
+      bashAvailable,
+      previewHash,
+      previewResolvedPath,
+      signal,
+    })
+    // a throwing host callback still stops dispatch before another call starts
+    input.events.onToolStart?.(invocation.id)
+    if (signal?.aborted)
+      return Promise.resolve(toolError(TOOL_CALL_INTERRUPTED))
+    const run = async () =>
+    {
+      // stop each clock before waiting for the other calls in its batch
+      const started = performance.now()
+      let result: ToolResult
+      try
+      {
+        result = await tool.execute(validation.args, context)
+      }
+      finally
+      {
+        invocation.durationMs = Math.round(performance.now() - started)
+      }
       if (result.repaired) outcome.reliability.editRepairs++
       const isDynamic = catalog.getProfile(toolName)?.source === 'dynamic'
       const unknown = isDynamic ? [] : unknownParameters(tool, toolArgs)
@@ -1045,13 +1117,7 @@ export class ToolRoundExecutor
         `(Ignored unknown parameters: ${unknown.join(', ')})`
       )
     }
-    catch (error)
-    {
-      if (signal?.aborted) return toolError(TOOL_CALL_INTERRUPTED)
-      return toolError(
-        `Tool execution failed for ${toolName}: ${toErrorMessage(error)}`
-      )
-    }
+    return run().catch(failed)
   }
 
   private buildToolMessage(
@@ -1075,7 +1141,7 @@ export class ToolRoundExecutor
     )
     const maxTokens =
       minimumTokens + Math.floor(extraTokens / budget.remainingCalls)
-    const baseMarker = toolTruncationMarker(rawContent)
+    const baseMarker = toolTruncationMarker(rawContent, toolName)
     // include chars dropped by the tool's own buffer cap so the outer marker
     // reports the real size even when the inner notice is cut away
     const priorOmitted =
@@ -1259,7 +1325,13 @@ export class ToolRoundExecutor
       result.output,
       result.error,
       invocation.id,
-      result.diff
+      result.diff,
+      invocation.durationMs === undefined
+        ? undefined
+        : {
+            durationMs: invocation.durationMs,
+            ...(result.resolvedPath && { resolvedPath: result.resolvedPath }),
+          }
     )
   }
 }

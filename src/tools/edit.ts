@@ -12,7 +12,7 @@ import {
   previewMismatchError,
   readFileGuarded,
 } from './file-utils.js'
-import { checkWorkspacePath } from '../shared/workspace-path.js'
+import { checkWritePath, formatWritePath } from '../shared/workspace-path.js'
 import { getCwd } from '../cwd.js'
 import { formatBytes } from '../utils/bytes.js'
 import { computeDiff } from '../utils/diff.js'
@@ -101,16 +101,18 @@ export const editTool: Tool = {
       return { output: '', error: IDENTICAL_STRINGS_ERROR }
     }
 
-    const allowed = await checkWorkspacePath(
+    const allowed = await checkWritePath(
       cwd,
       args.path as string | undefined,
-      allowOutside
+      allowOutside,
+      context?.previewResolvedPath
     )
     if (!allowed.ok) return { output: '', error: allowed.error }
 
     const path = allowed.path
     const readResult = await readFileGuarded(path, {
       root: allowed.root,
+      expectedTarget: allowed.target,
       action: 'edit',
       bashAvailable: context?.bashAvailable,
     })
@@ -171,6 +173,7 @@ export const editTool: Tool = {
     {
       await overwriteRegularFile(path, updated, {
         root: allowed.root,
+        expectedTarget: allowed.target,
         original: content,
       })
       context?.observeFile?.(path, updated, !changedSince)
@@ -196,9 +199,14 @@ export const editTool: Tool = {
     const outsideNote = allowOutside
       ? ' (not undoable (outside workspace))'
       : ''
+    const display = formatWritePath(
+      allowed.requested,
+      allowed.link.resolvedPath
+    )
     return {
+      ...allowed.link,
       output:
-        `Edited ${path}: replaced ${pluralize(replaced, 'occurrence')} ` +
+        `Edited ${display}: replaced ${pluralize(replaced, 'occurrence')} ` +
         `(${oldString.length} chars → ${newString.length} chars)${note}${changedNote}${outsideNote}`,
       diff: computeDiff(content, updated) ?? undefined,
       // approved outside-workspace edits are never undo-captured

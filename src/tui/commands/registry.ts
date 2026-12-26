@@ -104,7 +104,14 @@ const helpCommand: Command = {
       )
     }
 
-    const skillInfos = skillCommandInfos(ctx.agent.getSkills?.()?.records ?? [])
+    const agent = ctx.agent as {
+      hasTool?: (name: string) => boolean
+      getSkills?: () => SkillIndex
+    }
+    const skillInfos =
+      agent.hasTool?.('skill') === false
+        ? []
+        : skillCommandInfos(agent.getSkills?.()?.records ?? [])
     if (skillInfos.length > 0)
     {
       lines.push('', `${style('muted')('- skills')}`, '')
@@ -198,16 +205,22 @@ function skillCommandInfos(skills: readonly SkillRecord[]): CommandInfo[]
     }))
 }
 
-export function commandCompletions(skills?: SkillIndex): CommandSummary[]
+export function commandCompletions(
+  skills?: SkillIndex,
+  skillToolAvailable = true
+): CommandSummary[]
 {
-  return commandInfos(skills).map((command) => ({
+  return commandInfos(skills, skillToolAvailable).map((command) => ({
     name: command.name,
     description: command.description,
     aliases: command.aliases,
   }))
 }
 
-export function commandInfos(skills?: SkillIndex): CommandInfo[]
+export function commandInfos(
+  skills?: SkillIndex,
+  skillToolAvailable = true
+): CommandInfo[]
 {
   return [
     ...commands.map((command) => ({
@@ -215,7 +228,7 @@ export function commandInfos(skills?: SkillIndex): CommandInfo[]
       aliases: command.aliases ?? [],
       description: command.description,
     })),
-    ...skillCommandInfos(skills?.records ?? []),
+    ...(skillToolAvailable ? skillCommandInfos(skills?.records ?? []) : []),
   ]
 }
 
@@ -233,9 +246,11 @@ export function formatSkillInvokePrompt(
 // short or mistyped command can never start a model turn by prefix
 export function resolveSlashSkill(
   input: string,
-  skills: SkillIndex
+  skills: SkillIndex,
+  skillToolAvailable = true
 ): SlashSkillResolution | null
 {
+  if (!skillToolAvailable) return null
   const parsed = parseCommand(input)
   if (!parsed || !parsed.name) return null
   const query = canonicalSkillName(parsed.name)

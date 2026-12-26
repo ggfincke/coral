@@ -1,6 +1,7 @@
 // src/utils/transport-errors.ts
 // read proxy error pages & the causes nested in failed fetches
 
+import { isAbortError } from './abort.js'
 import { ellipsize } from './ellipsize.js'
 import { sanitizeUntrustedLine } from './untrusted-text.js'
 
@@ -11,7 +12,25 @@ const HTML_CONTENT_TYPE_RE = /(?:text\/html|application\/xhtml\+xml)/i
 // what fetch & undici say when the reason sits in the cause
 const GENERIC_MESSAGES = new Set(['fetch failed', 'terminated'])
 const TLS_ERROR_CODE_RE =
-  /^(?:ERR_SSL_|ERR_TLS_|CERT_|UNABLE_TO_|DEPTH_ZERO_SELF_|SELF_SIGNED_)/
+  /^(?:ERR_SSL_|ERR_TLS_|CERT_|UNABLE_TO_|DEPTH_ZERO_SELF_|SELF_SIGNED_|UND_ERR_PRX_TLS$)/
+// coded connection/socket errors safe to retry before any response byte arrives
+const TRANSIENT_CONNECTION_ERROR_CODES = new Set([
+  'EAI_AGAIN',
+  'ECONNABORTED',
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'EPIPE',
+  'ETIMEDOUT',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_SOCKET',
+])
+const ABORT_ERROR_CODES = new Set([
+  'ABORT_ERR',
+  'UND_ERR_ABORT',
+  'UND_ERR_ABORTED',
+])
 
 export function isHtmlBody(body: string, contentType?: string | null): boolean
 {
@@ -73,7 +92,7 @@ export function transportCause(err: unknown): {
 }
 {
   let current = errorCause(err)
-  let fallbackCode: string | undefined
+  let fallbackCode = errorCode(err)
   let fallbackDetail: string | undefined
   for (let depth = 0; depth < 5 && current !== undefined; depth++)
   {
@@ -100,4 +119,32 @@ export function transportCause(err: unknown): {
 export function isTlsErrorCode(code: string): boolean
 {
   return TLS_ERROR_CODE_RE.test(code)
+}
+
+// positively identify transient coded socket/connect failures while rejecting
+// aborts, TLS errors, and uncoded or non-transient error chains
+export function isTransientConnectionError(err: unknown): boolean
+{
+  function inspect(node: unknown, depth: number): boolean
+  {
+    if (!node || typeof node !== 'object' || depth > 8 || isAbortError(node))
+      return false
+    const code = errorCode(node)
+    if (
+      code &&
+      (ABORT_ERROR_CODES.has(code) ||
+        isTlsErrorCode(code) ||
+        !TRANSIENT_CONNECTION_ERROR_CODES.has(code))
+    )
+      return false
+    const cause = errorCause(node)
+    if (cause !== undefined && !inspect(cause, depth + 1)) return false
+    if (node instanceof AggregateError)
+      return (
+        node.errors.length > 0 &&
+        node.errors.every((child: unknown) => inspect(child, depth + 1))
+      )
+    return !!code || cause !== undefined
+  }
+  return inspect(err, 0)
 }

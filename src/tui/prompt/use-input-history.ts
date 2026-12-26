@@ -28,6 +28,8 @@ export interface InputHistoryControls
 export function useInputHistory(): InputHistoryControls
 {
   const entriesRef = useRef<HistoryEntry[]>([])
+  // queued sends can append & evict rows while the user browses a draft
+  const browsingRef = useRef<readonly HistoryEntry[] | null>(null)
   const indexRef = useRef(-1)
   const draftRef = useRef('')
   const loadedRef = useRef(false)
@@ -41,6 +43,7 @@ export function useInputHistory(): InputHistoryControls
 
   const resetNavigation = useCallback(() =>
   {
+    browsingRef.current = null
     indexRef.current = -1
     draftRef.current = ''
   }, [])
@@ -49,9 +52,11 @@ export function useInputHistory(): InputHistoryControls
     (currentInput: string): string | null =>
     {
       ensureLoaded()
+      if (!entriesRef.current.length) return null
+      browsingRef.current ??= entriesRef.current.slice()
 
       const result = computeNavigateUp(
-        entriesRef.current,
+        browsingRef.current,
         indexRef.current,
         currentInput,
         draftRef.current
@@ -66,17 +71,18 @@ export function useInputHistory(): InputHistoryControls
 
   const navigateDown = useCallback((): string | null =>
   {
-    ensureLoaded()
+    if (!browsingRef.current) return null
 
     const result = computeNavigateDown(
-      entriesRef.current,
+      browsingRef.current,
       indexRef.current,
       draftRef.current
     )
 
-    indexRef.current = result.index
+    if (result.index === -1) resetNavigation()
+    else indexRef.current = result.index
     return result.text
-  }, [ensureLoaded])
+  }, [resetNavigation])
 
   const addEntry = useCallback(
     (text: string, sessionId: string | null) =>
@@ -86,11 +92,7 @@ export function useInputHistory(): InputHistoryControls
       const entries = entriesRef.current
 
       // deduplicate: skip if identical to most recent entry
-      if (entries.length > 0 && entries[entries.length - 1]!.text === text)
-      {
-        resetNavigation()
-        return
-      }
+      if (entries.at(-1)?.text === text) return
 
       const entry: HistoryEntry = {
         text,
@@ -104,10 +106,8 @@ export function useInputHistory(): InputHistoryControls
       {
         entries.splice(0, entries.length - MAX_HISTORY_ENTRIES)
       }
-
-      resetNavigation()
     },
-    [ensureLoaded, resetNavigation]
+    [ensureLoaded]
   )
 
   const getEntries = useCallback((): readonly HistoryEntry[] =>

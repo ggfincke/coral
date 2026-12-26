@@ -75,6 +75,7 @@ export interface PromptRenderModel
 {
   rows: string[]
   cursorRow: number
+  cursorCol: number
 }
 
 // rendering and vertical navigation share grapheme offsets and terminal cells
@@ -91,6 +92,7 @@ export function layoutPrompt(
   let offset = 0
   let cells = 0
   let cursorRow = 0
+  let cursorCol = 0
   const pushRow = () =>
   {
     rows.push([])
@@ -117,7 +119,11 @@ export function layoutPrompt(
     if (cells > 0 && cells + segmentWidth > columnLimit) pushRow()
     if (positions.at(-1)?.offset !== offset)
       positions.push({ offset, row: rows.length - 1, col: cells })
-    if (segment.highlighted) cursorRow = rows.length - 1
+    if (segment.highlighted)
+    {
+      cursorRow = rows.length - 1
+      cursorCol = cells
+    }
     rows[rows.length - 1]!.push({
       text,
       highlighted: segment.highlighted,
@@ -162,7 +168,7 @@ export function layoutPrompt(
   else
     positions.push({ offset: value.length, row: rows.length - 1, col: cells })
 
-  return { rows, cursorRow, positions }
+  return { rows, cursorRow, cursorCol, positions }
 }
 
 export function movePromptVertically(
@@ -205,7 +211,7 @@ export function buildPromptRenderModel(
     1,
     Math.min(MAX_PROMPT_VIEW_ROWS, Math.floor(maxRows))
   )
-  const { rows, cursorRow } = layoutPrompt(
+  const { rows, cursorRow, cursorCol } = layoutPrompt(
     value,
     cursorOffset,
     cursorWidth,
@@ -244,7 +250,7 @@ export function buildPromptRenderModel(
         .join('')
     })
 
-  return { rows: visible, cursorRow: cursorRow - firstRow }
+  return { rows: visible, cursorRow: cursorRow - firstRow, cursorCol }
 }
 
 // callers without terminal geometry keep the existing logical-line estimate

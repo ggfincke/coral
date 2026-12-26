@@ -4,6 +4,8 @@
 import chalk from 'chalk'
 import type { ToolGrantRecord } from '../../config/tool-grants.js'
 import type { McpServerStatus, McpStatus } from '../../mcp/types.js'
+import { HOSTED_PROVIDERS } from '../../providers/model-ref.js'
+import type { ListedModelsByBackend } from '../../providers/router.js'
 import {
   formatSkippedSkill,
   PERSONAL_SKILLS_HINT,
@@ -22,7 +24,9 @@ import {
   type RoleColor,
 } from '../theme.js'
 import { THEMES } from '../themes.js'
+import { toErrorMessage } from '../../utils/errors.js'
 import { pluralize } from '../../utils/pluralize.js'
+import { hostedListingGap } from '../model/model-picker.js'
 import { sanitizeUntrustedText } from '../transcript/sanitize.js'
 import { coralHeader } from './output.js'
 
@@ -284,6 +288,30 @@ export function formatSkillsStatus(skills: SkillIndex): string
     )
   )
   return lines.join('\n')
+}
+
+// a hosted model cannot be pulled, so its message names the key or the name
+export function formatModelNotFound(
+  requested: string,
+  listed: ListedModelsByBackend
+): string
+{
+  const picker = `Use ${style('user')('/model')} to open the picker`
+  // a bare "anthropic/" is not a full ref but still asks for that provider
+  const provider = HOSTED_PROVIDERS.find((name) =>
+    requested.startsWith(`${name}/`)
+  )
+  if (!provider)
+  {
+    // an Ollama outage hides local models, so none can be called missing
+    return listed.backends.ollama
+      ? `Model "${requested}" not found.\n${picker}, or pull it first.`
+      : `Failed to fetch models: ${sanitizeUntrustedText(toErrorMessage(listed.ollamaError ?? 'Ollama did not answer'))}`
+  }
+  const gap = hostedListingGap(provider, listed)
+  return gap
+    ? `Model "${requested}" is not available.\n${sanitizeUntrustedText(gap)}`
+    : `Model "${requested}" is not in the ${provider}/ listing; check the name.\n${picker}.`
 }
 
 function swatch(color: RoleColor): string

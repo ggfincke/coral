@@ -1,13 +1,23 @@
 // src/agent/state/compaction.ts
 // conversation compaction and summary shaping
 
+import { findUserTurnStarts } from '../../types/undo.js'
+import { parseStoredToolResult } from '../../types/tool-result.js'
 import type { OllamaMessage } from '../../types/inference.js'
+import {
+  HANDOFF_HEADER,
+  syntheticKindOf,
+  TURN_SUMMARY_DISPLAY,
+  TURN_SUMMARY_HEADER,
+} from '../../types/synthetic-messages.js'
 import {
   ellipsize,
   trimLeadingLowSurrogate,
   trimTrailingHighSurrogate,
 } from '../../utils/ellipsize.js'
 import { estimateModelRequestMessageTokens } from '../request/projection.js'
+
+export { FROZEN_SUMMARY_MARKER } from '../../types/synthetic-messages.js'
 
 // use a conservative context window when the live value is unknown
 const DEFAULT_CONTEXT_WINDOW = 32_768
@@ -46,16 +56,6 @@ const PRUNE_PROTECT_THINKING_COUNT = 1
 
 // stop retrying summarization after this many consecutive failures
 export const MAX_COMPACT_FAILURES = 2
-
-// keep this prefix stable so frozen summaries can be recognized on restore
-export const FROZEN_SUMMARY_MARKER = '[Conversation handoff'
-
-// opens the summary that stands in for older rounds of the active turn. it is
-// ordinary history on restore, so it must not match FROZEN_SUMMARY_MARKER
-export const TURN_SUMMARY_MARKER = '[Earlier steps of this turn were compacted'
-
-// transcript text for a turn summary; the model-facing handoff stays hidden
-const TURN_SUMMARY_DISPLAY = 'Earlier steps of this turn were compacted'
 
 // keep this many newest rounds of the active turn while the request fits
 const MIN_RECENT_ROUNDS = 2
@@ -215,7 +215,7 @@ export function countRemovedContent(messages: readonly OllamaMessage[]): {
     }
     else if (
       msg.role === 'assistant' &&
-      (msg.thinking || msg.providerState)
+      (msg.thinking || msg.providerState?.items.length)
     )
     {
       removedReasoning++
@@ -270,7 +270,7 @@ export function pruneToolResults(
     const message = messages[i]!
     if (
       message.role === 'assistant' &&
-      (message.thinking || message.providerState)
+      (message.thinking || message.providerState?.items.length)
     )
     {
       thinkingIndices.push(i)
@@ -322,7 +322,7 @@ export function pruneToolResults(
     {
       if (
         msg.role === 'assistant' &&
-        (msg.thinking || msg.providerState) &&
+        (msg.thinking || msg.providerState?.items.length) &&
         i >= startIndex &&
         !protectedThinking.has(i)
       )
@@ -330,7 +330,9 @@ export function pruneToolResults(
         const pruned = { ...msg }
         delete pruned.thinking
         // signed replay data embeds the pruned reasoning, so it goes too
-        delete pruned.providerState
+        if (msg.providerState?.phases)
+          pruned.providerState = { ...msg.providerState, items: [] }
+        else delete pruned.providerState
         if (!pruned.content.trim() && !pruned.tool_calls?.length)
         {
           pruned.content = '[reasoning pruned]'
@@ -456,11 +458,16 @@ export function pruneToolResultsToTarget(
 }
 
 // notice left where the middle of a tool result was cut out
-export function toolTruncationMarker(content: string): string
+export function toolTruncationMarker(
+  content: string,
+  toolName?: string
+): string
 {
   const redactionNote = content.includes('[redacted]')
     ? '\n[redacted] content was present in omitted output'
     : ''
+  if (toolName === 'skill')
+    return `\n[skill truncated, cannot page remaining text]${redactionNote}\n`
   return (
     `\n\n[output truncated from ${content.length} chars to fit request budget` +
     ` — narrow the scope (e.g. diff a specific path) to see the rest]` +
@@ -490,7 +497,7 @@ function shortenResult(
 {
   const { content } = message
   if (content.length <= maxChars) return message
-  const marker = toolTruncationMarker(content)
+  const marker = toolTruncationMarker(content, message.tool_name)
   const retained = Math.max(maxChars - marker.length, 0)
   return { ...message, content: truncateToolText(content, marker, retained) }
 }
@@ -640,8 +647,7 @@ export function countFrozenPrefix(messages: OllamaMessage[]): number
   let count = 1
   for (let i = 1; i < messages.length; i++)
   {
-    const msg = messages[i]!
-    if (msg.role === 'user' && msg.content.startsWith(FROZEN_SUMMARY_MARKER))
+    if (syntheticKindOf(messages[i]!) === 'handoff')
     {
       count++
     }
@@ -696,17 +702,19 @@ export function splitForCompaction(
   // prefer a user-message boundary so turns stay intact
   const splitTarget = live.length - config.minRecentMessages
 
-  // walk forward to the next user message
-  let splitIndex = splitTarget
-  while (splitIndex < live.length && live[splitIndex]?.role !== 'user')
+  const starts = findUserTurnStarts(messages)
+    .filter((index) => index >= frozenPrefixLength)
+    .map((index) => index - frozenPrefixLength)
+  let splitIndex =
+    starts.find((index) => index >= splitTarget) ??
+    alignToolRoundStart(live, splitTarget)
+  // keep a retry or in-turn summary with the request that led to it
+  if (
+    live.slice(splitIndex).some((message) => message.role === 'user') &&
+    !starts.includes(splitIndex)
+  )
   {
-    splitIndex++
-  }
-
-  // keep a complete tool round when the retained tail has no user boundary
-  if (splitIndex >= live.length)
-  {
-    splitIndex = alignToolRoundStart(live, splitTarget)
+    splitIndex = starts.findLast((index) => index < splitIndex) ?? 0
   }
 
   return {
@@ -774,12 +782,13 @@ export function splitTurnsForDrop(
   limits: Pick<ActiveTurnSplitLimits, 'targetTokens' | 'replacementTokens'>
 ): { keepFrom: number; savedTokens: number } | null
 {
+  const starts = new Set(findUserTurnStarts(messages))
   let savedTokens = -limits.replacementTokens
   for (let i = from; i < activeIndex; i++)
   {
     savedTokens += estimateMessageTokens(messages[i]!)
     const next = i + 1
-    if (next < activeIndex && messages[next]!.role !== 'user') continue
+    if (next < activeIndex && !starts.has(next)) continue
     if (next < activeIndex && savedTokens < limits.targetTokens) continue
     return savedTokens > 0 ? { keepFrom: next, savedTokens } : null
   }
@@ -796,11 +805,7 @@ export function readTurnSummary(
 ): { text: string; skills: string[] } | null
 {
   // a tool result or reply can quote one; only a stored summary is a user message
-  if (
-    message?.role !== 'user' ||
-    !message.content.startsWith(TURN_SUMMARY_MARKER)
-  )
-    return null
+  if (!message || syntheticKindOf(message) !== 'summary') return null
   const separator = message.content.indexOf('\n\n')
   if (separator === -1) return null
   const body = message.content.slice(separator + 2)
@@ -820,11 +825,21 @@ export function buildTurnSummaryMessage(
   // an earlier summary among them is all that is left of its own skill calls
   const skills = new Set([
     ...dropped.flatMap((message) => readTurnSummary(message)?.skills ?? []),
-    ...dropped
-      .flatMap((message) => message.tool_calls ?? [])
-      .filter((call) => call.function.name === 'skill')
-      .map((call) => call.function.arguments?.name)
-      .filter((name) => typeof name === 'string'),
+    ...dropped.flatMap(
+      (message, index) =>
+        message.tool_calls?.flatMap((call, offset) =>
+        {
+          const result = dropped[index + offset + 1]
+          const name = call.function.arguments?.name
+          return call.function.name === 'skill' &&
+            typeof name === 'string' &&
+            result?.role === 'tool' &&
+            result.tool_name === 'skill' &&
+            !parseStoredToolResult(result.content).isError
+            ? [name]
+            : []
+        }) ?? []
+    ),
   ])
   const reload =
     skills.size > 0
@@ -832,8 +847,9 @@ export function buildTurnSummaryMessage(
       : ''
   return {
     role: 'user',
-    content: `${TURN_SUMMARY_MARKER} to fit the context window. Continue the request above from this record of them.]\n\n${summary}${reload}`,
+    content: `${TURN_SUMMARY_HEADER}${summary}${reload}`,
     displayContent: TURN_SUMMARY_DISPLAY,
+    syntheticKind: 'summary',
   }
 }
 
@@ -846,7 +862,8 @@ export function buildCompactedMessages(
 {
   const summaryMessage: OllamaMessage = {
     role: 'user',
-    content: `${FROZEN_SUMMARY_MARKER} — you are continuing a prior session. Use this context to inform your work, but do not respond to it directly.]\n\n${summary}`,
+    content: `${HANDOFF_HEADER}${summary}`,
+    syntheticKind: 'handoff',
   }
 
   // keep the system message only in the frozen prefix

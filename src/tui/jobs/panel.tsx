@@ -4,7 +4,7 @@
 import { isDeepStrictEqual } from 'node:util'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import chalk from 'chalk'
-import { Box } from 'ink'
+import { Box, type CursorPosition } from 'ink'
 import { controlJob } from '../../jobs/client.js'
 import { getJobDiff } from '../../jobs/git.js'
 import { createJobPlan } from '../../jobs/plan.js'
@@ -55,6 +55,7 @@ interface JobPanelProps
   active: boolean
   width: number
   height: number
+  origin?: CursorPosition
   cwd: string
   model: string
   host: string
@@ -168,6 +169,7 @@ export default function JobPanel({
   active,
   width,
   height,
+  origin,
   cwd,
   model,
   host,
@@ -901,14 +903,16 @@ export default function JobPanel({
         0,
         jobs.findIndex((job) => job.id === selectedIdRef.current)
       )
+      const up = key.upArrow || key.pageUp || key.wheelUp
+      const down = key.downArrow || key.pageDown || key.wheelDown
+      const step = key.pageUp || key.pageDown ? bodyHeight : 1
+      const delta = up ? -step : down ? step : 0
       if (screen.kind === 'list')
       {
-        if (key.upArrow || key.downArrow || key.pageUp || key.pageDown)
+        if (delta)
         {
-          const direction = key.upArrow || key.pageUp ? -1 : 1
-          const step = key.pageUp || key.pageDown ? bodyHeight : 1
           const next = Math.min(
-            Math.max(selectedIndex + direction * step, 0),
+            Math.max(selectedIndex + delta, 0),
             jobs.length - 1
           )
           setSelectedId(jobs[next]?.id)
@@ -937,11 +941,11 @@ export default function JobPanel({
       }
       if (screen.kind === 'create')
       {
-        if (key.upArrow || key.downArrow)
+        if (delta)
           setScreen({
             ...screen,
             field: Math.min(
-              Math.max(screen.field + (key.upArrow ? -1 : 1), 0),
+              Math.max(screen.field + delta, 0),
               CREATE_FIELDS.length - 1
             ),
           })
@@ -949,19 +953,10 @@ export default function JobPanel({
         else if (input === 'p') create()
         return
       }
-      if (
-        key.upArrow ||
-        key.downArrow ||
-        key.pageUp ||
-        key.pageDown ||
-        key.wheelUp ||
-        key.wheelDown
-      )
+      if (delta)
       {
-        const direction = key.upArrow || key.pageUp || key.wheelUp ? -1 : 1
-        const step = key.pageUp || key.pageDown ? bodyHeight : 1
         const from = Math.min(offsetRef.current, maxOffset)
-        setOffset(Math.min(Math.max(from + direction * step, 0), maxOffset))
+        setOffset(Math.min(Math.max(from + delta, 0), maxOffset))
         return
       }
       if (screen.kind === 'cancel')
@@ -1065,28 +1060,21 @@ export default function JobPanel({
       : screen.kind === 'resume'
         ? screen.instructions
         : ''
-  const changeInput = (value: string) =>
+  const changeInput = (value: string, editing = true) =>
   {
     const screen = screenRef.current
-    if (screen.kind === 'create')
+    if (screen.kind === 'create' && screen.editing)
       setScreen({
         ...screen,
         fields: { ...screen.fields, [CREATE_FIELDS[screen.field].key]: value },
+        editing,
       })
-    else if (screen.kind === 'resume')
-      setScreen({ ...screen, instructions: value })
+    else if (screen.kind === 'resume' && screen.editing)
+      setScreen({ ...screen, instructions: value, editing })
   }
   const submitInput = (value: string) =>
   {
-    const screen = screenRef.current
-    if (screen.kind === 'create')
-      setScreen({
-        ...screen,
-        fields: { ...screen.fields, [CREATE_FIELDS[screen.field].key]: value },
-        editing: false,
-      })
-    else if (screen.kind === 'resume')
-      setScreen({ ...screen, instructions: value, editing: false })
+    changeInput(value, false)
   }
   // PromptInput applies the returned text itself; null leaves the draft as-is
   const editInput = async (draft: string): Promise<string | null> =>
@@ -1171,11 +1159,14 @@ export default function JobPanel({
             maxHeight={promptRows}
             allocatedHeight={promptRows}
             focus={active && !busy}
+            contentOrigin={
+              origin && { x: origin.x, y: origin.y + 2 + bodyHeight }
+            }
             completionCommands={EMPTY_COMPLETIONS}
             onChange={changeInput}
             onSubmit={submitInput}
             onEscape={submitInput}
-            onInterrupt={close}
+            onInterrupt={submitInput}
             onPageUp={NO_ACTION}
             onPageDown={NO_ACTION}
             onJumpTop={NO_ACTION}

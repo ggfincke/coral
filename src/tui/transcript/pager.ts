@@ -374,6 +374,20 @@ export function buildPagerTitle(width: number): string
   return truncateLine(style('muted')(label) + line, width)
 }
 
+export function searchPrefix(draft: string, width: number): string
+{
+  const chars = Array.from(sanitizeUntrustedText(draft))
+  let remaining = width - 2
+  let start = chars.length
+  while (start > 0)
+  {
+    remaining -= visibleWidth(chars[start - 1]!)
+    if (remaining < 0) break
+    start--
+  }
+  return '/' + chars.slice(start).join('')
+}
+
 // position, search status, how many rows wait below, and the key hints
 export function buildPagerFooter(
   state: PagerState,
@@ -385,7 +399,7 @@ export function buildPagerFooter(
   if (state.draft !== null)
   {
     return truncateLine(
-      `/${sanitizeUntrustedText(state.draft)}▌ ${style('muted')('· enter finds · esc cancels')}`,
+      `${searchPrefix(state.draft, width)}▌ ${style('muted')('· enter finds · esc cancels')}`,
       width
     )
   }

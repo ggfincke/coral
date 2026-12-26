@@ -26,6 +26,8 @@ export type ActivePrompt =
       previewMessage?: string
       // the message stands in for content the user cannot read here
       previewOmitted?: boolean
+      // where a write or edit through a link really lands
+      resolvedPath?: string
       presentation?: ToolCallPresentation
       // the path leaves the workspace; grants for it stay per session & scope
       promoted?: boolean

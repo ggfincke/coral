@@ -34,6 +34,7 @@ const SESSION_CODEC_RUNTIME_DEPS = new Set([
   'src/session/types.ts',
   'src/session/undo-state.ts',
   'src/types/attachments.ts',
+  'src/types/inference.ts',
   'src/types/todo.ts',
   'src/utils/guards.ts',
 ])

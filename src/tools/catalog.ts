@@ -289,6 +289,7 @@ export class ToolCatalog
 {
   readonly tools: readonly Tool[]
   readonly names: readonly string[]
+  readonly deniedNames: readonly string[]
   readonly ollamaTools: readonly OllamaTool[]
   readonly definitionTokens: number
   readonly trustedDefinitionTokens: number
@@ -299,6 +300,8 @@ export class ToolCatalog
   constructor(options: {
     trustedTools: readonly Tool[]
     dynamicTools?: readonly Tool[]
+    // omit always_deny tools from schemas, prompts, skills & token counts
+    permissions?: Readonly<Record<string, DefaultToolPolicy>>
   })
   {
     const sourceDynamicTools = options.dynamicTools ?? []
@@ -312,11 +315,25 @@ export class ToolCatalog
       )
     }
 
-    const trustedTools = options.trustedTools.map(snapshotTool)
-    const dynamicTools = sourceDynamicTools.map(snapshotTool)
+    const allTrustedTools = options.trustedTools.map(snapshotTool)
+    const allDynamicTools = sourceDynamicTools.map(snapshotTool)
+    assertUniqueActiveNames([...allTrustedTools, ...allDynamicTools])
+
+    const permissions = options.permissions
+    const isDenied = (name: string): boolean =>
+      permissions !== undefined &&
+      Object.hasOwn(permissions, name) &&
+      permissions[name] === 'always_deny'
+    const deniedNames = permissions
+      ? Object.entries(permissions)
+          .filter(([, policy]) => policy === 'always_deny')
+          .map(([name]) => name)
+      : []
+
+    const trustedTools = allTrustedTools.filter((tool) => !isDenied(tool.name))
+    const dynamicTools = allDynamicTools.filter((tool) => !isDenied(tool.name))
 
     const tools = [...trustedTools, ...dynamicTools]
-    assertUniqueActiveNames(tools)
 
     const trustedNames = new Set(trustedTools.map((tool) => tool.name))
     const profiles = tools.map((tool): ToolCapabilityProfile =>
@@ -344,6 +361,7 @@ export class ToolCatalog
     )
     this.tools = Object.freeze(tools)
     this.names = Object.freeze(tools.map((tool) => tool.name))
+    this.deniedNames = Object.freeze(deniedNames)
     this.ollamaTools = Object.freeze(ollamaTools)
     this.definitionTokens = estimateOllamaToolTokens(ollamaTools)
     this.trustedDefinitionTokens = estimateOllamaToolTokens(trustedOllamaTools)

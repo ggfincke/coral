@@ -5,6 +5,7 @@ import {
   InferenceConnectionError,
   MALFORMED_TOOL_ARGUMENTS_KEY,
   type ChatRequest,
+  type HostedEffort,
 } from '../types/inference.js'
 import { ellipsize } from '../utils/ellipsize.js'
 import { toErrorMessage } from '../utils/errors.js'
@@ -15,6 +16,7 @@ import {
   transportCause,
 } from '../utils/transport-errors.js'
 import { sanitizeUntrustedLine } from '../utils/untrusted-text.js'
+import { supportedEffort } from './config.js'
 
 const DEFAULT_MAX_OUTPUT_TOKENS = 16_000
 // reasoning cannot be fully disabled and its tokens count against the output
@@ -73,6 +75,23 @@ export function hostedOutputBudget(request: ChatRequest): HostedOutputBudget
     maxOutputTokens: Math.max(requested, MIN_MAX_OUTPUT_TOKENS),
     shortRequest: requested < SHORT_REQUEST_TOKENS,
   }
+}
+
+// the effort to send for one request, or undefined to send none. --no-think &
+// tiny utility calls ask for the least, whatever the session or config says
+export function hostedRequestEffort(
+  request: ChatRequest,
+  configured: HostedEffort,
+  levels: readonly HostedEffort[]
+): HostedEffort | undefined
+{
+  const { think, effort } = request
+  if (think === false || hostedOutputBudget(request).shortRequest)
+  {
+    return supportedEffort('low', levels)
+  }
+  const requested = typeof think === 'string' ? think : (effort ?? configured)
+  return supportedEffort(requested, levels)
 }
 
 // stable id for a call that history stored without a provider id

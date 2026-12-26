@@ -127,10 +127,16 @@ export class CutReply
   // why the reply is still incomplete; the latest cut speaks for a held one.
   // cap is what set the window
   error(
-    windowCut = this.windowCut,
+    windowCut: boolean | 'context_length' = this.windowCut,
     cap?: { window: number; source: string }
   ): Error
   {
+    if (windowCut === 'context_length')
+    {
+      return new Error(
+        'The context window filled up before the model finished its response. No tools from this response were executed. Compact the conversation and try again.'
+      )
+    }
     return new Error(
       windowCut
         ? namePromptCap(

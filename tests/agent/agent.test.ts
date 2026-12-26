@@ -1393,8 +1393,16 @@ test('getFrozenPrefix reports the system prompt plus frozen summary blocks', asy
   const { agent } = makeFakeAgent(dir, [])
   const messages: OllamaMessage[] = [
     { role: 'system', content: 'System prompt' },
-    { role: 'user', content: `${FROZEN_SUMMARY_MARKER} ...]\n\nsummary one` },
-    { role: 'user', content: `${FROZEN_SUMMARY_MARKER} ...]\n\nsummary two` },
+    {
+      role: 'user',
+      syntheticKind: 'handoff',
+      content: `${FROZEN_SUMMARY_MARKER} ...]\n\nsummary one`,
+    },
+    {
+      role: 'user',
+      syntheticKind: 'handoff',
+      content: `${FROZEN_SUMMARY_MARKER} ...]\n\nsummary two`,
+    },
     { role: 'user', content: 'live question' },
     { role: 'assistant', content: 'live answer' },
   ]
