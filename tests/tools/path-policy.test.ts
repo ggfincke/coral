@@ -5,22 +5,39 @@ import { strict as assert } from 'node:assert'
 import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { after, test } from 'node:test'
+import { test, type TestContext } from 'node:test'
 import { touchesProtectedPath } from '../../src/tools/path-policy.js'
-import { captureCoralHome } from '../helpers/coral-home.js'
 import { makeTempDirPool } from '../helpers/temp.js'
 
 const { tempDirSync } = makeTempDirPool()
-const restoreCoralHome = captureCoralHome()
 
-after(() => restoreCoralHome())
-
-test('git internals, Coral homes, and ~/.coral.json are protected from file writes', async () =>
+// an empty home for one test, so a run w/o the preload never reads or writes
+// the developer's own; overrides that would point elsewhere are cleared too
+function ownHome(t: TestContext): string
 {
-  // the workspace is the isolated test HOME, so every control file is inside
-  const home = homedir()
+  const names = ['HOME', 'USERPROFILE', 'CORAL_HOME', 'AGENTS_HOME']
+  const saved = names.map((name) => [name, process.env[name]] as const)
+  t.after(() =>
+  {
+    for (const [name, value] of saved)
+    {
+      if (value === undefined) delete process.env[name]
+      else process.env[name] = value
+    }
+  })
+  for (const name of names) delete process.env[name]
+  const home = tempDirSync('coral-policy-user-home-')
+  process.env.HOME = home
+  process.env.USERPROFILE = home
+  assert.equal(homedir(), home)
+  return home
+}
+
+test('git internals, Coral homes, and ~/.coral.json are protected from file writes', async (t) =>
+{
+  // the workspace is this test's own HOME, so every control file is inside
+  const home = ownHome(t)
   const coralHome = join(home, '.coral')
-  delete process.env.CORAL_HOME
   mkdirSync(join(home, '.git'), { recursive: true })
   writeFileSync(join(home, '.git', 'config'), '[core]\n')
   mkdirSync(join(coralHome, 'tool-grants.d'), { recursive: true })
@@ -77,18 +94,12 @@ test('git internals, Coral homes, and ~/.coral.json are protected from file writ
 
 test('case variants of missing protected roots match on case-insensitive platforms', async (t) =>
 {
+  const userConfig = join(ownHome(t), '.Coral.json')
   const home = tempDirSync('coral-policy-case-')
   const platform = Object.getOwnPropertyDescriptor(process, 'platform')!
   t.after(() => Object.defineProperty(process, 'platform', platform))
   process.env.CORAL_HOME = join(home, '.coral')
-  const previousAgentsHome = process.env.AGENTS_HOME
   process.env.AGENTS_HOME = join(home, '.agents')
-  t.after(() =>
-  {
-    if (previousAgentsHome === undefined) delete process.env.AGENTS_HOME
-    else process.env.AGENTS_HOME = previousAgentsHome
-  })
-  const userConfig = join(homedir(), '.Coral.json')
   const writes = (path: string) =>
     touchesProtectedPath('write_file', { path, content: '' }, home)
 
@@ -108,27 +119,11 @@ test('case variants of missing protected roots match on case-insensitive platfor
 
 test('missing protected roots stay protected through a linked home', async (t) =>
 {
-  const previous = {
-    HOME: process.env.HOME,
-    AGENTS_HOME: process.env.AGENTS_HOME,
-  }
-  t.after(() =>
-  {
-    for (const [key, value] of Object.entries(previous))
-    {
-      if (value === undefined) delete process.env[key]
-      else process.env[key] = value
-    }
-  })
-  delete process.env.CORAL_HOME
-  delete process.env.AGENTS_HOME
-
   // a workspace link to the home dir reaches roots that do not exist yet
-  const realHome = tempDirSync('coral-policy-real-home-')
+  const realHome = ownHome(t)
   const workspace = join(realHome, 'ws')
   mkdirSync(workspace)
   symlinkSync(realHome, join(workspace, 'homelink'))
-  process.env.HOME = realHome
   const writes = (path: string, cwd = workspace) =>
     touchesProtectedPath('write_file', { path, content: '' }, cwd)
   assert.equal(await writes('homelink/.coral.json'), true)

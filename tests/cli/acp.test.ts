@@ -1,5 +1,5 @@
 // tests/cli/acp.test.ts
-// protect ACP CLI parsing without opening a protocol subprocess
+// verify ACP CLI options and real stdio session persistence
 
 import { strict as assert } from 'node:assert'
 import { spawn } from 'node:child_process'
@@ -13,6 +13,12 @@ import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import * as acp from '@agentclientprotocol/sdk/unstable'
 import { runAcpCli } from '../../src/cli/acp.js'
+import { loadSession } from '../../src/session/store.js'
+import type { SessionData } from '../../src/session/types.js'
+import type { ChatRequest } from '../../src/types/inference.js'
+import { withDeadline } from '../helpers/deadline.js'
+import { isolateFixtureEnv } from '../helpers/fixture-env.js'
+import { captureCoralHome } from '../helpers/coral-home.js'
 
 const REPOSITORY_ROOT = resolve(
   dirname(fileURLToPath(import.meta.url)),
@@ -82,6 +88,8 @@ async function runAcpSubprocess<T>(
   run: (context: acp.ClientContext) => Promise<T>
 ): Promise<SubprocessResult<T>>
 {
+  const env = { ...process.env }
+  isolateFixtureEnv(coralHome, env)
   const child = spawn(
     process.execPath,
     [
@@ -97,7 +105,7 @@ async function runAcpSubprocess<T>(
     {
       cwd: REPOSITORY_ROOT,
       env: {
-        ...process.env,
+        ...env,
         CORAL_HOME: coralHome,
         AGENTS_HOME: join(coralHome, 'agents'),
         CORAL_NUM_CTX: '8192',
@@ -105,6 +113,7 @@ async function runAcpSubprocess<T>(
       stdio: ['pipe', 'pipe', 'pipe'],
     }
   )
+  const exited = once(child, 'exit')
   let stdout = ''
   let stderr = ''
   child.stderr.setEncoding('utf8')
@@ -139,33 +148,43 @@ async function runAcpSubprocess<T>(
       .connect(stream)
     try
     {
-      result = await run(connection.agent)
+      result = await withDeadline(run(connection.agent), 'ACP requests')
     }
     finally
     {
       child.stdin.end()
-      await connection.closed.catch(() => undefined)
+      await withDeadline(
+        connection.closed.catch(() => undefined),
+        'ACP shutdown',
+        5000
+      )
     }
+    const [exitCode, exitSignal] = await withDeadline(exited, 'ACP exit', 5000)
+    assert.equal(exitSignal, null)
+    assert.equal(exitCode, 0, stderr)
+    return { result, stderr, stdout }
   }
   finally
   {
     if (!child.stdin.destroyed) child.stdin.end()
+    if (child.exitCode === null && child.signalCode === null)
+    {
+      child.kill('SIGKILL')
+      await withDeadline(exited, 'ACP cleanup', 5000)
+    }
   }
-
-  const [exitCode, exitSignal] = (await once(child, 'exit', {
-    signal: AbortSignal.timeout(10_000),
-  })) as [number | null, NodeJS.Signals | null]
-  assert.equal(exitSignal, null)
-  assert.equal(exitCode, 0, stderr)
-  return { result, stderr, stdout }
 }
 
+const SAVED_TODOS = [{ content: 'keep this task', status: 'in_progress' }]
+
+// the first chat writes one todo, so a saved session has todo & undo state
 async function startFakeOllama(): Promise<{
+  chats: Array<Pick<ChatRequest, 'messages'>>
   host: string
   server: Server
 }>
 {
-  let replyNumber = 0
+  const chats: Array<Pick<ChatRequest, 'messages'>> = []
   const server = createServer((request, response) =>
   {
     if (request.url === '/api/tags')
@@ -203,26 +222,39 @@ async function startFakeOllama(): Promise<{
       request.on('data', (chunk: Buffer) => chunks.push(chunk))
       request.on('end', () =>
       {
-        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
-          messages?: unknown[]
-          stream?: boolean
-        }
-        if (body.stream === false || body.messages?.length === 0)
+        const body = JSON.parse(
+          Buffer.concat(chunks).toString('utf8')
+        ) as Partial<ChatRequest> & { stream?: boolean }
+        if (body.stream === false || !body.messages?.length)
         {
           response.setHeader('Content-Type', 'application/json')
           response.end(JSON.stringify({ done: true }))
           return
         }
-        replyNumber++
+        chats.push({ messages: body.messages })
         response.setHeader('Content-Type', 'application/x-ndjson')
         response.end(
           `${JSON.stringify({
             model: 'model-a',
             created_at: '2026-08-13T12:00:00.000Z',
-            message: {
-              role: 'assistant',
-              content: `subprocess reply ${replyNumber}`,
-            },
+            message:
+              chats.length === 1
+                ? {
+                    role: 'assistant',
+                    content: '',
+                    tool_calls: [
+                      {
+                        function: {
+                          name: 'todo_write',
+                          arguments: { todos: SAVED_TODOS },
+                        },
+                      },
+                    ],
+                  }
+                : {
+                    role: 'assistant',
+                    content: `subprocess reply ${chats.length}`,
+                  },
             done: true,
             prompt_eval_count: 10,
             eval_count: 4,
@@ -239,15 +271,31 @@ async function startFakeOllama(): Promise<{
   await once(server, 'listening')
   const address = server.address()
   assert.ok(address && typeof address === 'object')
-  return { host: `http://127.0.0.1:${address.port}`, server }
+  return { chats, host: `http://127.0.0.1:${address.port}`, server }
 }
 
-test('actual coral acp subprocess keeps stdout pure across fresh and resumed turns', async () =>
+function savedSession(coralHome: string, sessionId: string): SessionData
+{
+  const restore = captureCoralHome()
+  process.env.CORAL_HOME = coralHome
+  try
+  {
+    const session = loadSession(sessionId)
+    assert.ok(session)
+    return session
+  }
+  finally
+  {
+    restore()
+  }
+}
+
+test('actual coral acp subprocess keeps stdout pure and resumes history, undo and todos', async () =>
 {
   const root = await mkdtemp(join(tmpdir(), 'coral-acp-subprocess-'))
   const workspace = await mkdtemp(join(root, 'workspace-'))
   const coralHome = join(root, 'home')
-  const { host, server } = await startFakeOllama()
+  const { chats, host, server } = await startFakeOllama()
   try
   {
     const fresh = await runAcpSubprocess(host, coralHome, async (context) =>
@@ -271,6 +319,14 @@ test('actual coral acp subprocess keeps stdout pure across fresh and resumed tur
       return created.sessionId
     })
     assert.equal(fresh.stderr, '')
+    const before = savedSession(coralHome, fresh.result)
+    assert.deepEqual(before.todos, SAVED_TODOS)
+    assert.equal(before.undo?.length, 1)
+    assert.deepEqual(before.undo[0]!.todoChange, {
+      before: [],
+      after: SAVED_TODOS,
+    })
+    const freshChats = chats.length
 
     const resumed = await runAcpSubprocess(host, coralHome, async (context) =>
     {
@@ -293,6 +349,31 @@ test('actual coral acp subprocess keeps stdout pure across fresh and resumed tur
       })
     })
     assert.equal(resumed.stderr, '')
+
+    // the model must see the whole first turn, tool round included
+    const turns = (messages: SessionData['messages']) =>
+      messages
+        .filter(({ role }) => role !== 'system')
+        .map(({ role, content }) => [role, content])
+    assert.equal(chats.length, freshChats + 1)
+    const history = turns(before.messages)
+    assert.deepEqual(
+      history.map(([role]) => role),
+      ['user', 'assistant', 'tool', 'assistant']
+    )
+    const sent = turns(chats.at(-1)!.messages)
+    assert.deepEqual(sent.slice(0, history.length), history)
+    assert.match(sent.at(-1)![1]!, /resumed turn/)
+
+    const after = savedSession(coralHome, fresh.result)
+    assert.deepEqual(turns(after.messages), [
+      ...history,
+      ['user', 'resumed turn'],
+      ['assistant', `subprocess reply ${chats.length}`],
+    ])
+    assert.deepEqual(after.todos, SAVED_TODOS)
+    assert.deepEqual(after.undo?.slice(0, -1), before.undo)
+    assert.equal(after.undo?.at(-1)?.userMessage, 'resumed turn')
 
     for (const output of [fresh.stdout, resumed.stdout])
     {

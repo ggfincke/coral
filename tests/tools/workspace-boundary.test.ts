@@ -8,6 +8,8 @@ import { readFile, symlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { revertFileChanges } from '../../src/agent/effects/file-replay.js'
+import type { CodeIntelQuery } from '../../src/lsp/contracts.js'
+import { codeIntelTool } from '../../src/tools/code-intel.js'
 import { editTool } from '../../src/tools/edit.js'
 import { globTool } from '../../src/tools/glob.js'
 import { grepTool } from '../../src/tools/grep.js'
@@ -118,6 +120,61 @@ test('no-approval read tools never return content through escaping symlinks', as
     )
     assert.equal(rootGrep.output, 'No matches found.')
   }
+})
+
+// the language server reads any path it is given, so the tool is the only guard
+test('code_intel never hands the language server a file outside the workspace', async () =>
+{
+  const cwd = await tempDir('coral-lsp-ws-')
+  const outside = await tempDir('coral-lsp-outside-')
+  const secret = join(outside, 'secret.ts')
+  await writeFile(secret, 'export const secret = 1\n')
+  await writeFile(join(cwd, 'main.ts'), 'export const main = 1\n')
+  await symlink(secret, join(cwd, 'leak.ts'))
+  await symlink(outside, join(cwd, 'linkdir'), 'dir')
+  await symlink(join(cwd, 'main.ts'), join(cwd, 'alias.ts'))
+
+  const queries: CodeIntelQuery[] = []
+  const context: ToolExecutionContext = {
+    ...toolContext(cwd),
+    codeIntel: {
+      query: async (request) =>
+      {
+        queries.push(request)
+        return 'answered'
+      },
+      dispose: async () => undefined,
+    },
+  }
+  const ask = (operation: string, path: string) =>
+    codeIntelTool.execute({ operation, path, line: 1, character: 14 }, context)
+
+  for (const operation of [
+    'definition',
+    'references',
+    'hover',
+    'diagnostics',
+  ])
+  {
+    for (const path of ['leak.ts', 'linkdir/secret.ts'])
+    {
+      const result = await ask(operation, path)
+      assert.match(result.error ?? '', /through symlink/, operation)
+    }
+    const direct = await ask(operation, secret)
+    assert.match(direct.error ?? '', /outside workspace requires approval/)
+  }
+  assert.deepEqual(queries, [])
+
+  // files of the project itself, a link between them included, still answer
+  for (const path of ['main.ts', 'alias.ts'])
+  {
+    assert.equal((await ask('hover', path)).output, 'answered')
+  }
+  assert.deepEqual(
+    queries.map(({ path }) => path),
+    [join(cwd, 'main.ts'), join(cwd, 'alias.ts')]
+  )
 })
 
 test('edit_file & write_file refuse non-UTF-8 files and leave their bytes intact', async () =>
