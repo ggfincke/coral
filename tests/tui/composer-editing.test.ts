@@ -2,27 +2,30 @@
 // composer undo across vi NORMAL edits and the kill-ring yank-pop span
 
 import { strict as assert } from 'node:assert'
-import { test } from 'node:test'
+import { test, type TestContext } from 'node:test'
 import { createComposer } from '../helpers/composer.js'
 
 type Composer = Awaited<ReturnType<typeof createComposer>>
 
-// a lone ESC waits out Ink's pending-escape flush before it is a key
-async function escape(composer: Composer): Promise<void>
+// Ink holds a lone ESC for 20 ms in case it starts a sequence; the mock clock
+// fires that wait, so a slow machine cannot turn the next key into a chord
+async function escape(t: TestContext, composer: Composer): Promise<void>
 {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
   await composer.write('\x1b')
-  await new Promise<void>((resolve) => setTimeout(resolve, 40))
+  t.mock.timers.tick(20)
+  t.mock.timers.reset()
   await composer.flush()
 }
 
-test('vi NORMAL edits undo with u and with ctrl+_ after returning to INSERT', async () =>
+test('vi NORMAL edits undo with u and with ctrl+_ after returning to INSERT', async (t) =>
 {
   const first = await createComposer({ viMode: true })
   try
   {
     await first.write('i')
     await first.write('hello')
-    await escape(first)
+    await escape(t, first)
     await first.write('x')
     assert.equal(first.controls.value, 'hell')
     await first.write('u')
@@ -38,7 +41,7 @@ test('vi NORMAL edits undo with u and with ctrl+_ after returning to INSERT', as
   {
     await second.write('i')
     await second.write('hello')
-    await escape(second)
+    await escape(t, second)
     await second.write('x')
     await second.write('A')
     await second.write('\x1f')

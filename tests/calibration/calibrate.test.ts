@@ -39,6 +39,8 @@ interface FakeMachine
   compresses?: number
   // full prompts above this many tokens answer wrong
   forgetsAbove?: number
+  // override the server's token counts for a fresh document
+  countPrompt?: (tokens: number) => { tokens: number; cached?: number }
   // fails a request before it runs. the empty request that loads a window has 0
   // prompt tokens, & a repeated one asks about the cached document
   refuse?: (
@@ -128,12 +130,15 @@ function calibration(machine: FakeMachine)
     {
       const window = request.num_ctx!
       const content = request.messages[0]?.content ?? ''
-      const promptTokens = Math.ceil(content.length / CHARS_PER_TOKEN)
+      const tokens = Math.ceil(content.length / CHARS_PER_TOKEN)
       const question = [...questionsFor(0), ...questionsFor(1)].find((each) =>
         content.endsWith(each.text)
       )
       const document = content.slice(0, -(question?.text.length ?? 0))
       const repeated = question !== undefined && document === cached
+      const counts =
+        question && !repeated ? machine.countPrompt?.(tokens) : undefined
+      const promptTokens = counts?.tokens ?? tokens
       server.chats++
       const refusal = machine.refuse?.(window, promptTokens, repeated, server)
       if (refusal) throw refusal
@@ -164,7 +169,9 @@ function calibration(machine: FakeMachine)
         },
         done: true,
         prompt_eval_count: promptTokens,
-        cached_prompt_count: repeated ? keptTokens(promptTokens) : 0,
+        cached_prompt_count: repeated
+          ? keptTokens(promptTokens)
+          : (counts?.cached ?? 0),
       }
     },
   }
@@ -375,6 +382,68 @@ test('a model that fails the short questions gets no accuracy verdict', async ()
   assert.equal(result.windows.aggressive, 104 * K)
   assert.ok(events.some((event) => event.type === 'accuracy skipped'))
   assert.equal(result.record.accuracy, undefined)
+})
+
+test('a short or mostly cached prompt still fails after one refill', async () =>
+{
+  for (const [counts, reason] of [
+    [{ tokens: 10 * K }, /prompt reached only/],
+    [{ tokens: 12 * K, cached: 8 * K }, /load was not fresh/],
+  ] as const)
+  {
+    const { run, events } = calibration({
+      ...rtx3090(QWEN38_FREE, 16 * K),
+      countPrompt: (tokens) => (tokens > 8 * K ? counts : { tokens }),
+    })
+    await assert.rejects(run.run(), reason)
+    assert.equal(events.filter((event) => event.type === 'refilling').length, 1)
+    assert.ok(
+      !events.some(
+        (event) =>
+          event.type === 'trial finished' && event.trial.kind === 'confirm'
+      )
+    )
+  }
+})
+
+test('a prompt overflow resizes the document once and confirms the same window', async () =>
+{
+  const attempts: number[] = []
+  const { run, events } = calibration({
+    ...rtx3090(QWEN38_FREE, 16 * K),
+    countPrompt(tokens)
+    {
+      if (tokens < 4 * K) return { tokens }
+      // the long document tokenizes more densely than the short control
+      const actual = Math.ceil(tokens * 1.5)
+      attempts.push(actual)
+      return { tokens: actual }
+    },
+  })
+  const result = await run.run()
+  assert.ok(result.status === 'measured', trail(events))
+  assert.equal(result.windows.aggressive, 16 * K)
+  assert.equal(attempts.length, 2)
+  assert.ok(attempts[0]! > 16 * K)
+  const confirmed = result.record.trials.find(
+    (trial) => trial.kind === 'confirm'
+  )
+  assert.equal(confirmed?.promptTokens, attempts[1])
+  assert.ok(attempts[1]! <= 16 * K)
+
+  // a second refusal must stop the trial even if another retry would fit
+  let refusals = 0
+  const stillTooLarge = calibration({
+    ...rtx3090(QWEN38_FREE, 16 * K),
+    refuse(window, tokens)
+    {
+      if (tokens < 4 * K || refusals === 2) return
+      refusals++
+      return new PromptOverflowError(window + 1, window)
+    },
+  })
+  await assert.rejects(stillTooLarge.run.run(), /prompt needs 16385 tokens/)
+  assert.equal(refusals, 2)
 })
 
 test('a request that fails for another reason stops the run', async () =>

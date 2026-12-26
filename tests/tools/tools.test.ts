@@ -39,6 +39,7 @@ import { subagentTools } from '../../src/tools/registry.js'
 import { searchCodeTool } from '../../src/tools/search-code.js'
 import { TEXT_FILE_READ_LIMIT_BYTES } from '../../src/utils/file-read.js'
 import { execFileCommand, formatProcessError } from '../../src/utils/process.js'
+import { assertBashCancellation } from '../helpers/controlled-child.js'
 import { makeTempDirPool } from '../helpers/temp.js'
 import { HAS_GIT, initTestRepo } from '../helpers/git.js'
 
@@ -516,31 +517,9 @@ test('bash preserves stdout separately from stderr failures', async () =>
   assert.equal(result.error, '[exit code 4]\nerr')
 })
 
-test('bash kills the spawned child when the run is aborted', async () =>
+test('bash kills the spawned child when the run is aborted', async (t) =>
 {
-  const dir = await tempDir('coral-bash-abort-')
-  setCwd(dir)
-
-  // a child that would outlive any reasonable test wait
-  const script = 'setTimeout(() => {}, 30000)'
-  const command = `${JSON.stringify(process.execPath)} -e ${JSON.stringify(script)}`
-
-  const controller = new AbortController()
-  const startedAt = Date.now()
-  setTimeout(() => controller.abort(), 50)
-
-  const result = await bashTool.execute(
-    { command },
-    {
-      cwd: dir,
-      ollamaHost: 'http://localhost:11434',
-      signal: controller.signal,
-    }
-  )
-
-  // resolves on abort, not after the 30s child — proves the child was signaled
-  assert.ok(Date.now() - startedAt < 5000)
-  assert.ok(result.error)
+  await assertBashCancellation(t, await tempDir('coral-bash-abort-'), false)
 })
 
 test('git cancellation reaches the running subprocess', async () =>

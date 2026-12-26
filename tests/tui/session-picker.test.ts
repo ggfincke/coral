@@ -38,6 +38,7 @@ import { blockText } from '../helpers/blocks.js'
 import { makeSessionMeta } from '../helpers/session.js'
 import { makeTempDirPool } from '../helpers/temp.js'
 import { captureCoralHome } from '../helpers/coral-home.js'
+import { createStreams, mountInk } from '../helpers/composer.js'
 
 const { tempDir, cleanup } = makeTempDirPool({ autoCleanup: false })
 const restoreCoralHome = captureCoralHome()
@@ -608,6 +609,127 @@ test('picker clears changing selections immediately and preserves previews at na
     stdout.destroy()
   }
 })
+
+// a mounted picker over CORAL_HOME that records its actions
+async function mountPicker(cwd: string)
+{
+  const streams = createStreams()
+  const resumed: string[] = []
+  const closed = Promise.withResolvers<void>()
+  let closeCount = 0
+  let frame = ''
+  let onFrame: () => void = () => undefined
+  streams.stdout.on('data', (chunk: Buffer) =>
+  {
+    const text = stripAnsi(chunk.toString())
+    if (!text.trim()) return
+    frame = text
+    onFrame()
+  })
+  const ink = await mountInk(
+    createElement(SessionPicker, {
+      width: 80,
+      height: 24,
+      cwd,
+      onResume: (id: string) => resumed.push(id),
+      onClose: () =>
+      {
+        closeCount++
+        closed.resolve()
+      },
+    }),
+    streams
+  )
+  return {
+    ...ink,
+    resumed,
+    closeCount: () => closeCount,
+    closed: closed.promise,
+    // sessions & previews load from disk, so wait for the frame they produce
+    shows: (...parts: string[]) =>
+      new Promise<string>((resolve) =>
+      {
+        onFrame = () =>
+        {
+          if (parts.every((part) => frame.includes(part))) resolve(frame)
+        }
+        onFrame()
+      }),
+  }
+}
+
+test(
+  '/resume with no saved sessions stays open, resumes nothing, and closes on esc',
+  { timeout: 10_000 },
+  async () =>
+  {
+    const picker = await mountPicker('/tmp/this-project')
+    try
+    {
+      await picker.shows('Tab: all projects · 0/0', 'no saved sessions')
+      await picker.write('\r')
+      await picker.write('\t')
+      await picker.shows('Tab: current project · 0/0', 'no saved sessions')
+      assert.deepEqual(picker.resumed, [])
+      assert.equal(picker.closeCount(), 0)
+      await picker.write('\x1b')
+      await picker.closed
+      assert.equal(picker.closeCount(), 1)
+    }
+    finally
+    {
+      await picker.close()
+    }
+  }
+)
+
+test(
+  'Tab narrows /resume to the current workspace and back',
+  { timeout: 10_000 },
+  async () =>
+  {
+    await seedSession(
+      {
+        id: 'abcd6666',
+        updatedAt: '2026-08-21T09:00:00.000Z',
+        title: 'Elsewhere work',
+        cwd: '/tmp/other-project',
+      },
+      [{ role: 'user', content: 'elsewhere prompt' }]
+    )
+    const picker = await mountPicker('/tmp/this-project')
+    try
+    {
+      const all = [
+        'Tab: all projects · 1/1',
+        'Elsewhere work',
+        '> elsewhere prompt',
+      ]
+      await picker.shows(...all)
+
+      // the only row & its loaded preview go away together
+      await picker.write('\t')
+      const narrowed = await picker.shows(
+        'Tab: current project · 0/0',
+        'no saved sessions'
+      )
+      assert.ok(!narrowed.includes('Elsewhere work'))
+      assert.ok(!narrowed.includes('elsewhere prompt'))
+      await picker.write('\r')
+      assert.deepEqual(picker.resumed, [])
+
+      await picker.write('\t')
+      await picker.shows(...all)
+      assert.equal(picker.closeCount(), 0)
+      await picker.write('\r')
+      assert.deepEqual(picker.resumed, ['abcd6666'])
+    }
+    finally
+    {
+      await picker.close()
+    }
+  }
+)
 
 test('reduceSessionPickerInput pages, filters, & backspaces like the palette', () =>
 {

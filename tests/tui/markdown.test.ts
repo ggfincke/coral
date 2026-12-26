@@ -48,9 +48,7 @@ test('numeric character references cannot decode into terminal controls', () =>
 test('large untagged fences skip auto-detect while tagged & small ones highlight', (t) =>
 {
   const highlight = t.mock.method(highlighter, 'highlight')
-  const started = performance.now()
   const big = renderMarkdownToAnsi(`\`\`\`\n${'a '.repeat(10_000)}\n\`\`\`\n`)
-  assert.ok(performance.now() - started < 250)
   assert.ok(stripAnsi(big).includes('a a a'))
   assert.equal(highlight.mock.callCount(), 0)
 

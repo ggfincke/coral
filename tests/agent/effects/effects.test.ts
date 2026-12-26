@@ -96,6 +96,34 @@ describe('file-replay', () =>
     assert.equal(await readFile(target, 'utf-8'), 'external\n')
   })
 
+  test('applyFileChanges refuses to overwrite a file created after undo', async () =>
+  {
+    const dir = await tempDir('coral-redo-created-')
+    const target = join(dir, 'n.txt')
+    const change: UndoFileChange = {
+      path: target,
+      before: null,
+      after: 'coral\n',
+    }
+    await writeFile(target, 'coral\n', 'utf-8')
+
+    assert.deepEqual(await revertFileChanges([change], { cwd: dir }), {
+      ok: true,
+      changedFiles: 1,
+    })
+    assert.equal(existsSync(target), false)
+
+    await writeFile(target, 'mine\n', 'utf-8')
+    const result = await applyFileChanges([change], { cwd: dir })
+
+    assert.equal(result.ok, false)
+    if (!result.ok)
+    {
+      assert.match(result.error, /changed outside Coral/)
+    }
+    assert.equal(await readFile(target, 'utf-8'), 'mine\n')
+  })
+
   test('revertFileChanges rolls back earlier files when a later write fails', async () =>
   {
     const dir = await tempDir('coral-undo-rollback-')

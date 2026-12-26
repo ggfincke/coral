@@ -535,15 +535,29 @@ test('streaming markdown never styles an unclosed fence mid-block', () =>
   )
 })
 
-test('renderStreamingMarkdown caches the stable region between boundaries', () =>
+test('renderStreamingMarkdown renders the stable region once while only the tail grows', (t) =>
 {
-  const first = renderStreamingMarkdown('para one\n\ntail', 80, 3)
-  const second = renderStreamingMarkdown('para one\n\nmore tail text', 80, 3)
+  // an unknown language is never kept by the highlight cache, so each lookup
+  // is one real render of the stable region
+  const lookups = t.mock.method(highlighter, 'supportsLanguage')
+  const prefix = 'stable **one**\n\n```coral-unknown\nkept row\n```\n\n'
+  const frames = ['tail', 'tail grows', 'tail grows more'].map((tail) => ({
+    tail,
+    rows: renderStreamingMarkdown(prefix + tail, 72),
+  }))
+  assert.equal(lookups.mock.callCount(), 1)
 
-  // the styled prefix is byte-identical across frames while the tail grows
-  const shared = first.filter((line) => second.includes(line))
-  assert.ok(shared.length > 0)
-  assert.ok(second.join('').length >= first.join('').length)
+  const stable = renderMarkdownToAnsi(prefix, 68)
+    .split('\n')
+    .map((row) => `    ${row}`)
+  assert.match(plain(stable), /stable one[^]*kept row/)
+  for (const { tail, rows } of frames)
+    assert.deepEqual(rows, [...stable, '    ', `    ${tail}`])
+
+  // a new boundary makes the finished tail stable, so it renders again
+  const before = lookups.mock.callCount()
+  renderStreamingMarkdown(`${prefix}tail grows more\n\nnext`, 72)
+  assert.equal(lookups.mock.callCount(), before + 1)
 })
 
 test('streaming Markdown reuses highlighting while later references update earlier paragraphs', (t) =>

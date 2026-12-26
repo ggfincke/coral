@@ -7,6 +7,7 @@ import type { BetaMessage } from '@anthropic-ai/sdk/resources/beta/messages/mess
 import {
   finalChunkFrom,
   toAnthropicMessages,
+  toAnthropicRequest,
 } from '../../src/providers/anthropic/wire.js'
 import { estimateModelRequestMessageTokens } from '../../src/agent/request/projection.js'
 import {
@@ -53,6 +54,22 @@ function history(stateModel: string): ModelRequestMessage[]
     { role: 'user', content: 'files changed on disk' },
   ]
 }
+
+test('Anthropic caches the prompt and honors per-request effort and output limits', () =>
+{
+  const request = toAnthropicRequest(
+    {
+      model: MODEL,
+      messages: history(MODEL),
+      effort: 'max',
+      num_predict: 20_000,
+    },
+    'high'
+  )
+  assert.deepEqual(request.cache_control, { type: 'ephemeral' })
+  assert.equal(request.output_config?.effort, 'max')
+  assert.equal(request.max_tokens, 20_000)
+})
 
 test('leading system lifts, later system and tool results share one user turn', () =>
 {

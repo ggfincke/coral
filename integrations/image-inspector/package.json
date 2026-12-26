@@ -7,7 +7,7 @@
     "node": ">=24"
   },
   "scripts": {
-    "test": "node --test test/inspect-image.test.js"
+    "test": "node --test test/inspect-image.test.js test/limits.test.ts"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.2",
