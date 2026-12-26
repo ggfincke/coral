@@ -14,8 +14,10 @@ import {
   MAX_FROZEN_SUMMARIES,
   pruneToolResults as buildPrunedMessages,
   pruneToolResultsToTarget as buildPrunedMessagesToTarget,
+  shortenNewestResults,
   splitActiveTurn,
   splitForCompaction,
+  splitTurnsForDrop,
   type ActiveTurnSplitLimits,
   type CompactionConfig,
 } from './compaction.js'
@@ -35,8 +37,12 @@ import {
   type AttachmentReport,
 } from '../../types/attachments.js'
 import type { OllamaMessage } from '../../types/inference.js'
+import { syntheticKindOf } from '../../types/synthetic-messages.js'
 
 export const DEFAULT_MAX_HISTORY = 100
+// messages kept while the window is mostly empty, where a trim would only
+// make the model read its history again
+export const MAX_ROOMY_HISTORY = 300
 // a count trim drops to this many messages so the next one waits for real growth
 export const HISTORY_TRIM_WATERMARK = 70
 
@@ -87,8 +93,6 @@ export interface ConversationTransition
   afterStoredTokens: number
   beforeMessages: number
   afterMessages: number
-  prunedResults?: number
-  prunedThinking?: number
   removedToolResults?: number
   removedReasoning?: number
 }
@@ -104,6 +108,11 @@ export type PrepareConversationSummaryOptions =
     }
   | {
       mode: 'hard-fit'
+      // set to drop only the oldest turns; frozen summaries stay unless asked
+      drop?: Pick<
+        ActiveTurnSplitLimits,
+        'targetTokens' | 'replacementTokens'
+      > & { frozen: boolean }
     }
   | {
       mode: 'in-turn'
@@ -116,6 +125,9 @@ export interface PreparedConversationSummary
   messages: OllamaMessage[]
   // stored tokens an in-turn plan frees after its replacement allowance
   savedTokens: number
+  // stored tokens that leave before a summary is added; a Git snapshot that
+  // moves to a kept turn is not one of them
+  replacedTokens: number
 }
 
 export interface ConversationFinalizeResult
@@ -137,7 +149,6 @@ export type ConversationSummaryFailure =
   | {
       status: 'recorded'
       failureCount: number
-      transition?: ConversationTransition
     }
   | {
       status: 'stale'
@@ -191,6 +202,8 @@ interface SummaryPlanRecord
   // messages kept ahead of the summary; frozen for every mode but in-turn
   prefix: OllamaMessage[]
   toKeep: OllamaMessage[]
+  // surviving frozen summaries at the head of toKeep after a partial drop
+  keptFrozenCount: number
   // rounds an in-turn summary replaces
   droppedRounds: OllamaMessage[]
   activeMessage?: OllamaMessage
@@ -228,6 +241,8 @@ export class ConversationState
   private frozenPrefixLength = 1
   private activeAnchor?: ConversationMessageAnchor
   private compactFailureCount = 0
+  // stored tokens when repeated failures paused automatic summaries
+  private summariesPausedAt: number | null = null
   private compactionCount = 0
   private lastCompactedAt: string | null = null
   private undoStack: UndoTurn[] = []
@@ -339,6 +354,8 @@ export class ConversationState
     const previous = this.messages[0]
     if (previous?.role === 'system')
     {
+      // an unchanged prompt must not make a prepared undo or summary stale
+      if (previous.content === content) return
       this.messages[0] = replacement
       this.estimatedTokenCount +=
         estimateMessageTokens(replacement) - estimateMessageTokens(previous)
@@ -360,6 +377,7 @@ export class ConversationState
     )
     this.messages = [currentSystem, ...nonSystem]
     this.frozenPrefixLength = countFrozenPrefix(this.messages)
+    this.summariesPausedAt = null
     this.clearUndoRedoStacks()
     this.rebuildTokenEstimate()
     this.touch()
@@ -382,6 +400,7 @@ export class ConversationState
     const cleared = Math.max(this.messages.length - 1, 0)
     this.messages = [systemMessage]
     this.frozenPrefixLength = 1
+    this.summariesPausedAt = null
     this.clearUndoRedoStacks()
     this.rebuildTokenEstimate()
     this.touch()
@@ -398,7 +417,7 @@ export class ConversationState
       !Number.isInteger(startIndex) ||
       startIndex < this.frozenPrefixLength ||
       startIndex >= this.messages.length ||
-      this.messages[startIndex]?.role !== 'user'
+      !findUserTurnStarts(this.messages, this.undoStack).includes(startIndex)
     )
     {
       return null
@@ -415,6 +434,7 @@ export class ConversationState
   resetCompactionMetrics(): void
   {
     this.compactFailureCount = 0
+    this.summariesPausedAt = null
     this.compactionCount = 0
     this.lastCompactedAt = null
     this.touch()
@@ -427,6 +447,38 @@ export class ConversationState
   {
     this.undoStack = cloneUndoStack(undoStack).slice(-MAX_UNDO_TURNS)
     this.redoStack = cloneUndoStack(redoStack).slice(-MAX_UNDO_TURNS)
+    for (const turn of [...this.undoStack, ...this.redoStack])
+    {
+      const first = turn.messages[0]
+      if (
+        first &&
+        !first.syntheticKind &&
+        first.content === turn.userMessage &&
+        syntheticKindOf(first) === 'handoff'
+      )
+        first.displayContent = first.content
+    }
+    // a recorded turn opens w/ a typed prompt, so an untagged one that quotes a
+    // handoff was wrongly counted as frozen
+    for (const turn of this.undoStack)
+    {
+      if (
+        isUndoTurnAligned(this.messages, turn) &&
+        !this.messages[turn.startIndex]!.syntheticKind
+      )
+      {
+        const first = this.messages[turn.startIndex]!
+        if (syntheticKindOf(first) === 'handoff')
+          this.messages[turn.startIndex] = {
+            ...first,
+            displayContent: first.content,
+          }
+        this.frozenPrefixLength = Math.min(
+          this.frozenPrefixLength,
+          Math.max(turn.startIndex, 1)
+        )
+      }
+    }
     this.touch()
   }
 
@@ -442,9 +494,14 @@ export class ConversationState
 
     const message: OllamaMessage = { role: 'user', content }
     if (displayContent !== undefined) message.displayContent = displayContent
+    // generated handoffs never carry display text, so this keeps a typed one apart
+    else if (syntheticKindOf(message)) message.displayContent = content
     const anchor = Object.freeze({}) as ConversationMessageAnchor
     messageAnchors.set(anchor, { owner: this, message })
     this.activeAnchor = anchor
+    // a new turn gives the summarizer another chance
+    this.compactFailureCount = 0
+    this.summariesPausedAt = null
     this.messages.push(message)
     this.estimatedTokenCount += estimateMessageTokens(message)
     this.touch()
@@ -573,6 +630,7 @@ export class ConversationState
     let toSummarize: OllamaMessage[]
     let toKeep: OllamaMessage[]
     let savedTokens = 0
+    let keptFrozenCount = 0
 
     if (options.mode === 'hard-fit')
     {
@@ -581,9 +639,24 @@ export class ConversationState
       if (!activeMessage) return null
       const activeIndex = this.messages.indexOf(activeMessage)
       if (activeIndex <= 1) return null
-      prefix = [this.messages[0]!]
-      toSummarize = this.messages.slice(1, activeIndex)
-      toKeep = this.messages.slice(activeIndex)
+      let from = 1
+      let keepFrom = activeIndex
+      if (options.drop)
+      {
+        if (!options.drop.frozen) from = this.frozenPrefixLength
+        const split = splitTurnsForDrop(
+          this.messages,
+          from,
+          activeIndex,
+          options.drop
+        )
+        if (!split) return null
+        ;({ keepFrom, savedTokens } = split)
+      }
+      keptFrozenCount = Math.max(this.frozenPrefixLength - keepFrom, 0)
+      prefix = this.messages.slice(0, from)
+      toSummarize = this.messages.slice(from, keepFrom)
+      toKeep = this.messages.slice(keepFrom)
     }
     else if (options.mode === 'in-turn')
     {
@@ -662,6 +735,7 @@ export class ConversationState
       mode: options.mode,
       prefix,
       toKeep,
+      keptFrozenCount,
       droppedRounds: options.mode === 'in-turn' ? toSummarize : [],
       activeMessage: this.activeAnchor
         ? this.resolveAnchor(this.activeAnchor)
@@ -671,7 +745,24 @@ export class ConversationState
       removedToolResults: removed.removedToolResults,
       removedReasoning: removed.removedReasoning,
     })
-    return { plan, messages: cloneMessages(toSummarize), savedTokens }
+    return {
+      plan,
+      messages: cloneMessages(toSummarize),
+      savedTokens,
+      replacedTokens: this.replacedTokens(toSummarize),
+    }
+  }
+
+  private replacedTokens(messages: OllamaMessage[]): number
+  {
+    const newest = this.messages.findLast(
+      (message) => message.gitContext !== undefined
+    )
+    return estimateTotalTokens(
+      messages.map((message) =>
+        message === newest ? { ...message, gitContext: undefined } : message
+      )
+    )
   }
 
   // a manual summary replaces these arrays and clears undo before the
@@ -701,6 +792,8 @@ export class ConversationState
     }
   }
 
+  // replace planned messages w/ their summary. one inside the active turn
+  // leaves earlier turns in place, so their undo records survive
   commitSummary(
     plan: ConversationSummaryPlan,
     summary: string,
@@ -716,8 +809,9 @@ export class ConversationState
     if (!record) return { status: 'stale' }
 
     this.applySummary(record, summary)
-    this.clearUndoRedoStacks()
+    if (record.mode !== 'in-turn') this.clearUndoRedoStacks()
     if (record.mode !== 'manual') this.compactFailureCount = 0
+    this.summariesPausedAt = null
     this.recordSuccessfulCompaction(compactedAt)
     this.touch()
 
@@ -751,6 +845,7 @@ export class ConversationState
 
     this.applySummary(record, note)
     if (record.mode === 'hard-fit') this.clearUndoRedoStacks()
+    this.summariesPausedAt = null
     this.touch()
     return {
       status: 'committed',
@@ -766,9 +861,17 @@ export class ConversationState
     }
   }
 
+  // true until history grows by growthTokens past the last repeated failure
+  automaticSummariesPaused(growthTokens: number): boolean
+  {
+    return (
+      this.summariesPausedAt !== null &&
+      this.estimatedTokenCount < this.summariesPausedAt + growthTokens
+    )
+  }
+
   recordAutomaticSummaryFailure(
-    plan: ConversationSummaryPlan,
-    maxHistory = DEFAULT_MAX_HISTORY
+    plan: ConversationSummaryPlan
   ): ConversationSummaryFailure
   {
     const record = this.consumeCurrentSummaryPlan(plan)
@@ -779,39 +882,12 @@ export class ConversationState
     }
 
     this.compactFailureCount++
-    if (this.compactFailureCount < MAX_COMPACT_FAILURES)
+    if (this.compactFailureCount >= MAX_COMPACT_FAILURES)
     {
-      this.touch()
-      return {
-        status: 'recorded',
-        failureCount: this.compactFailureCount,
-      }
+      this.summariesPausedAt = this.estimatedTokenCount
     }
-
-    const trimmed = this.trimInternal(maxHistory, record.activeMessage)
-    this.compactFailureCount = 0
     this.touch()
-    if (trimmed.removedCount === 0)
-    {
-      return {
-        status: 'recorded',
-        failureCount: 0,
-      }
-    }
-    const transition = this.makeTransition(
-      'trimmed',
-      record.beforeStoredTokens,
-      record.beforeMessages,
-      {
-        removedToolResults: trimmed.removedToolResults,
-        removedReasoning: trimmed.removedReasoning,
-      }
-    )
-    return {
-      status: 'recorded',
-      failureCount: 0,
-      transition,
-    }
+    return { status: 'recorded', failureCount: this.compactFailureCount }
   }
 
   pruneToolResults(
@@ -829,20 +905,40 @@ export class ConversationState
     )
   }
 
+  // shorten the results of the newest round after the server refused them;
+  // false changes nothing, since no cut would free enough
+  shortenNewestResults(freeTokens: number): boolean
+  {
+    const shortened = shortenNewestResults(
+      this.messages,
+      freeTokens,
+      this.frozenPrefixLength
+    )
+    if (!shortened) return false
+    this.messages = shortened
+    this.rebuildTokenEstimate()
+    this.touch()
+    return true
+  }
+
   // prune one batch down to a stored-token target so the next prune waits for
   // real growth instead of rewriting mid-history every round
   pruneToolResultsToTarget(
     compactedAt: string,
-    targetStoredTokens: number
+    targetStoredTokens: number,
+    minFreedTokens = 0
   ): ConversationTransition | null
   {
-    return this.commitPrune(compactedAt, (messages, activeIndex) =>
-      buildPrunedMessagesToTarget(
-        messages,
-        targetStoredTokens,
-        this.frozenPrefixLength,
-        activeIndex
-      )
+    return this.commitPrune(
+      compactedAt,
+      (messages, activeIndex) =>
+        buildPrunedMessagesToTarget(
+          messages,
+          targetStoredTokens,
+          this.frozenPrefixLength,
+          activeIndex
+        ),
+      minFreedTokens
     )
   }
 
@@ -851,7 +947,8 @@ export class ConversationState
     build: (
       messages: OllamaMessage[],
       activeIndex: number
-    ) => ReturnType<typeof buildPrunedMessages>
+    ) => ReturnType<typeof buildPrunedMessages>,
+    minFreedTokens = 0
   ): ConversationTransition | null
   {
     const beforeStoredTokens = this.estimatedTokenCount
@@ -868,19 +965,17 @@ export class ConversationState
       activeIndex
     )
     if (prunedCount === 0 && prunedThinking === 0) return null
+    const freed = beforeStoredTokens - estimateTotalTokens(prunedMessages)
+    if (freed < minFreedTokens) return null
 
     this.messages = prunedMessages
     this.rebuildTokenEstimate()
     this.recordSuccessfulCompaction(compactedAt)
     this.touch()
-    return {
-      ...this.makeTransition('pruned', beforeStoredTokens, beforeMessages, {
-        removedToolResults: prunedCount,
-        removedReasoning: prunedThinking,
-      }),
-      prunedResults: prunedCount,
-      prunedThinking,
-    }
+    return this.makeTransition('pruned', beforeStoredTokens, beforeMessages, {
+      removedToolResults: prunedCount,
+      removedReasoning: prunedThinking,
+    })
   }
 
   // drop the oldest live turns down to maxHistory, cutting at a turn start;
@@ -956,10 +1051,12 @@ export class ConversationState
     if (record.kind === 'undo')
     {
       if (this.undoStack.at(-1) !== record.turn) return { status: 'stale' }
-      const removedMessages = this.messages.length - record.turn.startIndex
+      const removed = this.messages.slice(record.turn.startIndex)
       this.messages = this.messages.slice(0, record.turn.startIndex)
       const undone = this.undoStack.pop()!
-      const redo = cloneUndoTurn(undone)
+      // the record still holds what a prune took out of the turn since, so redo
+      // restores the messages as they were just now
+      const redo = cloneUndoTurn({ ...undone, messages: removed })
       redo.startIndex = this.messages.length
       redo.endIndex = this.messages.length + redo.messages.length
       this.redoStack.push(redo)
@@ -969,7 +1066,7 @@ export class ConversationState
       return {
         status: 'committed',
         kind: 'undo',
-        removedMessages,
+        removedMessages: removed.length,
       } as ConversationReplayCommit<Kind>
     }
 
@@ -1063,7 +1160,9 @@ export class ConversationState
         summary,
         record.toKeep
       )
-      this.frozenPrefixLength = record.prefix.length + 1
+      // keep surviving frozen summaries inside the protected prefix
+      this.frozenPrefixLength =
+        record.prefix.length + 1 + record.keptFrozenCount
     }
     this.rehomeGitContext(gitContext)
     this.rebuildTokenEstimate()
@@ -1148,7 +1247,9 @@ export class ConversationState
       return
     }
     const live = this.messages.slice(this.frozenPrefixLength)
-    const holder = live.find((message) => message.role === 'user')
+    const holder = live.find(
+      (message) => message.role === 'user' && !syntheticKindOf(message)
+    )
     if (!holder) return
     // a hard fit can leave the active request as the first live user message.
     // keep its identity while leaving saved manual rollback messages untouched

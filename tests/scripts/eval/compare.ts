@@ -30,11 +30,13 @@ export interface CompareOptions
 const METADATA_FIELDS: Record<keyof RunMetadata, true> = {
   coral: true,
   ollamaVersion: true,
+  nodeVersion: true,
   server: true,
   hardware: true,
   set: true,
   taskSet: true,
   tasks: true,
+  tools: true,
   reps: true,
   think: true,
   sampling: true,
@@ -245,16 +247,19 @@ function padRight(s: string, width: number): string
 // both pass rates w/ their ranges, & whether the runs can tell them apart
 function formatScoreChange(
   before: PassScore | null,
-  after: PassScore | null
+  after: PassScore | null,
+  pinned: boolean
 ): string
 {
-  return `${formatScore(before)} -> ${formatScore(after)} ${scoreVerdict(before, after)}`
+  const verdict = pinned ? 'n/a' : scoreVerdict(before, after)
+  return `${formatScore(before, pinned)} -> ${formatScore(after, pinned)} ${verdict}`
 }
 
 // one line per task; refused reports aside, both sides ran the same tasks
 function formatModelComparison(
   [before, after]: ModelPair,
-  set: TaskSet
+  set: TaskSet,
+  pinned: boolean
 ): string[]
 {
   const afterTasks = new Map(after.results.map((t) => [t.taskId, t]))
@@ -266,7 +271,7 @@ function formatModelComparison(
 
   const lines = [
     `${name}  ` +
-      `${SCORE_LABELS[set]} ${formatScoreChange(before.score, after.score)}  ` +
+      `${SCORE_LABELS[set]} ${formatScoreChange(before.score, after.score, pinned)}  ` +
       `cleanliness ${deltaPct(before.meanCleanliness, after.meanCleanliness)}  ` +
       `tok/s ${deltaNum(before.meanTokensPerSecond, after.meanTokensPerSecond, '')}`,
   ]
@@ -277,7 +282,7 @@ function formatModelComparison(
     const b = taskFigures(afterTasks.get(task.taskId)!)
     lines.push(
       `  ${padRight(task.taskId, idWidth)}  ` +
-        `pass ${formatScoreChange(a.score, b.score)}  ` +
+        `pass ${formatScoreChange(a.score, b.score, pinned)}  ` +
         `clean ${deltaPct(a.cleanliness, b.cleanliness)}  ` +
         `wall ${deltaNum(a.wallMs, b.wallMs, 'ms')}  ` +
         `prompt ${deltaNum(a.promptTokens, b.promptTokens, ' tok')}  ` +
@@ -297,9 +302,10 @@ export function formatComparison(
   options: CompareOptions
 ): string
 {
+  const pinned = before.metadata.sampling === 'pinned'
   const body = pairModels(before, after, options).flatMap((pair, i) => [
     ...(i > 0 ? [''] : []),
-    ...formatModelComparison(pair, before.metadata.set),
+    ...formatModelComparison(pair, before.metadata.set, pinned),
   ])
 
   return [

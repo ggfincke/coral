@@ -50,6 +50,14 @@ def _ripgrep(work: Path) -> Path:
     return work / "tools" / "bin" / "rg"
 
 
+# return Coral's build folder. Docker would create a missing one, owned by root
+def _built_coral() -> Path:
+    dist = CORAL_ROOT / "dist"
+    if not (dist / "cli" / "main.js").is_file():
+        raise SystemExit("Coral is not built. Run npm run build first.")
+    return dist
+
+
 # return the mounts for Node, ripgrep, and Coral's own build
 def tool_mounts(work: Path) -> dict[Path, str]:
     node = shutil.which("node")
@@ -58,26 +66,34 @@ def tool_mounts(work: Path) -> dict[Path, str]:
     )
     if not node or not atomic:
         raise SystemExit("The pilot needs Node and libatomic.so.1 on this machine.")
+    if not _ripgrep(work).is_file():
+        raise SystemExit("ripgrep is missing. Run the prepare command first.")
+    if not (CORAL_ROOT / "node_modules").is_dir() or not (
+        CORAL_ROOT / "package.json"
+    ).is_file():
+        raise SystemExit("Coral has no node_modules. Run npm ci first.")
     app = "/opt/coral/app"
     return {
         Path(node).resolve(): "/opt/coral/node",
         atomic.resolve(): "/opt/coral/libatomic.so.1",
         _ripgrep(work).parent: "/opt/coral/bin",
-        CORAL_ROOT / "dist": f"{app}/dist",
+        _built_coral(): f"{app}/dist",
         CORAL_ROOT / "node_modules": f"{app}/node_modules",
         CORAL_ROOT / "package.json": f"{app}/package.json",
     }
 
 
-# expose Ollama as a socket in the yielded folder, for one run
+# expose Ollama as a socket in the yielded folder, for one run & one model
 @contextlib.contextmanager
-def ollama_socket() -> Iterator[Path]:
+def ollama_socket(model: str) -> Iterator[Path]:
     # socket paths are limited to about 100 bytes, so stay out of the work folder
     root = os.environ.get("XDG_RUNTIME_DIR") or None
     with tempfile.TemporaryDirectory(prefix="coral-swe-", dir=root) as folder:
         relay = subprocess.Popen(
-            ["node", ASSETS / "relay.mjs", f"{folder}/ollama.sock", OLLAMA],
+            ["node", ASSETS / "relay.mjs", f"{folder}/ollama.sock", OLLAMA, model],
             stdout=subprocess.PIPE,
+            # Ctrl+C must not cut Ollama off before the agent is stopped
+            start_new_session=True,
         )
         try:
             if not relay.stdout or not relay.stdout.readline():
@@ -85,7 +101,11 @@ def ollama_socket() -> Iterator[Path]:
             yield Path(folder)
         finally:
             relay.terminate()
-            relay.wait()
+            try:
+                relay.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                relay.kill()
+                relay.wait()
 
 
 def ollama_get(path: str) -> dict:
@@ -93,8 +113,9 @@ def ollama_get(path: str) -> dict:
         return json.load(reply)
 
 
-# return Coral's commit, marked when the checkout has changes
+# return Coral's source tree, marked when it has changes, & a hash of the build
 def coral_revision() -> str:
+    build = _build_hash(_built_coral())
 
     def git(*args: str) -> str:
         done = subprocess.run(
@@ -105,6 +126,19 @@ def coral_revision() -> str:
         )
         return done.stdout.strip()
 
-    # only the shipped source decides how the agent behaves
     dirty = git("status", "--porcelain", "--", "src", "package-lock.json")
-    return git("rev-parse", "HEAD:src") + ("+dirty" if dirty else "")
+    source = git("rev-parse", "HEAD:src") + ("+dirty" if dirty else "")
+    return f"{source} dist:{build}"
+
+
+# the containers run dist, which can be older than src or hold uncommitted work
+def _build_hash(dist: Path) -> str:
+    digest = hashlib.sha256()
+    files = sorted(path for path in dist.rglob("*") if path.is_file())
+    for path in [*files, CORAL_ROOT / "package.json", CORAL_ROOT / "package-lock.json"]:
+        if not path.is_file():
+            continue
+        name = path.relative_to(CORAL_ROOT).as_posix()
+        content = hashlib.sha256(path.read_bytes()).hexdigest()
+        digest.update(f"{name}\0{content}\n".encode())
+    return digest.hexdigest()[:16]

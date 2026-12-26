@@ -22,6 +22,9 @@ export const MAX_HISTORY_ENTRIES = 500
 const HISTORY_READ_CHUNK_BYTES = 64 * 1024
 // cap one row so a missing delimiter cannot make the reverse scan unbounded
 const MAX_HISTORY_RECORD_BYTES = 1024 * 1024
+// cap backward scans on damaged history files so startup stays responsive
+const MAX_HISTORY_SCAN_BYTES = 8 * 1024 * 1024
+const MAX_HISTORY_INVALID_LINES = 5_000
 
 export interface HistoryEntry
 {
@@ -44,11 +47,11 @@ export interface NavigationResult
   text: string | null
 }
 
-function parseHistoryLine(line: Buffer): HistoryEntry | undefined
+function parseHistoryText(trimmed: string): HistoryEntry | undefined
 {
-  if (line.length === 0) return undefined
+  if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return undefined
 
-  const parsed = tryParseJson(line.toString('utf-8').trim())
+  const parsed = tryParseJson(trimmed)
   if (!isPlainObject(parsed)) return undefined
 
   if (typeof parsed.text !== 'string' || typeof parsed.timestamp !== 'number')
@@ -83,6 +86,11 @@ export function loadHistory(): HistoryEntry[]
   let segments: Buffer[] = []
   let recordBytes = 0
   let recordTooLarge = false
+  let invalidLines = 0
+
+  const done = (): boolean =>
+    newestFirst.length >= MAX_HISTORY_ENTRIES ||
+    invalidLines >= MAX_HISTORY_INVALID_LINES
 
   const addSegment = (segment: Buffer): void =>
   {
@@ -100,10 +108,21 @@ export function loadHistory(): HistoryEntry[]
 
   const finishRecord = (): void =>
   {
-    if (!recordTooLarge)
+    if (recordTooLarge)
     {
-      const entry = parseHistoryLine(Buffer.concat(segments, recordBytes))
-      if (entry) newestFirst.push(entry)
+      invalidLines += 1
+    }
+    else if (recordBytes > 0)
+    {
+      const trimmed = Buffer.concat(segments, recordBytes)
+        .toString('utf-8')
+        .trim()
+      if (trimmed.length > 0)
+      {
+        const entry = parseHistoryText(trimmed)
+        if (entry) newestFirst.push(entry)
+        else invalidLines += 1
+      }
     }
     segments = []
     recordBytes = 0
@@ -112,10 +131,15 @@ export function loadHistory(): HistoryEntry[]
 
   try
   {
-    let position = fstatSync(fd).size
-    while (position > 0 && newestFirst.length < MAX_HISTORY_ENTRIES)
+    const fileSize = fstatSync(fd).size
+    const minPosition = Math.max(0, fileSize - MAX_HISTORY_SCAN_BYTES)
+    let position = fileSize
+    while (position > minPosition && !done())
     {
-      const bytesToRead = Math.min(HISTORY_READ_CHUNK_BYTES, position)
+      const bytesToRead = Math.min(
+        HISTORY_READ_CHUNK_BYTES,
+        position - minPosition
+      )
       position -= bytesToRead
       const chunk = Buffer.allocUnsafe(bytesToRead)
       const bytesRead = readSync(fd, chunk, 0, bytesToRead, position)
@@ -127,21 +151,17 @@ export function loadHistory(): HistoryEntry[]
 
         addSegment(chunk.subarray(index + 1, segmentEnd))
         finishRecord()
-        if (newestFirst.length >= MAX_HISTORY_ENTRIES) break
+        if (done()) break
         segmentEnd = index
       }
 
-      if (newestFirst.length < MAX_HISTORY_ENTRIES)
+      if (!done())
       {
         addSegment(chunk.subarray(0, segmentEnd))
       }
     }
 
-    if (
-      position === 0 &&
-      newestFirst.length < MAX_HISTORY_ENTRIES &&
-      (recordBytes > 0 || recordTooLarge)
-    )
+    if (position === 0 && !done() && (recordBytes > 0 || recordTooLarge))
     {
       finishRecord()
     }
@@ -161,11 +181,15 @@ export function loadHistory(): HistoryEntry[]
 // append one complete JSONL record through a private O_APPEND descriptor
 export function appendHistoryEntry(entry: HistoryEntry): void
 {
+  const row = JSON.stringify(entry)
+  // the loader skips such a row, so it would only grow the file
+  if (Buffer.byteLength(row) > MAX_HISTORY_RECORD_BYTES) return
+
   const path = historyPath()
   ensureParentDir(path)
   // begin every record with a delimiter so a crash-truncated tail cannot absorb
   // the next append into one corrupt JSONL row
-  const record = Buffer.from(`\n${JSON.stringify(entry)}\n`, 'utf-8')
+  const record = Buffer.from(`\n${row}\n`, 'utf-8')
   const fd = openSync(
     path,
     constants.O_APPEND | constants.O_CREAT | constants.O_WRONLY,
@@ -193,7 +217,7 @@ export function appendHistoryEntry(entry: HistoryEntry): void
 
 // navigate up (older) in history
 export function computeNavigateUp(
-  entries: HistoryEntry[],
+  entries: readonly HistoryEntry[],
   currentIndex: number,
   currentInput: string,
   currentDraft: string
@@ -232,7 +256,7 @@ export function computeNavigateUp(
 
 // navigate down (newer) in history
 export function computeNavigateDown(
-  entries: HistoryEntry[],
+  entries: readonly HistoryEntry[],
   currentIndex: number,
   draft: string
 ): NavigationResult

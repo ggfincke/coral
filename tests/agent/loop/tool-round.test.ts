@@ -6,6 +6,9 @@ import {
   rejectionError,
 } from '../../../src/agent/loop/tool-round.js'
 import { strict as assert } from 'node:assert'
+import { existsSync } from 'node:fs'
+import { mkdir, readFile } from 'node:fs/promises'
+import { join } from 'node:path'
 import { test } from 'node:test'
 import type { CodeIntelService } from '../../../src/lsp/contracts.js'
 import { ToolCatalog } from '../../../src/tools/catalog.js'
@@ -15,6 +18,7 @@ import type {
   ToolCallPresentation,
   ToolExecutionContext,
 } from '../../../src/tools/tool.js'
+import { writeTool } from '../../../src/tools/write.js'
 import { AgentTodoState } from '../../../src/agent/state/todos.js'
 import { DoomLoopDetector } from '../../../src/agent/loop/doom-loop.js'
 import {
@@ -25,6 +29,7 @@ import {
 import { estimateModelRequestMessageTokens } from '../../../src/agent/request/projection.js'
 import type { ToolPermissions } from '../../../src/config/permissions.js'
 import { MALFORMED_TOOL_ARGUMENTS_KEY } from '../../../src/types/inference.js'
+import { withDeadline } from '../../helpers/deadline.js'
 import { makeTempDirPool } from '../../helpers/temp.js'
 
 const { tempDir } = makeTempDirPool()
@@ -339,10 +344,13 @@ test('ToolRoundExecutor preserves catalog, batching, effects, and callback-failu
   assert.deepEqual(results, ['search_code', 'search_code', 'bash'])
   assert.equal(calls[2]?.presentation, approvalPresentation)
   assert.equal(execution.outcome.toolResults.length, 3)
-  assert.deepEqual(execution.outcome.effects.editDiffs, [
-    'first diff',
-    'approved diff',
-  ])
+  assert.deepEqual(
+    execution.outcome.effects.editDiffs.map(({ path, diff }) => [path, diff]),
+    [
+      ['first.ts', 'first diff'],
+      ['second.ts', 'approved diff'],
+    ]
+  )
   assert.deepEqual(
     execution.outcome.effects.fileChanges.map((change) => change.path),
     ['first.ts', 'second.ts']
@@ -453,10 +461,13 @@ test('ToolRoundExecutor stages every parallel mutation before result callbacks',
   assert.deepEqual(callIds, [0, 1])
   assert.deepEqual(resultIds, [0])
   assert.equal(execution.outcome.toolResults.length, 2)
-  assert.deepEqual(execution.outcome.effects.editDiffs, [
-    'first diff',
-    'second diff',
-  ])
+  assert.deepEqual(
+    execution.outcome.effects.editDiffs.map(({ path, diff }) => [path, diff]),
+    [
+      ['first.ts', 'first diff'],
+      ['second.ts', 'second diff'],
+    ]
+  )
   assert.deepEqual(
     execution.outcome.effects.fileChanges.map((change) => change.path),
     ['first.ts', 'second.ts']
@@ -542,7 +553,10 @@ test('ToolRoundExecutor isolates validator failures and records a final-call abo
   assert.equal(execution.outcome.toolResults.length, 2)
   assert.match(execution.outcome.toolResults[0]!.content, /validator exploded/)
   assert.equal(execution.outcome.toolResults[1]!.content, 'successful sibling')
-  assert.deepEqual(execution.outcome.effects.editDiffs, ['successful diff'])
+  assert.deepEqual(
+    execution.outcome.effects.editDiffs.map(({ path, diff }) => [path, diff]),
+    [['success.ts', 'successful diff']]
+  )
   assert.deepEqual(execution.outcome.effects.fileChanges, [
     { path: 'success.ts', before: 'old', after: 'new' },
   ])
@@ -730,3 +744,320 @@ test('rejection reasons are sanitized, flattened, capped, and quoted after a sta
     'Tool call rejected by user: "use rg instead". Adjust your approach to follow this feedback instead of retrying the same call.'
   )
 })
+
+function writeCall(path: string, content = 'must not land\n')
+{
+  return {
+    type: 'function' as const,
+    function: { name: 'write_file', arguments: { path, content } },
+  }
+}
+
+test('ToolRoundExecutor gates protected and outside-workspace writes with flags before disk effects', async () =>
+{
+  const cwd = await tempDir('coral-tool-round-write-policy-')
+  const outside = await tempDir('coral-tool-round-write-outside-')
+  await mkdir(join(cwd, '.git', 'hooks'), { recursive: true })
+
+  const hook = join(cwd, '.git', 'hooks', 'pre-commit')
+  const policyFile = join(cwd, '.coral.json')
+  const declinedOutside = join(outside, 'declined.txt')
+  const approvedOutside = join(outside, 'approved.txt')
+  const safe = join(cwd, 'ok.txt')
+
+  const catalog = new ToolCatalog({ trustedTools: [writeTool] })
+  const executor = createExecutor(cwd, { write_file: 'always_allow' })
+  const round = executor.prepare(
+    [
+      writeCall(hook, '#!/bin/sh\necho bad\n'),
+      writeCall(policyFile, '{"permissions":{}}\n'),
+      writeCall(declinedOutside, 'blocked\n'),
+      writeCall(approvedOutside, 'approved outside\n'),
+      writeCall(safe, 'safe\n'),
+    ],
+    catalog
+  )
+
+  const approvals: Array<{
+    path: string
+    promoted: boolean | undefined
+    protectedPath: boolean | undefined
+    existedBeforeApproval: boolean
+  }> = []
+
+  const execution = await executor.execute({
+    model: 'test-model',
+    round,
+    allowance: allowanceFor(round),
+    doomLoop: new DoomLoopDetector(),
+    events: {
+      onToolCall()
+      {},
+      onToolApproval(
+        _name,
+        args,
+        _presentation,
+        _callId,
+        promoted,
+        protectedPath
+      )
+      {
+        const path = String(args.path)
+        approvals.push({
+          path,
+          promoted,
+          protectedPath,
+          existedBeforeApproval: existsSync(path),
+        })
+        return Promise.resolve(path === approvedOutside)
+      },
+      onToolResult()
+      {},
+    },
+  })
+
+  assert.equal(execution.status, 'settled')
+  assert.deepEqual(approvals, [
+    {
+      path: hook,
+      promoted: false,
+      protectedPath: true,
+      existedBeforeApproval: false,
+    },
+    {
+      path: policyFile,
+      promoted: false,
+      protectedPath: true,
+      existedBeforeApproval: false,
+    },
+    {
+      path: declinedOutside,
+      promoted: true,
+      protectedPath: false,
+      existedBeforeApproval: false,
+    },
+    {
+      path: approvedOutside,
+      promoted: true,
+      protectedPath: false,
+      existedBeforeApproval: false,
+    },
+  ])
+  assert.equal(existsSync(hook), false)
+  assert.equal(existsSync(policyFile), false)
+  assert.equal(existsSync(declinedOutside), false)
+  assert.match(execution.outcome.toolResults[0]?.content ?? '', /rejected/i)
+  assert.match(execution.outcome.toolResults[1]?.content ?? '', /rejected/i)
+  assert.match(execution.outcome.toolResults[2]?.content ?? '', /rejected/i)
+  assert.equal(await readFile(approvedOutside, 'utf-8'), 'approved outside\n')
+  assert.equal(await readFile(safe, 'utf-8'), 'safe\n')
+})
+
+test('ToolRoundExecutor stops subsequent tool dispatch when cancelled during an earlier tool', async () =>
+{
+  const cwd = await tempDir('coral-tool-round-cancel-next-')
+  const late = join(cwd, 'late.txt')
+  const firstEntered = Promise.withResolvers<void>()
+  const releaseFirst = Promise.withResolvers<void>()
+  const bashTool: Tool = {
+    name: 'bash',
+    description: 'gated bash fixture',
+    parameters: { type: 'object', properties: {} },
+    async execute()
+    {
+      firstEntered.resolve()
+      await releaseFirst.promise
+      return { output: 'first finished' }
+    },
+  }
+  const catalog = new ToolCatalog({ trustedTools: [bashTool, writeTool] })
+  const executor = createExecutor(cwd, {
+    bash: 'always_allow',
+    write_file: 'always_allow',
+  })
+  const round = executor.prepare(
+    [
+      { type: 'function', function: { name: 'bash', arguments: {} } },
+      {
+        type: 'function',
+        function: {
+          name: 'write_file',
+          arguments: { path: late, content: 'should not write\n' },
+        },
+      },
+    ],
+    catalog
+  )
+
+  const controller = new AbortController()
+  const calls: string[] = []
+  const started: number[] = []
+  const results: string[] = []
+  const skipped: Array<{ name: string; id: number; error: string }> = []
+
+  const run = executor.execute({
+    model: 'test-model',
+    round,
+    allowance: allowanceFor(round),
+    doomLoop: new DoomLoopDetector(),
+    signal: controller.signal,
+    events: {
+      onToolCall(name)
+      {
+        calls.push(name)
+      },
+      onToolStart(id)
+      {
+        started.push(id)
+      },
+      onToolApproval()
+      {
+        return Promise.resolve(true)
+      },
+      onToolResult(name)
+      {
+        results.push(name)
+      },
+      onToolSkipped(name, _args, id, error)
+      {
+        skipped.push({ name, id, error })
+      },
+    },
+  })
+
+  try
+  {
+    await withDeadline(firstEntered.promise, 'the first tool')
+  }
+  finally
+  {
+    controller.abort()
+    releaseFirst.resolve()
+  }
+  const execution = await withDeadline(run, 'the interrupted tool round')
+
+  assert.equal(execution.status, 'settled')
+  assert.equal(execution.outcome.aborted, true)
+  assert.deepEqual(calls, ['bash'])
+  assert.deepEqual(started, [0])
+  assert.deepEqual(results, ['bash'])
+  assert.deepEqual(skipped, [
+    { name: 'write_file', id: 1, error: 'Tool call interrupted' },
+  ])
+  assert.equal(existsSync(late), false)
+  assert.equal(execution.outcome.toolResults.length, 2)
+  assert.equal(execution.outcome.toolResults[0]?.content, 'first finished')
+  assert.match(execution.outcome.toolResults[1]?.content ?? '', /interrupted/i)
+})
+
+for (const boundary of [
+  'serial call',
+  'parallel call',
+  'start',
+  'approval',
+] as const)
+{
+  test(`ToolRoundExecutor stops before execution on abort at ${boundary}`, async () =>
+  {
+    const cwd = await tempDir('coral-round-cancel-')
+    const targets = [join(cwd, 'first.txt'), join(cwd, 'second.txt')]
+    const parallel = boundary === 'parallel call'
+    let executions = 0
+    const search: Tool = {
+      name: 'search_code',
+      description: 'parallel abort fixture',
+      parameters: { type: 'object', properties: {} },
+      parallelSafe: true,
+      async execute()
+      {
+        executions++
+        return { output: 'unexpected' }
+      },
+    }
+    const executor = createExecutor(cwd, {
+      search_code: 'always_allow',
+      write_file: boundary === 'start' ? 'always_allow' : 'require_approval',
+    })
+    const catalog = new ToolCatalog({
+      trustedTools: [parallel ? search : writeTool],
+    })
+    const round = executor.prepare(
+      targets.map((path) =>
+        parallel
+          ? {
+              type: 'function' as const,
+              function: { name: search.name, arguments: {} },
+            }
+          : writeCall(path)
+      ),
+      catalog
+    )
+    const controller = new AbortController()
+    const calls: number[] = []
+    const started: number[] = []
+    const results: Array<{ id: number; error: string | undefined }> = []
+    const skipped: number[] = []
+    let approvals = 0
+    const approvalEntered = Promise.withResolvers<void>()
+    const approval = Promise.withResolvers<boolean>()
+
+    const run = executor.execute({
+      model: 'test-model',
+      round,
+      allowance: allowanceFor(round),
+      doomLoop: new DoomLoopDetector(),
+      signal: controller.signal,
+      events: {
+        onToolCall(_name, _args, id)
+        {
+          calls.push(id)
+          if (boundary === 'serial call' || parallel) controller.abort()
+        },
+        onToolStart(id)
+        {
+          started.push(id)
+          if (boundary === 'start') controller.abort()
+        },
+        onToolApproval()
+        {
+          approvals++
+          approvalEntered.resolve()
+          return approval.promise
+        },
+        onToolResult(_name, _result, error, id)
+        {
+          results.push({ id, error })
+        },
+        onToolSkipped(_name, _args, id)
+        {
+          skipped.push(id)
+        },
+      },
+    })
+    if (boundary === 'approval')
+    {
+      await withDeadline(approvalEntered.promise, 'write approval')
+      // raceAbort has already subscribed. abort after it accepts the reply
+      // but before dispatch resumes to execute the approved write
+      const aborted = approval.promise.then(() => controller.abort())
+      approval.resolve(true)
+      await aborted
+    }
+    const execution = await withDeadline(run, 'interrupted tool settlement')
+    assert.equal(execution.status, 'settled')
+    assert.equal(execution.outcome.aborted, true)
+    assert.equal(approvals, boundary === 'approval' ? 1 : 0)
+    assert.deepEqual(started, boundary === 'start' ? [0] : [])
+    if (boundary === 'start')
+    {
+      assert.deepEqual(calls, [0])
+      assert.deepEqual(results, [{ id: 0, error: 'Tool call interrupted' }])
+      assert.deepEqual(skipped, [1])
+    }
+    assert.equal(executions, 0)
+    for (const path of targets) assert.equal(existsSync(path), false)
+    assert.equal(execution.outcome.toolResults.length, 2)
+    for (const result of execution.outcome.toolResults)
+      assert.match(result.content, /interrupted/i)
+  })
+}

@@ -3,10 +3,42 @@
 
 import chalk from 'chalk'
 import { lexer, type Token, type Tokens } from 'marked'
+import stripAnsi from 'strip-ansi'
 import { highlightCode } from './code-highlight.js'
-import { codeSpanStyle, headingStyle, style } from '../theme.js'
-import { expandTabs, padEnd, visibleWidth } from '../wrap.js'
+import { band, rule } from '../paint.js'
+import {
+  activeFills,
+  codeSpanStyle,
+  colorStyle,
+  headingStyle,
+  style,
+} from '../theme.js'
+import {
+  expandTabs,
+  foldExact,
+  padEnd,
+  truncateLine,
+  visibleWidth,
+} from '../wrap.js'
 import { sanitizeUntrustedText } from './sanitize.js'
+
+// nested blocks stop shrinking here, however deep the lists go
+const MIN_WIDTH = 8
+// holds a code span's padding to its text while wrapping; plain spaces again
+// in the output, so copied text & search never see it
+const SPAN_PAD = '\u00a0'
+
+// foldExact for prose: the space behind a full row must not indent the next
+export function foldText(text: string, width: number): string[]
+{
+  return text
+    .split('\n')
+    .flatMap((line) =>
+      foldExact(line, width).map((row, index) =>
+        index > 0 && stripAnsi(row).startsWith(' ') ? row.replace(' ', '') : row
+      )
+    )
+}
 
 function prefixLines(
   lines: string[],
@@ -21,8 +53,40 @@ function prefixLines(
   })
 }
 
+const ENTITIES: Record<string, string> = {
+  lt: '<',
+  gt: '>',
+  amp: '&',
+  quot: '"',
+  nbsp: '\u00a0',
+}
+
 // marked decodes numeric character references (`&#27;`) after the source was
-// sanitized, so decoded leaves are sanitized again before they are styled
+// sanitized, so decoded leaves are sanitized again before they are styled; it
+// leaves named ones to an html renderer
+function proseText(text: string): string
+{
+  return sanitizeUntrustedText(
+    text.replace(
+      /&(lt|gt|amp|quot|nbsp);/g,
+      (_, name: string) => ENTITIES[name]!
+    )
+  )
+}
+
+// w/o any styles the source marks are all that sets a span apart
+function strikethrough(text: string): string
+{
+  return chalk.level === 0 ? `~~${text}~~` : chalk.strikethrough(text)
+}
+
+function codeSpan(text: string): string
+{
+  return chalk.level === 0
+    ? `\`${text}\``
+    : codeSpanStyle()(`${SPAN_PAD}${text}${SPAN_PAD}`)
+}
+
 function renderInline(tokens: Token[] | undefined): string
 {
   if (!tokens?.length) return ''
@@ -36,7 +100,7 @@ function renderInline(tokens: Token[] | undefined): string
       case 'text':
         output += token.tokens?.length
           ? renderInline(token.tokens)
-          : sanitizeUntrustedText(token.text)
+          : proseText(token.text)
         break
       case 'escape':
         output += sanitizeUntrustedText(token.text)
@@ -48,25 +112,25 @@ function renderInline(tokens: Token[] | undefined): string
         output += chalk.italic(renderInline(token.tokens))
         break
       case 'del':
-        output += chalk.strikethrough(renderInline(token.tokens))
+        output += strikethrough(renderInline(token.tokens))
         break
       case 'codespan':
-        output += codeSpanStyle()(` ${token.text} `)
+        output += codeSpan(token.text)
         break
       case 'link':
       {
-        const href = sanitizeUntrustedText(token.href)
+        const href = proseText(token.href)
         const label = renderInline(token.tokens) || href
         const renderedLabel = style('user').underline(label)
         output +=
           label === href
             ? renderedLabel
-            : `${renderedLabel}${chalk.dim(` (${href})`)}`
+            : `${renderedLabel}${style('muted')(` (${href})`)}`
         break
       }
       case 'image':
         output += style('accent')(
-          `[image: ${sanitizeUntrustedText(token.text || token.href)}]`
+          `[image: ${proseText(token.text || token.href)}]`
         )
         break
       case 'br':
@@ -86,38 +150,118 @@ function renderInline(tokens: Token[] | undefined): string
   return output
 }
 
-function renderTable(token: Tokens.Table, indent: number): string[]
+const padSpans = (text: string): string => text.replaceAll(SPAN_PAD, ' ')
+
+function inlineRows(tokens: Token[] | undefined, width: number): string[]
 {
-  const pad = ' '.repeat(indent)
-  const header = token.header.map((cell) => renderInline(cell.tokens))
-  const rows = token.rows.map((row) =>
-    row.map((cell) => renderInline(cell.tokens))
-  )
-  const widths = header.map((cell, index) =>
+  return foldText(renderInline(tokens), width).map(padSpans)
+}
+
+function maxRowWidth(rows: readonly string[]): number
+{
+  let max = 0
+  for (const row of rows)
   {
-    const cellWidths = rows.map((row) => visibleWidth(row[index] ?? ''))
-    return Math.max(visibleWidth(cell), ...cellWidths, 1)
-  })
+    const width = visibleWidth(row)
+    if (width > max) max = width
+  }
+  return max
+}
 
-  const separator = chalk.dim(
-    widths.map((width) => '─'.repeat(width)).join('─┼─')
+function renderHeading(token: Tokens.Heading, width: number): string[]
+{
+  const ink = headingStyle(token.depth)
+  const rows = inlineRows(token.tokens, width)
+  const heading = rows.map((row) => ink(row))
+  if (token.depth > 2) return heading
+  const underline = '▔'.repeat(maxRowWidth(rows))
+  return [...heading, style('stem')(underline)]
+}
+
+// long lines wrap inside the outline, so nothing is cut
+function renderCode(token: Tokens.Code, width: number): string[]
+{
+  const line = style('muted')
+  const inner = Math.max(width - 4, 1)
+  const lang = truncateLine(
+    expandTabs(token.lang || 'code'),
+    Math.max(width - 6, 1)
   )
-  const renderRow = (cells: string[]) =>
-    pad +
-    cells
-      .map((cell, index) => padEnd(cell, widths[index] ?? 1))
-      .join(chalk.dim(' │ '))
-
+  // a title or options may follow the language
+  const language = /\S+/.exec(token.lang ?? '')?.[0]
+  const fill = '─'.repeat(Math.max(width - 5 - visibleWidth(lang), 0))
   return [
-    renderRow(header.map((cell) => chalk.bold(cell))),
-    pad + separator,
-    ...rows.map(renderRow),
+    `${line('╭─')} ${style('code')(lang)} ${line(`${fill}╮`)}`,
+    ...highlightCode(expandTabs(token.text), language)
+      .split('\n')
+      .flatMap((row) => foldExact(row, inner))
+      .map((row) => `${line('│')} ${padEnd(row, inner)} ${line('│')}`),
+    line(`╰${'─'.repeat(Math.max(width - 2, 0))}╯`),
   ]
 }
 
-function renderList(token: Tokens.List, indent: number): string[]
+// too wide for columns: cells stay in order & each row wraps, w/o the padding
+// that would wrap into blank rows
+function renderWideTable(
+  header: string[],
+  rows: string[][],
+  width: number
+): string[]
 {
-  const pad = ' '.repeat(indent)
+  const renderRow = (cells: string[]): string[] =>
+    foldText(cells.join(style('line')(' │ ')), width)
+  return [
+    ...renderRow(header),
+    rule(width),
+    ...rows.flatMap(renderRow),
+    rule(width),
+  ]
+}
+
+function renderTable(token: Tokens.Table, width: number): string[]
+{
+  const cellText = (cell: Tokens.TableCell): string =>
+    expandTabs(padSpans(renderInline(cell.tokens)))
+  const header = token.header.map((cell) => chalk.bold(cellText(cell)))
+  const rows = token.rows.map((row) => row.map(cellText))
+  const widths = header.map((cell, index) =>
+  {
+    let widest = Math.max(visibleWidth(cell), 1)
+    for (const row of rows)
+    {
+      const cellWidth = visibleWidth(row[index] ?? '')
+      if (cellWidth > widest) widest = cellWidth
+    }
+    return widest
+  })
+  const total = (gap: number): number =>
+    widths.reduce((sum, column) => sum + column + gap, 1)
+  const gap = [4, 2].find((columns) => total(columns) <= width)
+  if (gap === undefined) return renderWideTable(header, rows, width)
+
+  const span = total(gap)
+  const pad = (cell: string, index: number): string =>
+  {
+    const column = widths[index]!
+    const lead =
+      token.align[index] === 'right' ? column - visibleWidth(cell) : 0
+    return padEnd(' '.repeat(Math.max(lead, 0)) + cell, column + gap)
+  }
+  const renderRow = (cells: string[]): string => ` ${cells.map(pad).join('')}`
+  const fills = activeFills()
+  // as many rows as the raw table it streams in as; w/o a fill the one rule
+  // goes under the header, which nothing else would set apart
+  if (!fills) return [renderRow(header), rule(span), ...rows.map(renderRow)]
+  return [
+    colorStyle(fills.panel)('▄'.repeat(span)),
+    band('panel', renderRow(header), span),
+    ...rows.map(renderRow),
+    rule(span),
+  ]
+}
+
+function renderList(token: Tokens.List, width: number): string[]
+{
   const lines: string[] = []
   const orderedStart = typeof token.start === 'number' ? token.start : 1
 
@@ -130,26 +274,34 @@ function renderList(token: Tokens.List, indent: number): string[]
     const bullet = token.ordered
       ? `${orderedStart + index}. ${checkbox}`
       : checkbox || '• '
-    const content = renderBlocks(item.tokens, 0, token.loose)
+    const ink = style('primary')
+    const content = renderBlocks(
+      item.tokens,
+      Math.max(width - bullet.length, MIN_WIDTH),
+      token.loose
+    )
 
     if (content.length === 0)
     {
-      lines.push(pad + bullet.trimEnd())
+      lines.push(ink(bullet.trimEnd()))
       return
     }
 
-    lines.push(
-      ...prefixLines(content, pad + bullet, pad + ' '.repeat(bullet.length))
-    )
+    for (const row of prefixLines(
+      content,
+      ink(bullet),
+      ' '.repeat(bullet.length)
+    ))
+    {
+      lines.push(row)
+    }
   })
 
   return lines
 }
 
-function renderBlock(token: Token, indent: number): string[]
+function renderBlock(token: Token, width: number): string[]
 {
-  const pad = ' '.repeat(indent)
-
   switch (token.type)
   {
     case 'space':
@@ -158,97 +310,79 @@ function renderBlock(token: Token, indent: number): string[]
     case 'checkbox':
       return []
     case 'paragraph':
-      return renderInline(token.tokens)
-        .split('\n')
-        .map((line) => pad + line)
+      return inlineRows(token.tokens, width)
     // tight list items hold their inline content in block-level text tokens
     case 'text':
-      return (
-        token.tokens
-          ? renderInline(token.tokens)
-          : sanitizeUntrustedText(token.text)
-      )
-        .split('\n')
-        .map((line) => pad + line)
+      return token.tokens
+        ? inlineRows(token.tokens, width)
+        : foldText(sanitizeUntrustedText(token.text), width)
     case 'heading':
-    {
-      const text = renderInline(token.tokens)
-      const heading = pad + headingStyle(token.depth)(text)
-
-      if (token.depth <= 2)
-      {
-        return [
-          heading,
-          pad +
-            chalk.dim(
-              (token.depth === 1 ? '=' : '-').repeat(
-                Math.max(visibleWidth(text), 8)
-              )
-            ),
-        ]
-      }
-
-      return [heading]
-    }
+      return renderHeading(token as Tokens.Heading, width)
     case 'blockquote':
     {
-      const quoted = renderBlocks((token as Tokens.Blockquote).tokens, 0)
-      const bq = pad + chalk.dim('│ ')
-      return prefixLines(quoted, bq)
+      const quoted = renderBlocks(
+        (token as Tokens.Blockquote).tokens,
+        Math.max(width - 2, MIN_WIDTH)
+      )
+      return prefixLines(quoted, style('muted')('│ '))
     }
     case 'list':
-      return renderList(token as Tokens.List, indent)
+      return renderList(token as Tokens.List, width)
     case 'code':
-    {
-      const code = token as Tokens.Code
-      const fence = pad + chalk.dim('┌─ ') + style('code')(code.lang || 'code')
-      const codePrefix = pad + chalk.dim('│ ')
-      const highlighted = highlightCode(expandTabs(code.text), code.lang)
-      const codeLines = (highlighted || '')
-        .split('\n')
-        .map((line) => codePrefix + line)
-      return [fence, ...codeLines, pad + chalk.dim('└─')]
-    }
+      return renderCode(token as Tokens.Code, width)
     case 'table':
-      return renderTable(token as Tokens.Table, indent)
+      return renderTable(token as Tokens.Table, width)
     case 'hr':
-      return [pad + chalk.dim('─'.repeat(40))]
+      return [rule(Math.min(width, 40))]
     case 'html':
-      return sanitizeUntrustedText((token as Tokens.HTML).text)
-        .split('\n')
-        .map((line: string) => pad + line)
+      return foldText(sanitizeUntrustedText((token as Tokens.HTML).text), width)
     default:
       return sanitizeUntrustedText('raw' in token ? token.raw : '')
         .split('\n')
         .filter(Boolean)
-        .map((line) => pad + line)
+        .flatMap((line) => foldText(line, width))
   }
 }
 
+// a heading's underline & a table's top edge are half rows, so they already
+// read as the blank row between blocks
+export function needsGap(above: string, below: string): boolean
+{
+  return !stripAnsi(above).startsWith('▔') && !stripAnsi(below).startsWith('▄')
+}
+
 // blocks are separated by a blank row, except inside a tight list item
-function renderBlocks(
-  tokens: Token[],
-  indent: number,
-  spaced = true
-): string[]
+function renderBlocks(tokens: Token[], width: number, spaced = true): string[]
 {
   const rendered: string[] = []
 
   for (const token of tokens)
   {
-    const block = renderBlock(token, indent)
+    const block = renderBlock(token, width)
 
     if (block.length === 0) continue
-    if (rendered.length > 0 && spaced) rendered.push('')
-    rendered.push(...block)
+    const above = rendered.at(-1)
+    if (above !== undefined && spaced && needsGap(above, block[0]!))
+      rendered.push('')
+    for (const row of block) rendered.push(row)
   }
 
   return rendered
 }
 
-export function renderMarkdownToAnsi(markdown: string): string
+// every row fits the width, so callers only add their indent
+export function renderMarkdownToAnsi(markdown: string, width = 80): string
 {
   const sanitized = sanitizeUntrustedText(markdown)
   if (!sanitized.trim()) return ''
-  return renderBlocks(lexer(sanitized), 0).join('\n')
+  try
+  {
+    return renderBlocks(lexer(sanitized), width).join('\n')
+  }
+  catch (error)
+  {
+    // thousands of nested blocks overflow the stack; plain text always fits
+    if (!(error instanceof RangeError)) throw error
+    return foldText(expandTabs(sanitized), width).join('\n')
+  }
 }

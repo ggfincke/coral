@@ -30,7 +30,7 @@ function validPosition(value: unknown): value is number
 export const codeIntelTool: Tool = {
   name: 'code_intel',
   description:
-    'Query TypeScript or JavaScript language-server intelligence. Operations: definition, references, hover, diagnostics. Position operations use 1-based line and character values; diagnostics only needs a path.',
+    'Query TypeScript or JavaScript language-server intelligence. Operations: definition, references, hover, diagnostics. Position operations use 1-based line and character values; diagnostics only needs a path. references covers only the projects the language server has loaded, so use grep for a workspace-wide check.',
   subagentSafe: true,
   display: {
     label: 'Code Intel',

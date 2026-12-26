@@ -59,7 +59,7 @@ import { RetrievalBuildError } from '../../src/retrieval/build.js'
 import { OllamaModelIdentityError } from '../../src/ollama/errors.js'
 import { buildTodoPanel } from '../../src/tui/transcript/todo-panel.js'
 import { AgentTodoState } from '../../src/agent/state/todos.js'
-import { visibleWidth, wrapLines } from '../../src/tui/wrap.js'
+import { visibleWidth } from '../../src/tui/wrap.js'
 import { makeFakeAgent } from '../helpers/agent-harness.js'
 import { blockText } from '../helpers/blocks.js'
 import { makeSessionMeta } from '../helpers/session.js'
@@ -103,7 +103,11 @@ function makeCommandContext(
     saveCurrentSession: () => ({ status: 'saved', id: 'abcd1234' }),
     renameCurrentSession: () => false,
     manageQueue: async () => undefined,
-    toolGrants: { list: () => [], revoke: () => false },
+    toolGrants: {
+      list: () => [],
+      revoke: () => false,
+      revokeAll: () => ({ workspace: 0, session: 0 }),
+    },
     notifyThemeChanged()
     {},
     setRawMode: () => false,
@@ -517,9 +521,9 @@ test('streaming markdown never styles an unclosed fence mid-block', () =>
     renderStreamingMarkdown(quoted, 80, 3).map((row) =>
       stripAnsi(row).trimEnd()
     ),
-    stripAnsi(renderMarkdownToAnsi(quoted))
+    stripAnsi(renderMarkdownToAnsi(quoted, 76))
       .split('\n')
-      .map((row) => `   ${row}`.trimEnd())
+      .map((row) => `    ${row}`.trimEnd())
   )
 
   // the live tail sits one blank row below the settled region, as it will
@@ -527,19 +531,33 @@ test('streaming markdown never styles an unclosed fence mid-block', () =>
   const partial = renderStreamingMarkdown('para one\n\n- a', 80, 3)
   assert.deepEqual(
     partial.map((row) => stripAnsi(row)),
-    ['   para one', '   ', '   - a']
+    ['    para one', '    ', '    - a']
   )
 })
 
-test('renderStreamingMarkdown caches the stable region between boundaries', () =>
+test('renderStreamingMarkdown renders the stable region once while only the tail grows', (t) =>
 {
-  const first = renderStreamingMarkdown('para one\n\ntail', 80, 3)
-  const second = renderStreamingMarkdown('para one\n\nmore tail text', 80, 3)
+  // an unknown language is never kept by the highlight cache, so each lookup
+  // is one real render of the stable region
+  const lookups = t.mock.method(highlighter, 'supportsLanguage')
+  const prefix = 'stable **one**\n\n```coral-unknown\nkept row\n```\n\n'
+  const frames = ['tail', 'tail grows', 'tail grows more'].map((tail) => ({
+    tail,
+    rows: renderStreamingMarkdown(prefix + tail, 72),
+  }))
+  assert.equal(lookups.mock.callCount(), 1)
 
-  // the styled prefix is byte-identical across frames while the tail grows
-  const shared = first.filter((line) => second.includes(line))
-  assert.ok(shared.length > 0)
-  assert.ok(second.join('').length >= first.join('').length)
+  const stable = renderMarkdownToAnsi(prefix, 68)
+    .split('\n')
+    .map((row) => `    ${row}`)
+  assert.match(plain(stable), /stable one[^]*kept row/)
+  for (const { tail, rows } of frames)
+    assert.deepEqual(rows, [...stable, '    ', `    ${tail}`])
+
+  // a new boundary makes the finished tail stable, so it renders again
+  const before = lookups.mock.callCount()
+  renderStreamingMarkdown(`${prefix}tail grows more\n\nnext`, 72)
+  assert.equal(lookups.mock.callCount(), before + 1)
 })
 
 test('streaming Markdown reuses highlighting while later references update earlier paragraphs', (t) =>
@@ -556,7 +574,9 @@ test('streaming Markdown reuses highlighting while later references update earli
   const rendered = renderStreamingMarkdown(complete, 80)
   assert.deepEqual(
     rendered,
-    wrapLines(renderMarkdownToAnsi(complete), 77, '   ')
+    renderMarkdownToAnsi(complete, 76)
+      .split('\n')
+      .map((row) => `    ${row}`)
   )
   assert.match(plain(rendered), /guide \(https:\/\/example.com\/docs\)/)
   assert.equal(highlighted.mock.callCount(), 1)
@@ -576,28 +596,29 @@ test('code highlighting bounds retention and invalidates presentation without ca
     (text: string) => text
   )
   setTheme(getTheme())
-  for (let index = 0; index < 32; index++) highlightCode(`entry ${index}`, 'ts')
+  for (let index = 0; index < 256; index++)
+    highlightCode(`entry ${index}`, 'ts')
   highlightCode('entry 0', 'ts')
-  highlightCode('entry 32', 'ts')
+  highlightCode('entry 256', 'ts')
   highlightCode('entry 0', 'ts')
-  assert.equal(highlighted.mock.callCount(), 33)
+  assert.equal(highlighted.mock.callCount(), 257)
   highlightCode('entry 1', 'ts')
-  assert.equal(highlighted.mock.callCount(), 34)
+  assert.equal(highlighted.mock.callCount(), 258)
   chalk.level = previousLevel === 0 ? 1 : 0
   highlightCode('entry 1', 'ts')
   setTheme(getTheme())
   highlightCode('entry 1', 'ts')
-  assert.equal(highlighted.mock.callCount(), 36)
+  assert.equal(highlighted.mock.callCount(), 260)
 
   const large = 'a'.repeat(550_000)
   highlightCode(large, 'ts')
   highlightCode('b'.repeat(550_000), 'ts')
   highlightCode(large, 'ts')
-  assert.equal(highlighted.mock.callCount(), 39)
+  assert.equal(highlighted.mock.callCount(), 263)
   const oversized = 'z'.repeat(2_200_000)
   highlightCode(oversized, 'ts')
   highlightCode(oversized, 'ts')
-  assert.equal(highlighted.mock.callCount(), 41)
+  assert.equal(highlighted.mock.callCount(), 265)
 
   highlighted.mock.mockImplementationOnce(() =>
   {
@@ -605,7 +626,7 @@ test('code highlighting bounds retention and invalidates presentation without ca
   })
   assert.equal(highlightCode('retry this code', 'ts'), 'retry this code')
   highlightCode('retry this code', 'ts')
-  assert.equal(highlighted.mock.callCount(), 43)
+  assert.equal(highlighted.mock.callCount(), 267)
 })
 
 test('finalized blocks retain only four recent width variants and refresh presentation', (t) =>
@@ -745,13 +766,14 @@ test('streaming thinking preserves ANSI rows and only wraps newly completed line
   })
   assert.ok(completedWraps > beforeThemeChange)
 
-  const oversized = `completed-work-marker ${'v'.repeat(550_000)}\n`
+  const oversized = `completed-work-marker ${'v'.repeat(1_050_000)}\n`
   buildTranscriptLines({
     blocks: [],
     streaming: '',
     streamingThinking: oversized,
     width: 80,
   })
+  // size alone never drops the cache
   const firstOversized = completedWraps
   buildTranscriptLines({
     blocks: [],
@@ -759,7 +781,7 @@ test('streaming thinking preserves ANSI rows and only wraps newly completed line
     streamingThinking: oversized,
     width: 80,
   })
-  assert.ok(completedWraps > firstOversized)
+  assert.equal(completedWraps, firstOversized)
 })
 
 test('session list formatters sanitize session identifiers and models', () =>
@@ -797,8 +819,8 @@ test('compaction formatters clear undo history only for summarized results', () 
     afterMessages: 8,
     beforeTokens: 1200,
     afterTokens: 800,
-    prunedResults: 2,
-    prunedThinking: 3,
+    removedToolResults: 2,
+    removedReasoning: 3,
   }
 
   assert.ok(
@@ -850,20 +872,17 @@ test('approval and confirm boxes share framed prompt rendering', () =>
   assert.ok(hostileTitle.includes('Allow unsafe\\x1b[2J name?'))
 
   // full MCP launch identity must stay inspectable before trust persists
-  const mcpContent = buildMcpApprovalContent(
-    {
-      alias: 'fixture',
-      command: 'node',
-      executable: '/usr/local/bin/node',
-      args: ['server.js', '--flag'],
-      launchCwd: '/home/user',
-      passEnv: ['API_TOKEN_NAME'],
-      enabledTools: ['echo'],
-      yoloTools: ['echo'],
-      fingerprint: 'f'.repeat(64),
-    },
-    80
-  )
+  const mcpContent = buildMcpApprovalContent({
+    alias: 'fixture',
+    command: 'node',
+    executable: '/usr/local/bin/node',
+    args: ['server.js', '--flag'],
+    launchCwd: '/home/user',
+    passEnv: ['API_TOKEN_NAME'],
+    enabledTools: ['echo'],
+    yoloTools: ['echo'],
+    fingerprint: 'f'.repeat(64),
+  })
   const mcp = plain(renderPromptBox(mcpContent, 80, 200, 0).lines)
   assert.ok(mcp.includes('Resolved executable: /usr/local/bin/node'))
   assert.ok(mcp.includes('Arguments: ["server.js","--flag"]'))
@@ -893,20 +912,17 @@ test('approval and confirm boxes share framed prompt rendering', () =>
   assert.notEqual(boundedText, scrolled)
 
   // legal narrow geometry stays inside both hard viewport dimensions
-  const narrow = buildMcpApprovalContent(
-    {
-      alias: 'a'.repeat(32),
-      command: 'node',
-      executable: '/usr/local/bin/node',
-      args: ['x'.repeat(4_096)],
-      launchCwd: '/home/user',
-      passEnv: [],
-      enabledTools: ['t'.repeat(128)],
-      yoloTools: [],
-      fingerprint: 'f'.repeat(64),
-    },
-    20
-  )
+  const narrow = buildMcpApprovalContent({
+    alias: 'a'.repeat(32),
+    command: 'node',
+    executable: '/usr/local/bin/node',
+    args: ['x'.repeat(4_096)],
+    launchCwd: '/home/user',
+    passEnv: [],
+    enabledTools: ['t'.repeat(128)],
+    yoloTools: [],
+    fingerprint: 'f'.repeat(64),
+  })
   const narrowTop = renderPromptBox(narrow, 20, 10, 0)
   assert.ok(narrowTop.lines.length <= 10)
   assert.ok(narrowTop.lines.every((line) => visibleWidth(line) <= 20))
@@ -919,25 +935,25 @@ test('approval and confirm boxes share framed prompt rendering', () =>
 
   // tool approvals offer a session-scoped allow-always action; MCP launch
   // trust keeps its y/n-only actions because grants never cover launches
-  const approvalActions = buildApprovalContent('bash', {}, 60).actionLine
-  assert.ok(approvalActions.includes('(y) approve'))
-  assert.ok(approvalActions.includes('(a) allow always (session)'))
-  assert.ok(approvalActions.includes('(n) reject'))
-  const mcpActions = buildMcpApprovalContent(
-    {
-      alias: 'fixture',
-      command: 'node',
-      executable: '/usr/bin/node',
-      args: [],
-      launchCwd: '/tmp',
-      passEnv: [],
-      enabledTools: ['echo'],
-      yoloTools: [],
-      fingerprint: 'f'.repeat(64),
-    },
-    60
-  ).actionLine
-  assert.ok(!mcpActions.includes('allow always'))
+  const keys = ({ choices }: ReturnType<typeof buildApprovalContent>) =>
+    choices.map(({ key, label }) => `${key} ${label}`)
+  assert.deepEqual(keys(buildApprovalContent('bash', {}, 60)), [
+    'y approve',
+    'a allow always (session)',
+    'n reject',
+  ])
+  const mcpTrust = buildMcpApprovalContent({
+    alias: 'fixture',
+    command: 'node',
+    executable: '/usr/bin/node',
+    args: [],
+    launchCwd: '/tmp',
+    passEnv: [],
+    enabledTools: ['echo'],
+    yoloTools: [],
+    fingerprint: 'f'.repeat(64),
+  })
+  assert.deepEqual(keys(mcpTrust), ['y trust & launch', 'n reject'])
 })
 
 test('todo panel and commands follow the active Agent session lifecycle', async () =>
@@ -1281,7 +1297,6 @@ test('dispatchCommand passes the command abort signal into /index', async () =>
     return {
       store,
       embeddingModel: 'test-embed',
-      embeddingSpace,
       indexer: {
         ensureIndexed: async () => ({
           totalFiles: 1,
@@ -1342,7 +1357,7 @@ test('/model honors command cancellation and reports only committed switches', a
       await dispatchCommand('/model next-model', abortedContext),
       true
     )
-    assert.equal(seenSignals.at(-1), aborted.signal)
+    assert.equal(seenSignals.at(-1)?.aborted, true)
     assert.equal(abortedSwitches, 0)
     assert.ok(!plain(abortedOutput.map(blockText)).includes('Switched model'))
     assert.match(
@@ -1500,8 +1515,10 @@ test('approval shortcuts cannot grant permission and complete diffs remain inspe
     undefined
   )
   const sessionOnly = buildApprovalContent('bash', { command: 'ls' }, 80)
-  assert.doesNotMatch(stripAnsi(sessionOnly.actionLine), /\(p\)/)
-  assert.match(stripAnsi(sessionOnly.actionLine), /\(n\) reject \+ reason/)
+  assert.deepEqual(
+    sessionOnly.choices.map(({ key }) => key),
+    ['y', 'a', 'n']
+  )
   const reasonRows = stripAnsi(
     renderPromptBox(
       sessionOnly,
@@ -1512,7 +1529,7 @@ test('approval shortcuts cannot grant permission and complete diffs remain inspe
     ).lines.join('\n')
   )
   assert.match(reasonRows, /reason › use rg▌/)
-  assert.doesNotMatch(reasonRows, /\(y\) approve/)
+  assert.doesNotMatch(reasonRows, /approve/)
   assert.match(stripAnsi(formatRejectReasonRow('', 76)), /why\? enter rejects/)
   const persistable = buildApprovalContent(
     'bash',
@@ -1523,9 +1540,9 @@ test('approval shortcuts cannot grant permission and complete diffs remain inspe
     undefined,
     { persistable: true }
   )
-  assert.match(
-    stripAnsi(persistable.actionLine),
-    /\(p\) allow always \(workspace\)/
+  assert.deepEqual(
+    persistable.choices.map(({ key }) => key),
+    ['y', 'a', 'p', 'n']
   )
   const diff =
     '--- a/file\n+++ b/file\n@@ -1 +1,50 @@\n-old\n' +

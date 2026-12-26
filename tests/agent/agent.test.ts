@@ -29,6 +29,7 @@ import {
 } from '../../src/agent/state/compaction.js'
 import { estimateRequestFramingTokens } from '../../src/agent/request/projection.js'
 import { TEXT_FILE_READ_LIMIT_BYTES } from '../../src/utils/file-read.js'
+import { withDeadline } from '../helpers/deadline.js'
 import { makeTempDirPool } from '../helpers/temp.js'
 import { HAS_GIT, initTestRepo } from '../helpers/git.js'
 import {
@@ -772,8 +773,9 @@ test('Agent mid-run trim preserves current-turn undo recording', async () =>
 {
   const dir = await tempDir('coral-agent-mid-trim-')
   const target = join(dir, 'created.txt')
-  // fill to MAX_HISTORY so the run's user push + tool loop trip mid-run trim
-  const prior = Array.from({ length: 99 }, (_unused, index) => ({
+  // sit just below the cap of a mostly empty window, so the tool loop trips
+  // the mid-run trim
+  const prior = Array.from({ length: 279 }, (_unused, index) => ({
     role: index % 2 === 0 ? ('user' as const) : ('assistant' as const),
     content: `prior ${index}`,
   }))
@@ -1392,8 +1394,16 @@ test('getFrozenPrefix reports the system prompt plus frozen summary blocks', asy
   const { agent } = makeFakeAgent(dir, [])
   const messages: OllamaMessage[] = [
     { role: 'system', content: 'System prompt' },
-    { role: 'user', content: `${FROZEN_SUMMARY_MARKER} ...]\n\nsummary one` },
-    { role: 'user', content: `${FROZEN_SUMMARY_MARKER} ...]\n\nsummary two` },
+    {
+      role: 'user',
+      syntheticKind: 'handoff',
+      content: `${FROZEN_SUMMARY_MARKER} ...]\n\nsummary one`,
+    },
+    {
+      role: 'user',
+      syntheticKind: 'handoff',
+      content: `${FROZEN_SUMMARY_MARKER} ...]\n\nsummary two`,
+    },
     { role: 'user', content: 'live question' },
     { role: 'assistant', content: 'live answer' },
   ]
@@ -2668,9 +2678,9 @@ test('Agent verifies edit diffs recorded from tool results', async () =>
 
   assert.ok(verifyPrompt.includes('apply the requested edit'))
   assert.ok(verifyPrompt.includes('example.ts'))
-  // a FAIL feeds back one fix attempt, then re-verifies & finishes warn-only
-  assert.deepEqual(verdicts, ['fail:diff mismatch', 'fail:diff mismatch'])
-  assert.deepEqual(retried, [true, false])
+  // a FAIL feeds back one fix attempt; an answer w/o new work is not rechecked
+  assert.deepEqual(verdicts, ['fail:diff mismatch'])
+  assert.deepEqual(retried, [true])
   assert.equal(agent.getReliabilityStats().verifyReprompts, 1)
 })
 
@@ -2846,6 +2856,94 @@ test('aborting mid-tools records a reply for every announced tool_call', async (
     .getMessages()
     .find((message) => message.role === 'tool' && message.tool_name === 'bash')
   assert.match(bashReply?.content ?? '', /interrupted/i)
+})
+
+test('cancelling a live stream that throws AbortError preserves the partial reply', async () =>
+{
+  const dir = await tempDir('coral-cancel-partial-')
+  const tokenSeen = Promise.withResolvers<void>()
+  let streamThrew = false
+
+  const { agent } = makeFakeAgent(dir, async function* (_request, signal)
+  {
+    yield {
+      message: {
+        role: 'assistant',
+        content: 'partial answer',
+        thinking: 'unfinished thought',
+      },
+      done: false,
+    }
+    await new Promise<void>((_resolve, reject) =>
+    {
+      const abort = () =>
+      {
+        streamThrew = true
+        reject(new DOMException('aborted', 'AbortError'))
+      }
+      if (signal?.aborted)
+      {
+        abort()
+        return
+      }
+      signal?.addEventListener('abort', abort, { once: true })
+    })
+  })
+
+  const controller = new AbortController()
+  let streamed = ''
+  let thinking = ''
+  let doneCount = 0
+  const errors: Error[] = []
+
+  try
+  {
+    const run = agent.run(
+      'explain the bug',
+      makeAgentEvents({
+        onToken(token)
+        {
+          streamed += token
+          tokenSeen.resolve()
+        },
+        onThinking(chunk)
+        {
+          thinking += chunk
+        },
+        onDone()
+        {
+          doneCount += 1
+        },
+        onError(error)
+        {
+          errors.push(error)
+        },
+      }),
+      controller.signal
+    )
+
+    await withDeadline(tokenSeen.promise, 'a partial reply')
+    controller.abort()
+    const outcome = await withDeadline(run, 'the cancelled turn')
+
+    assert.equal(streamThrew, true)
+    assert.deepEqual(outcome, { status: 'cancelled' })
+    assert.equal(streamed, 'partial answer')
+    assert.equal(thinking, 'unfinished thought')
+    assert.equal(doneCount, 1)
+    assert.deepEqual(errors, [])
+
+    const saved = agent.getMessages().at(-1)
+    assert.equal(saved?.role, 'assistant')
+    assert.equal(saved?.content, 'partial answer')
+    assert.equal(saved?.thinking, 'unfinished thought')
+    assert.equal(saved?.tool_calls, undefined)
+  }
+  finally
+  {
+    controller.abort()
+    await agent.dispose()
+  }
 })
 
 test('Agent stops after maxIterations tool-call rounds', async () =>

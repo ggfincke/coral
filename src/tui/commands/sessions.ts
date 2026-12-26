@@ -4,6 +4,7 @@
 import { resolveResumeSession } from '../../session/resume.js'
 import { listSessions } from '../../session/store.js'
 import { pluralize } from '../../utils/pluralize.js'
+import { sanitizeUntrustedLine } from '../../utils/untrusted-text.js'
 import { style } from '../theme.js'
 import type { Command } from './contracts.js'
 import {
@@ -94,8 +95,9 @@ const resumeCommand: Command = {
 const renameCommand: Command = {
   name: 'rename',
   description: 'Rename the current session',
-  async execute(args, ctx)
+  execute(args, ctx)
   {
+    if (ctx.signal?.aborted) return
     if (!ctx.sessionLabelId)
     {
       ctx.pushOutput(
@@ -106,9 +108,9 @@ const renameCommand: Command = {
 
     if (!args.trim())
     {
-      const sessions = await listSessions({ signal: ctx.signal })
-      const current = sessions.find((s) => s.id === ctx.sessionLabelId)
-      const title = current?.title ?? '(unknown)'
+      const title =
+        (ctx.sessionTitle ? sanitizeUntrustedLine(ctx.sessionTitle) : '') ||
+        '(unknown)'
       ctx.pushOutput(
         systemBlock(
           `Current session: ${style('user')(ctx.sessionLabelId)}\n` +
@@ -119,11 +121,22 @@ const renameCommand: Command = {
       return
     }
 
-    const ok = ctx.renameCurrentSession(args.trim())
+    const title = sanitizeUntrustedLine(args)
+    if (!title)
+    {
+      ctx.pushOutput(
+        systemBlock(
+          `Session title cannot be empty.\nUsage: ${style('user')('/rename <new title>')}`
+        )
+      )
+      return
+    }
+
+    const ok = ctx.renameCurrentSession(title)
 
     if (ok)
     {
-      ctx.pushOutput(systemBlock(`Session renamed to: ${args.trim()}`))
+      ctx.pushOutput(systemBlock(`Session renamed to: ${title}`))
     }
     else
     {
@@ -139,7 +152,9 @@ const newCommand: Command = {
   description: 'Save current session & start a new conversation',
   execute(_args, ctx)
   {
+    if (ctx.signal?.aborted) return
     const saved = ctx.saveCurrentSession()
+    if (ctx.signal?.aborted) return
     if (saved.status === 'error' || saved.status === 'stale')
     {
       ctx.pushTerminalOutput(

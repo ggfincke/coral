@@ -1,32 +1,23 @@
 // src/tui/commands/conversation.ts
 // conversation-history, export, view-mode, and task-list commands
 
-import { homedir } from 'node:os'
-import { join, resolve, sep } from 'node:path'
+import { resolve } from 'node:path'
 import { writeFileSync } from 'node:fs'
 import type { CompactionResult } from '../../agent/agent.js'
-import { copyToClipboard } from '../../utils/clipboard.js'
+import { copyToClipboard, type ClipboardTarget } from '../../utils/clipboard.js'
 import { toErrorMessage } from '../../utils/errors.js'
+import { expandHome } from '../../utils/expand-home.js'
 import { pluralize } from '../../utils/pluralize.js'
 import { style } from '../theme.js'
 import { buildSessionMarkdown } from '../shell/export-markdown.js'
 import { lastAssistantText, lastCodeBlock } from '../shell/copy.js'
-import type { Command } from './contracts.js'
+import type { Command, CommandContext } from './contracts.js'
 import {
   formatManualCompactionResult,
   formatTodoList,
   formatUndoResult,
 } from './conversation-output.js'
 import { committedSaveWarning, systemBlock } from './output.js'
-
-// a leading ~ or ~/ in a typed path means the home directory, as in a shell
-function expandHome(path: string): string
-{
-  if (path === '~') return homedir()
-  if (path.startsWith('~/') || path.startsWith(`~${sep}`))
-    return join(homedir(), path.slice(2))
-  return path
-}
 
 // /clear command
 
@@ -36,6 +27,7 @@ const clearCommand: Command = {
   description: 'Clear conversation history & transcript',
   execute(_args, ctx)
   {
+    if (ctx.signal?.aborted) return
     const cleared = ctx.agent.clearHistory()
     ctx.clearSession()
     ctx.pushOutput(
@@ -104,6 +96,26 @@ const compactCommand: Command = {
 
 // undo and redo commands
 
+// an interrupted replay names itself; what follows the abort reason stays,
+// since a failed rollback leaves files half replayed
+function pushReplayFailure(
+  ctx: CommandContext,
+  label: 'Undo' | 'Redo',
+  message: string
+): void
+{
+  if (!ctx.signal?.aborted)
+  {
+    ctx.pushOutput(systemBlock(message))
+    return
+  }
+  const reason = toErrorMessage(ctx.signal.reason)
+  const rest = message.startsWith(reason)
+    ? message.slice(reason.length)
+    : `: ${message}`
+  ctx.pushTerminalOutput(systemBlock(`${label} interrupted${rest}`))
+}
+
 const undoCommand: Command = {
   name: 'undo',
   description:
@@ -114,7 +126,7 @@ const undoCommand: Command = {
     const result = await ctx.agent.undoLastTurn(ctx.signal)
     if (!result.ok)
     {
-      ctx.pushOutput(systemBlock(result.message))
+      pushReplayFailure(ctx, 'Undo', result.message)
       return
     }
 
@@ -137,7 +149,7 @@ const redoCommand: Command = {
     const result = await ctx.agent.redoLastTurn(ctx.signal)
     if (!result.ok)
     {
-      ctx.pushOutput(systemBlock(result.message))
+      pushReplayFailure(ctx, 'Redo', result.message)
       return
     }
 
@@ -151,6 +163,14 @@ const redoCommand: Command = {
   },
 }
 
+// name only what is known to hold the text
+const COPY_TARGETS: Record<ClipboardTarget, string> = {
+  clipboard: 'clipboard',
+  tmux: 'the tmux buffer; it reaches the clipboard only if your terminal allows it',
+  terminal:
+    'the terminal; it reaches the clipboard only if your terminal allows it',
+}
+
 // /copy command
 
 const copyCommand: Command = {
@@ -159,6 +179,17 @@ const copyCommand: Command = {
     "Copy the last response (or its code block w/ 'code') to clipboard",
   async execute(args, ctx)
   {
+    const arg = args.trim().toLowerCase()
+    if (arg && arg !== 'code')
+    {
+      ctx.pushOutput(
+        systemBlock(
+          `Unknown option: "${arg}"\nUsage: ${style('user')('/copy')}, ${style('user')('/copy code')}`
+        )
+      )
+      return
+    }
+
     const text = lastAssistantText(ctx.agent.getMessages())
     if (!text)
     {
@@ -166,11 +197,10 @@ const copyCommand: Command = {
       return
     }
 
-    const wantCode = args.trim().toLowerCase() === 'code'
     let payload = text
     let label = 'response'
 
-    if (wantCode)
+    if (arg === 'code')
     {
       const block = lastCodeBlock(text)
       if (!block)
@@ -182,22 +212,19 @@ const copyCommand: Command = {
       label = 'code block'
     }
 
-    const result = await copyToClipboard(payload)
+    const result = await copyToClipboard(payload, ctx.signal)
     if (!result.ok)
     {
-      ctx.pushOutput(
-        systemBlock(
-          `Failed to copy: ${result.error ?? 'clipboard unavailable'}`
-        )
-      )
+      ctx.pushOutput(systemBlock(`Failed to copy: ${result.error}`))
       return
     }
 
     const lineCount = payload.split('\n').length
     const detail = pluralize(lineCount, 'line')
-    const transport = result.via ? ` · ${result.via}` : ''
     ctx.pushOutput(
-      systemBlock(`Copied last ${label} to clipboard (${detail}${transport})`)
+      systemBlock(
+        `Copied last ${label} to ${COPY_TARGETS[result.target]} (${detail} · ${result.via})`
+      )
     )
   },
 }
@@ -226,12 +253,12 @@ const exportCommand: Command = {
     let includeThinking = false
     for (let index = 0; index < tokens.length; index++)
     {
-      const token = tokens[index]!
-      if (token === 'tools' || token === '--tools') includeTools = true
-      else if (token === '--thinking') includeThinking = true
-      else if (token === 'file' && !asFile) asFile = true
+      const option = tokens[index]!.toLowerCase()
+      if (option === 'tools' || option === '--tools') includeTools = true
+      else if (option === '--thinking') includeThinking = true
+      else if (option === 'file' && !asFile) asFile = true
       else if (
-        token === '--file' &&
+        option === '--file' &&
         !asFile &&
         tokens[index + 1] &&
         !tokens[index + 1]!.startsWith('--')
@@ -274,19 +301,19 @@ const exportCommand: Command = {
 
     if (!asFile)
     {
-      const result = await copyToClipboard(markdown)
+      const result = await copyToClipboard(markdown, ctx.signal)
       if (!result.ok)
       {
         ctx.pushOutput(
           systemBlock(
-            `Failed to copy export: ${result.error ?? 'clipboard unavailable'} — try /export file`
+            `Failed to copy export: ${result.error} — try /export file`
           )
         )
         return
       }
       ctx.pushOutput(
         systemBlock(
-          `Exported ${markdown.length} chars of Markdown to clipboard (tools ${includeTools ? 'included' : 'omitted'}${result.via ? ` · ${result.via}` : ''})`
+          `Exported ${markdown.length} chars of Markdown to ${COPY_TARGETS[result.target]} (tools ${includeTools ? 'included' : 'omitted'} · ${result.via})`
         )
       )
       return
@@ -299,7 +326,12 @@ const exportCommand: Command = {
     )
     try
     {
-      writeFileSync(path, markdown, { encoding: 'utf-8', flag: 'wx' })
+      // an export can hold secrets from tool output, so only the user reads it
+      writeFileSync(path, markdown, {
+        encoding: 'utf-8',
+        flag: 'wx',
+        mode: 0o600,
+      })
     }
     catch (error)
     {
@@ -364,10 +396,19 @@ const vimCommand: Command = {
 
     const enabled =
       arg === 'on' ? true : arg === 'off' ? false : !ctx.isVimMode()
-    ctx.setVimMode(enabled)
+    // the mode still applies when prefs.json cannot be written, like /theme
+    let unsaved = ''
+    try
+    {
+      ctx.setVimMode(enabled)
+    }
+    catch (error)
+    {
+      unsaved = ` (applied, but not saved to prefs: ${toErrorMessage(error)})`
+    }
     ctx.pushOutput(
       systemBlock(
-        `Vi mode ${enabled ? 'on — esc for NORMAL, i to insert' : 'off'}`
+        `Vi mode ${enabled ? 'on — esc for NORMAL, i to insert' : 'off'}${unsaved}`
       )
     )
   },
@@ -384,6 +425,7 @@ const todoCommand: Command = {
 
     if (arg === 'clear')
     {
+      if (ctx.signal?.aborted) return
       ctx.agent.clearTodos()
       // flush the cleared list to disk so resume doesn't bring it back
       const saved = ctx.saveCurrentSession()

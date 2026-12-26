@@ -2,11 +2,14 @@
 // full-height transcript overlay with less-style paging and substring search
 
 import { useEffect, useMemo, useRef } from 'react'
+import { InputCursor } from '../prompt/prompt-input.js'
+import { visibleWidth } from '../wrap.js'
 import { LineList } from '../components/line-list.js'
 import { useCoralInput } from '../input/use-coral-input.js'
 import { useLiveState } from '../input/use-live-state.js'
 import { appendDraftInput } from '../prompt/grapheme.js'
 import {
+  searchPrefix,
   buildPagerFooter,
   buildPagerTitle,
   findMatchRows,
@@ -19,6 +22,7 @@ import {
   type PagerState,
 } from './pager.js'
 import {
+  blankCutEdge,
   buildCommittedTranscript,
   buildLiveTranscript,
   type TranscriptOptions,
@@ -29,6 +33,7 @@ export interface TranscriptPagerProps
   transcript: Omit<TranscriptOptions, 'width' | 'forceExpanded'>
   width: number
   height: number
+  originX?: number
   active?: boolean
   onClose: () => void
   // ctrl+c inside the pager; the owner decides between stopping a run and closing
@@ -42,6 +47,7 @@ export default function TranscriptPager({
   transcript,
   width,
   height,
+  originX,
   active = true,
   onClose,
   onInterrupt,
@@ -72,9 +78,9 @@ export default function TranscriptPager({
     initialPagerState(rows.length, bodyHeight)
   )
 
-  // follow the bottom only while already there; a reader who scrolled up keeps
-  // their top row as the live tail grows (codex behavior). a width change
-  // rewraps every row, so re-anchor by ratio and drop the stale match row
+  // follow the bottom while already there (even across resizes); scrolled-up
+  // readers keep their top row as the tail grows, or re-anchor by ratio on
+  // width changes (which also drop the stale match row)
   const geometryRef = useRef({ total: rows.length, bodyHeight, width })
   useEffect(() =>
   {
@@ -89,17 +95,19 @@ export default function TranscriptPager({
     setState((current) =>
     {
       const limit = maxPagerTop(rows.length, bodyHeight)
+      const wasAtBottom =
+        current.top >= maxPagerTop(previous.total, previous.bodyHeight)
       if (previous.width !== width)
       {
         const ratio = previous.total > 0 ? current.top / previous.total : 0
         return {
           ...current,
-          top: Math.min(Math.round(ratio * rows.length), limit),
+          top: wasAtBottom
+            ? limit
+            : Math.min(Math.round(ratio * rows.length), limit),
           current: null,
         }
       }
-      const wasAtBottom =
-        current.top >= maxPagerTop(previous.total, previous.bodyHeight)
       return {
         ...current,
         top: wasAtBottom ? limit : Math.min(current.top, limit),
@@ -162,7 +170,9 @@ export default function TranscriptPager({
     body.push(
       matchRows.has(row)
         ? highlightRow(line, state.query, row === state.current)
-        : line
+        : row === top && top > 0
+          ? blankCutEdge(line)
+          : line
     )
   }
   const lines = [
@@ -171,5 +181,15 @@ export default function TranscriptPager({
     buildPagerFooter(state, { total: rows.length, bodyHeight }, matches, width),
   ]
 
-  return <LineList lines={lines} />
+  return (
+    <>
+      {originX !== undefined && active && state.draft !== null && (
+        <InputCursor
+          x={originX + visibleWidth(searchPrefix(state.draft, width))}
+          y={height - 1}
+        />
+      )}
+      <LineList lines={lines} />
+    </>
+  )
 }

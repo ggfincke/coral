@@ -172,7 +172,11 @@ test('MCP launch config stays user-owned and fingerprint-gated', async () =>
   if (process.platform !== 'win32')
   {
     const info = await stat(
-      join(coralHome, 'mcp-trust.d', `${descriptor.alias}.json`)
+      join(
+        coralHome,
+        'mcp-trust.d',
+        `${descriptor.alias}.${fingerprintMcpLaunch(descriptor)}.json`
+      )
     )
     assert.equal(info.mode & 0o777, 0o600)
   }
@@ -258,14 +262,19 @@ test('MCP trust sidecars round-trip and fail closed when invalid', async () =>
   assert.equal(isMcpLaunchTrusted(broken), true)
   assert.equal(isMcpLaunchTrusted(dangling), false)
 
-  await writeFile(join(coralHome, 'mcp-trust.d', 'broken.json'), '{', 'utf-8')
+  const sidecar = (item: McpLaunchDescriptor) =>
+    join(
+      coralHome,
+      'mcp-trust.d',
+      `${item.alias}.${fingerprintMcpLaunch(item)}.json`
+    )
+  await writeFile(sidecar(broken), '{', 'utf-8')
   assert.equal(isMcpLaunchTrusted(broken), false)
   assert.equal(isMcpLaunchTrusted(current), true)
 
   if (process.platform !== 'win32')
   {
-    const danglingSidecar = join(coralHome, 'mcp-trust.d', 'dangling.json')
-    await symlink('missing-trust-record.json', danglingSidecar)
+    await symlink('missing-trust-record.json', sidecar(dangling))
     assert.equal(isMcpLaunchTrusted(dangling), false)
   }
 })

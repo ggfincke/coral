@@ -20,6 +20,8 @@ export function raceAbort<T>(
   if (!signal) return promise
   if (signal.aborted)
   {
+    // nobody awaits the loser, so its late failure must not go unhandled
+    void promise.catch(() => undefined)
     return Promise.reject(new DOMException('Aborted', 'AbortError'))
   }
 

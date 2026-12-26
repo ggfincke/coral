@@ -3,6 +3,7 @@
 
 import type { ToolPermissions } from '../config/permissions.js'
 import type { McpConfigResolution } from '../config/mcp.js'
+import type { ToolsConfig } from '../config/tools.js'
 import type { CodeIntelService } from '../lsp/contracts.js'
 import type { SkillIndex } from '../skills/types.js'
 import type {
@@ -69,6 +70,8 @@ export interface ContextCap
   stale?: string
   // why a measurement for this model was not used
   ignored?: string
+  // why the window rests on system RAM instead of VRAM
+  probeFailure?: string
 }
 
 // settled turn status is reported independently of onDone and onError;
@@ -91,9 +94,16 @@ export const SURFACE_MAX_ITERATIONS = 100
 // stored reply text for a turn interrupted after thinking but before any text
 export const INTERRUPTED_REPLY_PLACEHOLDER = '(interrupted)'
 
-// a rejection may carry the user's free-text reason; plain booleans stay valid
+// a rejection may carry the user's free-text reason; an approval may carry the
+// previewed file's digest (null when absent) so disk changes refuse execution
 export type ToolApprovalDecision =
-  boolean | { approved: boolean; reason?: string }
+  | boolean
+  | {
+      approved: boolean
+      reason?: string
+      previewHash?: string | null
+      previewResolvedPath?: string | null
+    }
 
 // callbacks for streaming tokens, tool calls, and completion
 export interface AgentEvents
@@ -107,13 +117,25 @@ export interface AgentEvents
     callId: number,
     presentation?: ToolCallPresentation
   ) => void
+  onRetryBoundary?: () => void
+  onToolSkipped?: (
+    name: string,
+    args: Record<string, unknown>,
+    callId: number,
+    error: string
+  ) => void
+  // report that an announced call runs now, after any approval
+  onToolStart?: (callId: number) => void
   onToolResult: (
     name: string,
     result: string,
     error: string | undefined,
     callId: number,
-    diff?: string
+    diff?: string,
+    details?: { durationMs?: number; resolvedPath?: string }
   ) => void
+  // report a tool round whose calls & results are both in history
+  onToolRound?: () => void
   // approve or reject a require_approval invocation; promoted (path leaves the
   // workspace) & protectedPath (write to git internals or Coral control files)
   // are the only reasons an always_allow tool gets gated
@@ -127,6 +149,8 @@ export interface AgentEvents
   ) => Promise<ToolApprovalDecision>
   // launch trust is separate from per-tool approval and is never automatic
   onMcpLaunchApproval?: (request: McpLaunchApprovalRequest) => Promise<boolean>
+  // surface MCP config issues, inactive servers, or dropped tools once per change
+  onMcpNotice?: (notices: string[]) => void
   // continue or stop after a stuck loop is detected
   onDoomLoop?: (message: string) => Promise<boolean>
   // report the warn-only post-edit self-check result
@@ -151,6 +175,7 @@ export interface AgentEvents
 export interface AgentMcpManager
 {
   initialize(options: {
+    maxToolNameLength?: number
     signal?: AbortSignal
     onLaunchApproval?: (request: McpLaunchApprovalRequest) => Promise<boolean>
   }): Promise<Tool[]>
@@ -177,6 +202,9 @@ export interface AgentOptions
   tools?: readonly Tool[]
   // cap tool-call rounds; undefined means unlimited
   maxIterations?: number
+  // read context limits from this folder instead of cwd; a task's worktree lacks
+  // the source checkout's Git-ignored & subfolder config
+  contextCwd?: string
   // inherit the parent's num_ctx so subagents preserve the Ollama KV cache
   numCtx?: number
   // inherit the parent's local prompt cap, which a measured window can lift;
@@ -192,6 +220,8 @@ export interface AgentOptions
   verifyEdits?: boolean
   // override local and user tool policy for deterministic callers
   permissions?: ToolPermissions
+  // use a parent's tool settings instead of reading the config files again
+  toolsConfig?: ToolsConfig
   // share the interactive Agent's lazy LSP client with read-only subagents
   codeIntel?: CodeIntelService
   // select user-configured MCP capability policy for this Agent
@@ -215,6 +245,10 @@ export interface AgentOptions
   userInstructions?: string
   // inject the project instruction file; read-only subagents opt out
   projectContext?: boolean
+  // false when nobody can answer a question during the run
+  interactive?: boolean
+  // false when the host forbids commits, pushes & branch changes
+  allowGitMutations?: boolean
   // share one runner between the task tool and post-edit verification
   readOnlySubagentRunner?: SubagentRunner
   // preserve lazy MCP SDK loading while allowing manager test doubles

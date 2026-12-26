@@ -3,7 +3,7 @@
 
 import { requestBudgetCapacity } from '../agent/request/budget.js'
 import {
-  isFilledTrial,
+  passingWindows,
   trialMeetsProfile,
   type CalibrationTrial,
   type ContextProfile,
@@ -14,6 +14,10 @@ const KiB = 1_024
 
 // smaller windows leave a coding turn too little room to be worth pinning
 export const MIN_MEASURED_WINDOW = 16 * KiB
+
+// long enough to show how long documents tokenize & whether prompts are reused,
+// since MLX saves its place only every several thousand tokens. reads in seconds
+export const SAMPLE_TOKENS = 20_000
 
 // fine steps where a GPU runs out, coarse ones where a prompt takes minutes
 const FINE_STEP = 8 * KiB
@@ -77,13 +81,21 @@ export function nextSearch(
 ): number | undefined
 {
   const searched = trials.filter((trial) => trial.kind === 'search')
-  // one short request is still needed for the prompt density & weights
-  if (!plan.allocatesAtLoad)
-    return searched.length === 0 ? plan.firstConfirm : undefined
-
   const meets = (trial: CalibrationTrial) =>
     trialMeetsProfile(trial, plan.memoryKind, 'aggressive')
   const { windows } = plan
+  if (!plan.allocatesAtLoad)
+  {
+    // one load is still needed for the weights & a long sample. keep it small,
+    // since a runner w/o a name may claim its whole cache at load after all
+    if (searched.length === 0)
+      return (
+        windows.find((next) => promptLimit(next) >= SAMPLE_TOKENS) ?? windows[0]
+      )
+    const smallerLeft = searched.every((trial) => trial.window !== windows[0])
+    return smallerLeft && !searched.some(meets) ? windows[0] : undefined
+  }
+
   const low = searched
     .filter(meets)
     .reduce((best, trial) => Math.max(best, windows.indexOf(trial.window)), -1)
@@ -124,13 +136,11 @@ export function nextConfirm(
     trialMeetsProfile(trial, plan.memoryKind, profile)
   const searched = trials.filter((trial) => trial.kind === 'search')
   // weights that miss the limit almost empty miss it at every window
-  if (!plan.allocatesAtLoad && !searched.every(meets)) return undefined
+  if (!plan.allocatesAtLoad && searched.length > 0 && !searched.some(meets))
+    return undefined
 
-  const confirmed = trials
-    .filter((trial) => isFilledTrial(trial) && meets(trial))
-    .reduce((best, trial) => Math.max(best, trial.window), 0)
+  const confirmed = passingWindows(trials, plan.memoryKind, profile).at(-1) ?? 0
   const missed = trials
-    .filter((trial) => trial.kind === 'confirm' || plan.allocatesAtLoad)
     .filter((trial) => !meets(trial))
     .reduce((best, trial) => Math.min(best, trial.window), Infinity)
   const open = plan.windows.filter(
@@ -144,6 +154,22 @@ export function nextConfirm(
     // one reading gives no slope, so begin at the estimate or halve a miss
     const target = Math.min(plan.firstConfirm, missed / 2)
     return open.findLast((window) => window <= target) ?? open[0]
+  }
+  // a confirm miss w/o a usable reading (OOM, floor hit, or GPU spill) is
+  // invisible to fitLine; if the line still predicts it fits, bisect instead
+  // of walking down one grid step at a time
+  const blindMiss = trials.some(
+    (trial) =>
+      trial.kind === 'confirm' &&
+      trial.window === missed &&
+      !meets(trial) &&
+      (!trial.ok ||
+        trial.promptTokens === 0 ||
+        (plan.memoryKind === 'discrete' && !trial.fullyOnGpu))
+  )
+  if (blindMiss && meets(expect(missed)) && meets(expect(open.at(-1)!)))
+  {
+    return open[Math.floor(open.length / 2)]
   }
   const known = new Set(
     plan.allocatesAtLoad ? searched.filter(meets).map((t) => t.window) : []
@@ -216,14 +242,7 @@ export function confirmedWindows(
   trials: readonly CalibrationTrial[]
 ): number[]
 {
-  const windows = trials
-    .filter(
-      (trial) =>
-        isFilledTrial(trial) &&
-        trialMeetsProfile(trial, plan.memoryKind, 'aggressive')
-    )
-    .map((trial) => trial.window)
-  return [...new Set(windows)].sort((left, right) => left - right)
+  return passingWindows(trials, plan.memoryKind, 'aggressive')
 }
 
 // compare answers to the same questions asked w/ a long & a short prompt

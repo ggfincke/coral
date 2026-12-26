@@ -7,8 +7,6 @@ import type { Response as OpenAIResponse } from 'openai/resources/responses/resp
 import type { BetaMessage } from '@anthropic-ai/sdk/resources/beta/messages/messages'
 import { billingUsageFrom as openAIUsage } from '../../src/providers/openai/wire.js'
 import { billingUsageFrom as anthropicUsage } from '../../src/providers/anthropic/wire.js'
-import { OpenAIClient } from '../../src/providers/openai/client.js'
-import { AnthropicClient } from '../../src/providers/anthropic/client.js'
 import { estimateRequestCost } from '../../src/providers/pricing.js'
 import {
   SessionCostTracker,
@@ -199,14 +197,112 @@ test('the session boundary records unknown usage, unpriced models, and known rej
   near(snapshot.entries[0]!.usd, 0.00252)
 })
 
-test('real SDK adapters account for a paid refusal before reporting semantic errors', async () =>
+// load both SDKs only inside withFetch so even a captured fetch stays offline
+async function hostedClients()
 {
+  const { OpenAIClient } = await import('../../src/providers/openai/client.js')
+  const { AnthropicClient } =
+    await import('../../src/providers/anthropic/client.js')
   const settings = {
     apiKey: 'test-key',
     apiKeySource: 'TEST_API_KEY',
     effort: 'high' as const,
     maxContextTokens: 200_000,
   }
+  return {
+    openai: new OpenAIClient(settings),
+    anthropic: new AnthropicClient(settings),
+  }
+}
+
+function eventStream(events: readonly { type: string }[]): Response
+{
+  const text = events
+    .map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`)
+    .join('')
+  return new Response(text, {
+    headers: { 'content-type': 'text/event-stream' },
+  })
+}
+
+test('hosted adapters emit text deltas before completion and recover missing OpenAI text once', async () =>
+{
+  const completed = {
+    type: 'response.completed',
+    response: {
+      ...openAIResponse,
+      output: [
+        {
+          type: 'message',
+          id: 'msg_1',
+          role: 'assistant',
+          status: 'completed',
+          content: [{ type: 'output_text', text: 'hello', annotations: [] }],
+        },
+      ],
+    },
+  }
+  const deltas = ['he', 'llo']
+  const openai = deltas.map((delta) => ({
+    type: 'response.output_text.delta',
+    output_index: 0,
+    content_index: 0,
+    item_id: 'msg_1',
+    delta,
+  }))
+  const anthropic = [
+    {
+      type: 'message_start',
+      message: { ...anthropicMessage, stop_reason: null },
+    },
+    {
+      type: 'content_block_start',
+      index: 0,
+      content_block: { type: 'text', text: '' },
+    },
+    ...deltas.map((text) => ({
+      type: 'content_block_delta',
+      index: 0,
+      delta: { type: 'text_delta', text },
+    })),
+    { type: 'content_block_stop', index: 0 },
+    {
+      type: 'message_delta',
+      delta: { stop_reason: 'end_turn', stop_sequence: null },
+      usage: { output_tokens: 50 },
+    },
+    { type: 'message_stop' },
+  ]
+  for (const [provider, model, events, expected] of [
+    ['openai', openAIResponse.model, [...openai, completed], deltas],
+    ['anthropic', anthropicMessage.model, anthropic, deltas],
+    ['openai', openAIResponse.model, [completed], ['hello']],
+  ] as const)
+  {
+    await withFetch(
+      () => eventStream(events),
+      async () =>
+      {
+        const client = (await hostedClients())[provider]
+        const chunks: ChatResponse[] = []
+        for await (const chunk of client.chatStream({ model, messages: [] }))
+          chunks.push(chunk)
+        assert.equal(chunks.at(-1)?.done, true)
+        assert.equal(chunks.at(-1)?.message.content, '')
+        const beforeDone = chunks.slice(0, -1)
+        assert.ok(beforeDone.every((chunk) => !chunk.done))
+        assert.deepEqual(
+          beforeDone.map((chunk) => chunk.message.content).filter(Boolean),
+          expected,
+          provider
+        )
+      }
+    )
+  }
+})
+
+test('real SDK adapters account for a paid refusal before reporting semantic errors', async () =>
+{
   const openai = {
     ...openAIResponse,
     output: [
@@ -244,20 +340,14 @@ test('real SDK adapters account for a paid refusal before reporting semantic err
             },
             { type: 'message_stop' },
           ]
-      const text = events
-        .map(
-          (event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`
-        )
-        .join('')
-      return new Response(text, {
-        headers: { 'content-type': 'text/event-stream' },
-      })
+      return eventStream(events)
     },
     async () =>
     {
+      const clients = await hostedClients()
       for (const [model, raw, expected] of [
-        ['openai/gpt-6.1-sol', new OpenAIClient(settings), 0.00252],
-        ['anthropic/claude-opus-5-5', new AnthropicClient(settings), 0.00484],
+        ['openai/gpt-6.1-sol', clients.openai, 0.00252],
+        ['anthropic/claude-opus-5-5', clients.anthropic, 0.00484],
       ] as const)
       {
         const costs = new SessionCostTracker()

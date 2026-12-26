@@ -10,10 +10,18 @@ export interface BillingTokens
   outputTokens: number
 }
 
-export interface BillingUsage extends BillingTokens
+export interface BillingAttempt extends BillingTokens
 {
   model: string
   serviceTier: string
+  // true when provider usage omitted or left an attempt's billing ambiguous
+  incomplete?: boolean
+}
+
+export interface BillingUsage extends BillingAttempt
+{
+  // one entry per billable decline before the serving model took over
+  additionalAttempts?: BillingAttempt[]
 }
 
 export interface SessionCostEntry
@@ -24,6 +32,8 @@ export interface SessionCostEntry
   requests: number
   unpricedRequests: number
   missingUsageRequests: number
+  // logical requests with mixed known/unknown pricing or incomplete usage
+  partialRequests?: number
   tokens: BillingTokens
 }
 

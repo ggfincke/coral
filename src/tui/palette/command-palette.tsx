@@ -1,13 +1,16 @@
 // src/tui/palette/command-palette.tsx
 // interactive command palette for slash commands and keybindings
 
-import { useMemo } from 'react'
+import { InputCursor, type CursorPosition } from '../prompt/prompt-input.js'
+import { useMemo, useRef } from 'react'
 import {
+  paletteFilterCursor,
   buildPaletteLines,
   filterPaletteEntries,
   reducePaletteInput,
   type PaletteEntry,
 } from './palette.js'
+import { effectiveChordFor, isActionMatch } from '../input/keybindings.js'
 import { useCoralInput } from '../input/use-coral-input.js'
 import { useLiveState } from '../input/use-live-state.js'
 import { appendDraftInput } from '../prompt/grapheme.js'
@@ -16,10 +19,12 @@ import { LineList } from '../components/line-list.js'
 
 export interface CommandPaletteProps
 {
+  origin?: CursorPosition
   entries: PaletteEntry[]
   width: number
   height: number
   active?: boolean
+  chordOverrides?: ReadonlyMap<string, string>
   onSelect: (entry: PaletteEntry) => void
   onClose: () => void
 }
@@ -33,7 +38,9 @@ export default function CommandPalette({
   entries,
   width,
   height,
+  origin,
   active = true,
+  chordOverrides,
   onSelect,
   onClose,
 }: CommandPaletteProps)
@@ -43,11 +50,17 @@ export default function CommandPalette({
     selectedIndex: 0,
   })
   const { query, selectedIndex } = filter
+  // the parent unmounts this after the read, so its later keys go nowhere
+  const closedRef = useRef(false)
   const matches = useMemo(
     () => filterPaletteEntries(entries, query),
     [entries, query]
   )
   const safeIndex = Math.min(selectedIndex, Math.max(matches.length - 1, 0))
+  const closeChord = useMemo(
+    () => effectiveChordFor('open-palette', chordOverrides) ?? null,
+    [chordOverrides]
+  )
   const lines = useMemo(
     () =>
       buildPaletteLines({
@@ -56,19 +69,22 @@ export default function CommandPalette({
         selectedIndex: safeIndex,
         width,
         height,
+        closeChord,
       }),
-    [height, matches, query, safeIndex, width]
+    [closeChord, height, matches, query, safeIndex, width]
   )
 
   useCoralInput(
     (input, key) =>
     {
+      if (closedRef.current) return
       if (
         key.escape ||
         isCtrlLetter(input, key, 'c') ||
-        isCtrlLetter(input, key, 'p')
+        isActionMatch('open-palette', input, key, chordOverrides)
       )
       {
+        closedRef.current = true
         onClose()
         return
       }
@@ -85,6 +101,7 @@ export default function CommandPalette({
         const selected = liveMatches[liveIndex]
         if (selected?.command || selected?.action)
         {
+          closedRef.current = true
           onSelect(selected)
         }
         return
@@ -101,12 +118,24 @@ export default function CommandPalette({
     {
       isActive: active,
       onPaste: (text) =>
-        setFilter((live) => ({
-          query: appendDraftInput(live.query, text),
-          selectedIndex: 0,
-        })),
+      {
+        if (closedRef.current) return
+        setFilter((live) =>
+        {
+          const query = appendDraftInput(live.query, text)
+          return query === live.query ? live : { query, selectedIndex: 0 }
+        })
+      },
     }
   )
 
-  return <LineList lines={lines} />
+  const cursor = paletteFilterCursor(query, width, height)
+  return (
+    <>
+      {origin && active && cursor && (
+        <InputCursor x={origin.x + cursor.x} y={origin.y + cursor.y} />
+      )}
+      <LineList lines={lines} />
+    </>
+  )
 }

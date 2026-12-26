@@ -1,8 +1,8 @@
 // src/tui/prompt/prompt-render.ts
 // multi-line prompt cursor rendering w/ a bounded scroll window
 
-import chalk from 'chalk'
 import stringWidth from 'string-width'
+import { inverse } from '../theme.js'
 import {
   isUnsafeTerminalControl,
   sanitizeUntrustedText,
@@ -11,6 +11,11 @@ import {
 const GRAPHEME_SEGMENTER = new Intl.Segmenter(undefined, {
   granularity: 'grapheme',
 })
+
+// bidi controls reorder what is on screen, & tag characters hide in the glyph
+// before them; the few real flags built from tags are ordinary emoji
+const HIDDEN_CHAR_RE = /[\p{Bidi_Control}\u{E0000}-\u{E007F}]/u
+const TAG_FLAG_RE = /^\p{RGI_Emoji_Tag_Sequence}$/v
 
 // visual rows shown for a draft regardless of how many logical lines it has
 export const MAX_PROMPT_VIEW_ROWS = 8
@@ -70,6 +75,7 @@ export interface PromptRenderModel
 {
   rows: string[]
   cursorRow: number
+  cursorCol: number
 }
 
 // rendering and vertical navigation share grapheme offsets and terminal cells
@@ -86,6 +92,7 @@ export function layoutPrompt(
   let offset = 0
   let cells = 0
   let cursorRow = 0
+  let cursorCol = 0
   const pushRow = () =>
   {
     rows.push([])
@@ -93,13 +100,18 @@ export function layoutPrompt(
   }
   const append = (segment: PromptCursorSegment) =>
   {
-    // external editor text can contain controls; render their location without
-    // letting them move the terminal cursor or hide the fake cursor cell
-    const safeText = [...segment.text]
-      .map((character) =>
-        isUnsafeTerminalControl(character.codePointAt(0)!) ? '�' : character
-      )
-      .join('')
+    // pasted or edited text can hold controls & hidden characters; show where
+    // they are without letting them move the cursor or reorder the row
+    const safeText = TAG_FLAG_RE.test(segment.text)
+      ? segment.text
+      : [...segment.text]
+          .map((character) =>
+            isUnsafeTerminalControl(character.codePointAt(0)!) ||
+            HIDDEN_CHAR_RE.test(character)
+              ? '�'
+              : character
+          )
+          .join('')
     const rawWidth = stringWidth(safeText)
     const text =
       rawWidth > columnLimit ? '�' : rawWidth === 0 ? `◌${safeText}` : safeText
@@ -107,7 +119,11 @@ export function layoutPrompt(
     if (cells > 0 && cells + segmentWidth > columnLimit) pushRow()
     if (positions.at(-1)?.offset !== offset)
       positions.push({ offset, row: rows.length - 1, col: cells })
-    if (segment.highlighted) cursorRow = rows.length - 1
+    if (segment.highlighted)
+    {
+      cursorRow = rows.length - 1
+      cursorCol = cells
+    }
     rows[rows.length - 1]!.push({
       text,
       highlighted: segment.highlighted,
@@ -152,7 +168,7 @@ export function layoutPrompt(
   else
     positions.push({ offset: value.length, row: rows.length - 1, col: cells })
 
-  return { rows, cursorRow, positions }
+  return { rows, cursorRow, cursorCol, positions }
 }
 
 export function movePromptVertically(
@@ -195,7 +211,7 @@ export function buildPromptRenderModel(
     1,
     Math.min(MAX_PROMPT_VIEW_ROWS, Math.floor(maxRows))
   )
-  const { rows, cursorRow } = layoutPrompt(
+  const { rows, cursorRow, cursorCol } = layoutPrompt(
     value,
     cursorOffset,
     cursorWidth,
@@ -226,7 +242,7 @@ export function buildPromptRenderModel(
       return row
         .map((segment) =>
           showCursor && segment.highlighted
-            ? chalk.inverse(segment.text)
+            ? inverse(segment.text)
             : segment.virtual
               ? ''
               : segment.text
@@ -234,7 +250,7 @@ export function buildPromptRenderModel(
         .join('')
     })
 
-  return { rows: visible, cursorRow: cursorRow - firstRow }
+  return { rows: visible, cursorRow: cursorRow - firstRow, cursorCol }
 }
 
 // callers without terminal geometry keep the existing logical-line estimate

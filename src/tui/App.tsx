@@ -1,8 +1,15 @@
 // src/tui/App.tsx
 // render the interactive terminal view and route user input
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Box, Text, useApp, useStdout } from 'ink'
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react'
+import { Box, Static, Text, useApp, useStdout } from 'ink'
 import type { OutputBlock } from './transcript/types.js'
 import type { Agent } from '../agent/agent.js'
 import { clamp } from '../utils/clamp.js'
@@ -16,10 +23,12 @@ import {
   sliceViewport,
 } from './transcript/transcript.js'
 import PromptInput, {
+  InputCursor,
   type PromptReset,
   type PromptSubmitKind,
 } from './prompt/prompt-input.js'
-import { formatBlocksPlain } from './transcript/plain.js'
+import { loadHighlighter } from './transcript/code-highlight.js'
+import { formatBlockPlain } from './transcript/plain.js'
 import {
   toggleNewestToolResult,
   isExpandableBlock,
@@ -27,6 +36,7 @@ import {
 } from './transcript/expansion.js'
 import { runInExternalEditor } from './prompt/editor-handoff.js'
 import { loadPrefs, savePrefs } from '../config/prefs.js'
+import { coralConfigIssues } from '../config/permissions.js'
 import { workspaceToolGrants } from '../config/tool-grants.js'
 import {
   buildBell,
@@ -38,6 +48,8 @@ import {
   formatBlockedTitle,
   formatIdleTitle,
   formatRunningTitle,
+  RESTORE_TERMINAL_TITLE,
+  SAVE_TERMINAL_TITLE,
 } from './shell/title.js'
 import { useCoralInput } from './input/use-coral-input.js'
 import { buildKey } from './input/terminal-input.js'
@@ -46,25 +58,39 @@ import { useTerminalModes } from './input/use-terminal-modes.js'
 
 // queued-message rows shown above the composer before an overflow summary
 const QUEUE_PREVIEW_ROWS = 3
+// tallest draft
+const MAX_BOX_ROWS = 17
 import CommandPalette from './palette/command-palette.js'
-import { getThemeGeneration, inkColor, style } from './theme.js'
-import { truncateLine } from './wrap.js'
+import { panelBottom, panelRow, panelTop, type Panel } from './paint.js'
 import {
-  buildActivityLines,
-  buildComposerRule,
+  activeFills,
+  getThemeGeneration,
+  inkColor,
+  style,
+  type Role,
+} from './theme.js'
+import { expandTabs, physicalLines, visibleWidth } from './wrap.js'
+import {
+  buildFrame,
   buildHeaderLine,
+  buildQueueRow,
+  type Hint,
 } from './shell/layout.js'
 import { toErrorMessage } from '../utils/errors.js'
+import { sanitizeUntrustedText } from '../utils/untrusted-text.js'
 import {
   commandCompletions,
   commandInfos,
   dispatchCommand,
   keybindingInfos,
+  parseCommand,
   resolveSlashSkill,
 } from './commands/registry.js'
 import type { CommandContext } from './commands/contracts.js'
 import { runAdmittedCommand } from './commands/command-operation.js'
 import {
+  effectiveChordFor,
+  metaKeyLabel,
   resolveKeybindingConfig,
   type KeybindingAction,
 } from './input/keybindings.js'
@@ -81,7 +107,6 @@ import {
 } from './session/use-interactive-session.js'
 import { resolveStartupSession } from './session/agent-session.js'
 import { getCwd } from '../cwd.js'
-import { buildMetricLines } from './shell/metrics.js'
 import {
   buildApprovalContent,
   buildConfirmContent,
@@ -91,14 +116,12 @@ import {
   reduceRejectReasonKey,
   renderPromptBox,
   resolveApprovalKey,
+  unmatchedKeyHint,
 } from './run/approval-box.js'
-import {
-  buildRule,
-  buildStatusLine,
-  describeRunStageWithElapsed,
-} from './run/status-line.js'
+import { clearTimerRef } from './run/clear-timer-ref.js'
+import { buildStatusLine, describeRunStage } from './run/status-line.js'
 import { LineList } from './components/line-list.js'
-import { buildTodoPanel } from './transcript/todo-panel.js'
+import { buildTodoPanel, buildTodoSummary } from './transcript/todo-panel.js'
 import BacktrackSelector from './transcript/backtrack-selector.js'
 import TranscriptPager from './transcript/transcript-pager.js'
 import {
@@ -118,11 +141,15 @@ import {
 } from './session/interactive-runtime.js'
 import { useAgentTurn } from './run/use-agent-turn.js'
 import {
+  clearQueuedMessages,
   dequeueOldestMessage,
   emptyMessageQueue,
   enqueueMessage,
   editQueuedMessage,
+  holdWaitingMessages,
+  pauseMessageQueue,
   removeQueuedMessage,
+  resumeMessageQueue,
   formatQueueLines,
   promoteNewestForEdit,
 } from './run/message-queue.js'
@@ -139,17 +166,73 @@ export interface AppProps
 }
 
 const SCROLL_LINES = 3
-// warn once free context drops below this share of the pinned window
+// warn once estimated context reaches this share of the prompt limit
 const CTX_LOW_RATIO = 0.8
 // second escape inside this window opens the backtrack selector
 const BACKTRACK_DOUBLE_ESC_MS = 700
+// how long the first ctrl+c of a guarded exit waits for its second, & how long
+// after a run a press still counts as meant for that run
+const EXIT_CONFIRM_MS = 1000
+// keeps the ~50 ms load clear of the first paint
+const HIGHLIGHTER_WARMUP_MS = 500
 // quiet period after the last resize event before the transcript re-wraps
 const RESIZE_SETTLE_MS = 80
+// how long typing must stop before a letter can answer a prompt
+const PROMPT_QUIET_MS = 500
 
 interface SlashDispatchResult
 {
   admitted: boolean
   handled: boolean
+}
+
+interface RawFeedState
+{
+  key: string
+  emitted: ReadonlySet<number>
+  items: OutputBlock[]
+}
+
+const EMPTY_RAW_FEED: RawFeedState = {
+  key: '',
+  emitted: new Set(),
+  items: [],
+}
+
+function isRawBlockReady(block: OutputBlock, showThinking: boolean): boolean
+{
+  if (block.type === 'tool_call' && !block.status) return false
+  if (!showThinking && block.type === 'thinking') return false
+  return true
+}
+
+// build the append-only <Static> queue for raw mode: settled blocks print right
+// away even while a tool call runs, & updates pause while Ink is suspended
+function syncRawFeed(
+  current: RawFeedState,
+  key: string,
+  output: readonly OutputBlock[],
+  showThinking: boolean,
+  suspended: boolean
+): RawFeedState
+{
+  if (!key) return current.key === '' ? current : EMPTY_RAW_FEED
+  if (suspended) return current
+
+  const reset = current.key !== key
+  const emitted = reset ? new Set<number>() : new Set(current.emitted)
+  const items = reset ? [] : [...current.items]
+  let changed = reset
+  for (let index = 0; index < output.length; index++)
+  {
+    if (emitted.has(index)) continue
+    const block = output[index]!
+    if (!isRawBlockReady(block, showThinking)) continue
+    emitted.add(index)
+    items.push(block)
+    changed = true
+  }
+  return changed ? { key, emitted, items } : current
 }
 
 export default function App({
@@ -177,36 +260,52 @@ export default function App({
   const [jobsOpen, setJobsOpen] = useState(false)
   // esc-esc fork selector over prior user prompts; idle-only
   const [backtrackOpen, setBacktrackOpen] = useState(false)
+  // the composer's text when the selector opened, w/ its pastes written out
+  const backtrackDraftRef = useRef('')
   const [backtrackArmed, setBacktrackArmed] = useState(false)
   const lastEscapeAtRef = useRef(0)
   const backtrackHintTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
     null
   )
-  const [input, setInput] = useState('')
+  const [input, inputRef, setInput] = useLiveState('')
+  const [exitArmed, exitArmedRef, setExitArmed] = useLiveState(false)
   const [promptReset, setPromptReset] = useState<PromptReset>({
     epoch: 0,
     kind: 'external',
   })
   const composerSubmissionRef = useRef<{ kind: PromptSubmitKind } | null>(null)
   const [promptHeight, setPromptHeight] = useState(1)
-  // prompts typed while a run is active; drained as autosends at the boundary
-  const [queued, setQueued] = useState(emptyMessageQueue)
-  const queuePausedRef = useRef(false)
-  const pauseQueue = useCallback(() =>
-  {
-    queuePausedRef.current = true
-    setQueued((current) => ({ ...current, paused: true }))
-  }, [])
-  useEffect(() =>
-  {
-    queuePausedRef.current = queued.paused
-  }, [queued.paused])
+  // prompts typed while a run is active; drained as autosends at the boundary.
+  // keys & autosend read the ref, since a message can leave before a redraw
+  const [queued, queuedRef, setQueued] = useLiveState(emptyMessageQueue)
+  const holdQueue = useCallback(
+    () => setQueued(holdWaitingMessages),
+    [setQueued]
+  )
   const [showThinking, setShowThinking] = useState(true)
   // raw scrollback: styled transcript replaced by a plain full-history dump
   const [rawMode, setRawModeState] = useState(false)
-  const { focused: terminalFocused, suspendTerminal } = useTerminalModes({
-    enableMouseTracking: !rawMode,
-  })
+  const [terminalSuspended, setTerminalSuspended] = useState(false)
+  const [rawFeed, setRawFeed] = useState<RawFeedState>(EMPTY_RAW_FEED)
+  const { focused: terminalFocused, suspendTerminal: suspendTerminalInner } =
+    useTerminalModes({
+      enableMouseTracking: !rawMode,
+    })
+  const suspendTerminal = useCallback(
+    async (callback: () => Promise<void>) =>
+    {
+      setTerminalSuspended(true)
+      try
+      {
+        await suspendTerminalInner(callback)
+      }
+      finally
+      {
+        setTerminalSuspended(false)
+      }
+    },
+    [suspendTerminalInner]
+  )
   const rawModeRef = useRef(false)
   const setRawMode = useCallback((enabled?: boolean) =>
   {
@@ -219,14 +318,15 @@ export default function App({
   const [viMode, setViModeState] = useState(() => loadPrefs().vim === true)
   const setVimMode = useCallback((enabled: boolean) =>
   {
-    savePrefs({ vim: enabled })
     setViModeState(enabled)
+    savePrefs({ vim: enabled })
   }, [])
   // chord overrides resolve once per mount; /keybindings re-reads prefs live
-  const chordOverrides = useMemo(() =>
-  {
-    return resolveKeybindingConfig(loadPrefs().keybindings).lookup
-  }, [])
+  const keybindingConfig = useMemo(
+    () => resolveKeybindingConfig(loadPrefs().keybindings),
+    []
+  )
+  const chordOverrides = keybindingConfig.lookup
   // re-render when the module-level theme generation changes
   const [themeGeneration, setThemeGeneration] = useState(getThemeGeneration)
   // block new submits while a slash command or in-place model switch is running
@@ -234,18 +334,41 @@ export default function App({
   const [commandRunning, setCommandRunning] = useState(false)
   // body scroll position inside the active approval/confirm prompt
   const [lockedPromptId, setLockedPromptId] = useState<number | null>(null)
+  // names the choices after a key the prompt does not take
+  const [choiceHint, setChoiceHint] = useState<{
+    promptId: number
+    text: string
+  } | null>(null)
   // rejection reason being typed for one tool prompt; keyed so it self-resets
   const [rejectReason, rejectReasonRef, setRejectReason] = useLiveState<{
     promptId: number
     draft: string
   } | null>(null)
   const [promptScrollOffset, setPromptScrollOffset] = useState(0)
+  // a prompt can open in the middle of a sentence meant for the message box, so
+  // letters answer it only after a quiet spell, which every letter restarts
+  const promptHeldRef = useRef(false)
+  const promptHoldTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const holdPromptKeys = useCallback(() =>
+  {
+    clearTimerRef(promptHoldTimerRef)
+    promptHeldRef.current = true
+    const timer = setTimeout(() =>
+    {
+      // keys that piled up behind a slow frame are read before the immediate
+      // runs, & they start a new spell
+      setImmediate(() =>
+      {
+        if (promptHoldTimerRef.current === timer) promptHeldRef.current = false
+      })
+    }, PROMPT_QUIET_MS)
+    promptHoldTimerRef.current = timer
+  }, [])
   const [scrollOffset, setScrollOffset] = useState(0)
   const [terminalSize, setTerminalSize] = useState({
     columns: terminal.columns ?? 80,
     rows: terminal.rows ?? 24,
   })
-  const previousLineCountRef = useRef(0)
   const {
     navigateUp,
     navigateDown,
@@ -260,7 +383,7 @@ export default function App({
     setInput('')
     resetNavigation()
     setPromptReset((current) => ({ epoch: current.epoch + 1, kind }))
-  }, [resetNavigation])
+  }, [resetNavigation, setInput])
   const scrollToLatest = useCallback(() => setScrollOffset(0), [])
   const interactiveViewRef = useRef<InteractiveSessionView>({
     restoreSession()
@@ -272,8 +395,8 @@ export default function App({
   })
   const interactiveView = useMemo<InteractiveSessionView>(
     () => ({
-      restoreSession: (session, estimate) =>
-        interactiveViewRef.current.restoreSession(session, estimate),
+      restoreSession: (session, target) =>
+        interactiveViewRef.current.restoreSession(session, target),
       clearSession: () => interactiveViewRef.current.clearSession(),
       resetTokenUsage: (estimate) =>
         interactiveViewRef.current.resetTokenUsage(estimate),
@@ -345,6 +468,7 @@ export default function App({
     acceptsCommandTerminal,
     settlePrompt,
     forgetSessionToolGrant,
+    clearSessionToolGrants,
     finishCommand,
     runOperation,
     abortActive,
@@ -358,9 +482,9 @@ export default function App({
 
   const abortRun = useCallback(() =>
   {
-    pauseQueue()
+    holdQueue()
     abortActive()
-  }, [abortActive, pauseQueue])
+  }, [abortActive, holdQueue])
 
   // a queued prompt belongs to the conversation it was typed into; a session
   // switch invalidates the backlog instead of firing it at the new session
@@ -374,8 +498,9 @@ export default function App({
   )
   {
     setQueueBinding({ agent, sessionId: sessionLabelId })
-    // assigning the first persisted id does not replace the conversation
-    if (queueBinding.agent !== agent || queueBinding.sessionId !== null)
+    // a first save or a move to a new file gives the same conversation an id;
+    // only another Agent or an unbound session ends it
+    if (queueBinding.agent !== agent || sessionLabelId === null)
     {
       setQueued(emptyMessageQueue())
     }
@@ -395,6 +520,7 @@ export default function App({
     rebuildTranscript,
     run: runAgentTurn,
     isRunning,
+    lastOutcome,
     stalled,
   } = useAgentTurn({
     initialSession: resumeSession,
@@ -402,12 +528,19 @@ export default function App({
     addHistoryEntry,
     clearInput,
     scrollToLatest,
-    onInterrupted: pauseQueue,
+    onInterrupted: holdQueue,
   })
   useEffect(() =>
   {
     interactiveViewRef.current = agentTurnView
   }, [agentTurnView])
+
+  // load the grammars once the first screen is up, not at the first code block
+  useEffect(() =>
+  {
+    const timer = setTimeout(loadHighlighter, HIGHLIGHTER_WARMUP_MS)
+    return () => clearTimeout(timer)
+  }, [])
 
   const reportModelPersistenceError = useCallback(() =>
   {
@@ -433,6 +566,7 @@ export default function App({
     visible: pickerVisible,
     errorTitle: pickerErrorTitle,
     error: pickerError,
+    notice: pickerNotice,
     models,
     selectedIndex: selectedModelIndex,
     reopen: reopenModelPicker,
@@ -453,25 +587,99 @@ export default function App({
   })
   const transitioningSession = sessionTransition !== null
 
-  const maxOffsetRef = useRef(0)
-  const chatViewportHeightRef = useRef(6)
-  // prompt viewport geometry for the modal scroll keys
-  const promptViewportRef = useRef({ maxOffset: 0, pageSize: 1 })
-  const currentCwd = agent?.getCwd() ?? cwd ?? getCwd()
-
-  // say once per working dir and transcript when an instruction file was
-  // skipped for linking outside it (/resume, /clear, /undo, and compaction
-  // replace the transcript); /status repeats the notice
-  const contextNoticeKey = useRef<string | null>(null)
+  const busy = runStage !== 'idle' || commandRunning || transitioningSession
+  const busyRef = useRef(busy)
+  const busyEndedAtRef = useRef(-Infinity)
+  useLayoutEffect(() =>
+  {
+    if (busyRef.current && !busy) busyEndedAtRef.current = performance.now()
+    busyRef.current = busy
+  }, [busy])
   useEffect(() =>
   {
+    if (!exitArmed) return
+    const timer = setTimeout(() => setExitArmed(false), EXIT_CONFIRM_MS)
+    return () => clearTimeout(timer)
+  }, [exitArmed, setExitArmed])
+
+  // ctrl+c interrupts what is running, else it exits; it asks for a second
+  // press when text would be lost or the key was likely meant for a run
+  const abortOrExit = useCallback(() =>
+  {
+    if (hasActiveOperation())
+    {
+      setExitArmed(false)
+      abortRun()
+      return
+    }
+    // a model switch stops no turn, so the queue keeps going
+    if (abortActive())
+    {
+      setExitArmed(false)
+      return
+    }
+    const guarded =
+      inputRef.current.trim() !== '' ||
+      queuedRef.current.entries.length > 0 ||
+      busyRef.current ||
+      performance.now() - busyEndedAtRef.current < EXIT_CONFIRM_MS
+    if (guarded && !exitArmedRef.current)
+    {
+      setExitArmed(true)
+      return
+    }
+    void shutdown()
+  }, [
+    abortActive,
+    abortRun,
+    exitArmedRef,
+    hasActiveOperation,
+    inputRef,
+    queuedRef,
+    setExitArmed,
+    shutdown,
+  ])
+
+  const currentCwd = agent?.getCwd() ?? cwd ?? getCwd()
+
+  // say once per working dir and transcript which settings were ignored & which
+  // instruction files were cut or not loaded (/resume, /clear, /undo, and
+  // compaction replace the transcript); /status repeats the files
+  const noticeKeys = useRef({ config: '', context: '' })
+  useEffect(() =>
+  {
+    if (!agent) return
     const key = `${transcriptEpoch}:${currentCwd}`
-    if (!agent || contextNoticeKey.current === key) return
-    contextNoticeKey.current = key
-    const notices = agent.getProjectContextNotices()
+    const shown = noticeKeys.current
+    const notices: string[] = []
+    if (shown.config !== key)
+    {
+      shown.config = key
+      notices.push(...coralConfigIssues(currentCwd).map(sanitizeUntrustedText))
+      for (const issue of [
+        ...keybindingConfig.errors,
+        ...keybindingConfig.conflicts,
+      ])
+      {
+        notices.push(`Keybinding config: ${sanitizeUntrustedText(issue)}`)
+      }
+    }
+    // how much of a file fits depends on the window
+    if (contextWindow > 0 && shown.context !== key)
+    {
+      shown.context = key
+      notices.push(...agent.getProjectContextNotices())
+    }
     if (notices.length === 0) return
     setOutput((previous) => [...previous, systemBlock(notices.join('\n'))])
-  }, [agent, currentCwd, setOutput, transcriptEpoch])
+  }, [
+    agent,
+    contextWindow,
+    currentCwd,
+    keybindingConfig,
+    setOutput,
+    transcriptEpoch,
+  ])
 
   // the measurement is read only once the window resolves; one line per launch
   // is enough, since /status keeps the reason
@@ -516,7 +724,7 @@ export default function App({
   {
     if (activePrompt?.kind === 'mcp')
     {
-      return buildMcpApprovalContent(activePrompt.request, transcriptWidth)
+      return buildMcpApprovalContent(activePrompt.request)
     }
     if (activePrompt?.kind === 'tool')
     {
@@ -531,24 +739,25 @@ export default function App({
           persistable: isPersistentGrantEligible(activePrompt),
           promoted: activePrompt.promoted === true,
           protectedPath: activePrompt.protectedPath === true,
+          previewOmitted: activePrompt.previewOmitted === true,
+          resolvedPath: activePrompt.resolvedPath,
         }
       )
     }
     if (activePrompt?.kind === 'doom')
     {
-      return buildConfirmContent(
-        activePrompt.message,
-        transcriptWidth,
-        'doom loop'
-      )
+      return buildConfirmContent(activePrompt.message, 'doom loop')
     }
     return null
   }, [activePrompt, transcriptWidth])
   const todoPanelLines = useMemo(
     () => buildTodoPanel(todos, transcriptWidth),
-    [todos, transcriptWidth]
+    // styled rows, so a theme switch has to rebuild them
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [todos, transcriptWidth, themeGeneration]
   )
   const promptActive = Boolean(activePromptContent)
+  const promptLocked = promptActive && lockedPromptId === activePrompt?.id
   const reasonDraft =
     activePrompt?.kind === 'tool' && rejectReason?.promptId === activePrompt.id
       ? rejectReason.draft
@@ -562,43 +771,34 @@ export default function App({
   const pagerVisible =
     pagerOpen && Boolean(agent) && !promptActive && !pickerVisible && !rawMode
   const showComposer = Boolean(agent) && !pickerOverlay && !promptActive
-  const metricLines = agent
-    ? buildMetricLines(
-        {
-          decodeTps: tokenUsage.lastDecodeTps,
-          prefillTps: tokenUsage.lastPrefillTps,
-          contextTokens: tokenUsage.context,
-          contextEstimated: tokenUsage.contextEstimated,
-          contextWindow,
-          sessionTokens: tokenUsage.prompt + tokenUsage.completion,
-          sessionCost,
-        },
-        transcriptWidth
-      )
-    : []
+  const promptLimit = contextWindow > 0 && agent ? agent.getPromptLimit() : 0
   const ctxLow =
-    contextWindow > 0 && tokenUsage.context >= contextWindow * CTX_LOW_RATIO
+    promptLimit > 0 &&
+    agent !== null &&
+    agent.getEstimatedTokens() >= promptLimit * CTX_LOW_RATIO
+  // what the status row says, plus a hint beside it or on the last row
   let activity = 'ready'
+  let elapsed: string | null = null
   let activityHint = ''
+  let keyHint = ''
   if (jobsOpen)
   {
     activity = 'durable coding tasks'
-    activityHint = 'background execution continues after closing the viewer'
+    keyHint = 'background execution continues after closing the viewer'
   }
   else if (paletteVisible)
   {
-    activity = 'command palette'
-    activityHint = 'enter runs · esc closes'
+    keyHint = 'enter runs · esc closes'
   }
   else if (backtrackOpen)
   {
     activity = 'backtrack'
-    activityHint = 'enter forks · esc cancels'
+    keyHint = 'enter forks · esc cancels'
   }
   else if (sessionPickerVisible)
   {
     activity = 'resume session'
-    activityHint = 'enter resumes · esc cancels'
+    keyHint = 'esc cancels'
   }
   else if (pickerVisible)
   {
@@ -608,37 +808,39 @@ export default function App({
         : pickerState === 'error'
           ? 'model unavailable'
           : `${models.length} models available`
-    activityHint =
-      pickerState === 'error'
-        ? `r retries · esc/ctrl+c ${agent ? 'returns' : 'quits'}`
-        : `enter selects · esc/ctrl+c ${agent ? 'returns' : 'quits'}`
+    const dismiss = `esc/ctrl+c ${agent ? 'returns' : 'quits'}`
+    if (pickerState === 'loading') keyHint = dismiss
+    else if (pickerState === 'error') keyHint = `r retries · ${dismiss}`
+    else if (!models.length) keyHint = `r reloads · ${dismiss}`
+    else keyHint = `enter selects · ${dismiss}`
   }
   else if (promptActive)
   {
-    if (reasonDraft !== null)
-      activityHint =
-        'enter rejects with reason · esc rejects · backspace on empty returns'
-    if (lockedPromptId === activePrompt?.id)
-      activityHint = 'Permission mode is locked during approval.'
-    activity = style('warning')(
-      `waiting for your approval${runElapsed ? ` · ${runElapsed}` : ''}`
-    )
+    keyHint =
+      reasonDraft !== null
+        ? 'enter rejects with reason · esc rejects · backspace on empty returns'
+        : choiceHint &&
+            choiceHint.promptId === activePrompt?.id &&
+            !promptLocked
+          ? choiceHint.text
+          : (activePromptContent?.hint ?? '')
+    activity = 'waiting for your approval'
+    elapsed = runElapsed
   }
   else if (scrollOffset > 0)
   {
     activity = isRunning
-      ? describeRunStageWithElapsed(runStage, runElapsed, {
-          prefix: 'scrollback',
-          elapsedFallback: '0.0s',
-        })
+      ? `scrollback · ${describeRunStage(runStage)}`
       : `scrollback · ${scrollOffset} lines above`
+    if (isRunning) elapsed = runElapsed ?? '0.0s'
     activityHint = isRunning
       ? 'ctrl+c interrupts · pgdn returns'
       : 'pgdn returns'
   }
   else if (isRunning)
   {
-    activity = describeRunStageWithElapsed(runStage, runElapsed)
+    activity = describeRunStage(runStage)
+    elapsed = runElapsed
     activityHint = 'ctrl+c interrupts'
   }
   else if (sessionTransition)
@@ -668,23 +870,15 @@ export default function App({
   {
     activityHint = 'esc again -> fork from an earlier prompt'
   }
-  if (stalled && isRunning)
-  {
-    activity += ` · ${style('warning')('no tokens')}`
-  }
-  if (ctxLow)
-  {
-    activity += ` · ${style('warning')('ctx low — /compact')}`
-  }
-  const hasExpandableOutput = !rawMode && output.some(isExpandableBlock)
-  const activityLines = buildActivityLines(activity, transcriptWidth)
-  if (activityHint || hasExpandableOutput) activityLines.push('')
-  const headerHeight = 2
-  const statusHeight = activityLines.length + metricLines.length
-  const availableHeight = Math.max(
-    terminalSize.rows - headerHeight - statusHeight,
-    0
-  )
+  // outranks the other hints, or the first press looks ignored
+  if (exitArmed && showComposer) activityHint = 'ctrl+c again quits'
+  const notices = [
+    ...(stalled && isRunning ? ['no tokens'] : []),
+    ...(ctxLow
+      ? [agent.getMessageCount() >= 4 ? 'ctx low · /compact' : 'ctx low']
+      : []),
+  ]
+  const activityMark: Role = promptActive ? 'warning' : busy ? 'mark' : 'stem'
   const approvalPinnedRows = activePromptContent
     ? promptBoxMinRows(activePromptContent, transcriptWidth)
     : 0
@@ -692,50 +886,152 @@ export default function App({
   {
     if (promptActive) setPagerOpen(false)
   }, [promptActive])
+  const expandChord = effectiveChordFor('toggle-tool-output', chordOverrides)
+  const editorChord = effectiveChordFor('open-editor', chordOverrides)
+  const paletteChord = effectiveChordFor('open-palette', chordOverrides)
+  const toggleThinkingChord = effectiveChordFor(
+    'toggle-thinking',
+    chordOverrides
+  )
+  // the toggle-tool-output target depends on the viewport, whose height
+  // depends on this frame, so its hint reserves the widest text needed
+  const expandColumns = useMemo(() =>
+  {
+    if (!expandChord) return 0
+    const names = rawMode
+      ? []
+      : output
+          .filter(isExpandableBlock)
+          .map((block) => (block.type === 'tool_result' ? block.toolName : ''))
+    return names.length
+      ? visibleWidth(`${expandChord} collapses  #${output.length}`) +
+          Math.max(...names.map(visibleWidth))
+      : 0
+  }, [expandChord, output, rawMode])
+  const needRows = promptActive ? approvalPinnedRows : jobsOpen ? 10 : 4
+  // air & rules go before a prompt or a draft loses rows it could fill
+  const promptBoxRows = useMemo(
+    () =>
+      activePromptContent
+        ? renderPromptBox(
+            activePromptContent,
+            transcriptWidth,
+            terminalSize.rows,
+            0
+          ).lines.length
+        : 0,
+    [activePromptContent, transcriptWidth, terminalSize.rows]
+  )
+  const comfortRows = (showQueue: boolean) =>
+  {
+    if (promptActive) return Math.max(approvalPinnedRows + 3, promptBoxRows + 5)
+    if (!showComposer) return needRows + 6
+    // the editor reports a height already cut to its budget, so a full budget
+    // counts as wanting one row more
+    const draftRows = Math.min(promptHeight + 1, MAX_BOX_ROWS)
+    const queueRows = showQueue
+      ? Math.min(queued.entries.length, QUEUE_PREVIEW_ROWS)
+      : 0
+    return Math.max(needRows + 6, draftRows + queueRows + 2 + 6)
+  }
+  const drawFrame = (expandHint: string, showQueue: boolean) =>
+  {
+    const hints: Hint[] = []
+    if (showComposer && expandColumns > 0)
+      hints.push({ text: expandHint, columns: expandColumns })
+    if (activityHint)
+      hints.push({ text: activityHint, columns: visibleWidth(activityHint) })
+    const pausedKeys = `${queued.entries.length} queued · paused · /queue resume`
+    const queueEditKey = `${metaKeyLabel()}+backspace`
+    const queueKeys = queued.paused
+      ? pausedKeys
+      : `${queueEditKey} edits newest · /queue controls`
+    const submitKey = `${viMode ? ':wq' : 'enter'} ${isRunning ? 'queues' : 'sends'}`
+    const hidden = queued.entries.length > 0 && !showQueue
+    const composerKeys =
+      hidden && queued.paused
+        ? `${pausedKeys} · ${submitKey}`
+        : isRunning
+          ? [
+              submitKey,
+              hidden
+                ? `${queueEditKey} edits queued`
+                : editorChord
+                  ? `${editorChord} editor`
+                  : '',
+            ]
+              .filter(Boolean)
+              .join(' · ')
+          : [
+              submitKey,
+              editorChord ? `${editorChord} editor` : '',
+              paletteChord ? `${paletteChord} commands` : '',
+              'ctrl+c quit',
+            ]
+              .filter(Boolean)
+              .join(' · ')
+    return buildFrame({
+      width: transcriptWidth,
+      rows: terminalSize.rows,
+      header: buildHeaderLine({
+        cwd: currentCwd,
+        model: activeModel,
+        yolo,
+        width: transcriptWidth,
+      }),
+      // the palette titles its own filter box
+      status: paletteVisible
+        ? null
+        : { mark: activityMark, text: activity, elapsed, notices },
+      hints,
+      keys: [
+        ...(promptLocked ? ['Permission mode is locked during approval.'] : []),
+        ...(keyHint ? [keyHint] : []),
+        ...(showComposer ? [composerKeys] : []),
+        ...(showQueue ? [queueKeys] : []),
+        ...(paletteVisible ? notices : []),
+      ],
+      stats: agent
+        ? {
+            decodeTps: tokenUsage.lastDecodeTps,
+            prefillTps: tokenUsage.lastPrefillTps,
+            contextTokens: tokenUsage.context,
+            contextEstimated: tokenUsage.contextEstimated,
+            contextWindow,
+            sessionTokens: tokenUsage.prompt + tokenUsage.completion,
+            sessionCost,
+          }
+        : null,
+      need: needRows,
+      comfort: comfortRows(showQueue),
+    })
+  }
+  // queue controls & previews need one row more than the bare composer
+  const queueVisible =
+    showComposer &&
+    queued.entries.length > 0 &&
+    drawFrame('', true).room > needRows
+  const availableHeight = drawFrame('', queueVisible).room
   const terminalTooSmall = pagerVisible
     ? terminalSize.columns < 24 || terminalSize.rows < 4
-    : terminalSize.columns < 24 ||
-      availableHeight <
-        (promptActive
-          ? approvalPinnedRows
-          : jobsOpen
-            ? 10
-            : pickerOverlay
-              ? 4
-              : 5)
+    : terminalSize.columns < 24 || availableHeight < needRows
+  // top & bottom edge of the message box
+  const composerChromeHeight = 2
   // the editor budget does not depend on its reported height, avoiding a
   // render-measure feedback loop while hints and suggestions appear
-  const queueCapacity = showComposer
-    ? Math.max(availableHeight - 5 - 8 - 6, availableHeight >= 6 ? 1 : 0)
-    : 0
-  const queuePreviewCount = Math.min(
-    queued.entries.length,
-    QUEUE_PREVIEW_ROWS,
-    Math.max(queueCapacity - 1, 0)
-  )
-  const queueLines =
-    showComposer && queued.entries.length > 0 && queueCapacity > 0
-      ? [
-          style('muted')(
-            truncateLine(
-              `${queued.entries.length} queued · ${queued.paused ? 'paused · /queue resume' : '/queue controls · meta+backspace edits newest'}`,
-              transcriptWidth
-            )
-          ),
-          ...(queuePreviewCount > 0
-            ? queued.entries.slice(-queuePreviewCount)
-            : []
-          ).map((entry) =>
-            style('muted')(
-              truncateLine(formatQueueLines([entry])[0] ?? '', transcriptWidth)
-            )
-          ),
-        ]
-      : []
-  const composerChromeHeight = 3
+  const queueLines = queueVisible
+    ? queued.entries
+        .slice(
+          -Math.min(
+            QUEUE_PREVIEW_ROWS,
+            Math.max(availableHeight - composerChromeHeight - 5 - 6, 1)
+          )
+        )
+        .map((entry) => buildQueueRow(entry, transcriptWidth))
+    : []
   const promptMaxHeight = Math.max(
     Math.min(
-      17,
+      MAX_BOX_ROWS,
       availableHeight - composerChromeHeight - queueLines.length - 6
     ),
     Math.min(
@@ -755,7 +1051,7 @@ export default function App({
   const maxPromptRows = Math.max(
     Math.min(
       availableHeight,
-      Math.max(approvalPinnedRows, availableHeight - 6)
+      Math.max(approvalPinnedRows, availableHeight - 5)
     ),
     0
   )
@@ -792,14 +1088,7 @@ export default function App({
     todoPanelLines.length <= todoBudget
       ? todoPanelLines
       : todoPanelLines.length > 0 && todoBudget > 0
-        ? [
-            style('muted')(
-              truncateLine(
-                `tasks ${todos.filter((todo) => todo.status === 'completed').length}/${todos.length} · /todo`,
-                transcriptWidth
-              )
-            ),
-          ]
+        ? [buildTodoSummary(todos, transcriptWidth)]
         : []
   const todoHeight = showComposer ? visibleTodoLines.length : 0
   const chatViewportHeight = Math.max(
@@ -808,24 +1097,6 @@ export default function App({
   )
   const pickerViewportHeight = availableHeight
   const paletteViewportHeight = pickerViewportHeight
-  const headerLine = buildHeaderLine({
-    cwd: currentCwd,
-    model: activeModel,
-    yolo,
-    width: transcriptWidth,
-  })
-  const headerSep = style('muted')(buildRule(transcriptWidth))
-  const composerHint = truncateLine(
-    isRunning
-      ? `${viMode ? ':wq' : 'enter'} queues · ${
-          queued.entries.length > 0 && queueLines.length === 0
-            ? 'meta+backspace edits queued'
-            : 'ctrl+g editor'
-        }`
-      : `${viMode ? ':wq' : 'enter'} sends · ctrl+g editor · ctrl+p commands · ctrl+c quit`,
-    transcriptWidth
-  )
-
   // expansion lives in a module-level WeakMap, so a tick forces the memoized
   // transcript to re-read it
   const [expansionTick, setExpansionTick] = useState(0)
@@ -842,6 +1113,7 @@ export default function App({
         streamingThinking: streamBuf.thinking,
         showThinking,
         themeGeneration,
+        toggleThinkingChord: toggleThinkingChord ?? null,
       }),
     // not read by the formatter: toggling mutates a module-level WeakMap, so
     // the tick exists purely to invalidate this memo
@@ -854,12 +1126,34 @@ export default function App({
       spinnerTick,
       streamBuf,
       themeGeneration,
+      toggleThinkingChord,
       transcriptLayoutWidth,
       waitingElapsed,
       expansionTick,
     ]
   )
   const transcriptLines = transcriptLayout.lines
+  // keep a scrolled-up view on the same rows; correcting it while rendering
+  // means no frame is drawn w/ the old offset
+  const [anchor, setAnchor] = useState({
+    lineCount: transcriptLines.length,
+    epoch: transcriptEpoch,
+  })
+  if (
+    anchor.lineCount !== transcriptLines.length ||
+    anchor.epoch !== transcriptEpoch
+  )
+  {
+    setAnchor({ lineCount: transcriptLines.length, epoch: transcriptEpoch })
+    // a compaction replaces rows above the view, so there the distance to the
+    // newest row is what stays
+    if (scrollOffset > 0 && anchor.epoch === transcriptEpoch)
+    {
+      setScrollOffset(
+        Math.max(scrollOffset + transcriptLines.length - anchor.lineCount, 1)
+      )
+    }
+  }
   const stickyResult = useRef<OutputBlock | null>(null)
   const pendingExpansionAnchor = useRef<{
     block: OutputBlock
@@ -907,15 +1201,20 @@ export default function App({
               : best,
           undefined
         ))
-  if (activityHint || hasExpandableOutput)
-  {
-    const hint =
-      resultTarget && !promptActive && !pickerOverlay
-        ? `ctrl+o ${toolResultExpansionKey(resultTarget.block) ? 'collapses' : 'expands'} ${resultTarget.block.type === 'tool_result' ? resultTarget.block.toolName : 'result'} #${transcriptLayout.results.indexOf(resultTarget) + 1}${activityHint ? ` · ${activityHint}` : ''}`
-        : activityHint
-    activityLines[activityLines.length - 1] = style('muted')(
-      truncateLine(hint, transcriptWidth)
-    )
+  const expandHint =
+    resultTarget && expandChord
+      ? `${expandChord} ${toolResultExpansionKey(resultTarget.block) ? 'collapses' : 'expands'} ${resultTarget.block.type === 'tool_result' ? resultTarget.block.toolName : 'result'} #${transcriptLayout.results.indexOf(resultTarget) + 1}`
+      : ''
+  const frame = drawFrame(expandHint, queueVisible)
+  const composerPanel: Panel = {
+    fill: 'panel',
+    width: transcriptWidth,
+    tab: style('user')(
+      isRunning
+        ? `Queue follow-up${queued.entries.length ? ` · ${queued.entries.length} queued` : ''}`
+        : 'Message'
+    ),
+    outline: 'muted',
   }
   const onToggleToolOutput = useCallback(() =>
   {
@@ -943,11 +1242,16 @@ export default function App({
           selectedModelIndex,
           transcriptWidth,
           pickerViewportHeight,
-          Boolean(agent)
+          Boolean(agent),
+          pickerNotice
         )
-      : pickerState === 'loading'
-        ? ['Loading models…', `Ollama host: ${host}`]
-        : [pickerErrorTitle, `Ollama host: ${host}`, '', pickerError]
+      : physicalLines(
+          (pickerState === 'loading'
+            ? ['Loading models…', `Ollama host: ${host}`]
+            : [pickerErrorTitle, `Ollama host: ${host}`, '', pickerError]
+          ).map((line) => expandTabs(sanitizeUntrustedText(line))),
+          transcriptWidth
+        )
   const visiblePicker = padLinesTop(
     pickerLines.slice(-pickerViewportHeight),
     pickerViewportHeight
@@ -972,24 +1276,20 @@ export default function App({
         model: activeModel,
         cwd: currentCwd,
       }),
-    [transcriptWidth, chatViewportHeight, activeModel, currentCwd]
+    // styled rows, so a theme switch has to rebuild them
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [
+      transcriptWidth,
+      chatViewportHeight,
+      activeModel,
+      currentCwd,
+      themeGeneration,
+    ]
   )
   const paddedWelcome = centerLinesVertical(
     welcomeLines.slice(0, chatViewportHeight),
     chatViewportHeight
   )
-
-  useEffect(() =>
-  {
-    maxOffsetRef.current = maxOffset
-  }, [maxOffset])
-
-  useEffect(() =>
-  {
-    promptViewportRef.current = promptRender
-      ? { maxOffset: promptRender.maxOffset, pageSize: promptRender.pageSize }
-      : { maxOffset: 0, pageSize: 1 }
-  }, [promptRender])
 
   // restart at the top whenever the prompt identity or width changes
   useEffect(() =>
@@ -999,11 +1299,6 @@ export default function App({
       setPromptScrollOffset(0)
     })
   }, [activePrompt, transcriptWidth])
-
-  useEffect(() =>
-  {
-    chatViewportHeightRef.current = chatViewportHeight
-  }, [chatViewportHeight])
 
   useEffect(() =>
   {
@@ -1039,8 +1334,6 @@ export default function App({
   useEffect(() =>
   {
     const nextLineCount = transcriptLines.length
-    const previousLineCount = previousLineCountRef.current
-
     const anchor = pendingExpansionAnchor.current
     if (anchor)
     {
@@ -1057,14 +1350,6 @@ export default function App({
           )
         )
     }
-    else if (scrollOffset > 0 && nextLineCount > previousLineCount)
-    {
-      setScrollOffset(
-        (current) => current + (nextLineCount - previousLineCount)
-      )
-    }
-
-    previousLineCountRef.current = nextLineCount
   }, [
     output,
     scrollOffset,
@@ -1084,29 +1369,36 @@ export default function App({
     })
   }, [maxOffset, scrollOffset])
 
+  // the spell starts when a prompt comes on screen, in the same commit that
+  // hands it the keys
+  const activePromptId = activePrompt?.id
+  useLayoutEffect(() =>
+  {
+    if (activePromptId === undefined || terminalTooSmall) return
+    holdPromptKeys()
+    return () => clearTimerRef(promptHoldTimerRef)
+  }, [activePromptId, holdPromptKeys, terminalTooSmall])
+
   useCoralInput(
     (ch, key) =>
     {
       if (terminalTooSmall)
       {
-        if (key.ctrl && ch.toLowerCase() === 'c')
-        {
-          if (hasActiveOperation()) abortRun()
-          else void shutdown()
-        }
+        if (key.ctrl && ch.toLowerCase() === 'c') abortOrExit()
         return
       }
       // scroll keys work inside every modal prompt viewport
       if (activePrompt)
       {
-        const { maxOffset: promptMax, pageSize } = promptViewportRef.current
+        const promptMax = promptRender?.maxOffset ?? 0
+        const pageSize = promptRender?.pageSize ?? 1
         const step = key.pageUp || key.pageDown ? pageSize : 1
-        if (key.upArrow || key.pageUp)
+        if (key.upArrow || key.pageUp || key.wheelUp)
         {
           setPromptScrollOffset((current) => Math.max(current - step, 0))
           return
         }
-        if (key.downArrow || key.pageDown)
+        if (key.downArrow || key.pageDown || key.wheelDown)
         {
           setPromptScrollOffset((current) =>
             Math.min(current + step, promptMax)
@@ -1146,13 +1438,34 @@ export default function App({
           )
         }
         else if (step.kind === 'reject') settlePrompt(activePrompt.id, false)
-        else if (step.kind === 'exit') setRejectReason(null)
+        else if (step.kind === 'exit')
+        {
+          setRejectReason(null)
+          holdPromptKeys()
+        }
         return
       }
 
       if (activePrompt)
       {
         const action = resolveApprovalKey(activePrompt.kind, ch, key)
+        // esc & the ctrl chords work at once, & a wheel tick is not typing
+        const typed = !key.escape && !key.wheelUp && !key.wheelDown
+        if (typed && action !== 'abort' && action !== 'locked')
+        {
+          const held = promptHeldRef.current
+          holdPromptKeys()
+          if (held) return
+        }
+        const unmatched =
+          activePromptContent && unmatchedKeyHint(activePromptContent, ch, key)
+        if (unmatched)
+        {
+          // the locked note beside it could cost the row the prompt needs
+          setLockedPromptId(null)
+          setChoiceHint({ promptId: activePrompt.id, text: unmatched })
+          return
+        }
         if (action === 'abort') abortRun()
         else if (action === 'locked') setLockedPromptId(activePrompt.id)
         else if (action === 'reason')
@@ -1219,13 +1532,21 @@ export default function App({
           return
         }
 
-        if (key.upArrow || ch === 'k')
+        if (
+          !models.length &&
+          ch.toLowerCase() === 'r' &&
+          !key.ctrl &&
+          !key.meta
+        )
+          reopenModelPicker()
+        else if (key.pageUp || key.pageDown)
+          moveModelSelection(key.pageUp ? -10 : 10)
+        else if (key.upArrow || key.wheelUp) moveModelSelection(-1)
+        else if (key.downArrow || key.wheelDown) moveModelSelection(1)
+        else if (/^[jk]+$/.test(ch) && !key.ctrl && !key.meta)
         {
-          moveModelSelection(-1)
-        }
-        else if (key.downArrow || ch === 'j')
-        {
-          moveModelSelection(1)
+          // letters typed in one read arrive as one run
+          for (const letter of ch) moveModelSelection(letter === 'k' ? -1 : 1)
         }
         else if (key.return)
         {
@@ -1256,15 +1577,19 @@ export default function App({
   )
 
   // slash-command list and project-file lookup for prompt autocomplete
+  const skillToolAvailable = agent?.hasTool('skill') ?? false
   const discoveredSkills = agent?.getSkills()
   const completionCommands = useMemo(
-    () => commandCompletions(discoveredSkills),
-    [discoveredSkills]
+    () => commandCompletions(discoveredSkills, skillToolAvailable),
+    [discoveredSkills, skillToolAvailable]
   )
   const paletteEntries = useMemo(
     () =>
-      buildPaletteEntries(commandInfos(discoveredSkills), keybindingInfos()),
-    [discoveredSkills]
+      buildPaletteEntries(
+        commandInfos(discoveredSkills, skillToolAvailable),
+        keybindingInfos(chordOverrides)
+      ),
+    [chordOverrides, discoveredSkills, skillToolAvailable]
   )
   const refreshFiles = useCallback(
     () => refreshProjectFiles(currentCwd),
@@ -1356,16 +1681,27 @@ export default function App({
   const manageQueue = useCallback(
     async (args: string): Promise<void> =>
     {
-      const [action, rawId, ...extra] = args.trim().split(/\s+/)
+      const [verb = '', rawId, ...extra] = args.trim().split(/\s+/)
+      const action = verb.toLowerCase()
       const print = (message: string) =>
         setOutput((previous) => [...previous, systemBlock(message)])
+      // the rows that show a pause are hidden while nothing waits
+      const printEmptyPause = () =>
+      {
+        const { entries, paused } = queuedRef.current
+        if (paused && entries.length === 0)
+          print(
+            'No queued messages. The queue is paused: the next one waits for /queue resume.'
+          )
+      }
       if (!action)
       {
-        print(
-          queued.entries.length
-            ? `${queued.paused ? 'Queue paused' : 'Queue running'}\n${formatQueueLines(queued.entries).join('\n')}`
-            : 'No queued messages.'
-        )
+        if (queued.entries.length)
+          print(
+            `${queued.paused ? 'Queue paused' : 'Queue running'}\n${formatQueueLines(queued.entries).join('\n')}`
+          )
+        else if (queued.paused) printEmptyPause()
+        else print('No queued messages.')
         return
       }
       const id = Number(rawId)
@@ -1392,30 +1728,46 @@ export default function App({
         )
         return
       }
-      if (action === 'pause' || action === 'edit') pauseQueue()
-      if (action === 'resume')
-      {
-        queuePausedRef.current = false
-        setQueued((current) => ({ ...current, paused: false }))
-      }
-      else if (action === 'clear')
-        setQueued((current) => ({ ...current, entries: [] }))
+      if (action === 'pause') setQueued(pauseMessageQueue)
+      else if (action === 'resume') setQueued(resumeMessageQueue)
+      else if (action === 'clear') setQueued(clearQueuedMessages)
       else if (action === 'remove')
         setQueued((current) => removeQueuedMessage(current, id))
       else if (action === 'edit')
       {
+        holdQueue()
         const entry = queued.entries.find((item) => item.id === id)!
         setCommandRunning(true)
         try
         {
+          const outcome: { text: string | null } = { text: null }
           await suspendTerminal(async () =>
           {
-            const result = await runInExternalEditor(entry.text)
-            if (result.text !== null)
-              setQueued((current) =>
-                editQueuedMessage(current, id, result.text!)
-              )
+            outcome.text = (await runInExternalEditor(entry.text)).text
           })
+          if (outcome.text !== null)
+          {
+            const edited = outcome.text.trim()
+            const parsed = parseCommand(edited)
+            const isSkill =
+              parsed !== null &&
+              agent !== null &&
+              resolveSlashSkill(
+                edited,
+                agent.getSkills(),
+                agent.hasTool('skill')
+              )?.kind === 'skill'
+            if (parsed !== null && !isSkill)
+            {
+              print(
+                `Cannot save /${sanitizeUntrustedText(parsed.name)} in the message queue; queued entry #${id} was kept.`
+              )
+            }
+            else
+            {
+              setQueued((current) => editQueuedMessage(current, id, edited))
+            }
+          }
         }
         catch (error)
         {
@@ -1428,13 +1780,17 @@ export default function App({
           setCommandRunning(false)
         }
       }
+      if (action !== 'resume') printEmptyPause()
     },
     [
+      agent,
       hasActiveOperation,
-      pauseQueue,
+      holdQueue,
       queued,
+      queuedRef,
       runStage,
       setOutput,
+      setQueued,
       suspendTerminal,
       transitioningSession,
     ]
@@ -1469,6 +1825,14 @@ export default function App({
         {
           run: (work) => runOperation(commandOperation, work),
           recordHistory: () => addHistoryEntry(value.trim(), getSessionId()),
+          onHistoryError: (error) =>
+          {
+            if (!acceptsTerminal()) return
+            setOutput((prev) => [
+              ...prev,
+              systemBlock(`Prompt history not saved: ${toErrorMessage(error)}`),
+            ])
+          },
           setRunning: setCommandRunning,
           finish: () => finishCommand(commandOperation),
           onError: (error) =>
@@ -1495,6 +1859,11 @@ export default function App({
         },
         async () =>
         {
+          // ctrl+c or shutdown can fire while waiting for a title cancel
+          if (commandOperation.signal.aborted)
+          {
+            return { admitted: true, handled: true }
+          }
           if (!preserveInput) clearInput()
           setScrollOffset(0)
 
@@ -1552,6 +1921,7 @@ export default function App({
             setVimMode,
             // /vim reads the live state back to toggle correctly
             isVimMode: () => viMode,
+            chordOverrides,
             manageQueue,
             // same workspace binding the runtime consults for approvals
             toolGrants: {
@@ -1562,6 +1932,17 @@ export default function App({
                 return workspaceToolGrants(commandAgent.getCwd()).revoke(
                   toolName
                 )
+              },
+              // session grants go first: a file that cannot be deleted must
+              // not keep them alive
+              revokeAll: () =>
+              {
+                const session = clearSessionToolGrants()
+                const saved = workspaceToolGrants(commandAgent.getCwd())
+                const workspace = saved
+                  .list()
+                  .filter((record) => saved.revoke(record.toolName)).length
+                return { workspace, session }
               },
             },
           }
@@ -1607,7 +1988,9 @@ export default function App({
       addHistoryEntry,
       openTranscript,
       forgetSessionToolGrant,
+      clearSessionToolGrants,
       beginOperation,
+      chordOverrides,
       clearInput,
       clearSession,
       finishCommand,
@@ -1634,6 +2017,26 @@ export default function App({
       switchModel,
       viMode,
     ]
+  )
+
+  // for text that starts no turn or command of its own; a full or read-only
+  // disk only costs the entry
+  const recordHistory = useCallback(
+    (text: string) =>
+    {
+      try
+      {
+        addHistoryEntry(text, getSessionId())
+      }
+      catch (error)
+      {
+        setOutput((previous) => [
+          ...previous,
+          systemBlock(`Prompt history not saved: ${toErrorMessage(error)}`),
+        ])
+      }
+    },
+    [addHistoryEntry, getSessionId, setOutput]
   )
 
   // the runtime adopts a new child; the original command binding stays retired
@@ -1663,6 +2066,9 @@ export default function App({
           }
           if (result.status === 'forked')
           {
+            // up brings back a draft the picked prompt replaces
+            const draft = backtrackDraftRef.current.trim()
+            if (draft) recordHistory(draft)
             resetNavigation()
             setInput(turn.content)
           }
@@ -1678,9 +2084,12 @@ export default function App({
       beginOperation,
       finishCommand,
       forkSessionAtTurn,
+      inputRef,
       queueHistoryWarning,
+      recordHistory,
       resetNavigation,
       runOperation,
+      setInput,
       setOutput,
     ]
   )
@@ -1700,25 +2109,36 @@ export default function App({
         return
       }
 
-      if (/^\/queue(?:\s|$)/i.test(trimmed))
+      const parsed = parseCommand(trimmed)
+      if (parsed?.name.toLowerCase() === 'queue')
       {
+        recordHistory(trimmed)
         if (!preserveInput) clearInput()
-        await manageQueue(trimmed.slice(6).trim())
+        await manageQueue(parsed.args)
         return
       }
 
       // while a run is active, plain messages & skill invocations queue for
-      // autosend at the turn boundary; built-in commands are dropped
-      if (runStage !== 'idle')
+      // autosend at the turn boundary; built-in commands wait until idle. right
+      // after a turn messages queue too, behind entries about to be sent
+      const waiting = queuedRef.current
+      const running = runStage !== 'idle'
+      const behindQueue =
+        waiting.entries.length > 0 && !waiting.paused && !hasActiveOperation()
+      if (running || behindQueue)
       {
         const queuesAsTurn =
-          !trimmed.startsWith('/') ||
+          parsed === null ||
           (agent !== null &&
-            resolveSlashSkill(trimmed, agent.getSkills())?.kind === 'skill')
+            resolveSlashSkill(
+              trimmed,
+              agent.getSkills(),
+              agent.hasTool('skill')
+            )?.kind === 'skill')
         if (queuesAsTurn)
         {
-          const next = enqueueMessage(queued, trimmed)
-          if (next === queued)
+          const next = enqueueMessage(waiting, trimmed)
+          if (next === waiting)
           {
             setOutput((prev) => [
               ...prev,
@@ -1731,16 +2151,47 @@ export default function App({
           setQueued(next)
           resetNavigation()
           if (!preserveInput) clearInput()
+          return
         }
-        return
+        if (running)
+        {
+          // /transcript opens during a run, matching ctrl+l
+          if (parsed.name.toLowerCase() === 'transcript' && !parsed.args)
+          {
+            recordHistory(trimmed)
+            if (!preserveInput) clearInput()
+            if (rawMode)
+            {
+              setOutput((prev) => [
+                ...prev,
+                systemBlock(
+                  'The transcript pager is off in raw mode; /raw off returns to the styled view'
+                ),
+              ])
+            }
+            else openTranscript()
+            return
+          }
+          setOutput((prev) => [
+            ...prev,
+            systemBlock(
+              `/${sanitizeUntrustedText(parsed.name)} is not available during a run; wait for the run to end.`
+            ),
+          ])
+          return
+        }
       }
 
       // skill names are semantic turns; built-ins stay local commands
       let historyRecorded = false
-      if (trimmed.startsWith('/'))
+      if (parsed)
       {
         const skill = agent
-          ? resolveSlashSkill(trimmed, agent.getSkills())
+          ? resolveSlashSkill(
+              trimmed,
+              agent.getSkills(),
+              agent.hasTool('skill')
+            )
           : null
         if (skill?.kind === 'skill')
         {
@@ -1767,14 +2218,19 @@ export default function App({
       clearInput,
       commandRunning,
       jobsOpen,
+      openTranscript,
       promptActive,
-      queued,
+      queuedRef,
       manageQueue,
+      hasActiveOperation,
+      rawMode,
+      recordHistory,
       resetNavigation,
       runAgentTurn,
       runStage,
       runSlashCommand,
       setOutput,
+      setQueued,
       transitioningSession,
     ]
   )
@@ -1826,7 +2282,7 @@ export default function App({
       promptActive ||
       commandRunning ||
       transitioningSession ||
-      jobsOpen ||
+      pickerOverlay ||
       queued.entries.length === 0 ||
       queued.paused
     )
@@ -1836,20 +2292,18 @@ export default function App({
     let canceled = false
     queueMicrotask(() =>
     {
-      if (
-        canceled ||
-        queuePausedRef.current ||
-        hasActiveOperation() ||
-        !isAcceptingTransitions()
-      )
-        return
-      const next = dequeueOldestMessage(queued)
+      if (canceled || hasActiveOperation() || !isAcceptingTransitions()) return
+      const next = dequeueOldestMessage(queuedRef.current)
       if (!next) return
       setQueued(next.state)
       const text = next.message.text
       const skill =
         agent && text.trimStart().startsWith('/')
-          ? resolveSlashSkill(text.trim(), agent.getSkills())
+          ? resolveSlashSkill(
+              text.trim(),
+              agent.getSkills(),
+              agent.hasTool('skill')
+            )
           : null
       void runAgentTurn(skill?.kind === 'skill' ? skill.prompt : text, {
         historyRecorded: false,
@@ -1867,11 +2321,13 @@ export default function App({
     commandRunning,
     hasActiveOperation,
     isAcceptingTransitions,
-    jobsOpen,
+    pickerOverlay,
     promptActive,
     queued,
+    queuedRef,
     runAgentTurn,
     runStage,
+    setQueued,
     transitioningSession,
   ])
 
@@ -1879,15 +2335,36 @@ export default function App({
   // for editing; returning false lets the normal word-kill proceed
   const handleQueueEdit = useCallback(() =>
   {
-    const promoted = promoteNewestForEdit(queued)
+    const promoted = promoteNewestForEdit(queuedRef.current)
     if (!promoted) return false
 
-    queuePausedRef.current = true
     setQueued(promoted.state)
     resetNavigation()
     setInput(promoted.message.text)
     return true
-  }, [queued, resetNavigation])
+  }, [queuedRef, resetNavigation, setInput, setQueued])
+
+  // save the outer title before Coral overwrites it and pop it on unmount
+  // (including crashes, since Ink unmounts via signalExit)
+  useEffect(() =>
+  {
+    if (!terminal.isTTY || !terminal.writable) return
+    terminal.write(SAVE_TERMINAL_TITLE)
+    return () =>
+    {
+      if (!terminal.destroyed && !terminal.writableEnded && terminal.writable)
+      {
+        try
+        {
+          terminal.write(RESTORE_TERMINAL_TITLE)
+        }
+        catch
+        {
+          // best-effort teardown on a closed terminal
+        }
+      }
+    }
+  }, [terminal])
 
   // terminal title mirrors activity state; written on stage changes only so
   // the braille frame stays static (animation would spam escape writes)
@@ -1920,7 +2397,9 @@ export default function App({
       !promptActive
     )
     {
-      message = 'turn complete'
+      // whoever interrupted a turn already knows it stopped
+      if (lastOutcome === 'complete') message = 'turn complete'
+      else if (lastOutcome === 'failed') message = 'turn failed'
     }
     else if (!prevPromptActiveRef.current && promptActive)
     {
@@ -1930,48 +2409,47 @@ export default function App({
     if (message && shouldNotifyFocusAware(terminalFocused, true))
     {
       process.stdout.write(
-        buildBell() + buildDesktopNotification('coral', message)
+        buildBell() + buildDesktopNotification('coral', message, process.env)
       )
     }
     prevRunStageRef.current = runStage
     prevPromptActiveRef.current = promptActive
-  }, [promptActive, runStage, terminalFocused])
+  }, [lastOutcome, promptActive, runStage, terminalFocused])
 
-  // raw-mode payload: whole committed transcript as plain text
-  const rawDump = useMemo(
-    () => (rawMode ? formatBlocksPlain(output).join('\n') : ''),
-    [output, rawMode]
+  // keep the append-only raw feed aligned while rendering so <Static> never
+  // misses blocks pushed during terminal suspension or while a tool call runs
+  const rawFeedKey =
+    rawMode && agent ? `${transcriptEpoch}:${showThinking}` : ''
+  const nextRawFeed = syncRawFeed(
+    rawFeed,
+    rawFeedKey,
+    output,
+    showThinking,
+    terminalSuspended
   )
+  if (nextRawFeed !== rawFeed) setRawFeed(nextRawFeed)
 
   const onPageUp = useCallback(() =>
   {
     stickyResult.current = null
     setScrollOffset((current) =>
-      clamp(
-        current + Math.max(chatViewportHeightRef.current - 1, 1),
-        0,
-        maxOffsetRef.current
-      )
+      clamp(current + Math.max(chatViewportHeight - 1, 1), 0, maxOffset)
     )
-  }, [])
+  }, [chatViewportHeight, maxOffset])
 
   const onPageDown = useCallback(() =>
   {
     stickyResult.current = null
     setScrollOffset((current) =>
-      clamp(
-        current - Math.max(chatViewportHeightRef.current - 1, 1),
-        0,
-        maxOffsetRef.current
-      )
+      clamp(current - Math.max(chatViewportHeight - 1, 1), 0, maxOffset)
     )
-  }, [])
+  }, [chatViewportHeight, maxOffset])
 
   const onJumpTop = useCallback(() =>
   {
     stickyResult.current = null
-    setScrollOffset(maxOffsetRef.current)
-  }, [])
+    setScrollOffset(maxOffset)
+  }, [maxOffset])
 
   const onJumpBottom = useCallback(() =>
   {
@@ -1984,24 +2462,24 @@ export default function App({
     stickyResult.current = null
     setScrollOffset((current) =>
       clamp(
-        current + Math.max(Math.floor(chatViewportHeightRef.current / 2), 1),
+        current + Math.max(Math.floor(chatViewportHeight / 2), 1),
         0,
-        maxOffsetRef.current
+        maxOffset
       )
     )
-  }, [])
+  }, [chatViewportHeight, maxOffset])
 
   const onHalfPageDown = useCallback(() =>
   {
     stickyResult.current = null
     setScrollOffset((current) =>
       clamp(
-        current - Math.max(Math.floor(chatViewportHeightRef.current / 2), 1),
+        current - Math.max(Math.floor(chatViewportHeight / 2), 1),
         0,
-        maxOffsetRef.current
+        maxOffset
       )
     )
-  }, [])
+  }, [chatViewportHeight, maxOffset])
 
   // ctrl+g shares terminal suspension with job control and restores the draft
   const handleOpenEditor = useCallback(
@@ -2025,9 +2503,14 @@ export default function App({
           ),
         ])
       }
+      finally
+      {
+        // a prompt that opened behind the editor is on screen only now
+        holdPromptKeys()
+      }
       return edited
     },
-    [resetNavigation, suspendTerminal, setOutput]
+    [holdPromptKeys, resetNavigation, suspendTerminal, setOutput]
   )
 
   // the composer drops an editor result when the draft was reset meanwhile;
@@ -2045,18 +2528,14 @@ export default function App({
   const onScrollUp = useCallback(() =>
   {
     stickyResult.current = null
-    setScrollOffset((current) =>
-      clamp(current + SCROLL_LINES, 0, maxOffsetRef.current)
-    )
-  }, [])
+    setScrollOffset((current) => clamp(current + SCROLL_LINES, 0, maxOffset))
+  }, [maxOffset])
 
   const onScrollDown = useCallback(() =>
   {
     stickyResult.current = null
-    setScrollOffset((current) =>
-      clamp(current - SCROLL_LINES, 0, maxOffsetRef.current)
-    )
-  }, [])
+    setScrollOffset((current) => clamp(current - SCROLL_LINES, 0, maxOffset))
+  }, [maxOffset])
 
   const onToggleThinking = useCallback(() =>
   {
@@ -2114,6 +2593,9 @@ export default function App({
     if (
       !agent ||
       isRunning ||
+      hasActiveOperation() ||
+      // a waiting message starts its turn right after the last one ends
+      (queued.entries.length > 0 && !queued.paused) ||
       commandRunning ||
       transitioningSession ||
       promptActive ||
@@ -2126,9 +2608,11 @@ export default function App({
   }, [
     agent,
     commandRunning,
+    hasActiveOperation,
     isRunning,
     jobsOpen,
     promptActive,
+    queued,
     transitioningSession,
   ])
 
@@ -2183,14 +2667,19 @@ export default function App({
     [handleSubmit, runKeybindingAction]
   )
 
-  const onHistoryUp = useCallback(() =>
-  {
-    const entry = navigateUp(input)
-    if (entry !== null)
+  // both hand the recalled text back, for keys that share the read
+  const onHistoryUp = useCallback(
+    (draft: string) =>
     {
-      setInput(entry)
-    }
-  }, [input, navigateUp])
+      const entry = navigateUp(draft)
+      if (entry !== null)
+      {
+        setInput(entry)
+      }
+      return entry
+    },
+    [navigateUp, setInput]
+  )
 
   const onHistoryDown = useCallback(() =>
   {
@@ -2199,7 +2688,8 @@ export default function App({
     {
       setInput(entry)
     }
-  }, [navigateDown])
+    return entry
+  }, [navigateDown, setInput])
 
   // wrap setInput to reset history navigation on manual edits
   const handleInputChange = useCallback(
@@ -2208,89 +2698,117 @@ export default function App({
       resetNavigation()
       setInput(value)
     },
-    [resetNavigation]
+    [resetNavigation, setInput]
   )
-
-  // Ctrl+C aborts a running turn; when idle it exits
-  const abortOrExit = useCallback(() =>
-  {
-    if (hasActiveOperation())
-    {
-      abortRun()
-    }
-    else
-    {
-      void shutdown()
-    }
-  }, [abortRun, hasActiveOperation, shutdown])
 
   // composer escape keeps interrupt priority during runs; when idle the first
   // press arms esc-esc backtrack and a second press opens the fork selector
-  const handleComposerEscape = useCallback(() =>
-  {
-    if (hasActiveOperation())
+  const handleComposerEscape = useCallback(
+    (draft: string) =>
     {
-      abortRun()
-      return
-    }
+      if (hasActiveOperation())
+      {
+        abortRun()
+        return
+      }
+      if (abortActive()) return
 
-    if (queueHistoryWarning('backtrack')) return
-    const now = Date.now()
-    if (
-      !agent ||
-      rawModeRef.current ||
-      commandRunning ||
-      transitioningSession ||
-      now - lastEscapeAtRef.current > BACKTRACK_DOUBLE_ESC_MS
-    )
-    {
-      lastEscapeAtRef.current = now
-      setBacktrackArmed(true)
+      const now = Date.now()
+      if (
+        !agent ||
+        rawModeRef.current ||
+        commandRunning ||
+        transitioningSession ||
+        now - lastEscapeAtRef.current > BACKTRACK_DOUBLE_ESC_MS
+      )
+      {
+        lastEscapeAtRef.current = now
+        setBacktrackArmed(true)
+        if (backtrackHintTimerRef.current)
+        {
+          clearTimeout(backtrackHintTimerRef.current)
+        }
+        backtrackHintTimerRef.current = setTimeout(() =>
+        {
+          backtrackHintTimerRef.current = null
+          setBacktrackArmed(false)
+        }, BACKTRACK_DOUBLE_ESC_MS)
+        return
+      }
+
+      lastEscapeAtRef.current = 0
       if (backtrackHintTimerRef.current)
       {
         clearTimeout(backtrackHintTimerRef.current)
-      }
-      backtrackHintTimerRef.current = setTimeout(() =>
-      {
         backtrackHintTimerRef.current = null
-        setBacktrackArmed(false)
-      }, BACKTRACK_DOUBLE_ESC_MS)
-      return
-    }
+      }
+      setBacktrackArmed(false)
+      if (queueHistoryWarning('backtrack')) return
+      backtrackDraftRef.current = draft
+      setBacktrackOpen(true)
+    },
+    [
+      abortActive,
+      abortRun,
+      agent,
+      commandRunning,
+      hasActiveOperation,
+      queueHistoryWarning,
+      transitioningSession,
+    ]
+  )
 
-    lastEscapeAtRef.current = 0
-    if (backtrackHintTimerRef.current)
-    {
-      clearTimeout(backtrackHintTimerRef.current)
-      backtrackHintTimerRef.current = null
-    }
-    setBacktrackArmed(false)
-    setBacktrackOpen(true)
-  }, [
-    abortRun,
-    agent,
-    commandRunning,
-    hasActiveOperation,
-    queueHistoryWarning,
-    transitioningSession,
-  ])
-
+  const frameX = terminalSize.columns > 2 ? 1 : 0
+  const innerX = frameX + (activeFills() ? 1 : 2)
+  const cursorVisible = !terminalSuspended && !terminalTooSmall && !pagerVisible
+  const origin = cursorVisible ? { x: frameX, y: frame.head.length } : undefined
+  const statusEnd =
+    frame.head.length +
+    (rawMode ? Number(chatViewportHeight > 0) : chatViewportHeight) +
+    frame.status.length
   return (
     <Box
       flexDirection="column"
       width={Math.max(terminalSize.columns, 1)}
       height={rawMode ? undefined : Math.max(terminalSize.rows, 1)}
-      paddingX={terminalSize.columns > 2 ? 1 : 0}
+      paddingX={frameX}
     >
+      {rawMode && agent && rawFeed.key !== '' && (
+        // keep mounted across overlays so closing one does not replay history;
+        // explicit width keeps rows inside paddingX instead of columns + 1
+        <Static
+          key={rawFeed.key}
+          items={rawFeed.items}
+          style={{ width: transcriptWidth }}
+        >
+          {(block, index) => (
+            <Text key={index}>
+              {expandTabs(formatBlockPlain(block).join('\n')) || ' '}
+            </Text>
+          )}
+        </Static>
+      )}
       {terminalTooSmall && (
         <Text wrap="truncate-end" color={inkColor('warning')}>
-          Resize terminal to show controls and stats
+          {promptActive
+            ? 'Answer needed: enlarge the window'
+            : 'Enlarge the window to show controls'}
+        </Text>
+      )}
+      {terminalTooSmall && terminalSize.rows > 1 && (
+        <Text wrap="truncate-end" color={inkColor('warning')}>
+          {exitArmed
+            ? 'ctrl+c again quits'
+            : hasActiveOperation() || sessionTransition?.phase === 'precommit'
+              ? 'ctrl+c interrupts'
+              : 'ctrl+c quits'}
         </Text>
       )}
       {pagerVisible && !terminalTooSmall && (
         <TranscriptPager
-          active
-          width={transcriptWidth}
+          originX={frameX}
+          active={!terminalSuspended}
+          width={transcriptLayoutWidth}
           height={Math.max(terminalSize.rows, 1)}
           transcript={{
             cwd: currentCwd,
@@ -2302,6 +2820,7 @@ export default function App({
             streamingThinking: streamBuf.thinking,
             showThinking,
             themeGeneration,
+            toggleThinkingChord: toggleThinkingChord ?? null,
           }}
           onClose={() => setPagerOpen(false)}
           onInterrupt={() =>
@@ -2315,7 +2834,7 @@ export default function App({
         flexDirection="column"
         display={terminalTooSmall || pagerVisible ? 'none' : 'flex'}
       >
-        <LineList lines={[headerLine, headerSep]} />
+        <LineList lines={frame.head} />
         <Box
           flexDirection="column"
           height={
@@ -2326,12 +2845,13 @@ export default function App({
                 : chatViewportHeight
           }
           flexShrink={0}
-          overflowY={rawMode ? undefined : 'hidden'}
+          overflowY={rawMode && !pickerOverlay ? undefined : 'hidden'}
         >
           {pickerVisible ? (
             <LineList lines={visiblePicker} />
           ) : jobsOpen && agent ? (
             <JobPanel
+              origin={origin}
               active={!terminalTooSmall}
               width={transcriptWidth}
               height={paletteViewportHeight}
@@ -2339,14 +2859,17 @@ export default function App({
               model={activeModel}
               host={host}
               suspendTerminal={suspendTerminal}
+              presenter={agent}
               onClose={() => setJobsOpen(false)}
             />
           ) : paletteVisible ? (
             <CommandPalette
+              origin={origin}
               active={!terminalTooSmall}
               entries={paletteEntries}
               width={transcriptWidth}
               height={paletteViewportHeight}
+              chordOverrides={chordOverrides}
               onSelect={onPaletteSelect}
               onClose={() => setPaletteOpen(false)}
             />
@@ -2361,6 +2884,7 @@ export default function App({
             />
           ) : sessionPickerVisible ? (
             <SessionPicker
+              origin={origin}
               cwd={currentCwd}
               active={!terminalTooSmall}
               width={transcriptWidth}
@@ -2370,25 +2894,26 @@ export default function App({
                 // confirm routes through the /resume command so the transition
                 // machinery (save -> resumeSessionById) stays the only path
                 setSessionPickerOpen(false)
-                void runSlashCommand(`/resume ${id}`)
+                // a draft outlives the picker, as it does the palette
+                void runSlashCommand(`/resume ${id}`, true)
               }}
               onClose={() => setSessionPickerOpen(false)}
             />
           ) : agent ? (
             rawMode ? (
-              // native scrollback: the full plain dump renders once so terminal
-              // selection behaves like ordinary output; no inline viewport math
-              <Box flexDirection="column">
-                <Text>{rawDump}</Text>
-                <Text dimColor>
-                  {' '}
-                  {buildStatusLine(
-                    'raw mode',
-                    '/raw off returns to styled view',
-                    transcriptWidth
+              // native scrollback prints above via Static; keep only the status
+              // line inside the live frame when the viewport has room for it
+              chatViewportHeight > 0 ? (
+                <Text wrap="truncate-end">
+                  {style('muted')(
+                    buildStatusLine(
+                      'raw mode',
+                      '/raw off returns to styled view',
+                      transcriptWidth
+                    )
                   )}
                 </Text>
-              </Box>
+              ) : null
             ) : (
               <LineList
                 lines={output.length === 0 ? paddedWelcome : paddedTranscript}
@@ -2396,6 +2921,26 @@ export default function App({
             )
           ) : null}
         </Box>
+        <LineList lines={frame.status} />
+        {cursorVisible &&
+          promptActive &&
+          reasonDraft !== null &&
+          promptBoxLines.length >= 2 && (
+            <InputCursor
+              x={
+                innerX +
+                (reasonDraft
+                  ? visibleWidth(
+                      formatRejectReasonRow(
+                        reasonDraft,
+                        Math.max(transcriptWidth - 4, 1)
+                      )
+                    ) - 1
+                  : visibleWidth('reason › '))
+              }
+              y={statusEnd + promptBoxLines.length - 2}
+            />
+          )}
         {showComposer && visibleTodoLines.length > 0 && (
           <LineList lines={visibleTodoLines} />
         )}
@@ -2406,38 +2951,32 @@ export default function App({
           agent &&
           promptActive && <LineList lines={promptBoxLines} />}
 
-        <LineList lines={activityLines} />
-        <LineList lines={metricLines} />
         <Box flexDirection="column" display={showComposer ? 'flex' : 'none'}>
-          <LineList lines={queueLines} />
-          <LineList
-            lines={[
-              buildComposerRule(
-                transcriptWidth,
-                isRunning
-                  ? `Queue follow-up${queued.entries.length ? ` · ${queued.entries.length} queued` : ''}`
-                  : 'Message'
-              ),
-            ]}
-          />
+          <LineList lines={[...queueLines, panelTop(composerPanel)]} />
           <Box height={allocatedPromptHeight} flexShrink={0} overflowY="hidden">
-            <Box width={4} flexShrink={0}>
-              <LineList
-                lines={Array.from(
-                  {
-                    length: allocatedPromptHeight,
-                  },
-                  (_, index) =>
-                    style('muted')('│ ') +
-                    (index === 0 ? style('user')('› ') : '  ')
-                )}
-              />
-            </Box>
             <PromptInput
+              contentOrigin={
+                cursorVisible && showComposer
+                  ? {
+                      x: innerX + 2,
+                      y:
+                        statusEnd +
+                        visibleTodoLines.length +
+                        queueLines.length +
+                        1,
+                    }
+                  : undefined
+              }
               width={Math.max(transcriptWidth - 6, 1)}
               maxHeight={promptMaxHeight}
               allocatedHeight={allocatedPromptHeight}
               onHeightChange={setPromptHeight}
+              frameRow={(row, index) =>
+                panelRow(
+                  composerPanel,
+                  (index === 0 ? style('user')('› ') : '  ') + row
+                )
+              }
               value={input}
               reset={promptReset}
               focus={showComposer && !pagerVisible && !terminalTooSmall}
@@ -2473,25 +3012,11 @@ export default function App({
                 isRunning ? 'queue a follow-up' : 'ask coral anything'
               }
             />
-            <Box width={2} flexShrink={0}>
-              <LineList
-                lines={Array.from(
-                  {
-                    length: allocatedPromptHeight,
-                  },
-                  () => style('muted')(' │')
-                )}
-              />
-            </Box>
           </Box>
-          <LineList
-            lines={[
-              style('muted')(
-                `╰${buildRule(Math.max(transcriptWidth - 2, 0))}╯`
-              ),
-              style('muted')(composerHint),
-            ]}
-          />
+          <LineList lines={[panelBottom(composerPanel)]} />
+        </Box>
+        <Box width={transcriptWidth + 1} flexShrink={0}>
+          <LineList lines={frame.foot} />
         </Box>
       </Box>
     </Box>

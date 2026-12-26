@@ -1,6 +1,7 @@
 // src/config/context.ts
 // memory-aware context-window sizing
 
+import { setTimeout as wait } from 'node:timers/promises'
 import {
   checkCalibration,
   CONTEXT_PROFILES,
@@ -17,11 +18,13 @@ import {
 import { loadProjectConfig, loadUserConfig } from './project-config.js'
 import { DEFAULT_OLLAMA_HOST, isLoopbackOllamaHost } from '../ollama/host.js'
 import {
-  modelLookupKey,
+  matchesModelName,
   normalizedArtifactDigest,
 } from '../ollama/model-name.js'
 import { readOllamaVersion } from '../ollama/server-version.js'
+import { parseModelRef } from '../providers/model-ref.js'
 import type { Model, ModelInfo } from '../types/inference.js'
+import { raceAbort } from '../utils/abort.js'
 import { isPlainObject, positiveInteger } from '../utils/guards.js'
 
 // reserve a fixed fraction of unified memory for the GPU on Apple Silicon
@@ -78,6 +81,9 @@ export interface ContextConfig
   maxPromptTokens?: number
 }
 
+// pause before retrying a failed /api/tags lookup
+const LIST_MODELS_RETRY_DELAY_MS = 150
+
 // what decided a local window. an estimate for a remote server still uses this
 // machine's memory, so it says so
 export type LocalContextCapSource =
@@ -86,6 +92,8 @@ export type LocalContextCapSource =
   | 'ollama.minNumCtx'
   | 'memory estimate'
   | 'memory estimate from this machine'
+  | 'memory estimate, model size unknown'
+  | 'memory estimate from this machine, model size unknown'
   | `measured, ${ContextProfile} profile`
 
 export interface ContextProfileOption
@@ -95,12 +103,43 @@ export interface ContextProfileOption
   window: number
   // raw calibrated window before ceilings and minimums
   measuredWindow: number
+  maxPromptTokens?: number
   // true when an explicit ceiling, minimum, or native limit changed the window
   capped: boolean
 }
 
 export type ContextWindowProvenance =
   'measured' | 'estimated' | 'stale' | 'ignored' | 'unavailable'
+
+// the pinned window & what decided it, shared across /status, ACP, & inventory
+export interface ContextCapSummary
+{
+  window: number
+  // the model's own limit, equal to window when nothing narrowed it
+  native: number
+  // setting, measurement, or estimate that set the window
+  source: string
+  // why the measurement that set the window may be out of date
+  stale?: string
+  // why a measurement for this model was not used
+  ignored?: string
+  // why the window rests on system RAM instead of VRAM
+  probeFailure?: string
+}
+
+export interface ListedModelManifest
+{
+  // unique matching entry from /api/tags; unset when missing or ambiguous
+  match?: Model
+  // all matching entries (length 1 on exact match or unique lookup key)
+  matches: Model[]
+  // conservative max weight across matching entries, 0 when unknown
+  bytes: number
+  // normalized 64-hex digest from a unique match
+  digest?: string
+  // true when every matching entry runs on Ollama cloud hardware
+  remote: boolean
+}
 
 export interface ContextWindowResolverDependencies
 {
@@ -136,6 +175,8 @@ export interface ResolvedContextWindow
   staleMeasurement?: string
   // why a measurement for this model was not used
   ignoredMeasurement?: string
+  // why the estimate rests on system RAM instead of VRAM
+  memoryProbeFailure?: string
   // active profile from profileOptions when a usable local measurement exists
   activeProfile?: ContextProfile
   // distinct effective profile choices from a usable local measurement,
@@ -147,7 +188,10 @@ export interface ResolvedContextWindow
 
 function envInteger(name: string): number | undefined
 {
-  return positiveInteger(Number.parseInt(process.env[name] ?? '', 10))
+  const raw = process.env[name]?.trim()
+  if (!raw || !/^\d+$/.test(raw)) return undefined
+  const parsed = Number(raw)
+  return Number.isSafeInteger(parsed) ? positiveInteger(parsed) : undefined
 }
 
 function envNumCtx(): number | undefined
@@ -169,30 +213,40 @@ export function resolveContextConfig(
   measuredWindow = 0
 ): ContextConfig
 {
+  return contextConfigResolver(cwd)(measuredWindow)
+}
+
+function contextConfigResolver(cwd: string)
+{
   const user = contextSection(loadUserConfig().context)
   const project = contextSection(loadProjectConfig(cwd).context)
-  const config: ContextConfig = {}
-  const userMax = positiveInteger(user.maxNumCtx)
-  const projectMax = positiveInteger(project.maxNumCtx)
-  const maxNumCtx =
-    envNumCtx() ??
-    (userMax !== undefined && projectMax !== undefined
-      ? Math.min(userMax, projectMax)
-      : (userMax ?? projectMax))
-  if (maxNumCtx !== undefined) config.maxNumCtx = maxNumCtx
-  // a measured window replaces the generic cap; the request budget still takes
-  // the response reserve out of it
-  const userPrompt =
-    positiveInteger(user.maxPromptTokens) ??
-    (measuredWindow > MAX_REQUEST_PROMPT_TOKENS ? measuredWindow : undefined)
-  const projectPrompt = positiveInteger(project.maxPromptTokens)
-  const maxPromptTokens =
-    envMaxPromptTokens() ??
-    (projectPrompt !== undefined
-      ? Math.min(projectPrompt, userPrompt ?? MAX_REQUEST_PROMPT_TOKENS)
-      : userPrompt)
-  if (maxPromptTokens !== undefined) config.maxPromptTokens = maxPromptTokens
-  return config
+  const promptOverride = envMaxPromptTokens()
+  const windowOverride = envNumCtx()
+  return (measuredWindow = 0) =>
+  {
+    const config: ContextConfig = {}
+    const userMax = positiveInteger(user.maxNumCtx)
+    const projectMax = positiveInteger(project.maxNumCtx)
+    const maxNumCtx =
+      windowOverride ??
+      (userMax !== undefined && projectMax !== undefined
+        ? Math.min(userMax, projectMax)
+        : (userMax ?? projectMax))
+    if (maxNumCtx !== undefined) config.maxNumCtx = maxNumCtx
+    // a measured window replaces the generic cap; the request budget still takes
+    // the response reserve out of it
+    const userPrompt =
+      positiveInteger(user.maxPromptTokens) ??
+      (measuredWindow > MAX_REQUEST_PROMPT_TOKENS ? measuredWindow : undefined)
+    const projectPrompt = positiveInteger(project.maxPromptTokens)
+    const maxPromptTokens =
+      promptOverride ??
+      (projectPrompt !== undefined
+        ? Math.min(projectPrompt, userPrompt ?? MAX_REQUEST_PROMPT_TOKENS)
+        : userPrompt)
+    if (maxPromptTokens !== undefined) config.maxPromptTokens = maxPromptTokens
+    return config
+  }
 }
 
 function contextSection(raw: unknown): Record<string, unknown>
@@ -239,15 +293,15 @@ export function resolveContextProfile(): ContextProfile
   )
 }
 
+interface LocalWindowLimits
+{
+  nativeContext: number
+  maxNumCtx?: number
+  minNumCtx?: number
+}
+
 // apply local min, ceiling, and native bounds to one raw candidate window
-function clampLocalWindow(
-  window: number,
-  limits: {
-    nativeContext: number
-    maxNumCtx?: number
-    minNumCtx?: number
-  }
-): number
+function clampLocalWindow(window: number, limits: LocalWindowLimits): number
 {
   const raised = Math.max(window, limits.minNumCtx ?? 0)
   const budget = Math.min(raised, limits.maxNumCtx ?? Number.POSITIVE_INFINITY)
@@ -258,11 +312,7 @@ function clampLocalWindow(
 // bounds, anchoring on default so collisions never drop the default selection
 export function filterContextProfileOptions(
   windows: CalibratedWindows,
-  limits: {
-    nativeContext: number
-    maxNumCtx?: number
-    minNumCtx?: number
-  }
+  limits: LocalWindowLimits
 ): ContextProfileOption[]
 {
   const optionFor = (profile: ContextProfile): ContextProfileOption =>
@@ -293,6 +343,48 @@ function userMinNumCtx(): number | undefined
   const raw = loadUserConfig().ollama
   const value = isPlainObject(raw) ? raw.minNumCtx : undefined
   return Number.isInteger(value) ? positiveInteger(value) : undefined
+}
+
+// values in the ollama section that the readers above & the startup model skip
+export function ollamaConfigIssues(): string[]
+{
+  const raw = loadUserConfig().ollama
+  if (raw === undefined) return []
+  if (!isPlainObject(raw)) return ['~/.coral.json: ollama must be an object']
+  const { kvCacheType, contextProfile, defaultModel, minNumCtx } = raw
+  const oneOf = (names: Iterable<string>) => `one of ${[...names].join(', ')}`
+  const expected: Array<readonly [string, unknown, boolean, string]> = [
+    [
+      'kvCacheType',
+      kvCacheType,
+      typeof kvCacheType === 'string' &&
+        KV_ELEMENT_BYTES.has(kvCacheType.trim().toLowerCase()),
+      oneOf(KV_ELEMENT_BYTES.keys()),
+    ],
+    [
+      'contextProfile',
+      contextProfile,
+      parseContextProfile(contextProfile) !== undefined,
+      oneOf(CONTEXT_PROFILES),
+    ],
+    [
+      'defaultModel',
+      defaultModel,
+      typeof defaultModel === 'string' && defaultModel.trim() !== '',
+      'a nonempty string',
+    ],
+    [
+      'minNumCtx',
+      minNumCtx,
+      userMinNumCtx() !== undefined,
+      'a positive integer',
+    ],
+  ]
+  return expected.flatMap(([key, value, valid, wanted]) =>
+    value === undefined || valid
+      ? []
+      : [`~/.coral.json: ollama.${key} is ignored, expected ${wanted}`]
+  )
 }
 
 // estimate full-attention KV-cache bytes per token, or return undefined when
@@ -475,7 +567,9 @@ async function resolveMeasurement(
     ollamaVersion,
     runner,
   })
-  if (check.status === 'ignored') return { ignored: check.reason }
+  // the hardware did not change when VRAM just could not be read
+  if (check.status === 'ignored')
+    return { ignored: memory.probeFailure ?? check.reason }
   const windows = selectCalibratedWindows(
     record.trials,
     record.machine.memoryKind,
@@ -508,7 +602,8 @@ async function resolveLocalWindow(
   } = deps
   const nativeContext = info.contextLength
   const manifest = await resolveModelManifest(model, listModels, signal)
-  const memory = await deps.memory
+  // a hung GPU tool can take ten seconds, so a cancel does not wait for it
+  const memory = await raceAbort(Promise.resolve(deps.memory), signal)
   const measured = await resolveMeasurement(
     manifest.digest,
     host,
@@ -517,39 +612,55 @@ async function resolveLocalWindow(
     contextProfile,
     signal
   )
-  const config = resolveContextConfig(cwd, measured?.window)
+  const configFor = contextConfigResolver(cwd)
+  const config = configFor(measured?.window)
   const weightBytes = pooledWeightBytes(
     memory,
     manifest.bytes,
     info.cpuWeightBytes
   )
-  const estimate = computeMemoryCappedContext({
-    totalMemBytes: memory.totalBytes,
-    memoryKind: memory.kind,
-    weightBytes,
-    nativeContext,
-    kvBytesPerToken: estimateKvBytesPerToken(info, resolveKvElementBytes()),
-  })
+  // a cloud model runs on other hardware, so local memory does not bound it
+  const estimate = manifest.remote
+    ? nativeContext
+    : computeMemoryCappedContext({
+        totalMemBytes: memory.totalBytes,
+        memoryKind: memory.kind,
+        weightBytes,
+        nativeContext,
+        kvBytesPerToken: estimateKvBytesPerToken(info, resolveKvElementBytes()),
+      })
+  const sizeKnown = manifest.remote || manifest.bytes > 0
   const memoryCap = measured?.window ?? estimate
   const minNumCtx = userMinNumCtx()
 
+  const limits: LocalWindowLimits = {
+    nativeContext,
+    maxNumCtx: config.maxNumCtx,
+    minNumCtx,
+  }
+
   // raise the memory cap before the user ceiling so an explicit ceiling wins,
-  // then enforce the minimum and native bounds
-  const raise = (cap: number) => Math.max(cap, minNumCtx ?? 0)
-  const clamp = (cap: number) =>
-    Math.min(cap, config.maxNumCtx ?? Number.POSITIVE_INFINITY)
-  const pin = (cap: number) =>
-    Math.min(nativeContext, Math.max(MIN_NUM_CTX, cap))
-  const raised = raise(memoryCap)
-  const budget = clamp(raised)
-  const contextWindow = pin(budget)
+  // then enforce the minimum and native bounds via the shared clamp
+  const pinnedMemory = clampLocalWindow(memoryCap, { nativeContext })
+  const pinnedRaised = clampLocalWindow(memoryCap, { nativeContext, minNumCtx })
+  const contextWindow = clampLocalWindow(memoryCap, limits)
+  const narrowedByCeiling = contextWindow < pinnedRaised
+  const raisedByMin = !narrowedByCeiling && pinnedRaised > pinnedMemory
   // a measurement that something else overrode has nothing to explain
-  const used = measured?.window === budget ? measured : undefined
+  const used =
+    measured &&
+    !narrowedByCeiling &&
+    !raisedByMin &&
+    contextWindow === measured.window
+      ? measured
+      : undefined
   const profileOptions = measured?.windows
-    ? filterContextProfileOptions(measured.windows, {
-        nativeContext,
-        maxNumCtx: config.maxNumCtx,
-        minNumCtx,
+    ? filterContextProfileOptions(measured.windows, limits).map((option) =>
+      {
+        const { maxPromptTokens } = configFor(option.measuredWindow)
+        return maxPromptTokens === undefined
+          ? option
+          : { ...option, maxPromptTokens }
       })
     : undefined
   const activeProfile =
@@ -573,18 +684,22 @@ async function resolveLocalWindow(
     weightBytes,
     ...config,
     capSource: used
-      ? `measured, ${used.profile} profile`
-      : contextWindow < nativeContext
-        ? localCapSource(budget, raised, memoryCap, host)
+      ? `measured, ${activeProfile ?? used.profile} profile`
+      : contextWindow < nativeContext ||
+          (!sizeKnown && !narrowedByCeiling && !raisedByMin)
+        ? localCapSource(narrowedByCeiling, raisedByMin, host, sizeKnown)
         : undefined,
     // a ceiling can sit between the estimate & the measurement, so the pin
     // still rests on the measurement when the estimate alone would differ
     staleMeasurement:
-      used || contextWindow !== pin(clamp(raise(estimate)))
+      used || contextWindow !== clampLocalWindow(estimate, limits)
         ? measured?.stale
         : undefined,
     ignoredMeasurement:
       measured?.window === undefined ? measured?.ignored : undefined,
+    ...(memory.probeFailure && !manifest.remote
+      ? { memoryProbeFailure: memory.probeFailure }
+      : {}),
     ...(activeProfile ? { activeProfile } : {}),
     ...(profileOptions ? { profileOptions } : {}),
     provenance,
@@ -593,18 +708,97 @@ async function resolveLocalWindow(
 
 // name the setting or estimate that holds an unmeasured window down
 function localCapSource(
-  budget: number,
-  raised: number,
-  memoryCap: number,
-  host: string
+  narrowedByCeiling: boolean,
+  raisedByMin: boolean,
+  host: string,
+  sizeKnown: boolean
 ): LocalContextCapSource
 {
-  if (budget < raised)
+  if (narrowedByCeiling)
     return envNumCtx() !== undefined ? 'CORAL_NUM_CTX' : 'context.maxNumCtx'
-  if (raised > memoryCap) return 'ollama.minNumCtx'
-  return isLoopbackOllamaHost(host)
+  if (raisedByMin) return 'ollama.minNumCtx'
+  const base = isLoopbackOllamaHost(host)
     ? 'memory estimate'
     : 'memory estimate from this machine'
+  return sizeKnown ? base : `${base}, model size unknown`
+}
+
+// name what set the effective pinned window across /status, ACP, & inventory
+export function describeContextCap(
+  model: string,
+  resolved: ResolvedContextWindow,
+  contextWindow: number
+): ContextCapSummary | undefined
+{
+  if (resolved.hostedOutputTokens !== undefined)
+  {
+    const native = resolved.hostedNativeContext ?? resolved.nativeContext
+    if (contextWindow < resolved.nativeContext)
+    {
+      return { window: contextWindow, native, source: 'CORAL_NUM_CTX' }
+    }
+    if (
+      resolved.hostedNativeContext !== undefined &&
+      contextWindow < resolved.hostedNativeContext
+    )
+    {
+      const { provider } = parseModelRef(model)
+      return {
+        window: contextWindow,
+        native: resolved.hostedNativeContext,
+        source: `providers.${provider}.maxContextTokens`,
+      }
+    }
+    return undefined
+  }
+  const {
+    capSource,
+    staleMeasurement,
+    ignoredMeasurement,
+    memoryProbeFailure: probeFailure,
+  } = resolved
+  const trimmedByPromptCap = contextWindow < resolved.contextWindow
+  if (
+    !trimmedByPromptCap &&
+    contextWindow >= resolved.nativeContext &&
+    !capSource &&
+    !ignoredMeasurement &&
+    !probeFailure
+  )
+  {
+    return undefined
+  }
+  const native = resolved.nativeContext
+  const source = trimmedByPromptCap
+    ? envMaxPromptTokens() !== undefined
+      ? 'CORAL_MAX_PROMPT_TOKENS'
+      : 'context.maxPromptTokens'
+    : (capSource ?? 'memory estimate')
+  return {
+    window: contextWindow,
+    native,
+    source,
+    ...(staleMeasurement ? { stale: staleMeasurement } : {}),
+    ...(ignoredMeasurement ? { ignored: ignoredMeasurement } : {}),
+    ...(probeFailure ? { probeFailure } : {}),
+  }
+}
+
+// single-line reason for inventory & model-control summaries, keeping stale
+// and ignored explanations ahead of cap settings w/o repeating fresh profiles
+export function contextCapReason(
+  cap: ContextCapSummary | undefined,
+  provenance?: ContextWindowProvenance
+): string | undefined
+{
+  if (!cap) return undefined
+  if (cap.stale) return cap.stale
+  if (cap.ignored) return cap.ignored
+  if (provenance === 'measured' && cap.source.startsWith('measured, '))
+  {
+    return undefined
+  }
+  return cap.source
 }
 
 // round down to the context granularity without rounding small values to zero
@@ -614,49 +808,67 @@ function roundDownToGranularity(value: number): number
   return Math.floor(value / NUM_CTX_GRANULARITY) * NUM_CTX_GRANULARITY
 }
 
-// look up the active model's weight size and manifest digest, treating an
-// unknown size as zero
+// retry once when /api/tags fails after /api/show worked, so a brief blip does
+// not drop weights and digest for the whole session
+async function listModelsWithRetry(
+  listModels: (signal?: AbortSignal) => Promise<Model[]>,
+  signal?: AbortSignal
+): Promise<Model[] | undefined>
+{
+  for (let attempt = 0; attempt < 2; attempt++)
+  {
+    if (attempt > 0)
+      await wait(LIST_MODELS_RETRY_DELAY_MS, undefined, { signal })
+    try
+    {
+      return await listModels(signal)
+    }
+    catch (err)
+    {
+      if (signal?.aborted) throw err
+    }
+  }
+  return undefined
+}
+
+// resolve a model name against listed /api/tags entries: exact name first,
+// then canonical lookup key across name and model fields
+export function findModelManifest(
+  model: string,
+  models: readonly Model[]
+): ListedModelManifest
+{
+  const exact = models.find((candidate) => candidate.name === model)
+  const matches = exact
+    ? [exact]
+    : models.filter((candidate) => matchesModelName(candidate, model))
+  // ambiguous aliases use the conservative weight without selecting a model
+  let bytes = 0
+  for (const { size = 0 } of matches)
+  {
+    if (Number.isFinite(size)) bytes = Math.max(bytes, size)
+  }
+  const match = matches.length === 1 ? matches[0] : undefined
+  return {
+    ...(match ? { match } : {}),
+    matches,
+    bytes,
+    digest: (match && normalizedArtifactDigest(match.digest)) || undefined,
+    remote:
+      matches.length > 0 &&
+      matches.every((candidate) => Boolean(candidate.remote_host)),
+  }
+}
+
+// look up the active model's weight size, manifest digest, and whether Ollama
+// runs it in the cloud, treating an unknown size as zero
 async function resolveModelManifest(
   model: string,
   listModels: (signal?: AbortSignal) => Promise<Model[]>,
   signal?: AbortSignal
-): Promise<{ bytes: number; digest?: string }>
+): Promise<{ bytes: number; digest?: string; remote: boolean }>
 {
-  try
-  {
-    const models = await listModels(signal)
-    const exact = models.find((candidate) => candidate.name === model)
-    if (exact)
-    {
-      return {
-        bytes: exact.size ?? 0,
-        digest: normalizedArtifactDigest(exact.digest) ?? undefined,
-      }
-    }
-
-    const key = modelLookupKey(model)
-    const matches = models.filter((candidate) =>
-      [candidate.name, candidate.model].some(
-        (name) => typeof name === 'string' && modelLookupKey(name) === key
-      )
-    )
-    // ambiguous aliases use the conservative weight without selecting a model
-    let bytes = 0
-    for (const { size = 0 } of matches)
-    {
-      if (Number.isFinite(size)) bytes = Math.max(bytes, size)
-    }
-    return {
-      bytes,
-      digest:
-        (matches.length === 1 &&
-          normalizedArtifactDigest(matches[0]!.digest)) ||
-        undefined,
-    }
-  }
-  catch (err)
-  {
-    if (signal?.aborted) throw err
-    return { bytes: 0 }
-  }
+  const models = (await listModelsWithRetry(listModels, signal)) ?? []
+  const { bytes, digest, remote } = findModelManifest(model, models)
+  return { bytes, digest, remote }
 }

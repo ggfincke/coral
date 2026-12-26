@@ -1,7 +1,7 @@
 // src/utils/bytes.ts
 // human-readable byte size formatting
 
-export function formatBytes(bytes: number, opts?: { space?: boolean }): string
+export function formatBytes(bytes: number): string
 {
   const units = ['B', 'KB', 'MB', 'GB', 'TB']
   let value = bytes
@@ -13,6 +13,5 @@ export function formatBytes(bytes: number, opts?: { space?: boolean }): string
     unitIndex += 1
   }
 
-  const sep = opts?.space === false ? '' : ' '
-  return `${value.toFixed(unitIndex === 0 ? 0 : 1)}${sep}${units[unitIndex]}`
+  return `${value.toFixed(unitIndex === 0 ? 0 : 1)} ${units[unitIndex]}`
 }

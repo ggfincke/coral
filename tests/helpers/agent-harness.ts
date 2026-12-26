@@ -1,6 +1,9 @@
 // tests/helpers/agent-harness.ts
 // shared Agent test harness: fake-client builder + event-sink factory
 
+import { writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import type { TestContext } from 'node:test'
 import {
   Agent,
   type AgentEvents,
@@ -32,6 +35,27 @@ type FakeInferenceClient = Omit<AgentInferenceClient, 'chatStream'> & {
 
 export type FakeAgentOptions = Omit<AgentOptions, 'inferenceClient'> & {
   inferenceClient?: Partial<FakeInferenceClient>
+}
+
+// keep the runner's RAM from shrinking a fake model while still exercising
+// metadata lookup and the model's native ceiling
+export async function useContextFloor(
+  t: TestContext,
+  home: string,
+  minNumCtx: number
+): Promise<void>
+{
+  await writeFile(
+    join(home, '.coral.json'),
+    JSON.stringify({ ollama: { minNumCtx } })
+  )
+  const original = process.env.HOME
+  t.after(() =>
+  {
+    if (original === undefined) delete process.env.HOME
+    else process.env.HOME = original
+  })
+  process.env.HOME = home
 }
 
 // build an Agent w/ a stubbed client that replays either one chunk array per

@@ -3,28 +3,21 @@
 
 import { randomUUID } from 'node:crypto'
 import { spawn, type ChildProcess } from 'node:child_process'
-import {
-  chmodSync,
-  existsSync,
-  statSync,
-  mkdirSync,
-  readFileSync,
-  renameSync,
-  rmSync,
-  rmdirSync,
-} from 'node:fs'
+import { chmodSync, existsSync, statSync, readFileSync, rmSync } from 'node:fs'
 import { createServer, type Socket } from 'node:net'
+import { hostname } from 'node:os'
 import { join } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
+import { setTimeout as delay } from 'node:timers/promises'
 import { writeJsonFile } from '../utils/json.js'
 import { toErrorMessage } from '../utils/errors.js'
 import {
-  isRecordedProcessGone,
-  ownProcessStartTime,
-} from '../utils/process-identity.js'
-import {
   appendJobEvent,
+  assertVisibleJobCommands,
+  formatJobError,
   isValidJobRecord,
+  jobRecordPath,
+  jobsDirectory,
   jobSpecDigest,
   listJobs,
   parseJobSpec,
@@ -41,9 +34,15 @@ import {
   type OwnedJobProcess,
 } from './process.js'
 import {
+  awakeTicker,
   coralJobProcessArgs,
+  JOB_HEARTBEAT_MS,
   jobProcessEnvironment,
   jobRuntimePaths,
+  takeJobLock,
+  supervisorBuild,
+  waitForJobLock,
+  type JobLock,
 } from './runtime.js'
 import { assertJobWorktree } from './git.js'
 import {
@@ -61,8 +60,10 @@ export interface SupervisorOwner
   token: string
   // ps start time and group, for readers that match a live process exactly
   identity: string
-  // clock-step-proof start time from ownProcessStartTime, when readable
-  startTime?: string
+  // names the holder for someone in another container
+  host: string
+  // supervisorBuild() at launch, so a newer Coral can tell it is outdated
+  build?: string
 }
 
 interface ActiveWorker
@@ -84,7 +85,17 @@ export function readSupervisorOwner(): SupervisorOwner | undefined
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
     throw error
   }
-  const owner = JSON.parse(serialized) as SupervisorOwner | null
+  let owner: SupervisorOwner | null
+  try
+  {
+    owner = JSON.parse(serialized) as SupervisorOwner | null
+  }
+  catch
+  {
+    throw new Error(
+      `Invalid supervisor ownership record (${path}); task execution is blocked.`
+    )
+  }
   if (
     !owner ||
     owner.version !== 1 ||
@@ -94,53 +105,83 @@ export function readSupervisorOwner(): SupervisorOwner | undefined
     !/^[0-9a-f-]{36}$/.test(owner.token) ||
     typeof owner.identity !== 'string' ||
     !owner.identity ||
-    (owner.startTime !== undefined &&
-      (typeof owner.startTime !== 'string' || !owner.startTime))
+    typeof owner.host !== 'string' ||
+    (owner.build !== undefined && typeof owner.build !== 'string')
   )
   {
     throw new Error(
-      'Invalid supervisor ownership record; task execution is blocked.'
+      `Invalid supervisor ownership record (${path}); task execution is blocked.`
     )
   }
   return owner
 }
 
-// an absent or zombie pid is gone; otherwise a wall-clock step moves ps
-// lstart, so a recorded start time decides and the exact identity match is
-// only the fallback for a record w/o one
-export async function isSupervisorOwnerGone(
-  owner: SupervisorOwner
-): Promise<boolean>
+// ! only the lock proves a supervisor is alive. owner.json outlives a killed
+// one, & its pid can belong to anything after a restart or in another container
+export function isSupervisorOwnerGone(): boolean
 {
-  const identity = await processIdentity(owner.pid)
-  if (identity === undefined) return true
-  if (owner.startTime === undefined) return identity !== owner.identity
-  return isRecordedProcessGone(owner.pid, owner.startTime)
+  const lock = takeJobLock(jobRuntimePaths().lock)
+  lock?.release()
+  return lock !== undefined
 }
 
-function accountInterrupted(
+// true only when the supervisor lock can be taken; a missing, damaged, or
+// unreadable one proves nothing, since Coral 0.18 kept its lock elsewhere
+export function isSupervisorProvenGone(): boolean
+{
+  try
+  {
+    return (
+      existsSync(join(jobsDirectory(), 'control', 'supervisor.sqlite')) &&
+      isSupervisorOwnerGone()
+    )
+  }
+  catch
+  {
+    return false
+  }
+}
+
+// a damaged event log must not keep a task's status from being saved, & a task
+// folder the user deleted stays deleted
+function noteJobEvent(id: string, type: string, text: string): void
+{
+  if (!existsSync(jobRecordPath(id))) return
+  try
+  {
+    appendJobEvent(id, type, text)
+  }
+  catch
+  {
+    // the record itself says what happened
+  }
+}
+
+const QUEUED_ENVIRONMENT_LOST_REASON =
+  'The task supervisor stopped before this task ran, so the environment of the shell that queued it is gone. Resume it from a shell with the intended environment.'
+const STOPPED_SUPERVISOR_REASON =
+  'The task supervisor was stopped. Resume explicitly to reconcile this task.'
+
+// consumedMs is the time the supervisor saw pass, when it watched the worker
+function settleRunningJob(
   job: JobRecord,
+  status: 'interrupted' | 'cancelled',
   reason: string,
-  observedExit = false
+  consumedMs = 0
 ): void
 {
+  if (job.status !== 'running') return
   if (job.activeSince)
   {
-    if (observedExit)
-    {
-      job.consumedMs += Math.max(0, Date.now() - Date.parse(job.activeSince))
-    }
+    job.consumedMs = Math.max(job.consumedMs, consumedMs)
     delete job.activeSince
   }
-  if (job.status === 'running')
-  {
-    delete job.settledStatus
-    job.status = 'interrupted'
-    job.error = reason
-    // the event lands first so a viewer that sees the settled status has it
-    appendJobEvent(job.id, 'interrupted', reason)
-    writeJob(job)
-  }
+  delete job.settledStatus
+  job.status = status
+  job.error = reason
+  // the event lands first so a viewer that sees the settled status has it
+  noteJobEvent(job.id, status, reason)
+  writeJob(job)
 }
 
 // a problem confined to one task parks it for the user instead of stopping
@@ -150,8 +191,8 @@ function requireInput(job: JobRecord, reason: string): void
   delete job.activeSince
   delete job.settledStatus
   job.status = 'needs_input'
-  job.error = reason
-  appendJobEvent(job.id, 'needs_input', reason)
+  job.error = formatJobError(reason)
+  noteJobEvent(job.id, 'needs_input', job.error)
   writeJob(job)
 }
 
@@ -167,107 +208,137 @@ function isDirectory(path: string): boolean
   }
 }
 
+function readActiveWorker(path: string): ActiveWorker | undefined
+{
+  if (!existsSync(path)) return undefined
+  try
+  {
+    const active = JSON.parse(readFileSync(path, 'utf8')) as ActiveWorker | null
+    if (!active || !/^[0-9a-f]{8}$/.test(active.jobId)) throw new Error()
+    return { jobId: active.jobId, owner: decodeOwner(active.owner) }
+  }
+  catch
+  {
+    throw new Error(
+      `The record of the last task worker is damaged, so no task can start. Check that no Coral task is still running, then delete ${path}.`
+    )
+  }
+}
+
+// the task whose cancel was accepted but had not finished, if any. the live
+// worker owns events.json, so the supervisor keeps the request in its own file
+function readCancelMark(path: string): string | undefined
+{
+  try
+  {
+    return (JSON.parse(readFileSync(path, 'utf8')) as { jobId?: string }).jobId
+  }
+  catch
+  {
+    return undefined
+  }
+}
+
+function recoverRunningJob(
+  job: JobRecord,
+  cancelledJobId: string | undefined,
+  reason: string
+): void
+{
+  if (job.status !== 'running') return
+  const cancelled = cancelledJobId === job.id
+  if (cancelled)
+    noteJobEvent(
+      job.id,
+      'cancel_requested',
+      'Cancellation was requested while the task was running.'
+    )
+  settleRunningJob(
+    job,
+    'interrupted',
+    cancelled
+      ? 'Cancellation was requested, but the task supervisor stopped before it finished. Resume explicitly to reconcile this task.'
+      : reason
+  )
+}
+
 async function recoverPreviousWorker(): Promise<void>
 {
   const paths = jobRuntimePaths()
-  if (existsSync(paths.active))
-  {
-    const active = JSON.parse(
-      readFileSync(paths.active, 'utf8')
-    ) as ActiveWorker | null
-    if (!active || typeof active.jobId !== 'string')
-    {
-      throw new Error(
-        'Invalid active-worker identity; task execution is blocked.'
-      )
-    }
-    // stop the old worker before inspecting command journals it could still update
-    await terminateOwnedGroup(decodeOwner(active.owner))
-    await cleanupJobProcesses(active.jobId)
-    accountInterrupted(
-      readJob(active.jobId),
-      'The previous supervisor stopped. Resume explicitly to reconcile this task.'
+  const active = readActiveWorker(paths.active)
+  const cancelledJobId = readCancelMark(paths.cancel)
+  // stop the old worker before inspecting command journals it could still update
+  if (active) await terminateOwnedGroup(active.owner)
+  // a worker in another container cannot be seen or signalled from here
+  const lock = await waitForJobLock(paths.workerLock, 10_000)
+  if (!lock)
+    throw new Error(
+      `A Coral task worker is still running, possibly in another container that shares this folder. Stop it before starting tasks here. It holds ${paths.workerLock}.`
     )
+  lock.release()
+  if (active)
+  {
+    await cleanupJobProcesses(active.jobId)
+    let job: JobRecord | undefined
+    try
+    {
+      job = readJob(active.jobId)
+    }
+    catch
+    {
+      // one deleted or damaged record must not stop every other task; the
+      // listing still reports a damaged one
+    }
+    if (job)
+      recoverRunningJob(
+        job,
+        cancelledJobId,
+        'The previous supervisor stopped. Resume explicitly to reconcile this task.'
+      )
     rmSync(paths.active)
   }
   for (const job of listJobs())
   {
     if (job.status !== 'running') continue
     await cleanupJobProcesses(job.id)
-    accountInterrupted(
+    recoverRunningJob(
       job,
+      cancelledJobId,
       'Execution stopped without a settled task result. Resume explicitly to reconcile it.'
     )
   }
+  rmSync(paths.cancel, { force: true })
 }
 
-function publishSupervisorCandidate(candidate: string, lock: string): boolean
+async function acquireSupervisor(): Promise<
+  { owner: SupervisorOwner; lock: JobLock } | undefined
+>
 {
+  const paths = jobRuntimePaths()
+  // one try only: a spare that waited could outlive & replace the real one. a
+  // miss caused by a client's brief check is relaunched by the client
+  const lock = takeJobLock(paths.lock)
+  if (!lock) return undefined
   try
   {
-    renameSync(candidate, lock)
-    return true
+    const identity = await processIdentity(process.pid)
+    if (!identity)
+      throw new Error('Could not establish supervisor process identity.')
+    const owner: SupervisorOwner = {
+      version: 1,
+      pid: process.pid,
+      token: randomUUID(),
+      identity,
+      host: hostname(),
+      build: supervisorBuild(),
+    }
+    writeJsonFile(paths.owner, owner)
+    return { owner, lock }
   }
   catch (error)
   {
-    if (
-      ['EEXIST', 'ENOTEMPTY'].includes(
-        (error as NodeJS.ErrnoException).code ?? ''
-      )
-    )
-      return false
+    lock.release()
     throw error
-  }
-}
-
-async function acquireSupervisor(): Promise<SupervisorOwner | undefined>
-{
-  const paths = jobRuntimePaths()
-  const identity = await processIdentity(process.pid)
-  if (!identity)
-    throw new Error('Could not establish supervisor process identity.')
-  const startTime = ownProcessStartTime()
-  const owner: SupervisorOwner = {
-    version: 1,
-    pid: process.pid,
-    token: randomUUID(),
-    identity,
-    ...(startTime ? { startTime } : {}),
-  }
-  const candidate = `${paths.lock}.candidate-${owner.token}`
-  mkdirSync(candidate, { mode: 0o700 })
-  try
-  {
-    // only complete owner records become visible at the shared lock path
-    writeJsonFile(join(candidate, 'owner.json'), owner)
-    if (publishSupervisorCandidate(candidate, paths.lock)) return owner
-    const previous = readSupervisorOwner()
-    if (!previous)
-      return publishSupervisorCandidate(candidate, paths.lock)
-        ? owner
-        : undefined
-    if (!(await isSupervisorOwnerGone(previous))) return undefined
-    if (readSupervisorOwner()?.token !== previous.token) return undefined
-    try
-    {
-      // retain this nonempty tombstone so a delayed reclaimer cannot retire a newer owner
-      renameSync(paths.lock, `${paths.lock}.retired-${previous.token}`)
-    }
-    catch (error)
-    {
-      if (
-        !['EEXIST', 'ENOTEMPTY', 'ENOENT'].includes(
-          (error as NodeJS.ErrnoException).code ?? ''
-        )
-      )
-        throw error
-    }
-    return publishSupervisorCandidate(candidate, paths.lock) ? owner : undefined
-  }
-  finally
-  {
-    // this unique unpublished directory contains only files from this acquisition attempt
-    if (existsSync(candidate)) rmSync(candidate, { recursive: true })
   }
 }
 
@@ -291,12 +362,15 @@ function validEnvironment(value: unknown): value is Record<string, string>
   return entries.length <= 4096 && bytes <= 1024 * 1024
 }
 
+const MAX_INSTRUCTIONS_CHARS = 100_000
+
 function validateRequest(value: unknown): JobRequest
 {
   const request = value as JobRequest
   if (!request || typeof request !== 'object')
     throw new Error('Invalid task request.')
-  if (request.action === 'ping') return request
+  if (request.action === 'ping' || request.action === 'retire_if_idle')
+    return request
   if (
     !['start', 'cancel', 'resume', 'edit'].includes(request.action) ||
     !('id' in request) ||
@@ -330,8 +404,17 @@ function validateRequest(value: unknown): JobRequest
   }
   if (
     request.action === 'resume' &&
+    typeof request.instructions === 'string' &&
+    request.instructions.length > MAX_INSTRUCTIONS_CHARS
+  )
+  {
+    throw new Error(
+      `Continuation instructions are ${request.instructions.length} characters; the limit is ${MAX_INSTRUCTIONS_CHARS}.`
+    )
+  }
+  if (
+    request.action === 'resume' &&
     (typeof request.instructions !== 'string' ||
-      request.instructions.length > 100_000 ||
       request.instructions.includes('\0') ||
       (request.shellResolution !== undefined &&
         !['continue', 'retry'].includes(request.shellResolution)) ||
@@ -347,14 +430,16 @@ function validateRequest(value: unknown): JobRequest
 export async function runJobSupervisor(signal?: AbortSignal): Promise<void>
 {
   assertJobsPlatform()
-  const owner = await acquireSupervisor()
-  if (!owner) return
+  const acquired = await acquireSupervisor()
+  if (!acquired) return
+  const { owner, lock } = acquired
   const paths = jobRuntimePaths()
   let active: ChildProcess | undefined
   let activeId: string | undefined
   let activeOwner: OwnedJobProcess | undefined
   let cancelRequested = false
   let stopping = false
+  let retiring = false
   let blocked: string | undefined
   let queueRun: Promise<void> | undefined
   let serial = Promise.resolve()
@@ -363,7 +448,9 @@ export async function runJobSupervisor(signal?: AbortSignal): Promise<void>
   const sockets = new Set<Socket>()
   let idle: ReturnType<typeof setTimeout> | undefined
   let forceStop: ReturnType<typeof setTimeout> | undefined
-  let budgetStop: ReturnType<typeof setTimeout> | undefined
+  // ends the wait for a worker whose forced stop failed
+  let abandonWorker: ((error: unknown) => void) | undefined
+  let budgetStop: ReturnType<typeof setInterval> | undefined
 
   // * when worker ownership or control state cannot be proved, stop taking
   // work and exit; the next client starts a fresh supervisor whose recovery
@@ -390,18 +477,62 @@ export async function runJobSupervisor(signal?: AbortSignal): Promise<void>
     }
   }
 
+  const scheduleForceStop = (target: OwnedJobProcess) =>
+  {
+    forceStop ??= setTimeout(() =>
+    {
+      void terminateOwnedGroup(target).catch((error: unknown) =>
+        abandonWorker?.(error)
+      )
+    }, 5000)
+  }
+
   const stopWorker = () =>
   {
+    // a worker told to stop before its identity is recorded would exit and
+    // look like a failed launch; drain stops it right after recording it
+    if (!activeOwner) return
     active?.send({ type: stopping ? 'shutdown' : 'cancel' }, () =>
     {})
-    if (!forceStop && activeOwner)
+    scheduleForceStop(activeOwner)
+  }
+
+  // their environments die with this process, so waiting tasks go back to the
+  // user now instead of looking queued until some later command
+  const parkQueuedJobs = () =>
+  {
+    for (const job of listJobs())
     {
-      const target = activeOwner
-      forceStop = setTimeout(() =>
+      if (job.status !== 'queued') continue
+      try
       {
-        void terminateOwnedGroup(target).catch(failClosed)
-      }, 5000)
+        requireInput(job, QUEUED_ENVIRONMENT_LOST_REASON)
+      }
+      catch
+      {
+        // the next supervisor parks what could not be saved here
+      }
     }
+  }
+
+  const settleStopped = (job: JobRecord, consumedMs = 0) =>
+  {
+    if (cancelRequested)
+      settleRunningJob(
+        job,
+        'cancelled',
+        'Task cancellation interrupted execution.',
+        consumedMs
+      )
+    else
+      settleRunningJob(
+        job,
+        'interrupted',
+        stopping
+          ? STOPPED_SUPERVISOR_REASON
+          : 'The worker exited before settling the task. Resume explicitly to inspect its changes.',
+        consumedMs
+      )
   }
 
   const drain = async () =>
@@ -436,13 +567,12 @@ export async function runJobSupervisor(signal?: AbortSignal): Promise<void>
       const environment = environments.get(job.id)
       if (!environment)
       {
-        requireInput(
-          job,
-          'The task supervisor restarted before this task ran, so the environment of the shell that queued it is gone. Resume it from a shell with the intended environment.'
-        )
+        requireInput(job, QUEUED_ENVIRONMENT_LOST_REASON)
         continue
       }
       environments.delete(job.id)
+      // an earlier run's cancel must not be read as one for this run
+      rmSync(paths.cancel, { force: true })
       job.status = 'running'
       job.activeSince = new Date().toISOString()
       writeJob(job)
@@ -470,6 +600,12 @@ export async function runJobSupervisor(signal?: AbortSignal): Promise<void>
       })
       void exited.catch(() =>
       {})
+      const abandoned = new Promise<never>((_resolve, reject) =>
+      {
+        abandonWorker = reject
+      })
+      void abandoned.catch(() =>
+      {})
       try
       {
         if (!child.pid)
@@ -485,28 +621,44 @@ export async function runJobSupervisor(signal?: AbortSignal): Promise<void>
           )
           continue
         }
-        activeOwner = await captureOwnedProcess(child.pid, token)
+        try
+        {
+          activeOwner = await captureOwnedProcess(child.pid, token)
+        }
+        catch (error)
+        {
+          // a worker that died before 'start' ran nothing, so only this task
+          // is affected; its exit may be reported a moment after ps misses it
+          const gone = await Promise.race([
+            exited.then(() => true),
+            delay(200, false, { ref: false }),
+          ])
+          if (!gone) throw error
+          settleStopped(readJob(job.id))
+          continue
+        }
         writeJsonFile(paths.active, { jobId: job.id, owner: activeOwner })
-        child.send({ type: 'start' }, () =>
-        {})
-        budgetStop = setTimeout(
-          () =>
+        // the worker enforces its own limit; this catches one that hangs, &
+        // counts awake time like it does so host sleep is not charged
+        let consumedMs = job.consumedMs
+        const awakeMs = awakeTicker()
+        if (stopping || cancelRequested) stopWorker()
+        else
+        {
+          child.send({ type: 'start' }, () =>
+          {})
+          budgetStop = setInterval(() =>
           {
+            consumedMs += awakeMs()
+            if (consumedMs < job.spec.activeTimeLimitMs + 1000 || forceStop)
+              return
             child.send({ type: 'deadline' }, () =>
             {})
-            if (activeOwner && !forceStop)
-            {
-              const target = activeOwner
-              forceStop = setTimeout(() =>
-              {
-                void terminateOwnedGroup(target).catch(failClosed)
-              }, 5000)
-            }
-          },
-          Math.max(1, job.spec.activeTimeLimitMs - job.consumedMs) + 1000
-        )
-        if (stopping || cancelRequested) stopWorker()
-        const exitCode = await exited
+            if (activeOwner) scheduleForceStop(activeOwner)
+          }, JOB_HEARTBEAT_MS)
+        }
+        const exitCode = await Promise.race([exited, abandoned])
+        consumedMs += awakeMs()
         await terminateOwnedGroup(activeOwner)
         await cleanupJobProcesses(job.id)
         const settled = readJob(job.id)
@@ -524,7 +676,9 @@ export async function runJobSupervisor(signal?: AbortSignal): Promise<void>
                   (error: unknown) => toErrorMessage(error)
                 )
               : undefined
-          if (worktreeProblem)
+          // a cancel accepted during that check still counts
+          if (cancelRequested) settleStopped(settled, consumedMs)
+          else if (worktreeProblem)
             requireInput(
               settled,
               `The task finished, but its worktree failed verification: ${worktreeProblem}`
@@ -541,22 +695,7 @@ export async function runJobSupervisor(signal?: AbortSignal): Promise<void>
             writeJob(settled)
           }
         }
-        else if (cancelRequested && settled.status === 'running')
-        {
-          accountInterrupted(
-            settled,
-            'Task cancellation interrupted execution.',
-            true
-          )
-          settled.status = 'cancelled'
-          writeJob(settled)
-        }
-        else
-          accountInterrupted(
-            settled,
-            'The worker exited before settling the task. Resume explicitly to inspect its changes.',
-            true
-          )
+        else settleStopped(settled, consumedMs)
         rmSync(paths.active)
       }
       catch (error)
@@ -567,7 +706,11 @@ export async function runJobSupervisor(signal?: AbortSignal): Promise<void>
         if (activeOwner) await terminateOwnedGroup(activeOwner).catch(() =>
         {})
         else child.kill('SIGTERM')
-        appendJobEvent(
+        // a worker that survives even this must not keep the process alive;
+        // active.json lets the next supervisor try again
+        if (child.connected) child.disconnect()
+        child.unref()
+        noteJobEvent(
           job.id,
           'error',
           `Queue stopped: ${toErrorMessage(error)}. The next task command restarts the supervisor and recovers this task.`
@@ -576,9 +719,10 @@ export async function runJobSupervisor(signal?: AbortSignal): Promise<void>
       finally
       {
         if (forceStop) clearTimeout(forceStop)
-        if (budgetStop) clearTimeout(budgetStop)
+        if (budgetStop) clearInterval(budgetStop)
         budgetStop = undefined
         forceStop = undefined
+        abandonWorker = undefined
         active = undefined
         activeId = undefined
         activeOwner = undefined
@@ -628,15 +772,29 @@ export async function runJobSupervisor(signal?: AbortSignal): Promise<void>
       )
   }
 
-  const handle = async (request: JobRequest): Promise<JobResponse> =>
+  // checked again after each wait: a request must not change a task once the
+  // supervisor is stopping or its client has given up and reported a failure
+  const refusal = (socket: Socket): JobResponse | undefined =>
   {
+    if (socket.destroyed)
+      return { ok: false, error: 'The client stopped waiting.' }
     if (blocked)
       return {
         ok: false,
         error: `${blocked} The task supervisor is restarting; retry shortly.`,
       }
-    if (stopping)
+    if (stopping || retiring)
       return { ok: false, error: 'Task supervisor is stopping. Retry shortly.' }
+    return undefined
+  }
+
+  const handle = async (
+    request: JobRequest,
+    socket: Socket
+  ): Promise<JobResponse> =>
+  {
+    const refused = refusal(socket)
+    if (refused) return refused
     if (request.action === 'ping')
     {
       // clients ping before each request, so a pending idle shutdown must not
@@ -646,6 +804,26 @@ export async function runJobSupervisor(signal?: AbortSignal): Promise<void>
         clearTimeout(idle)
         idle = setTimeout(shutdown, 60_000)
       }
+      return { ok: true }
+    }
+    if (request.action === 'retire_if_idle')
+    {
+      const busy =
+        Boolean(queueRun) ||
+        Boolean(active) ||
+        listJobs().some((entry) => entry.status === 'queued')
+      if (busy)
+      {
+        return {
+          ok: false,
+          error:
+            'An older task supervisor is still finishing a task. Wait for it to finish and retry.',
+        }
+      }
+      retiring = true
+      if (idle) clearTimeout(idle)
+      // let this reply flush before closing client sockets
+      idle = setTimeout(shutdown, 50)
       return { ok: true }
     }
     const job = readJob(request.id)
@@ -670,12 +848,16 @@ export async function runJobSupervisor(signal?: AbortSignal): Promise<void>
         throw new Error('Only a draft task can be started.')
       if (request.digest !== jobSpecDigest(job.spec))
         throw new Error('The draft changed. Review it before starting.')
+      // the record may have been edited on disk since it was planned
+      assertVisibleJobCommands(job.spec)
       job.approval = {
         digest: request.digest,
         hostShell: true,
         approvedAt: new Date().toISOString(),
       }
       job.status = 'queued'
+      // a draft's notice about local config files has been read by now
+      delete job.error
       job.queuedAt = new Date().toISOString()
       job.queueOrder =
         Math.max(0, ...listJobs().map((entry) => entry.queueOrder ?? 0)) + 1
@@ -696,6 +878,14 @@ export async function runJobSupervisor(signal?: AbortSignal): Promise<void>
           throw new Error(
             'Task ownership is uncertain; cancellation was not sent.'
           )
+        try
+        {
+          writeJsonFile(paths.cancel, { jobId: job.id })
+        }
+        catch
+        {
+          // only a crash report needs it, so a full disk must not stop a cancel
+        }
         cancelRequested = true
         stopWorker()
       }
@@ -703,6 +893,8 @@ export async function runJobSupervisor(signal?: AbortSignal): Promise<void>
       {
         // unprovable leftovers block only this task's control, not the queue
         await cleanupJobProcesses(job.id)
+        const refusedNow = refusal(socket)
+        if (refusedNow) return refusedNow
         environments.delete(job.id)
         job.status = 'cancelled'
         persistControl(() => writeJob(job))
@@ -727,9 +919,13 @@ export async function runJobSupervisor(signal?: AbortSignal): Promise<void>
         )
       }
       await cleanupJobProcesses(job.id)
-      job.continuation =
-        request.instructions ||
-        'Inspect current files and continue the approved task from observed state.'
+      const refusedNow = refusal(socket)
+      if (refusedNow) return refusedNow
+      // new words replace the old; w/o any, words no writable turn has
+      // finished are still owed to the owner. empty marks a plain resume
+      job.continuation = request.instructions.trim()
+        ? request.instructions
+        : (job.continuation ?? '')
       job.resumeSetup = request.setupResolution
       job.resumeShell = request.shellResolution
       job.status = 'queued'
@@ -785,9 +981,11 @@ export async function runJobSupervisor(signal?: AbortSignal): Promise<void>
             ) as { token?: unknown; request?: unknown }
             if (message.token !== owner.token)
               throw new Error('Task control authentication failed.')
-            socket.end(
-              `${JSON.stringify(await handle(validateRequest(message.request)))}\n`
+            const response = await handle(
+              validateRequest(message.request),
+              socket
             )
+            socket.end(`${JSON.stringify(response)}\n`)
           }
           catch (error)
           {
@@ -837,20 +1035,22 @@ export async function runJobSupervisor(signal?: AbortSignal): Promise<void>
     await stopped
     await serial
     await queueRun
+    parkQueuedJobs()
   }
   finally
   {
     signal?.removeEventListener('abort', shutdown)
     if (idle) clearTimeout(idle)
     if (forceStop) clearTimeout(forceStop)
-    if (readSupervisorOwner()?.token === owner.token)
+    // the lock goes last, so a successor cannot have its files removed here
+    try
     {
       rmSync(paths.socket, { force: true })
-      const retired = `${paths.lock}.retired-${owner.token}`
-      renameSync(paths.lock, retired)
-      // a normally released live owner cannot have passed another contender's dead-owner check
-      rmSync(join(retired, 'owner.json'))
-      rmdirSync(retired)
+      rmSync(paths.owner, { force: true })
+    }
+    finally
+    {
+      lock.release()
     }
   }
 }

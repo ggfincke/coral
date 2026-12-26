@@ -2,11 +2,14 @@
 // versioned SQLite semantic index per embedding space
 
 import Database from 'better-sqlite3'
-import { chmodSync } from 'node:fs'
-import { resolve } from 'node:path'
+import { chmodSync, lstatSync, realpathSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { basename, dirname, resolve } from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { coralHomePath } from '../utils/coral-home.js'
+import { toErrorMessage } from '../utils/errors.js'
 import { ensureParentDir } from '../utils/fs.js'
+import { isPathInsideProject } from '../utils/path-containment.js'
 import { assertEmbeddingSpace } from './embedding-space.js'
 import { blobToVector, cosineSimilarity, vectorToBlob } from './vector.js'
 import { CHUNKER_VERSION } from './types.js'
@@ -16,6 +19,7 @@ import type {
   IndexedFileStatus,
   IndexStore,
   SearchHit,
+  UpsertFileOptions,
 } from './types.js'
 
 export const RETRIEVAL_SCHEMA_VERSION = 2
@@ -115,6 +119,63 @@ function isContentionError(err: unknown): boolean
   )
 }
 
+// a file that is no usable index & never will be, unlike a lock or a full disk
+class UnusableIndexError extends Error
+{}
+
+function isUnusableIndex(err: unknown): boolean
+{
+  const code = errorCode(err)
+  return (
+    err instanceof UnusableIndexError ||
+    code === 'SQLITE_NOTADB' ||
+    code?.startsWith('SQLITE_CORRUPT') === true
+  )
+}
+
+function isGone(path: string): boolean
+{
+  try
+  {
+    lstatSync(path)
+    return false
+  }
+  catch (err)
+  {
+    // an unreadable folder may come back, so only a missing one counts
+    return errorCode(err) === 'ENOENT'
+  }
+}
+
+// folders Coral makes itself & removes later: task worktrees under its home,
+// & eval workspaces in the temp folder
+function isDisposableWorkspace(cwd: string, jobRoots: string[]): boolean
+{
+  if (jobRoots.some((root) => cwd !== root && isPathInsideProject(root, cwd)))
+  {
+    return true
+  }
+  return (
+    dirname(cwd) === resolve(tmpdir()) &&
+    /^coral-eval-[A-Za-z0-9]{6}$/.test(basename(cwd))
+  )
+}
+
+// both spellings of the task folder, or none while it cannot be reached: a
+// drive that is not mounted looks just like removed worktrees
+function reachableJobRoots(): string[]
+{
+  const root = coralHomePath('jobs')
+  try
+  {
+    return [root, realpathSync(root)]
+  }
+  catch
+  {
+    return []
+  }
+}
+
 function waitForBusyRetry(delayMs: number): void
 {
   Atomics.wait(BUSY_RETRY_SIGNAL, 0, 0, delayMs)
@@ -136,7 +197,7 @@ export class SqliteIndexStore implements IndexStore
 
   constructor(
     public readonly space: EmbeddingSpace,
-    path = embeddingSpaceDbPath(space),
+    private readonly path = embeddingSpaceDbPath(space),
     options: SqliteStoreOptions = {}
   )
   {
@@ -158,6 +219,7 @@ export class SqliteIndexStore implements IndexStore
       this.configure()
       this.migrate()
       this.validateMetadata()
+      this.dropGoneWorkspaces()
     }
     catch (err)
     {
@@ -179,6 +241,13 @@ export class SqliteIndexStore implements IndexStore
       }
       catch (err)
       {
+        if (isUnusableIndex(err))
+        {
+          throw new Error(
+            `${toErrorMessage(err)}. The search index at ${this.path} cannot be used; quit Coral and delete this file, and the next search or /index builds a new one`,
+            { cause: err }
+          )
+        }
         if (!isContentionError(err)) throw err
 
         const remainingMs = deadline - performance.now()
@@ -273,7 +342,7 @@ export class SqliteIndexStore implements IndexStore
       {
         if (applicationId !== RETRIEVAL_APPLICATION_ID)
         {
-          throw new Error(
+          throw new UnusableIndexError(
             `Retrieval cache application ID mismatch: expected ${RETRIEVAL_APPLICATION_ID}, got ${applicationId}`
           )
         }
@@ -281,13 +350,13 @@ export class SqliteIndexStore implements IndexStore
       }
       if (version !== 0)
       {
-        throw new Error(
+        throw new UnusableIndexError(
           `Unsupported retrieval cache schema version ${version}; expected ${RETRIEVAL_SCHEMA_VERSION}`
         )
       }
       if (applicationId !== 0)
       {
-        throw new Error(
+        throw new UnusableIndexError(
           `Refusing to initialize a retrieval cache carrying application ID ${applicationId}`
         )
       }
@@ -303,7 +372,7 @@ export class SqliteIndexStore implements IndexStore
         .get() as CountRow
       if (existing.count !== 0)
       {
-        throw new Error(
+        throw new UnusableIndexError(
           'Refusing to reinterpret unversioned data in the v2 retrieval cache namespace'
         )
       }
@@ -402,13 +471,13 @@ export class SqliteIndexStore implements IndexStore
       )
       if (applicationId !== RETRIEVAL_APPLICATION_ID)
       {
-        throw new Error(
+        throw new UnusableIndexError(
           `Retrieval cache application ID mismatch: expected ${RETRIEVAL_APPLICATION_ID}, got ${applicationId}`
         )
       }
       if (version !== RETRIEVAL_SCHEMA_VERSION)
       {
-        throw new Error(
+        throw new UnusableIndexError(
           `Retrieval cache schema version mismatch: expected ${RETRIEVAL_SCHEMA_VERSION}, got ${version}`
         )
       }
@@ -433,7 +502,9 @@ export class SqliteIndexStore implements IndexStore
       .get() as SpaceMetadataRow | undefined
 
     if (!row)
-      throw new Error('Retrieval cache is missing embedding-space metadata')
+      throw new UnusableIndexError(
+        'Retrieval cache is missing embedding-space metadata'
+      )
     return row
   }
 
@@ -448,7 +519,7 @@ export class SqliteIndexStore implements IndexStore
         row.artifact_digest !== this.space.artifactDigest
       )
       {
-        throw new Error(
+        throw new UnusableIndexError(
           'Retrieval cache embedding-space metadata does not match its requested identity'
         )
       }
@@ -512,34 +583,117 @@ export class SqliteIndexStore implements IndexStore
     )
   }
 
-  private bindDimensions(dimensions: number): void
+  private otherProjectHasEmbeddings(projectId: number): boolean
   {
-    const current = this.metadata().embedding_dimensions
-    if (current === null)
-    {
+    return (
       this.db
         .prepare(
           `
-          UPDATE cache_metadata
-          SET embedding_dimensions = ?
-          WHERE singleton = 1 AND embedding_dimensions IS NULL
+          SELECT 1
+          FROM embeddings e
+          JOIN chunks c ON c.id = e.chunk_id
+          JOIN files f ON f.id = c.file_id
+          WHERE f.project_id != ?
+          LIMIT 1
         `
         )
-        .run(dimensions)
-      return
-    }
+        .get(projectId) !== undefined
+    )
+  }
 
-    if (current !== dimensions)
-    {
-      throw new Error(
-        `Embedding dimension mismatch for space ${this.space.id}: expected ${current}, got ${dimensions}`
+  private dimensionMismatchError(
+    expected: number,
+    actual: number,
+    shared: boolean
+  ): Error
+  {
+    const hint = shared
+      ? 'another project shares this cache, so quit Coral and delete this file to rebuild'
+      : 'run /index rebuild, or quit Coral and delete this file'
+    return new Error(
+      `Embedding dimension mismatch for space ${this.space.id} in ${this.path}: expected ${expected}, got ${actual}; ${hint}`
+    )
+  }
+
+  private clearDimensionsIfEmpty(): void
+  {
+    this.db
+      .prepare(
+        `
+        UPDATE cache_metadata
+        SET embedding_dimensions = NULL
+        WHERE singleton = 1
+          AND embedding_dimensions IS NOT NULL
+          AND NOT EXISTS (SELECT 1 FROM embeddings LIMIT 1)
+      `
       )
+      .run()
+  }
+
+  private bindDimensions(
+    dimensions: number,
+    projectId: number,
+    resetDimensions: boolean
+  ): void
+  {
+    const current = this.metadata().embedding_dimensions
+    if (current === dimensions) return
+    if (current !== null)
+    {
+      const shared = this.otherProjectHasEmbeddings(projectId)
+      if (!resetDimensions || shared)
+      {
+        throw this.dimensionMismatchError(current, dimensions, shared)
+      }
+
+      // drop this project's old vectors so the space holds one dimension
+      this.db
+        .prepare(
+          `
+          DELETE FROM chunks
+          WHERE file_id IN (SELECT id FROM files WHERE project_id = ?)
+        `
+        )
+        .run(projectId)
     }
+    this.db
+      .prepare(
+        'UPDATE cache_metadata SET embedding_dimensions = ? WHERE singleton = 1'
+      )
+      .run(dimensions)
   }
 
   private now(): string
   {
     return new Date().toISOString()
+  }
+
+  // files, chunks & vectors go with their project row
+  private dropGoneWorkspaces(): void
+  {
+    const jobRoots = reachableJobRoots()
+    this.withBusyContext('removing deleted task workspaces', () =>
+    {
+      const rows = this.db.prepare('SELECT id, cwd FROM projects').all() as {
+        id: number
+        cwd: string
+      }[]
+      const gone = rows.filter(
+        ({ cwd }) => isDisposableWorkspace(cwd, jobRoots) && isGone(cwd)
+      )
+      if (gone.length === 0) return
+
+      const drop = this.db.transaction(() =>
+      {
+        // another process may have dropped the row & given its id to a new one
+        const remove = this.db.prepare(
+          'DELETE FROM projects WHERE id = ? AND cwd = ?'
+        )
+        for (const { id, cwd } of gone) remove.run(id, cwd)
+        this.clearDimensionsIfEmpty()
+      })
+      drop.immediate()
+    })
   }
 
   ensureProject(cwd: string): number
@@ -656,7 +810,8 @@ export class SqliteIndexStore implements IndexStore
   upsertFile(
     projectId: number,
     file: IndexedFile,
-    expected: IndexedFileStatus | undefined
+    expected: IndexedFileStatus | undefined,
+    options?: UpsertFileOptions
   ): boolean
   {
     if (file.chunks.length === 0)
@@ -664,10 +819,10 @@ export class SqliteIndexStore implements IndexStore
       throw new Error(`Cannot upsert ${file.path} without chunks`)
     }
     const dimensions = this.dimensionsFor(file)
+    const resetDimensions = options?.resetDimensions === true
 
     const write = this.db.transaction((): boolean =>
     {
-      this.bindDimensions(dimensions)
       const now = this.now()
       const fileRow = expected
         ? (this.db
@@ -730,7 +885,15 @@ export class SqliteIndexStore implements IndexStore
               now
             ) as IdRow | undefined)
 
-      if (!fileRow) return this.fileHasCurrentEmbeddings(projectId, file)
+      if (!fileRow)
+      {
+        return (
+          this.metadata().embedding_dimensions === dimensions &&
+          this.fileHasCurrentEmbeddings(projectId, file)
+        )
+      }
+
+      this.bindDimensions(dimensions, projectId, resetDimensions)
 
       this.db.prepare('DELETE FROM chunks WHERE file_id = ?').run(fileRow.id)
 
@@ -783,7 +946,7 @@ export class SqliteIndexStore implements IndexStore
   ): boolean
   {
     if (!expected) return true
-    return this.withBusyContext(`deleting ${path} from the index`, () =>
+    const remove = this.db.transaction((): boolean =>
     {
       const result = this.db
         .prepare(
@@ -806,13 +969,21 @@ export class SqliteIndexStore implements IndexStore
           expected.ctimeMs,
           expected.sha256
         )
-      if (result.changes === 1) return true
+      if (result.changes === 1)
+      {
+        this.clearDimensionsIfEmpty()
+        return true
+      }
 
       const current = this.db
         .prepare('SELECT 1 FROM files WHERE project_id = ? AND path = ?')
         .get(projectId, path)
       return current === undefined
     })
+
+    return this.withBusyContext(`deleting ${path} from the index`, () =>
+      remove.immediate()
+    )
   }
 
   deleteMissingFiles(
@@ -858,6 +1029,7 @@ export class SqliteIndexStore implements IndexStore
           .get(projectId, path)
         if (current !== undefined) allCurrent = false
       }
+      this.clearDimensionsIfEmpty()
       return allCurrent
     })
 
@@ -874,8 +1046,10 @@ export class SqliteIndexStore implements IndexStore
       if (expectedDimensions === null) return []
       if (queryVector.length !== expectedDimensions)
       {
-        throw new Error(
-          `Embedding dimension mismatch for space ${this.space.id}: expected ${expectedDimensions}, got ${queryVector.length}`
+        throw this.dimensionMismatchError(
+          expectedDimensions,
+          queryVector.length,
+          this.otherProjectHasEmbeddings(projectId)
         )
       }
       if (
@@ -919,7 +1093,7 @@ export class SqliteIndexStore implements IndexStore
         )
         {
           throw new Error(
-            `Corrupt embedding vector in retrieval space ${this.space.id}`
+            `Corrupt embedding vector for ${row.path} in ${this.path}; run /index rebuild to replace it`
           )
         }
 

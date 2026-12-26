@@ -51,7 +51,7 @@ export GITHUB_PERSONAL_ACCESS_TOKEN="$(gh auth token)"
 npm run dev
 ```
 
-Model-facing name: `mcp__<alias>__<tool>` (here `mcp__github__get_me`). TUI label: `MCP · alias · rawName`.
+Model-facing name: `mcp__<alias>__<tool>` (here `mcp__github__get_me`). TUI label: `MCP · alias · rawName`. For Anthropic models, Coral skips tools whose full name exceeds the [128-character client tool limit](https://platform.claude.com/docs/en/agents-and-tools/tool-use/define-tools). Other enabled tools on the same server remain eligible.
 
 `always_allow` on a namespaced tool only skips the **ask-mode** per-call prompt. It is independent of `yoloTools`. `yoloTools` is the yolo opt-in.
 
@@ -63,17 +63,18 @@ Pin container images by digest if immutable server code matters to you. The laun
 
 Alias keys: `/^[a-z0-9][a-z0-9_-]{0,31}$/` — 1–32 characters, start with a lowercase letter or digit.
 
-| Field              | Contract                                                                                                                                                                       |
-| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `command`          | Required. `PATH` name or **absolute** path if it contains `/` or `\`. Never passed through a shell. Max 1,024 chars, no NUL. Windows: native `.exe` / `.com` only              |
-| `args`             | Optional string array, default `[]`. Max 64 items, each 1–4,096 chars; duplicates allowed                                                                                      |
-| `enabledTools`     | **Required** nonempty exact names. Each `/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/` (1–128 chars; **must start with a letter or digit**, not `_` or `-`). Unique. Wildcards rejected |
-| `yoloTools`        | Optional unique subset of `enabledTools`. Default `[]` — that server **does not start in yolo**                                                                                |
-| `passEnv`          | Names to forward (max 32). `/^[A-Za-z_][A-Za-z0-9_]*$/`, max 128 chars. Values read at launch; `/mcp` shows names only                                                         |
-| `startupTimeoutMs` | Integer 1,000–60,000. Default **10,000**                                                                                                                                       |
-| `toolTimeoutMs`    | Integer 1,000–600,000. Default **60,000**                                                                                                                                      |
+| Field              | Contract                                                                                                                                                                                      |
+| ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `command`          | Required. `PATH` name or **absolute** path if it contains `/` or `\`. Never passed through a shell. Max 1,024 chars, no NUL. Windows: native `.exe` / `.com` only                             |
+| `args`             | Optional string array, default `[]`. Max 64 items, each 1–4,096 chars; duplicates allowed                                                                                                     |
+| `enabledTools`     | **Required** nonempty exact names. Each `/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/` (1–128 chars; **must start with a letter or digit**, not `_` or `-`). Unique. Wildcards rejected                |
+| `yoloTools`        | Optional unique subset of `enabledTools`. Default `[]` — that server **does not start in yolo**                                                                                               |
+| `env`              | Optional literal values that are not secret (max 32). Same name rules as `passEnv`, no name in both; values max 4,096 chars, no NUL. Shown by `/mcp` and in the launch prompt, never redacted |
+| `passEnv`          | Names to forward (max 32). `/^[A-Za-z_][A-Za-z0-9_]*$/`, max 128 chars. Values read at launch; `/mcp` shows names only                                                                        |
+| `startupTimeoutMs` | Integer 1,000–60,000. Default **10,000**                                                                                                                                                      |
+| `toolTimeoutMs`    | Integer 1,000–600,000. Default **60,000**                                                                                                                                                     |
 
-Working directory is **not configurable**. Coral always sets `launchCwd` to `os.homedir()`. Trust fingerprints include that path — changing home invalidates trust.
+Working directory is **not configurable**. Coral always sets `launchCwd` to your home folder, and `HOME` must be an absolute path. Trust fingerprints include that path — changing home invalidates trust.
 
 Hard limits: at most **4** servers; at most **12** `enabledTools` **per server and across all accepted servers**. Exceeding the global cap rejects **all** servers. `yoloTools` does not add to the count.
 
@@ -106,17 +107,18 @@ On first use in **ask**, Coral resolves the executable to a real path and asks y
 - alias, configured command, resolved executable
 - complete ordered arguments
 - working directory (home)
+- `env` names and values
 - forwarded environment **names**
 - `enabledTools` and `yoloTools`
 - SHA-256 fingerprint
 
-Fingerprint payload (version 1): alias, command, executable, args, launchCwd, sorted `passEnv`, sorted `enabledTools`, and sorted `yoloTools` **only if nonempty**. Empty/missing `yoloTools` is omitted so older ask-only trust records stay valid. Adding, widening, narrowing, or removing yolo authority changes the hash.
+Fingerprint payload (version 1): alias, command, executable, args, launchCwd, sorted `passEnv`, sorted `enabledTools`, and sorted `yoloTools` and `env` **only if nonempty**. Empty or missing ones are omitted so older trust records stay valid. Adding, widening, narrowing, or removing yolo authority changes the hash, so Coral asks again unless that exact launch was approved before.
 
-The hash does **not** include executable file bytes or container image contents. An update at the same path or tag does not by itself force reapproval.
+The hash does **not** include executable file bytes or container image contents. An update at the same path or tag does not by itself force reapproval. Coral's own `write_file` and `edit_file` always ask before they change a file that a configured server names as its command or as an argument.
 
 Storage:
 
-- Approvals: `CORAL_HOME/mcp-trust.d/<alias>.json`
+- Approvals: `CORAL_HOME/mcp-trust.d/<alias>.<fingerprint>.json`, one per approved launch. A new approval keeps the earlier ones; delete a file to take its approval back. `<alias>.json` files from v0.18 and older still count
 - A missing, unreadable, or invalid record leaves the launch untrusted (fail closed)
 
 Launch approvals in ask run sequentially in configuration order. Coral starts at most **two** authorized servers at once, then installs tools in configuration order (deterministic collisions and budget).
@@ -125,17 +127,17 @@ Launch approvals in ask run sequentially in configuration order. Coral starts at
 
 ## `/mcp` states
 
-`/mcp` prints mode, config issues, and per server: alias, state, executable, working dir, env names, ask tools (`enabledTools`), yolo tools, available namespaced tools when ready, detail, stderr. Footer (when at least one server is listed): `Config changes require a new Coral session.`
+`/mcp` shows the mode and config issues. For each server it lists the alias, state, executable, working directory, `env` values, forwarded env names, ask tools (`enabledTools`), yolo tools, available namespaced tools when ready, detail, and stderr. Restart Coral to apply config changes. `/new` keeps the current config. Problems with the config or a server, and skipped tools, also show once in the transcript when a turn starts the servers.
 
-| State         | Meaning                                                                                                                                                                                                                        |
-| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `configured`  | Valid config, not started yet — send a chat turn in the active mode                                                                                                                                                            |
-| `needs_trust` | Ask can prompt on a turn; yolo skips                                                                                                                                                                                           |
-| `blocked`     | Mode has no opted-in tools, MCP is `off`, or `always_deny` removed every candidate                                                                                                                                             |
-| `failed`      | Missing executable/env, Docker failure, timeout, protocol error, or **no usable allowlisted tool remains**. A single missing/skipped tool with others still installed leaves the server `ready` and records the skip in Detail |
-| `rejected`    | Ask-mode launch trust declined for this session                                                                                                                                                                                |
-| `stopped`     | Interrupted/timed-out call retired the server; restart Coral to use it again                                                                                                                                                   |
-| `ready`       | Discovery succeeded; only listed active-mode namespaced tools are available                                                                                                                                                    |
+| State         | Meaning                                                                                                                                                                                                                                                 |
+| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `configured`  | Valid config, not started yet — send a chat turn in the active mode                                                                                                                                                                                     |
+| `needs_trust` | Ask can prompt on a turn; yolo skips                                                                                                                                                                                                                    |
+| `blocked`     | Mode has no opted-in tools, MCP is `off`, or `always_deny` removed every candidate                                                                                                                                                                      |
+| `failed`      | Missing executable/env, Docker failure, timeout, protocol error, an exit after startup, or **no usable allowlisted tool remains**. A single missing/skipped tool with others still installed leaves the server `ready`; Detail lists every skipped tool |
+| `rejected`    | Ask-mode launch trust declined for this session                                                                                                                                                                                                         |
+| `stopped`     | Interrupted/timed-out call retired the server. Later calls fail with the reason and without a prompt until you restart Coral or switch MCP mode                                                                                                         |
+| `ready`       | Discovery succeeded; only listed active-mode namespaced tools are available                                                                                                                                                                             |
 
 Empty config: `No MCP servers are configured in ~/.coral.json.`
 
@@ -154,10 +156,10 @@ Yolo banner: only exact `yoloTools` with current trust can start; missing/stale 
 - Images/audio/binary resources: unsupported placeholders
 - `execution.taskSupport === 'required'` tools skipped (server can still be `ready` if others remain)
 - All MCP calls share one queue (serial)
-- Timeout/abort of a call **stops that server** for the session
+- Timeout/abort of a call **stops that server** for the session. The turn does not wait for it to exit; quitting Coral does, for up to about 4.5 seconds
 - Client name `coral`, version from `package.json`; `enforceStrictCapabilities: true`
 
-Launch without a shell, home as cwd, minimal default environment plus named `passEnv`. If every configured tool is `always_deny`, launch is refused.
+Launch without a shell, home as cwd, minimal default environment plus `env` and named `passEnv`. If every configured tool is `always_deny`, launch is refused.
 
 These controls reduce ambient authority. They do not restrict what a launched process can do with its own filesystem, network, or forwarded secrets. `yoloTools` limits which **model calls** skip a prompt, not process authority.
 

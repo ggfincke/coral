@@ -14,6 +14,8 @@ export interface MessageQueueState
   readonly entries: readonly QueuedMessage[]
   readonly nextId: number
   readonly paused: boolean
+  // set by /queue pause, so it holds the next message of an empty queue too
+  readonly pausedByUser: boolean
 }
 
 // bound the visible backlog; each entry still carries full text
@@ -22,7 +24,49 @@ const MAX_QUEUE_LINE_CHARS = 120
 
 export function emptyMessageQueue(): MessageQueueState
 {
-  return { entries: [], nextId: 1, paused: false }
+  return { entries: [], nextId: 1, paused: false, pausedByUser: false }
+}
+
+// a pause Coral set after an interrupt ends w/ the last message it held, or the
+// next follow-up would wait behind it
+function withEntries(
+  state: MessageQueueState,
+  entries: readonly QueuedMessage[],
+  paused = state.paused
+): MessageQueueState
+{
+  return {
+    ...state,
+    entries,
+    paused: state.pausedByUser || (paused && entries.length > 0),
+  }
+}
+
+// hold what is waiting after an interrupt or a failure
+export function holdWaitingMessages(
+  state: MessageQueueState
+): MessageQueueState
+{
+  return withEntries(state, state.entries, true)
+}
+
+export function pauseMessageQueue(state: MessageQueueState): MessageQueueState
+{
+  return { ...state, paused: true, pausedByUser: true }
+}
+
+export function resumeMessageQueue(
+  state: MessageQueueState
+): MessageQueueState
+{
+  return { ...state, paused: false, pausedByUser: false }
+}
+
+export function clearQueuedMessages(
+  state: MessageQueueState
+): MessageQueueState
+{
+  return withEntries(state, [])
 }
 
 export function enqueueMessage(
@@ -46,10 +90,10 @@ export function removeQueuedMessage(
   id: number
 ): MessageQueueState
 {
-  return {
-    ...state,
-    entries: state.entries.filter((entry) => entry.id !== id),
-  }
+  return withEntries(
+    state,
+    state.entries.filter((entry) => entry.id !== id)
+  )
 }
 
 export function editQueuedMessage(
@@ -102,11 +146,7 @@ export function promoteNewestForEdit(
   if (!newest) return null
 
   return {
-    state: {
-      ...state,
-      entries: state.entries.slice(0, -1),
-      paused: true,
-    },
+    state: withEntries(state, state.entries.slice(0, -1), true),
     message: newest,
   }
 }

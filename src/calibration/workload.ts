@@ -384,11 +384,18 @@ function header(id: string): string
   return `Snapshot ${id}. These are the source files of one TypeScript project. Files under src/legacy are old copies with different values.\n\n`
 }
 
+const ANSWER_WRAPPER = new Set(['`', "'", '"', '*', '_'])
+
 // only the last line counts, so a model may think out loud before it. that line
 // must be the answer alone, w/ at most backticks, quotes, bold & a period
 export function isCorrect(question: Question, reply: string): boolean
 {
-  const line = reply.trim().split('\n').at(-1) ?? ''
-  const bare = /^[`'"*_]*(.*?)[`'"*_]*\.?[`'"*_]*$/.exec(line.trim())?.[1]
-  return bare?.toLowerCase() === question.answer.toLowerCase()
+  const line = (reply.trim().split('\n').at(-1) ?? '').trim()
+  let start = 0
+  let end = line.length
+  while (start < end && ANSWER_WRAPPER.has(line[start]!)) start++
+  while (end > start && ANSWER_WRAPPER.has(line[end - 1]!)) end--
+  if (end > start && line[end - 1] === '.') end--
+  while (end > start && ANSWER_WRAPPER.has(line[end - 1]!)) end--
+  return line.slice(start, end).toLowerCase() === question.answer.toLowerCase()
 }

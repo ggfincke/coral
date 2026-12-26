@@ -215,7 +215,7 @@ test('cancelled background titles settle and save their original session before 
       settled++
     },
   })
-  generator.offer(meta, owner.getModel(), undefined, 8192, bound)
+  generator.offer(meta, owner.getModel(), 8192, bound)
   const cancellation = generator.cancel()
   release()
   await cancellation

@@ -1,21 +1,25 @@
 // src/tui/sessions/picker.tsx
 // interactive saved-session picker with fuzzy filter and transcript preview
 
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import chalk from 'chalk'
 import wrapAnsi from 'wrap-ansi'
 import { sameWorkspace } from '../../session/resume.js'
 import { listSessions, loadSessionPreview } from '../../session/store.js'
 import type { OllamaMessage } from '../../types/inference.js'
+import { findSyntheticMessages } from '../../types/synthetic-messages.js'
 import { findUserTurnStarts, type UndoTurn } from '../../types/undo.js'
 import type { SessionMeta } from '../../session/types.js'
 import { toErrorMessage } from '../../utils/errors.js'
 import {
   filterPaletteEntries,
   formatPickerQuery,
-  movePaletteSelection,
+  pickedRow,
   reducePaletteInput,
   type PaletteEntry,
+  type PaletteInputKey,
+  type PaletteInputResult,
+  type PaletteInputState,
 } from '../palette/palette.js'
 import { formatBlocksPlain } from '../transcript/plain.js'
 import { sanitizeUntrustedText } from '../transcript/sanitize.js'
@@ -24,7 +28,8 @@ import { buildRestoredBlocks } from '../transcript/restored-blocks.js'
 import { useCoralInput } from '../input/use-coral-input.js'
 import { useLiveState } from '../input/use-live-state.js'
 import { appendDraftInput } from '../prompt/grapheme.js'
-import { getThemeGeneration, selectionStyle, style } from '../theme.js'
+import { InputCursor, type CursorPosition } from '../prompt/prompt-input.js'
+import { getThemeGeneration, style } from '../theme.js'
 import { padEnd, truncateLine, visibleWidth } from '../wrap.js'
 import { LineList } from '../components/line-list.js'
 
@@ -32,8 +37,6 @@ import { LineList } from '../components/line-list.js'
 // not mounting this overlay
 export type SessionPickerState = 'hidden' | 'loading' | 'ready' | 'error'
 
-// rows jumped by pageUp/pageDown
-const PAGE_ROWS = 10
 // minimum list rows kept for navigation before preview space is carved out
 const MIN_LIST_ROWS = 3
 const MAX_LIST_ROWS = 12
@@ -51,34 +54,16 @@ export interface SessionPickerLinesOptions
   themeGeneration?: number
 }
 
-export interface SessionPickerInputState
-{
-  query: string
-  selectedIndex: number
-}
-
-export interface SessionPickerInputKey
-{
-  upArrow?: boolean
-  downArrow?: boolean
-  pageUp?: boolean
-  pageDown?: boolean
-  backspace?: boolean
-  delete?: boolean
-  ctrl?: boolean
-  meta?: boolean
-}
-
-export interface SessionPickerInputResult
-{
-  handled: boolean
-  state: SessionPickerInputState
-}
+export type SessionPickerInputState = PaletteInputState
+export type SessionPickerInputKey = PaletteInputKey
+export type SessionPickerInputResult = PaletteInputResult
 
 // compact relative age for row display
 export function formatRelativeAge(updatedAt: string, now = Date.now()): string
 {
-  const elapsed = Math.max(now - Date.parse(updatedAt), 0)
+  const parsed = Date.parse(updatedAt)
+  if (!Number.isFinite(parsed) || !Number.isFinite(now)) return '?'
+  const elapsed = Math.max(now - parsed, 0)
   const minutes = Math.floor(elapsed / 60_000)
   if (minutes < 1) return 'now'
   if (minutes < 60) return `${minutes}m`
@@ -139,15 +124,34 @@ export function buildSessionPreviewTail(
 {
   const budget = Math.max(0, Math.floor(maxRows))
   const turnStarts = new Set(findUserTurnStarts(messages, undo))
+  const synthetic = findSyntheticMessages(messages)
+  // results wait for the message that made the calls, which shows a failure
+  let results: OllamaMessage[] = []
   const groups: string[][] = []
   let retained = 0
   let index = messages.length - 1
   for (; index >= 0 && retained < budget; index--)
   {
     const message = messages[index]!
-    if (message.role === 'user' && !turnStarts.has(index)) continue
+    if (message.role === 'tool')
+    {
+      results.unshift(message)
+      continue
+    }
+    let group = [message]
+    if (message.role === 'assistant')
+    {
+      group = [message, ...results]
+      results = []
+    }
+    else if (message.role === 'user')
+    {
+      if (turnStarts.has(index))
+        group = [{ role: 'assistant', content: '' }, message]
+      else if ((synthetic.get(index) ?? 'retry') === 'retry') continue
+    }
     const lines = formatBlocksPlain(
-      buildRestoredBlocks([message]).filter(
+      buildRestoredBlocks(group).filter(
         (block) => block.type !== 'thinking' && block.type !== 'tool_result'
       )
     )
@@ -176,7 +180,6 @@ const MAX_PREVIEW_CACHE_BYTES = 256 * 1024
 export class SessionPreviewLoader
 {
   private controller: AbortController | undefined
-  private generation = 0
   private cache: CachedSessionPreview | undefined
 
   constructor(private readonly readPreview = loadSessionPreview)
@@ -188,7 +191,6 @@ export class SessionPreviewLoader
   ): Promise<SessionPreviewTail | undefined>
   {
     this.cancel()
-    const generation = this.generation
     const controller = new AbortController()
     this.controller = controller
     if (this.cache?.id !== id) this.cache = undefined
@@ -201,7 +203,7 @@ export class SessionPreviewLoader
         knownRevision: sufficient ? cached.revision : undefined,
         signal: controller.signal,
       })
-      if (controller.signal.aborted || generation !== this.generation) return
+      if (controller.signal.aborted) return
       if (result.kind === 'unchanged') return cached?.tail
       if (result.kind === 'missing')
       {
@@ -228,7 +230,7 @@ export class SessionPreviewLoader
     }
     catch (error)
     {
-      if (controller.signal.aborted || generation !== this.generation) return
+      if (controller.signal.aborted) return
       throw error
     }
   }
@@ -237,7 +239,6 @@ export class SessionPreviewLoader
   {
     this.controller?.abort()
     this.controller = undefined
-    this.generation++
   }
 
   dispose(): void
@@ -290,7 +291,7 @@ export function buildSessionPreviewLines(
   const start = Math.max(lines.length - maxRows, 0)
   return lines
     .slice(start)
-    .map((line) => chalk.dim(clipRow(line, Math.max(width - 2, 8))))
+    .map((line) => style('muted')(clipRow(line, Math.max(width - 2, 8))))
 }
 
 // one bounded row; the plain title is truncated before styling so ANSI
@@ -311,11 +312,11 @@ function formatSessionRow(
   const titleWidth = Math.max(width - 3 - visibleWidth(suffix), 0)
   const shownTitle = padEnd(truncateLine(titleText, titleWidth), titleWidth)
   const styledTitle = selected ? chalk.bold(shownTitle) : shownTitle
-  const row = truncateLine(
-    ` ${selected ? '›' : ' '} ${styledTitle}${selected ? suffix : chalk.dim(suffix)}`,
+  return pickedRow(
+    `${styledTitle}${selected ? suffix : style('muted')(suffix)}`,
+    selected,
     width
   )
-  return selected ? selectionStyle()(padEnd(row, width)) : row
 }
 
 export function buildSessionPickerLines(
@@ -330,26 +331,26 @@ export function buildSessionPickerLines(
   const lines: string[] = []
   if (height >= 2)
     lines.push(
-      `${style('primary').bold('resume')} ${chalk.dim('saved sessions')}`
+      `${style('primary').bold('resume')} ${style('muted')('saved sessions')}`
     )
   if (height >= 3)
     lines.push(
       formatPickerQuery(
         opts.query,
-        width,
+        opts.query ? width - 1 : width,
         'type to filter · enter resumes · esc cancels'
       )
     )
   if (height >= 6)
     lines.push(
-      chalk.dim(
+      style('muted')(
         `Tab: ${opts.currentProject ? 'current project' : 'all projects'} · ${sessions.length ? opts.selectedIndex + 1 : 0}/${sessions.length}`
       )
     )
 
   if (sessions.length === 0)
   {
-    lines.push(chalk.dim('  no saved sessions'))
+    lines.push(style('muted')('  no saved sessions'))
     return lines.slice(0, height).map((line) => truncateLine(line, width))
   }
 
@@ -375,7 +376,9 @@ export function buildSessionPickerLines(
 
   if (sessions.length > listRows && lines.length < height)
   {
-    lines.push(chalk.dim(`Showing ${start + 1}-${end} of ${sessions.length}`))
+    lines.push(
+      style('muted')(`Showing ${start + 1}-${end} of ${sessions.length}`)
+    )
   }
 
   const remaining = height - lines.length
@@ -383,7 +386,9 @@ export function buildSessionPickerLines(
   {
     const selected = sessions[selectedIndex]!
     const context = sanitizeUntrustedLine(`${selected.model} · ${selected.cwd}`)
-    lines.push(`${chalk.bold('Preview')} ${chalk.dim(`· ${context}`)}`)
+    lines.push(
+      `${style('primary').bold('Preview')} ${style('muted')(`· ${context}`)}`
+    )
     lines.push(
       ...buildSessionPreviewLines(opts.previewLines ?? [], previewRows, width)
     )
@@ -392,7 +397,7 @@ export function buildSessionPickerLines(
   return lines.slice(0, height).map((line) => truncateLine(line, width))
 }
 
-// typing filters via the palette matcher; pages jump whole screens
+// typing and navigation follow the command palette
 export function reduceSessionPickerInput(
   state: SessionPickerInputState,
   input: string,
@@ -400,20 +405,6 @@ export function reduceSessionPickerInput(
   matchCount: number
 ): SessionPickerInputResult
 {
-  if (key.pageUp || key.pageDown)
-  {
-    return {
-      handled: true,
-      state: {
-        ...state,
-        selectedIndex: movePaletteSelection(
-          state.selectedIndex,
-          key.pageUp ? -PAGE_ROWS : PAGE_ROWS,
-          matchCount
-        ),
-      },
-    }
-  }
   return reducePaletteInput(state, input, key, matchCount)
 }
 
@@ -421,6 +412,7 @@ export interface SessionPickerProps
 {
   width: number
   height: number
+  origin?: CursorPosition
   cwd?: string
   active?: boolean
   onResume: (sessionId: string) => void
@@ -430,6 +422,7 @@ export interface SessionPickerProps
 export default function SessionPicker({
   width,
   height,
+  origin,
   active = true,
   cwd = process.cwd(),
   onResume,
@@ -447,6 +440,8 @@ export default function SessionPicker({
     selectedIndex: 0,
   })
   const { query, currentProject, selectedIndex } = filter
+  // the parent unmounts this after the read, so its later keys go nowhere
+  const closedRef = useRef(false)
 
   const [reload, setReload] = useState(0)
   const [previewLoader] = useState(() => new SessionPreviewLoader())
@@ -549,12 +544,19 @@ export default function SessionPicker({
             selectedIndex: safeIndex,
             width,
             height,
-            previewLines: preview?.id === selectedId ? preview.lines : [],
+            previewLines:
+              preview && preview.id === selectedId ? preview.lines : [],
             themeGeneration,
           })
         : state === 'loading'
-          ? ['Loading saved sessions…']
-          : ['Failed to load saved sessions', sanitizeUntrustedLine(error)],
+          ? [style('muted')('Loading saved sessions…')]
+          : [
+              ...(height > 1
+                ? [style('error').bold('Failed to load saved sessions')]
+                : []),
+              style('muted')('r retries · esc closes'),
+              style('muted')(sanitizeUntrustedLine(error)),
+            ],
     [
       error,
       currentProject,
@@ -573,8 +575,10 @@ export default function SessionPicker({
   useCoralInput(
     (input, key) =>
     {
+      if (closedRef.current) return
       if (key.escape || (key.ctrl && input.toLowerCase() === 'c'))
       {
+        closedRef.current = true
         onClose()
         return
       }
@@ -603,7 +607,11 @@ export default function SessionPicker({
       if (key.return)
       {
         const selected = liveMatches[liveIndex]
-        if (selected) onResume(selected.id)
+        if (selected)
+        {
+          closedRef.current = true
+          onResume(selected.id)
+        }
         return
       }
 
@@ -630,21 +638,28 @@ export default function SessionPicker({
       onPaste: (text) =>
       {
         if (state !== 'ready') return
+        const live = filterRef.current
+        const query = appendDraftInput(live.query, text)
+        if (query === live.query) return
         setPreview(null)
-        setFilter((live) => ({
-          ...live,
-          query: appendDraftInput(live.query, text),
-          selectedIndex: 0,
-        }))
+        setFilter({ ...live, query, selectedIndex: 0 })
       },
     }
   )
 
   return (
-    <LineList
-      lines={lines
-        .slice(0, Math.max(height, 0))
-        .map((line) => truncateLine(line, Math.max(width, 0)))}
-    />
+    <>
+      <LineList
+        lines={lines
+          .slice(0, Math.max(height, 0))
+          .map((line) => truncateLine(line, Math.max(width, 0)))}
+      />
+      {origin && active && state === 'ready' && height >= 3 && width > 0 && (
+        <InputCursor
+          x={origin.x + (query ? visibleWidth(lines[1]!) : 0)}
+          y={origin.y + 1}
+        />
+      )}
+    </>
   )
 }

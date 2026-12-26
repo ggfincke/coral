@@ -151,13 +151,21 @@ export function normalizeChord(chord: string): string | null
   if (lowered.endsWith('+') || lowered.endsWith('-'))
   {
     finalKey = lowered.charAt(lowered.length - 1)
-    const parts = lowered.slice(0, -1).split(/[+-]/)
-    // only one empty part is legal here: the separator before that literal key
-    if (parts.slice(0, -1).includes(''))
+    if (lowered.length === 1)
     {
-      return null
+      modifierTokens = []
     }
-    modifierTokens = parts[parts.length - 1] === '' ? parts.slice(0, -1) : parts
+    else
+    {
+      const parts = lowered.slice(0, -1).split(/[+-]/)
+      // modified trailing '+' / '-' needs a preceding separator so truncated
+      // forms like 'ctrl+' and 'ctrl-' fail closed
+      if (parts[parts.length - 1] !== '' || parts.slice(0, -1).includes(''))
+      {
+        return null
+      }
+      modifierTokens = parts.slice(0, -1)
+    }
   }
   else
   {

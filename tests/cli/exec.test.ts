@@ -2,12 +2,34 @@
 // verify headless capability profiles and structured execution evidence
 
 import assert from 'node:assert/strict'
-import { chmod, mkdtemp, readFile, rm, stat } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  stat,
+  writeFile,
+} from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import test from 'node:test'
 import type { AgentInferenceClient } from '../../src/agent/agent.js'
 import { resolveHeadlessProfile, runCoralExec } from '../../src/cli/exec.js'
+import { resolveMcpConfig } from '../../src/config/mcp.js'
+import { resolveMcpExecutable } from '../../src/mcp/launch.js'
+import { isMcpLaunchTrusted, trustMcpLaunch } from '../../src/mcp/trust.js'
+
+import { cleanupFixture } from '../helpers/controlled-child.js'
+
+const mcpFixture = join(
+  dirname(fileURLToPath(import.meta.url)),
+  '..',
+  'fixtures',
+  'mcp-stdio-server.js'
+)
 
 test('headless profiles exclude nested and Git-mutation capabilities', () =>
 {
@@ -115,17 +137,69 @@ test('headless execution emits JSONL and atomically writes its final result', as
 test('tool-free generation stays ephemeral and reports inference failure and cancellation', async () =>
 {
   const dir = await mkdtemp(join(tmpdir(), 'coral-exec-none-'))
-  const home = process.env.CORAL_HOME
-  process.env.CORAL_HOME = join(dir, 'home')
+  const userHomeDir = join(dir, 'user-home')
+  const coralHomeDir = join(dir, 'coral-home')
+  const workspaceDir = join(dir, 'workspace')
+  const pidPath = join(dir, 'mcp-fixture.pid')
+  const savedHome = process.env.HOME
+  const savedUserProfile = process.env.USERPROFILE
+  const savedCoralHome = process.env.CORAL_HOME
+  await mkdir(userHomeDir, { recursive: true })
+  await mkdir(workspaceDir, { recursive: true })
+  process.env.HOME = userHomeDir
+  process.env.USERPROFILE = userHomeDir
+  process.env.CORAL_HOME = coralHomeDir
   try
   {
+    // seed a configured, trusted stdio MCP server so none must suppress it
+    await writeFile(
+      join(userHomeDir, '.coral.json'),
+      JSON.stringify({
+        permissions: { mcp__fixture__echo: 'always_allow' },
+        mcp: {
+          servers: {
+            fixture: {
+              command: process.execPath,
+              args: [mcpFixture, pidPath],
+              enabledTools: ['echo'],
+              startupTimeoutMs: 5_000,
+              toolTimeoutMs: 5_000,
+            },
+          },
+        },
+      }),
+      'utf-8'
+    )
+    const resolvedMcp = resolveMcpConfig()
+    assert.deepEqual(resolvedMcp.issues, [])
+    assert.equal(resolvedMcp.servers.length, 1)
+    const server = resolvedMcp.servers[0]!
+    const executable = await resolveMcpExecutable(
+      server.command,
+      process.env.PATH ?? ''
+    )
+    const descriptor = {
+      alias: server.alias,
+      command: server.command,
+      executable,
+      args: server.args,
+      launchCwd: server.launchCwd,
+      passEnv: server.passEnv,
+      enabledTools: server.enabledTools,
+      yoloTools: server.yoloTools,
+    }
+    trustMcpLaunch(descriptor)
+    assert.equal(isMcpLaunchTrusted(descriptor), true)
+
     for (const mode of ['complete', 'fail', 'cancel'])
     {
       const abort = new AbortController()
+      const stderr: string[] = []
+      let chatCalls = 0
       const result = await runCoralExec(
         {
           prompt: 'generate a title',
-          cwd: dir,
+          cwd: workspaceDir,
           model: 'fixture',
           host: 'http://ollama.test',
           permissionProfile: 'none',
@@ -135,8 +209,7 @@ test('tool-free generation stays ephemeral and reports inference failure and can
         {
           writeStdout()
           {},
-          writeStderr()
-          {},
+          writeStderr: (text) => stderr.push(text),
           inferenceClient: {
             startKeepAlive()
             {},
@@ -150,6 +223,9 @@ test('tool-free generation stays ephemeral and reports inference failure and can
             },
             async *chatStream(request)
             {
+              chatCalls += 1
+              // assert an explicit empty tools array rather than an omitted field
+              assert.equal(Object.hasOwn(request, 'tools'), true)
               assert.deepEqual(request.tools, [])
               if (mode === 'fail') throw new Error('inference unavailable')
               if (mode === 'cancel') abort.abort()
@@ -162,6 +238,9 @@ test('tool-free generation stays ephemeral and reports inference failure and can
         },
         abort.signal
       )
+      assert.equal(chatCalls, 1)
+      assert.equal(existsSync(pidPath), false)
+      if (mode === 'complete') assert.deepEqual(stderr, [])
       assert.equal(
         result.status,
         mode === 'complete'
@@ -171,13 +250,17 @@ test('tool-free generation stays ephemeral and reports inference failure and can
             : 'cancelled'
       )
     }
-    const { existsSync } = await import('node:fs')
-    assert.equal(existsSync(join(process.env.CORAL_HOME!, 'sessions')), false)
+    assert.equal(existsSync(join(coralHomeDir, 'sessions')), false)
   }
   finally
   {
-    if (home === undefined) delete process.env.CORAL_HOME
-    else process.env.CORAL_HOME = home
+    await cleanupFixture(pidPath)
+    if (savedHome === undefined) delete process.env.HOME
+    else process.env.HOME = savedHome
+    if (savedUserProfile === undefined) delete process.env.USERPROFILE
+    else process.env.USERPROFILE = savedUserProfile
+    if (savedCoralHome === undefined) delete process.env.CORAL_HOME
+    else process.env.CORAL_HOME = savedCoralHome
     await rm(dir, { recursive: true, force: true })
   }
 })

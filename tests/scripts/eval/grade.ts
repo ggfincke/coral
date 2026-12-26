@@ -25,9 +25,12 @@ export async function readFileSafe(
   }
   catch (err)
   {
-    // ENOTDIR means a parent folder is gone, replaced by a file
+    // ENOTDIR means a parent became a file; EISDIR means the target is a folder
     const { code } = err as NodeJS.ErrnoException
-    if (code === 'ENOENT' || code === 'ENOTDIR') return null
+    if (code === 'ENOENT' || code === 'ENOTDIR' || code === 'EISDIR')
+    {
+      return null
+    }
     throw err
   }
 }

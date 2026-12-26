@@ -1,11 +1,11 @@
 // src/tui/theme.ts
 // role-based theme system: mutable active theme and call-time style accessors
 
-import chalk, { type ChalkInstance } from 'chalk'
-import { DEFAULT_THEME } from './themes.js'
+import chalk, { Chalk, type ChalkInstance } from 'chalk'
+import { ADAPTIVE, DEFAULT_THEME } from './themes.js'
 
-// semantic roles; codeBg is the inline-code background,
-// the trailing four are diff/gutter/selection backgrounds
+// text & line colors; mark tints the sprig, stem the branches under it, line
+// the rules & dividers, output plain tool output
 export type Role =
   | 'primary'
   | 'accent'
@@ -16,16 +16,23 @@ export type Role =
   | 'warning'
   | 'error'
   | 'thinking'
-  | 'codeBg'
-  | 'diffAddBg'
-  | 'diffRemoveBg'
-  | 'gutter'
-  | 'selection'
+  | 'mark'
+  | 'stem'
+  | 'line'
+  | 'output'
+  | 'addText'
+  | 'removeText'
+
+// backgrounds for the few raised or tinted areas
+export type Fill =
+  'panel' | 'warn' | 'fail' | 'add' | 'addWord' | 'remove' | 'removeWord'
 
 export type RGB = { r: number; g: number; b: number }
 
 // ansi names defer to the user's terminal scheme (adaptive theme)
 export type AnsiColor =
+  // the terminal's own foreground
+  | 'default'
   | 'black'
   | 'red'
   | 'green'
@@ -44,7 +51,15 @@ export type AnsiColor =
   | 'cyanBright'
   | 'whiteBright'
 
-export type RoleColor = RGB | { ansi: AnsiColor }
+export type RoleColor = RGB | { ansi: AnsiColor; dim?: boolean }
+
+// body text on fills & chips needs its own color: the terminal's foreground
+// may not read on a tinted background
+export interface ThemeFills extends Record<Fill, RGB>
+{
+  text: RGB
+  chipText: RGB
+}
 
 export interface Theme
 {
@@ -53,6 +68,10 @@ export interface Theme
   label: string
   description: string
   roles: Record<Role, RoleColor>
+  // null -> nothing is painted & shapes fall back to outlines
+  fills: ThemeFills | null
+  // splash colors: sand base & shaded back stems; null -> ansi roles
+  logo: { sand: RGB; shade: RGB } | null
   // markdown heading roles, h1 -> h4
   headings: [Role, Role, Role, Role]
 }
@@ -77,42 +96,86 @@ export function getThemeGeneration(): number
   return generation
 }
 
-// chalk foreground style for a role, resolved at call time
+// chalk foreground style for a role, resolved at call time; w/ 16 colors the
+// rgb roles round to black or to each other, so the ansi ones stand in
 export function style(role: Role): ChalkInstance
 {
-  const color = active.roles[role]
-  return 'ansi' in color
-    ? chalk[color.ansi]
-    : chalk.rgb(color.r, color.g, color.b)
+  const { roles } = chalk.level === 1 ? ADAPTIVE : active
+  return colorStyle(roles[role])
 }
 
-function applyBg(base: ChalkInstance, color: RoleColor): ChalkInstance
+// 256-color code closest to an rgb color, from the 6x6x6 cube or the gray ramp
+function closestAnsi256({ r, g, b }: RGB): number
 {
-  if ('ansi' in color)
-  {
-    const key = `bg${color.ansi[0]!.toUpperCase()}${color.ansi.slice(1)}`
-    return (base as unknown as Record<string, ChalkInstance>)[key]!
-  }
-  return base.bgRgb(color.r, color.g, color.b)
+  // cube levels are 0, 95, 135, 175, 215 & 255
+  const step = (v: number): number =>
+    v < 48 ? 0 : v < 115 ? 1 : Math.floor((v - 35) / 40)
+  const level = (index: number): number => (index === 0 ? 0 : 55 + index * 40)
+  const distance = (cr: number, cg: number, cb: number): number =>
+    (cr - r) ** 2 + (cg - g) ** 2 + (cb - b) ** 2
+
+  const [ri, gi, bi] = [step(r), step(g), step(b)]
+  // the ramp holds 24 grays from 8 to 238
+  const ramp = Math.round(((r + g + b) / 3 - 8) / 10)
+  const grayIndex = Math.min(Math.max(ramp, 0), 23)
+  const gray = 8 + grayIndex * 10
+  return distance(gray, gray, gray) < distance(level(ri), level(gi), level(bi))
+    ? 232 + grayIndex
+    : 16 + 36 * ri + 6 * gi + bi
 }
 
-// chained fg+bg style for inline code spans
+export function colorStyle(color: RoleColor): ChalkInstance
+{
+  if (!('ansi' in color))
+  {
+    // chalk's own rounding lightens dark inks until they fail on white
+    return chalk.level === 2
+      ? chalk.ansi256(closestAnsi256(color))
+      : chalk.rgb(color.r, color.g, color.b)
+  }
+  const base = color.ansi === 'default' ? chalk : chalk[color.ansi]
+  return color.dim ? base.dim : base
+}
+
+// 256-color terminals round the dark tints to a mid gray, so fills need truecolor
+export function activeFills(): ThemeFills | null
+{
+  return chalk.level >= 3 ? active.fills : null
+}
+
+// background w/ its own text color, or null when nothing should be painted
+export function fillStyle(fill: Fill): ChalkInstance | null
+{
+  const fills = activeFills()
+  if (!fills) return null
+  const { text } = fills
+  const { r, g, b } = fills[fill]
+  return chalk.rgb(text.r, text.g, text.b).bgRgb(r, g, b)
+}
+
+// inline code spans
 export function codeSpanStyle(): ChalkInstance
 {
-  return applyBg(style('code'), active.roles.codeBg)
+  const fills = activeFills()
+  if (!fills) return style('code')
+  const { r, g, b } = fills.panel
+  return style('code').bgRgb(r, g, b)
 }
 
-// selected text uses a paired accent so light terminal foregrounds stay legible
+// inverse is not a color, so cursors & picked rows keep it when color is off
+export const inverse: ChalkInstance = new Chalk({ level: 1 }).inverse
+
+// the picked row in lists; inverse always stays legible w/o fills
 export function selectionStyle(): ChalkInstance
 {
-  return applyBg(style('accent'), active.roles.selection)
+  return fillStyle('panel') ?? inverse
 }
 
 // color value for Ink <Text> props: hex string or ansi name
-export function inkColor(role: Role): string
+export function inkColor(role: Role): string | undefined
 {
   const color = active.roles[role]
-  if ('ansi' in color) return color.ansi
+  if ('ansi' in color) return color.ansi === 'default' ? undefined : color.ansi
   const hex = [color.r, color.g, color.b]
     .map((v) => v.toString(16).padStart(2, '0'))
     .join('')
@@ -142,9 +205,9 @@ export function lerpRgb(a: RGB, b: RGB, t: number): RGB
   }
 }
 
-// bold heading style for markdown; depths past h4 fall back to bold white
+// bold heading style for markdown; depths past h4 are plain bold
 export function headingStyle(depth: number): ChalkInstance
 {
   const role = active.headings[depth - 1]
-  return role ? style(role).bold : chalk.bold.whiteBright
+  return role ? style(role).bold : chalk.bold
 }

@@ -67,8 +67,8 @@ export interface RunMetrics
 }
 
 // stopped: the run ended before the agent finished, so its work has no verdict
-// (time limit, iteration limit, doom loop, server error); it scores as a miss.
-// ungraded: setup, the grader, or the sandbox broke, so it leaves the score
+// (time limit, iteration limit, doom loop, or a one-off error); scores as a miss.
+// ungraded: setup, the grader, the sandbox, or the model server broke
 export type RunVerdict = 'passed' | 'failed' | 'stopped' | 'ungraded'
 
 // a single rep: metrics plus how it ended
@@ -156,6 +156,7 @@ export interface RunMetadata
   // diff hashes the uncommitted changes; null for a clean checkout
   coral: { revision: string; diff: string | null }
   ollamaVersion: string
+  nodeVersion: string
   server: 'local' | 'remote'
   // null for a remote server, whose hardware Coral cannot see
   hardware: Hardware | null
@@ -163,6 +164,9 @@ export interface RunMetadata
   // hash of the set's task, fixture, and grader sources
   taskSet: string
   tasks: string[]
+  // tools offered under this set & host; code_intel only reaches tasks whose
+  // workspace holds a JS or TS project
+  tools: string[]
   reps: number
   think: boolean | 'low' | 'medium' | 'high'
   sampling: 'pinned' | 'model'

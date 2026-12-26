@@ -1,7 +1,7 @@
 // src/tui/transcript/backtrack-selector.tsx
 // overlay listing prior user prompts for esc-esc rewind
 
-import { useMemo } from 'react'
+import { useMemo, useRef } from 'react'
 import {
   buildBacktrackLines,
   reduceBacktrackInput,
@@ -40,6 +40,8 @@ export default function BacktrackSelector({
   const [selectedIndex, selectedIndexRef, setSelectedIndex] = useLiveState(
     Math.max(turns.length - 1, 0)
   )
+  // the parent unmounts this after the read, so its later keys go nowhere
+  const closedRef = useRef(false)
   const clampIndex = (index: number) =>
     Math.min(index, Math.max(turns.length - 1, 0))
   const safeIndex = clampIndex(selectedIndex)
@@ -57,8 +59,10 @@ export default function BacktrackSelector({
   useCoralInput(
     (input, key) =>
     {
+      if (closedRef.current) return
       if (key.escape || isCtrlLetter(input, key, 'c'))
       {
+        closedRef.current = true
         onClose()
         return
       }
@@ -67,7 +71,11 @@ export default function BacktrackSelector({
       if (key.return)
       {
         const selected = turns[liveIndex]
-        if (selected) onSelect(selected)
+        if (selected)
+        {
+          closedRef.current = true
+          onSelect(selected)
+        }
         return
       }
 

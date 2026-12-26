@@ -41,7 +41,6 @@ type InsightAgent = Pick<Agent, 'getModel'> &
       Agent,
       | 'getModelControls'
       | 'getIdleBudget'
-      | 'fetchContextWindow'
       | 'getSessionCost'
       | 'getEstimatedTokens'
       | 'getContextCap'
@@ -55,7 +54,10 @@ export function completeCost(costs?: SessionCostSnapshot)
     costs.historicalUsageUnknown ||
     !costs.entries.length ||
     costs.entries.some(
-      (entry) => entry.unpricedRequests || entry.missingUsageRequests
+      (entry) =>
+        entry.unpricedRequests ||
+        entry.missingUsageRequests ||
+        entry.partialRequests
     )
   )
     return undefined
@@ -63,6 +65,42 @@ export function completeCost(costs?: SessionCostSnapshot)
     amount: costs.entries.reduce((sum, entry) => sum + entry.usd, 0),
     currency: 'USD',
   }
+}
+
+interface TurnCost
+{
+  usd?: number
+  // some requests had no price or no usage, so usd is only the known part
+  partial: boolean
+}
+
+// what the session spent since a snapshot, subagents & summaries included
+function costSince(
+  before: SessionCostSnapshot | undefined,
+  after: SessionCostSnapshot | undefined
+): TurnCost
+{
+  let usd: number | undefined
+  let unknown = 0
+  for (const entry of after?.entries ?? [])
+  {
+    const old = before?.entries.find(
+      (candidate) =>
+        candidate.model === entry.model &&
+        candidate.serviceTier === entry.serviceTier
+    )
+    const requests = entry.requests - (old?.requests ?? 0)
+    const uncounted =
+      entry.unpricedRequests -
+      (old?.unpricedRequests ?? 0) +
+      entry.missingUsageRequests -
+      (old?.missingUsageRequests ?? 0)
+    unknown +=
+      uncounted + (entry.partialRequests ?? 0) - (old?.partialRequests ?? 0)
+    const delta = entry.usd - (old?.usd ?? 0)
+    if (requests > uncounted || delta !== 0) usd = (usd ?? 0) + delta
+  }
+  return { usd, partial: usd !== undefined && unknown > 0 }
 }
 
 function budgetDetails(plan: RequestBudgetBreakdown)
@@ -110,17 +148,32 @@ function replyDetails(sample: TokenUsage)
   }
 }
 
+// the server's own prompt count; undefined when it sent none worth trusting
+export function measuredPromptTokens(sample: TokenUsage): number | undefined
+{
+  return !sample.missingPromptTokens && sample.promptTokens > 0
+    ? sample.promptTokens
+    : undefined
+}
+
 export class SessionInsights
 {
   private readonly generation = randomUUID()
   private revision = 0
+  private changeSequence = 0
   private model = ''
   private lastReply?: ReturnType<typeof replyDetails>
   private candidate?: ReturnType<typeof replyDetails>
   private answerRevision?: number
+  // server count of the accepted answer's prompt & reply. it describes the
+  // history only until the publish that ends the turn, so that one uses it up
+  private measuredTokens?: number
+  // whether the running turn's latest `used` is Coral's own estimate
+  private usedEstimated = true
   private missingInput = false
   private missingOutput = false
-  private requestCostUsd: number | undefined
+  private costAtStart?: SessionCostSnapshot
+  private reportedCost: TurnCost = { partial: false }
   private cachePartial = false
   private inputObserved = false
   private outputObserved = false
@@ -135,22 +188,28 @@ export class SessionInsights
 
   record(kind: ChangeKind, result?: CompactionResult, manual = false): void
   {
+    this.measuredTokens = undefined
+    // clients validate the cause list & drop the whole update on a new value
+    const trimReason =
+      result?.trimReason === 'summary_too_large'
+        ? 'summary_failed'
+        : result?.trimReason
+    // the summary, or the note a drop leaves, is itself one of the messages
+    const leavesNote =
+      result?.type === 'summarized' ||
+      (result?.type === 'trimmed' && trimReason !== 'message_limit')
     this.changes.push({
-      sequence: (this.changes.at(-1)?.sequence ?? 0) + 1,
+      sequence: ++this.changeSequence,
       kind,
-      cause: manual
-        ? 'manual'
-        : (result?.trimReason ?? result?.cause ?? 'automatic'),
+      cause: manual ? 'manual' : (trimReason ?? result?.cause ?? 'automatic'),
       before: result?.beforeTokens,
       after: result?.afterTokens,
-      results: result?.removedToolResults ?? result?.prunedResults,
-      reasoning: result?.removedReasoning ?? result?.prunedThinking,
+      results: result?.removedToolResults,
+      reasoning: result?.removedReasoning,
       removed: result
         ? Math.max(
             0,
-            result.beforeMessages -
-              result.afterMessages +
-              (result.type === 'summarized' ? 1 : 0)
+            result.beforeMessages - result.afterMessages + (leavesNote ? 1 : 0)
           )
         : undefined,
     })
@@ -161,7 +220,10 @@ export class SessionInsights
   {
     this.changes.length = 0
     this.candidate = undefined
-    this.requestCostUsd = 0
+    this.measuredTokens = undefined
+    this.usedEstimated = true
+    this.costAtStart = this.agent.getSessionCost?.()
+    this.reportedCost = { partial: false }
     this.missingInput = this.missingOutput = this.cachePartial = false
     this.inputObserved = this.outputObserved = false
   }
@@ -171,6 +233,14 @@ export class SessionInsights
     if (!this.candidate) return
     this.lastReply = this.candidate
     this.answerRevision = this.revision
+    const { inputTokens, outputTokens } = this.candidate
+    this.measuredTokens =
+      inputTokens !== undefined &&
+      inputTokens > 0 &&
+      outputTokens !== undefined &&
+      outputTokens > 0
+        ? inputTokens + outputTokens
+        : undefined
   }
 
   private snapshot()
@@ -180,6 +250,7 @@ export class SessionInsights
     {
       this.lastReply = undefined
       this.answerRevision = undefined
+      this.measuredTokens = undefined
       this.model = model
     }
     return {
@@ -192,29 +263,54 @@ export class SessionInsights
     }
   }
 
+  contextTokens(): number | undefined
+  {
+    return this.agent.getEstimatedTokens?.()
+  }
+
   observe(sample: TokenUsage, usage: Usage)
   {
-    const snapshot = this.snapshot()
     this.candidate = replyDetails(sample)
-    this.requestCostUsd =
-      sample.requestCostUsd === undefined || this.requestCostUsd === undefined
-        ? undefined
-        : this.requestCostUsd + sample.requestCostUsd
+    this.usedEstimated = measuredPromptTokens(sample) === undefined
     this.missingInput ||= !!sample.missingPromptTokens
     this.missingOutput ||= !!sample.missingCompletionTokens
     this.inputObserved ||= !sample.missingPromptTokens
     this.outputObserved ||= !sample.missingCompletionTokens
     this.cachePartial ||= sample.cachedPromptTokens === undefined
+    return this.turnDetails(this.turnCost(), usage)
+  }
+
+  // a request after the last reply (failed, a subagent's or a summary) changes
+  // the turn's cost w/o another reply to carry it
+  finishTurn(usage?: Usage)
+  {
+    const cost = this.turnCost()
+    return cost.usd === this.reportedCost.usd &&
+      cost.partial === this.reportedCost.partial
+      ? undefined
+      : this.turnDetails(cost, usage)
+  }
+
+  private turnCost(): TurnCost
+  {
+    return costSince(this.costAtStart, this.agent.getSessionCost?.())
+  }
+
+  // tokens cover the main agent only; the cost covers every request
+  private turnDetails(cost: TurnCost, usage?: Usage)
+  {
+    this.reportedCost = cost
     return {
       [INSIGHTS_KEY]: {
-        ...snapshot,
+        ...this.snapshot(),
+        usedEstimated: this.usedEstimated,
         turn: {
-          inputTokens: this.inputObserved ? usage.inputTokens : undefined,
-          outputTokens: this.outputObserved ? usage.outputTokens : undefined,
-          cachedInputTokens: usage.cachedReadTokens,
-          cacheCreationTokens: usage.cachedWriteTokens,
-          costUsd: this.requestCostUsd,
-          partial: this.missingInput || this.missingOutput,
+          inputTokens: this.inputObserved ? usage?.inputTokens : undefined,
+          outputTokens: this.outputObserved ? usage?.outputTokens : undefined,
+          cachedInputTokens: usage?.cachedReadTokens,
+          cacheCreationTokens: usage?.cachedWriteTokens,
+          costUsd: cost.usd,
+          partial: this.missingInput || this.missingOutput || cost.partial,
           cachePartial: this.cachePartial,
         },
       },
@@ -222,24 +318,13 @@ export class SessionInsights
   }
 
   // optional diagnostics cannot invalidate a binding or a saved turn
-  async publish(
-    client: AgentContext,
-    sessionId: string,
-    signal?: AbortSignal
-  ): Promise<void>
+  async publish(client: AgentContext, sessionId: string): Promise<void>
   {
-    await this.send(client, sessionId, signal).catch(() => undefined)
+    await this.send(client, sessionId).catch(() => undefined)
   }
 
-  private async send(
-    client: AgentContext,
-    sessionId: string,
-    signal?: AbortSignal
-  ): Promise<void>
+  private async send(client: AgentContext, sessionId: string): Promise<void>
   {
-    // sizing can fail independently of binding a resumable session
-    if (signal && !signal.aborted)
-      await this.agent.fetchContextWindow?.(signal).catch(() => undefined)
     const plan = this.agent.getIdleBudget?.()
     if (!plan) return
     const snapshot = this.snapshot()
@@ -248,7 +333,10 @@ export class SessionInsights
       parseModelRef(snapshot.model).provider === 'ollama'
         ? undefined
         : completeCost(this.agent.getSessionCost?.())
-    const used = this.agent.getEstimatedTokens?.() ?? plan.promptTokens
+    const measured = this.measuredTokens
+    this.measuredTokens = undefined
+    const used =
+      measured ?? this.agent.getEstimatedTokens?.() ?? plan.promptTokens
     await client.notify(methods.client.session.update, {
       sessionId,
       update: {
@@ -259,6 +347,7 @@ export class SessionInsights
         _meta: {
           [INSIGHTS_KEY]: {
             ...snapshot,
+            usedEstimated: measured === undefined,
             budget: budgetDetails(plan),
             lastReply: this.lastReply,
             answerRevision: this.answerRevision,

@@ -1,7 +1,14 @@
 // src/session/store.ts
 // session persistence and resume
 
-import { existsSync, type BigIntStats } from 'node:fs'
+import {
+  chmodSync,
+  constants,
+  copyFileSync,
+  existsSync,
+  statSync,
+  type BigIntStats,
+} from 'node:fs'
 import {
   acquireSessionLease,
   releaseSessionLease,
@@ -9,7 +16,7 @@ import {
   type SessionLease,
   type SessionLeaseOwnership,
 } from './lease.js'
-import { SessionPersistenceError } from './errors.js'
+import { SessionPersistenceError, sessionWriteError } from './errors.js'
 import type { ProcessSessionRuntimeIdentity } from './types.js'
 import fs from 'node:fs/promises'
 import { dirname, join } from 'node:path'
@@ -21,16 +28,20 @@ import type { SessionCostSnapshot } from '../types/session-cost.js'
 import { coralHomePath } from '../utils/coral-home.js'
 import { ellipsize } from '../utils/ellipsize.js'
 import { ensurePrivateDir } from '../utils/fs.js'
+import { isPlainObject } from '../utils/guards.js'
 import {
   readJsonObjectFile,
+  removeStaleTemps,
+  stageJsonFile,
   tryParseJson,
-  writeJsonFile,
+  type StagedJsonFile,
 } from '../utils/json.js'
 import {
   decodeSessionData,
   decodeSessionPreview,
   decodeSessionPreviewWithUndo,
-  encodeSessionData,
+  encodeSessionSnapshot,
+  type EncodedSessionSnapshot,
 } from './codec.js'
 import {
   isValidSessionId,
@@ -41,8 +52,11 @@ import {
 } from './types.js'
 
 const SESSION_FILE_PATTERN = /^([0-9a-f]{8})\.json$/
+const EMPTY_TITLE = '(empty session)'
 const MAX_CACHED_SESSION_COUNT = 1024
 const MAX_CACHED_SESSION_BYTES = 1024 * 1024
+const SESSION_HEAD_BYTES = 16 * 1024
+const HEAD_META_PREFIX = /^\s*\{\s*"meta"\s*:\s*\{/
 
 interface CachedSessionMeta
 {
@@ -70,22 +84,67 @@ function readSessionData(path: string): SessionData | undefined
   return decodeSessionData(readJsonObjectFile(path))
 }
 
-// same validity and id rule as loadSession without hydrating undo state
-function storedSessionExists(id: string): boolean
+// the path of a saved session, readable or not, or undefined when none exists
+export function findSessionFile(id: string): string | undefined
 {
-  if (!isValidSessionId(id)) return false
-  const preview = decodeSessionPreview(readJsonObjectFile(sessionPath(id)))
-  return preview?.meta.id === id
+  if (!isValidSessionId(id)) return undefined
+  const path = sessionPath(id)
+  return existsSync(path) ? path : undefined
+}
+
+// the save time in the file itself, read w/o the codec so a file from a newer
+// build still counts as someone's work; undefined when it holds none
+function storedUpdatedAt(value: object | undefined): string | undefined
+{
+  const meta = (value as { meta?: unknown } | undefined)?.meta
+  return isPlainObject(meta) && typeof meta.updatedAt === 'string'
+    ? meta.updatedAt
+    : undefined
+}
+
+// parse a saved file now & return a check that parses it again only if the file
+// changed since, so a large one is not read while every other save waits
+function readSavedFile<T>(
+  id: string,
+  read: (value: object | undefined) => T
+): () => T
+{
+  const path = sessionPath(id)
+  const revisionNow = () =>
+  {
+    const info = statSync(path, { bigint: true, throwIfNoEntry: false })
+    return info && fileRevision(path, info)
+  }
+  let revision = revisionNow()
+  let result = read(readJsonObjectFile(path))
+  return () =>
+  {
+    const current = revisionNow()
+    if (current !== revision)
+    {
+      revision = current
+      result = read(readJsonObjectFile(path))
+    }
+    return result
+  }
 }
 
 // derive the session-list title from the first user message
 function extractTitle(messages: OllamaMessage[]): string
 {
   const firstUser = messages.find((m) => m.role === 'user')
-  if (!firstUser) return '(empty session)'
+  if (!firstUser) return EMPTY_TITLE
 
   const text = (firstUser.displayContent ?? firstUser.content).trim()
   return ellipsize(text, 80)
+}
+
+// the placeholder of a session that had no prompt yet is not a title to keep
+export function keptSessionTitle(
+  title: string | undefined
+): string | undefined
+{
+  return title === EMPTY_TITLE ? undefined : title
 }
 
 function ensureDir(dir = sessionsDir()): void
@@ -216,45 +275,108 @@ function countConversationMessages(messages: OllamaMessage[]): number
   return messages.filter((m) => m.role !== 'system').length
 }
 
-// replace one complete snapshot so concurrent saves keep whole-file semantics
-function writeSessionData(session: SessionData): void
+interface SessionWriteOptions
 {
-  withSessionWriteLock(
-    undefined,
-    () => writeSessionDataUnlocked(session),
-    session.meta.id
-  )
+  // the lease the writer holds; w/o one, a session leased elsewhere is refused
+  lease?: SessionLeaseOwnership
+  // throws under the lock when the file on disk must not be replaced
+  check?: () => void
+  // non-fatal notices from encoding, delivered only after the commit succeeds
+  onNotice?: (notice: string) => void
 }
 
 // refuse a snapshot the codec would not load back, so a bad turn fails loudly
 // and the previous file stays loadable
-function writeSessionDataUnlocked(session: SessionData): void
+function encodeLoadableSession(session: SessionData): EncodedSessionSnapshot
 {
-  const encoded = encodeSessionData(session)
-  if (!decodeSessionPreview(encoded))
+  const encoded = encodeSessionSnapshot(session)
+  if (!decodeSessionPreview(encoded.data))
     throw new SessionPersistenceError(
       'invalid_snapshot',
       'Session snapshot would not load back',
       { sessionId: session.meta.id }
     )
-  writeEncodedSessionUnlocked(session.meta.id, encoded)
+  return encoded
 }
 
-// the caller has already encoded and validated the snapshot
-function writeEncodedSessionUnlocked(id: string, encoded: object): void
+// * the one way a session file is replaced: whole, flushed, & only after the
+// * lease and the caller's check pass under the write lock
+function writeSessionData(
+  session: SessionData,
+  { lease, check, onNotice }: SessionWriteOptions = {}
+): void
 {
-  ensureDir()
+  const { id } = session.meta
   const path = sessionPath(id)
-  const cache = cacheForDirectory(dirname(path))
+  const encoded = encodeLoadableSession(session)
+  const staged = stageSession(id, path, encoded.data)
   try
   {
-    writeJsonFile(path, encoded)
+    withSessionWriteLock(lease ?? id, () =>
+    {
+      check?.()
+      const cache = cacheForDirectory(dirname(path))
+      try
+      {
+        staged.commit()
+      }
+      finally
+      {
+        cache.entries.delete(path)
+        cache.generation++
+      }
+    })
   }
   finally
   {
-    cache.entries.delete(path)
-    cache.generation++
+    staged.discard()
   }
+  for (const notice of encoded.notices) onNotice?.(notice)
+}
+
+// the slow part of a save, done before the lock that all sessions share
+function stageSession(
+  id: string,
+  path: string,
+  encoded: object
+): StagedJsonFile
+{
+  try
+  {
+    ensureDir()
+    return stageJsonFile(path, encoded)
+  }
+  catch (error)
+  {
+    throw sessionWriteError(error, id)
+  }
+}
+
+// a check that refuses a file saved by someone else since the expected time.
+// a missing or unreadable file holds nothing to protect, so it is written anew
+function unchangedSince(id: string, expected: string): () => void
+{
+  const savedAt = readSavedFile(id, storedUpdatedAt)
+  return () =>
+  {
+    const updatedAt = savedAt()
+    if (updatedAt === undefined || updatedAt === expected) return
+    throw new SessionPersistenceError(
+      'session_changed',
+      `Session ${id} was changed by another Coral process`,
+      { sessionId: id }
+    )
+  }
+}
+
+function assertUnusedId(id: string): void
+{
+  if (existsSync(sessionPath(id)))
+    throw new SessionPersistenceError(
+      'create_failed',
+      'Session ID already exists',
+      { sessionId: id }
+    )
 }
 
 // create and persist a new session
@@ -267,11 +389,10 @@ export function createSession(
   redo: UndoTurn[] = [],
   title?: string,
   compaction?: Pick<SessionMetaHint, 'compactionCount' | 'lastCompactedAt'>,
-  sessionCost?: SessionCostSnapshot
+  sessionCost?: SessionCostSnapshot,
+  onNotice?: (notice: string) => void
 ): SessionMeta
 {
-  ensureDir()
-
   const now = new Date().toISOString()
   const meta: SessionMeta = {
     id: generateId(),
@@ -279,7 +400,7 @@ export function createSession(
     cwd,
     createdAt: now,
     updatedAt: now,
-    title: title?.trim() || extractTitle(messages),
+    title: keptSessionTitle(title?.trim()) || extractTitle(messages),
     messageCount: countConversationMessages(messages),
     ...(compaction
       ? {
@@ -292,7 +413,10 @@ export function createSession(
   // ids are 32 random bits, so an id that is already saved or leased by a
   // live session is drawn again rather than replaced
   while (
-    !tryCreateSessionFile({ meta, messages, todos, undo, redo, sessionCost })
+    !tryCreateSessionFile(
+      { meta, messages, todos, undo, redo, sessionCost },
+      onNotice
+    )
   )
   {
     meta.id = generateId()
@@ -301,33 +425,32 @@ export function createSession(
 }
 
 // write a new session under its id's write lock unless that id is taken
-function tryCreateSessionFile(session: SessionData): boolean
+function tryCreateSessionFile(
+  session: SessionData,
+  onNotice?: (notice: string) => void
+): boolean
 {
   try
   {
-    return withSessionWriteLock(
-      undefined,
-      () =>
-      {
-        if (existsSync(sessionPath(session.meta.id))) return false
-        writeSessionDataUnlocked(session)
-        return true
-      },
-      session.meta.id
-    )
+    writeSessionData(session, {
+      check: () => assertUnusedId(session.meta.id),
+      onNotice,
+    })
+    return true
   }
   catch (error)
   {
     if (
       error instanceof SessionPersistenceError &&
-      error.code === 'session_in_use'
+      (error.code === 'session_in_use' || error.code === 'create_failed')
     )
       return false
     throw error
   }
 }
 
-// save an existing session
+// save an existing session. w/ expectedUpdatedAt, the save time its owner last
+// loaded or wrote, a file someone else saved since is refused, not replaced
 export function saveSession(
   id: string,
   model: string,
@@ -337,14 +460,15 @@ export function saveSession(
   todos: TodoItem[] = [],
   undo: UndoTurn[] = [],
   redo: UndoTurn[] = [],
-  sessionCost?: SessionCostSnapshot
+  sessionCost?: SessionCostSnapshot,
+  expectedUpdatedAt?: string,
+  onNotice?: (notice: string) => void
 ): SessionMeta
 {
   if (!isValidSessionId(id))
   {
     throw new Error(`Invalid session ID: ${id}`)
   }
-  ensureDir()
 
   const now = new Date().toISOString()
   const stored =
@@ -358,20 +482,34 @@ export function saveSession(
     cwd,
     createdAt: metaHint?.createdAt ?? storedMeta?.createdAt ?? now,
     updatedAt: now,
-    title: metaHint?.title ?? storedMeta?.title ?? extractTitle(messages),
+    title:
+      metaHint?.title === EMPTY_TITLE
+        ? extractTitle(messages)
+        : (keptSessionTitle(metaHint?.title) ??
+          keptSessionTitle(storedMeta?.title) ??
+          extractTitle(messages)),
     messageCount: countConversationMessages(messages),
     compactionCount: metaHint?.compactionCount ?? storedMeta?.compactionCount,
     lastCompactedAt: metaHint?.lastCompactedAt ?? storedMeta?.lastCompactedAt,
   }
 
-  writeSessionData({
-    meta,
-    messages,
-    todos,
-    undo,
-    redo,
-    sessionCost: sessionCost ?? stored?.sessionCost,
-  })
+  writeSessionData(
+    {
+      meta,
+      messages,
+      todos,
+      undo,
+      redo,
+      sessionCost: sessionCost ?? stored?.sessionCost,
+    },
+    {
+      check:
+        expectedUpdatedAt === undefined
+          ? undefined
+          : unchangedSince(id, expectedUpdatedAt),
+      onNotice,
+    }
+  )
 
   return meta
 }
@@ -394,11 +532,16 @@ export async function listSessions({
 {
   signal?.throwIfAborted()
   const dir = sessionsDir()
-  ensureDir(dir)
   const cache = cacheForDirectory(dir)
   const generation = cache.generation
-  const files = await fs.readdir(dir)
+  // listing creates nothing, so it also works on a read-only home
+  const files = await fs.readdir(dir).catch((error: NodeJS.ErrnoException) =>
+  {
+    if (error.code === 'ENOENT') return []
+    throw error
+  })
   signal?.throwIfAborted()
+  removeStaleTemps(dir, files)
   const sessions: {
     path: string
     meta: SessionMeta
@@ -457,6 +600,146 @@ export async function listSessions({
   return sessions.map((session) => session.meta)
 }
 
+// read meta.updatedAt from the opening JSON object w/o parsing the message
+// body; anything unusual falls back to full validation in readPreview
+function extractHeadUpdatedAt(head: string): string | undefined
+{
+  const match = HEAD_META_PREFIX.exec(head)
+  if (!match) return undefined
+  const start = match.index + match[0].length - 1
+  let depth = 0
+  let inString = false
+  let escaped = false
+  for (let i = start; i < head.length; i++)
+  {
+    const ch = head[i]
+    if (inString)
+    {
+      if (escaped) escaped = false
+      else if (ch === '\\') escaped = true
+      else if (ch === '"') inString = false
+      continue
+    }
+    if (ch === '"') inString = true
+    else if (ch === '{') depth++
+    else if (ch === '}')
+    {
+      depth--
+      if (depth === 0)
+      {
+        const meta = tryParseJson(head.slice(start, i + 1))
+        return isPlainObject(meta) && typeof meta.updatedAt === 'string'
+          ? meta.updatedAt
+          : undefined
+      }
+    }
+  }
+  return undefined
+}
+
+async function readCandidateHeader(
+  path: string,
+  id: string,
+  headBuffer: Buffer,
+  signal?: AbortSignal
+): Promise<{ updatedAt: string; meta?: SessionMeta } | undefined>
+{
+  try
+  {
+    signal?.throwIfAborted()
+    const file = await fs.open(path, 'r')
+    try
+    {
+      signal?.throwIfAborted()
+      const { bytesRead } = await file.read(headBuffer, 0, headBuffer.length, 0)
+      signal?.throwIfAborted()
+      const updatedAt = extractHeadUpdatedAt(
+        headBuffer.toString('utf-8', 0, bytesRead)
+      )
+      if (updatedAt !== undefined) return { updatedAt }
+    }
+    finally
+    {
+      await file.close()
+      signal?.throwIfAborted()
+    }
+  }
+  catch
+  {
+    signal?.throwIfAborted()
+    return undefined
+  }
+  const preview = await readPreview(path, id, signal)
+  return preview
+    ? {
+        updatedAt: preview.data.meta.updatedAt,
+        meta: copyMetadata(preview.data.meta),
+      }
+    : undefined
+}
+
+// newest accepted session; bodies are validated newest first until one fits
+export async function findNewestSession(
+  accept: (session: SessionMeta) => boolean,
+  signal?: AbortSignal
+): Promise<SessionMeta | undefined>
+{
+  signal?.throwIfAborted()
+  const dir = sessionsDir()
+  const cache = cacheForDirectory(dir)
+  const files = await fs.readdir(dir).catch((error: NodeJS.ErrnoException) =>
+  {
+    if (error.code === 'ENOENT') return []
+    throw error
+  })
+  signal?.throwIfAborted()
+  removeStaleTemps(dir, files)
+  const headBuffer = Buffer.allocUnsafe(SESSION_HEAD_BYTES)
+  const candidates: {
+    id: string
+    path: string
+    updatedAt: string
+    meta?: SessionMeta
+  }[] = []
+  for (const file of files)
+  {
+    signal?.throwIfAborted()
+    const id = SESSION_FILE_PATTERN.exec(file)?.[1]
+    if (!id) continue
+    const path = join(dir, file)
+    // stat before opening so directories, pipes, & broken links are skipped
+    const revision = await readRevision(path, signal)
+    if (!revision) continue
+    const cached = cache.entries.get(path)
+    if (cached?.revision === revision)
+    {
+      candidates.push({
+        id,
+        path,
+        updatedAt: cached.meta.updatedAt,
+        meta: copyMetadata(cached.meta),
+      })
+      continue
+    }
+    const header = await readCandidateHeader(path, id, headBuffer, signal)
+    if (header) candidates.push({ id, path, ...header })
+  }
+  candidates.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+  for (const candidate of candidates)
+  {
+    signal?.throwIfAborted()
+    const meta =
+      candidate.meta ??
+      (await readPreview(candidate.path, candidate.id, signal))?.data.meta
+    if (meta)
+    {
+      const copy = copyMetadata(meta)
+      if (accept(copy)) return copy
+    }
+  }
+  return undefined
+}
+
 // callers retain display tails; the store retains no message or undo payloads
 export async function loadSessionPreview(
   id: string,
@@ -490,21 +773,57 @@ export function derivedSessionTitle(messages: OllamaMessage[]): string
   return extractTitle(messages)
 }
 
-// rename a session title
+// rename a session title. the same expectedUpdatedAt rule as saveSession keeps
+// a rename from passing someone else's turns off as already seen
 export function renameSession(
   id: string,
-  title: string
+  title: string,
+  expectedUpdatedAt?: string
 ): SessionMeta | undefined
 {
-  if (!isValidSessionId(id)) return undefined
-
-  const session = readSessionData(sessionPath(id))
+  const session = loadSession(id)
   if (!session) return undefined
+  const check = unchangedSince(id, expectedUpdatedAt ?? session.meta.updatedAt)
 
   session.meta.title = title
   session.meta.updatedAt = new Date().toISOString()
 
-  writeSessionData(session)
+  writeSessionData(session, { check })
+
+  return session.meta
+}
+
+// move a saved session to a new workspace only when its stored folder is gone
+export function rebindSessionCwd(
+  id: string,
+  cwd: string,
+  expectedUpdatedAt?: string
+): SessionMeta | undefined
+{
+  const session = loadSession(id)
+  if (!session) return undefined
+  if (!statSync(cwd, { throwIfNoEntry: false })?.isDirectory())
+  {
+    throw new SessionPersistenceError(
+      'invalid_session',
+      `Target working directory does not exist: ${cwd}`,
+      { sessionId: id }
+    )
+  }
+  if (statSync(session.meta.cwd, { throwIfNoEntry: false })?.isDirectory())
+  {
+    throw new SessionPersistenceError(
+      'invalid_session',
+      `Session ${id} working directory still exists: ${session.meta.cwd}`,
+      { sessionId: id }
+    )
+  }
+  const check = unchangedSince(id, expectedUpdatedAt ?? session.meta.updatedAt)
+
+  session.meta.cwd = cwd
+  session.meta.updatedAt = new Date().toISOString()
+
+  writeSessionData(session, { check })
 
   return session.meta
 }
@@ -514,6 +833,7 @@ export interface ProviderSessionSaveInput
   sessionId: string
   lease: SessionLeaseOwnership
   snapshot: SessionData
+  onNotice?: (notice: string) => void
 }
 
 export interface ProviderSessionMetadataSaveInput
@@ -545,7 +865,7 @@ export function createProviderSession(input: {
         cwd: input.cwd,
         createdAt: now,
         updatedAt: now,
-        title: '(empty session)',
+        title: EMPTY_TITLE,
         messageCount: 0,
       },
       messages: [],
@@ -553,16 +873,7 @@ export function createProviderSession(input: {
       undo: [],
       redo: [],
     }
-    withSessionWriteLock(lease, () =>
-    {
-      if (existsSync(sessionPath(id)))
-        throw new SessionPersistenceError(
-          'create_failed',
-          'Session ID already exists',
-          { sessionId: id }
-        )
-      writeSessionDataUnlocked(session)
-    })
+    writeSessionData(session, { lease, check: () => assertUnusedId(id) })
     return { session, lease }
   }
   catch (error)
@@ -572,7 +883,20 @@ export function createProviderSession(input: {
   }
 }
 
-// retries write the same captured whole snapshot under the same exclusive lease
+// copy a file that does not load to a name no list or id lookup matches, so
+// its content outlives the save that replaces it
+function keepDamagedFile(id: string, path: string): string
+{
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+  const copy = join(dirname(path), `${id}.damaged-${stamp}.json`)
+  copyFileSync(path, copy, constants.COPYFILE_EXCL)
+  if (process.platform !== 'win32') chmodSync(copy, 0o600)
+  return copy
+}
+
+// retries write the same captured whole snapshot under the same exclusive
+// lease. the lease keeps other writers out, so a missing or damaged file is
+// written anew; only a readable one of another session is refused
 export function saveProviderSession(
   input: ProviderSessionSaveInput
 ): SessionData
@@ -587,21 +911,32 @@ export function saveProviderSession(
       'Snapshot does not match its leased session'
     )
   }
-  const encoded = encodeSessionData(input.snapshot)
-  if (!decodeSessionPreview(encoded))
-    throw new SessionPersistenceError(
-      'invalid_snapshot',
-      'Invalid provider snapshot'
-    )
-  withSessionWriteLock(input.lease, () =>
-  {
-    if (!storedSessionExists(input.sessionId))
-      throw new SessionPersistenceError(
-        'session_not_found',
-        'Session disappeared before save'
-      )
-    writeEncodedSessionUnlocked(input.sessionId, encoded)
+  const path = sessionPath(input.sessionId)
+  const storedId = readSavedFile(
+    input.sessionId,
+    (value) => decodeSessionPreview(value)?.meta.id
+  )
+  let damagedCopy: string | undefined
+  writeSessionData(input.snapshot, {
+    lease: input.lease,
+    check: () =>
+    {
+      const id = storedId()
+      if (id === undefined && existsSync(path))
+        damagedCopy = keepDamagedFile(input.sessionId, path)
+      if (id !== undefined && id !== input.sessionId)
+        throw new SessionPersistenceError(
+          'invalid_session',
+          `The file of session ${input.sessionId} holds session ${id}`,
+          { sessionId: input.sessionId }
+        )
+    },
+    onNotice: input.onNotice,
   })
+  if (damagedCopy)
+    input.onNotice?.(
+      `The session file could not be read and was replaced. The old file is kept at ${damagedCopy}`
+    )
   return input.snapshot
 }
 
@@ -616,25 +951,23 @@ export function saveProviderSessionMetadata(
       'lease_not_owned',
       'Metadata does not match its lease'
     )
-  return withSessionWriteLock(input.lease, () =>
-  {
-    const session = loadSession(input.sessionId)
-    if (!session)
-      throw new SessionPersistenceError(
-        'session_not_found',
-        'Session disappeared before metadata save'
-      )
-    const saved = {
-      ...session,
-      meta: {
-        ...session.meta,
-        ...input.metaHint,
-        model: input.model,
-        cwd: input.cwd,
-        updatedAt: new Date().toISOString(),
-      },
-    }
-    writeSessionDataUnlocked(saved)
-    return saved
-  })
+  // the lease keeps every other writer out, so reading before the lock is safe
+  const session = loadSession(input.sessionId)
+  if (!session)
+    throw new SessionPersistenceError(
+      'session_not_found',
+      'Session disappeared before metadata save'
+    )
+  const saved = {
+    ...session,
+    meta: {
+      ...session.meta,
+      ...input.metaHint,
+      model: input.model,
+      cwd: input.cwd,
+      updatedAt: new Date().toISOString(),
+    },
+  }
+  writeSessionData(saved, { lease: input.lease })
+  return saved
 }

@@ -2,7 +2,10 @@
 // execute one bounded tool-call round and collect its effects
 
 import type { ToolPermissions } from '../../config/permissions.js'
-import { getToolPolicy } from '../../config/permissions.js'
+import {
+  defaultToolPermissions,
+  getToolPolicy,
+} from '../../config/permissions.js'
 import type { CodeIntelService } from '../../lsp/contracts.js'
 import { parseModelRef } from '../../providers/model-ref.js'
 import type { ToolCatalog } from '../../tools/catalog.js'
@@ -12,8 +15,16 @@ import {
 } from '../../tools/path-policy.js'
 import type { SubagentRunner } from '../../tools/subagent.js'
 import { capErrorMessage } from '../../tools/tool-output.js'
-import type { ToolExecutionContext, ToolResult } from '../../tools/tool.js'
-import { validateToolArgs } from '../../tools/validation.js'
+import type {
+  ShownFileLines,
+  ToolExecutionContext,
+  ToolResult,
+} from '../../tools/tool.js'
+import {
+  unknownParameters,
+  unknownParametersError,
+  validateToolArgs,
+} from '../../tools/validation.js'
 import {
   MALFORMED_TOOL_ARGUMENTS_KEY,
   type OllamaMessage,
@@ -23,30 +34,48 @@ import { cloneTodoItems, type TodoState } from '../../types/todo.js'
 import { formatStoredToolResult } from '../../types/tool-result.js'
 import type { UndoFileChange, UndoTodoChange } from '../../types/undo.js'
 import { raceAbort } from '../../utils/abort.js'
-import {
-  ellipsize,
-  trimLeadingLowSurrogate,
-  trimTrailingHighSurrogate,
-} from '../../utils/ellipsize.js'
+import { ellipsize } from '../../utils/ellipsize.js'
 import { toError, toErrorMessage } from '../../utils/errors.js'
 import { cloneFrozenJson } from '../../utils/json.js'
 import {
   MAX_LOCAL_TOOL_OUTPUT_CHARS,
   MAX_TOOL_OUTPUT_CHARS,
   REJECTION_REASON_MAX_CHARS,
-  estimateUtf8Tokens,
 } from '../../utils/limits.js'
 import { normalizeToolName } from '../../utils/tool-name.js'
-import { sanitizeUntrustedText } from '../../utils/untrusted-text.js'
+import { sanitizeUntrustedLine } from '../../utils/untrusted-text.js'
 import type { AgentEvents, ToolApprovalDecision } from '../contracts.js'
-import type { DoomLoopDetector, DoomLoopTrip } from './doom-loop.js'
+import {
+  NON_INTERACTIVE_APPROVAL_ERROR,
+  storedToolArguments,
+  type DoomLoopDetector,
+  type DoomLoopTrip,
+} from './doom-loop.js'
+import type { EditDiff } from './edit-verification.js'
 import { estimateModelRequestMessageTokens } from '../request/projection.js'
+import { prepareToolTruncation } from '../state/compaction.js'
 
-// bound echoed arguments without changing the full invocation sent to tools
-const MAX_STORED_TOOL_ARGUMENT_TOKENS = 2_048
+const TOOL_CALL_INTERRUPTED = 'Tool call interrupted'
+// keep 'Error: ' (7 chars) plus at least one complete UTF-16 code point in the
+// 75% head slice (ceil(12 * 0.75) = 9) so tight truncation never strips errors
+const MIN_RETAINED_ERROR_CHARS = 12
 const TOOL_RESULT_OMITTED = '[tool result omitted to fit request budget]'
 const TOOL_RESULT_REDACTED_OMITTED =
   '[tool result omitted to fit request budget; redacted content was present]'
+
+// quoted text, escapes & comments, which can name a write w/o making one
+const SHELL_QUOTED = /'[^']*'|"(?:\\[^]|[^"\\])*"|\\[^]|(?<=^|[\s;|&(])#.*/g
+// a command line that plainly writes files; anything else, such as a test run
+// or a script, is no sign of progress so two commands still loop
+const SHELL_WRITE = new RegExp(
+  [
+    // a redirect to anything but another stream or a device
+    /(?:^|[^<>-])>>?\|?\s*(?!&|\/dev\/|[\s;|)(])\S/,
+    /(?:^|[;&|({\n]|\b(?:do|then|else|sudo)\s)\s*(?:(?:tee|patch|mv|cp|rm|mkdir|touch|truncate)\s|(?:sed|perl)\s(?:[^|;&\n]*\s)?(?:-[a-zA-Z]*i|--in-place)|git\s+(?:apply|checkout|switch|restore|reset|merge|rebase|cherry-pick|revert|clean|mv|rm|stash(?!\s+(?:list|show)\b))\b)/,
+  ]
+    .map((part) => part.source)
+    .join('|')
+)
 
 // built-ins whose successful calls change workspace or git state without always
 // emitting a ToolResult diff or undo change
@@ -63,6 +92,7 @@ declare const preparedToolRoundBrand: unique symbol
 
 export interface ToolRoundExecutorOptions
 {
+  interactive?: boolean
   cwd: string
   ollamaHost: string
   permissions: ToolPermissions
@@ -70,6 +100,10 @@ export interface ToolRoundExecutorOptions
   codeIntel: CodeIntelService
   todoState: TodoState
   observeFile?: ToolExecutionContext['observeFile']
+  // told which file lines the stored message of a read really shows
+  observeLines?: (shown: ShownFileLines) => void
+  matchesSeen?: ToolExecutionContext['matchesSeen']
+  forgetFile?: ToolExecutionContext['forgetFile']
 }
 
 export interface PreparedToolRound
@@ -89,7 +123,7 @@ export interface ToolResultRoundAllowance
 
 export interface ToolRoundEffects
 {
-  readonly editDiffs: readonly string[]
+  readonly editDiffs: readonly EditDiff[]
   readonly fileChanges: readonly UndoFileChange[]
   readonly todoChange?: UndoTodoChange
 }
@@ -122,7 +156,11 @@ export type ToolRoundExecution =
 
 export type ToolRoundEvents = Pick<
   AgentEvents,
-  'onToolCall' | 'onToolResult' | 'onToolApproval'
+  | 'onToolCall'
+  | 'onToolStart'
+  | 'onToolSkipped'
+  | 'onToolResult'
+  | 'onToolApproval'
 >
 
 interface PreparedToolRoundRecord
@@ -137,6 +175,7 @@ interface ToolInvocation
   name: string
   args: Record<string, unknown>
   presentation: ReturnType<ToolCatalog['presentationFor']>
+  durationMs?: number
 }
 
 interface MutableToolResultRoundBudget
@@ -153,7 +192,7 @@ interface MutableToolRoundOutcome
 {
   toolResults: OllamaMessage[]
   effects: {
-    editDiffs: string[]
+    editDiffs: EditDiff[]
     fileChanges: UndoFileChange[]
     todoChange?: UndoTodoChange
   }
@@ -175,6 +214,57 @@ function toolError(error: string): ToolResult
   return { output: '', error }
 }
 
+// append a note to whatever the model reads; a shorter page makes room for it
+function withNote(result: ToolResult, note: string): ToolResult
+{
+  if (result.error) return { ...result, error: `${result.error}\n${note}` }
+  const { output, shorten } = result
+  if (!output) return { ...result, output: note }
+  const suffix = `\n\n${note}`
+  return {
+    ...result,
+    output: output + suffix,
+    ...(shorten && {
+      shorten: (maxChars: number) =>
+        withNote(shorten(maxChars - suffix.length), note),
+    }),
+  }
+}
+
+// the longest page of whole lines that fits both caps; null when none does
+function fitPage(
+  toolName: string,
+  { output, error, shorten }: ToolResult,
+  maxChars: number,
+  maxTokens: number
+): { message: OllamaMessage; shown?: ShownFileLines } | null
+{
+  if (!shorten || error) return null
+  let fitting: ReturnType<typeof fitPage> = null
+  let low = 1
+  let high = Math.min(output.length, maxChars)
+  while (low <= high)
+  {
+    const chars = Math.floor((low + high) / 2)
+    const page = shorten(chars)
+    const message: OllamaMessage = {
+      role: 'tool',
+      tool_name: toolName,
+      content: formatStoredToolResult(page.output, undefined),
+    }
+    if (
+      message.content.length <= maxChars &&
+      estimateModelRequestMessageTokens(message) <= maxTokens
+    )
+    {
+      fitting = { message, shown: page.shown }
+      low = chars + 1
+    }
+    else high = chars - 1
+  }
+  return fitting
+}
+
 function didMutateWorkspace(toolName: string, result: ToolResult): boolean
 {
   if (result.error?.trim()) return false
@@ -184,6 +274,13 @@ function didMutateWorkspace(toolName: string, result: ToolResult): boolean
     WORKSPACE_MUTATING_TOOLS.has(toolName)
   )
 }
+
+function isPlainShellWrite(command: string): boolean
+{
+  return SHELL_WRITE.test(command.replace(SHELL_QUOTED, '""'))
+}
+
+const DEFAULT_PERMISSIONS = defaultToolPermissions()
 
 // the error an inference client left in place of unparseable arguments
 function malformedArgumentsError(
@@ -215,13 +312,8 @@ function frozenToolCall(
 
 function storedToolCall(call: OllamaToolCall): OllamaToolCall
 {
-  const serialized = JSON.stringify(call.function.arguments)
-  if (
-    estimateUtf8Tokens(serialized).tokens <= MAX_STORED_TOOL_ARGUMENT_TOKENS
-  )
-  {
-    return frozenToolCall(call)
-  }
+  const args = storedToolArguments(call.function.arguments)
+  if (args === call.function.arguments) return frozenToolCall(call)
 
   return frozenToolCall({
     id: call.id,
@@ -229,11 +321,7 @@ function storedToolCall(call: OllamaToolCall): OllamaToolCall
     function: {
       index: call.function.index,
       name: call.function.name,
-      arguments: {
-        _coral_notice:
-          'tool arguments omitted from history after execution to fit context',
-        keys: Object.keys(call.function.arguments),
-      },
+      arguments: args,
     },
   })
 }
@@ -262,7 +350,7 @@ function padInterruptedResults(
       Object.freeze({
         role: 'tool',
         tool_name: calls[index]!.function.name,
-        content: formatStoredToolResult('', 'Tool call interrupted'),
+        content: formatStoredToolResult('', TOOL_CALL_INTERRUPTED),
       })
     )
   }
@@ -319,14 +407,25 @@ function isolatedOutcome(outcome: MutableToolRoundOutcome): ToolRoundOutcome
 export function normalizeApprovalDecision(decision: ToolApprovalDecision): {
   approved: boolean
   reason?: string
+  previewHash?: string | null
+  previewResolvedPath?: string | null
 }
 {
   if (typeof decision === 'boolean') return { approved: decision }
-  if (decision.approved) return { approved: true }
+  if (decision.approved)
+  {
+    return decision.previewHash === undefined
+      ? { approved: true }
+      : {
+          approved: true,
+          previewHash: decision.previewHash,
+          ...(decision.previewResolvedPath !== undefined && {
+            previewResolvedPath: decision.previewResolvedPath,
+          }),
+        }
+  }
   const reason = ellipsize(
-    sanitizeUntrustedText(decision.reason ?? '')
-      .replace(/\s+/g, ' ')
-      .trim(),
+    sanitizeUntrustedLine(decision.reason ?? ''),
     REJECTION_REASON_MAX_CHARS
   )
   return reason ? { approved: false, reason } : { approved: false }
@@ -342,6 +441,7 @@ export function rejectionError(reason?: string): string
 // coordinate one exact catalog snapshot without owning conversation history
 export class ToolRoundExecutor
 {
+  private readonly interactive: boolean
   private readonly cwd: string
   private readonly ollamaHost: string
   private readonly permissions: ToolPermissions
@@ -349,9 +449,13 @@ export class ToolRoundExecutor
   private readonly codeIntel: CodeIntelService
   private readonly todoState: TodoState
   private readonly observeFile?: ToolExecutionContext['observeFile']
+  private readonly observeLines?: ToolRoundExecutorOptions['observeLines']
+  private readonly matchesSeen?: ToolExecutionContext['matchesSeen']
+  private readonly forgetFile?: ToolExecutionContext['forgetFile']
 
   constructor(options: ToolRoundExecutorOptions)
   {
+    this.interactive = options.interactive !== false
     this.cwd = options.cwd
     this.ollamaHost = options.ollamaHost
     this.permissions = options.permissions
@@ -359,6 +463,9 @@ export class ToolRoundExecutor
     this.codeIntel = options.codeIntel
     this.todoState = options.todoState
     this.observeFile = options.observeFile
+    this.observeLines = options.observeLines
+    this.matchesSeen = options.matchesSeen
+    this.forgetFile = options.forgetFile
   }
 
   prepare(
@@ -469,6 +576,7 @@ export class ToolRoundExecutor
 
       await this.dispatch({
         calls: input.round.calls,
+        storedCalls: input.round.storedCalls,
         catalog: record.catalog,
         budget,
         events: input.events,
@@ -500,6 +608,7 @@ export class ToolRoundExecutor
 
   private async dispatch(input: {
     calls: readonly OllamaToolCall[]
+    storedCalls: readonly OllamaToolCall[]
     catalog: ToolCatalog
     budget: MutableToolResultRoundBudget
     events: ToolRoundEvents
@@ -509,6 +618,22 @@ export class ToolRoundExecutor
   }): Promise<void>
   {
     let toolIndex = 0
+    // answer the current call instead of running it when an await was aborted
+    const interrupted = (invocation: ToolInvocation): boolean =>
+    {
+      if (!input.signal?.aborted) return false
+      this.recordToolOutcome({
+        invocation,
+        result: toolError(TOOL_CALL_INTERRUPTED),
+        budget: input.budget,
+        events: input.events,
+        doomLoop: input.doomLoop,
+        outcome: input.outcome,
+        trackDoom: false,
+      })
+      input.outcome.aborted = true
+      return true
+    }
 
     while (toolIndex < input.calls.length)
     {
@@ -568,15 +693,16 @@ export class ToolRoundExecutor
         try
         {
           results = await Promise.all(
-            batch.map((item) =>
-              this.executeTool(
-                input.catalog,
-                item.name,
-                item.args,
-                false,
-                input.outcome,
-                input.signal
-              )
+            batch.map((invocation) =>
+              this.executeTool({
+                catalog: input.catalog,
+                invocation,
+                events: input.events,
+                allowOutsideWorkspace: false,
+                maxOutputChars: input.budget.maxOutputChars,
+                outcome: input.outcome,
+                signal: input.signal,
+              })
             )
           )
         }
@@ -628,7 +754,12 @@ export class ToolRoundExecutor
       {
         this.recordToolOutcome({
           invocation,
-          result: toolError(`Unknown tool: ${invocation.name}`),
+          result: toolError(
+            input.catalog.deniedNames.includes(invocation.name)
+              ? `Tool ${invocation.name} is denied by permission policy`
+              : `Unknown tool: ${invocation.name}`
+          ),
+          denied: input.catalog.deniedNames.includes(invocation.name),
           budget: input.budget,
           events: input.events,
           doomLoop: input.doomLoop,
@@ -662,6 +793,7 @@ export class ToolRoundExecutor
         invocation.args,
         this.cwd
       )
+      if (interrupted(invocation)) break
       const policy = this.resolveInvocationPolicy(
         invocation.name,
         crossesWorkspace || protectedPath
@@ -678,11 +810,49 @@ export class ToolRoundExecutor
           events: input.events,
           doomLoop: input.doomLoop,
           outcome: input.outcome,
-          trackDoom: false,
+          denied: true,
         })
         continue
       }
 
+      // a dropped parameter can turn a safe change into a wrong one, so a tool
+      // that asks by default never runs w/ one, whatever its policy is now
+      const isDynamic =
+        input.catalog.getProfile(invocation.name)?.source === 'dynamic'
+      const unknown = isDynamic ? [] : unknownParameters(tool, invocation.args)
+      if (
+        unknown.length > 0 &&
+        getToolPolicy(DEFAULT_PERMISSIONS, invocation.name) !== 'always_allow'
+      )
+      {
+        input.outcome.reliability.validationFailures++
+        this.recordToolOutcome({
+          invocation,
+          result: toolError(unknownParametersError(tool, unknown)),
+          budget: input.budget,
+          events: input.events,
+          doomLoop: input.doomLoop,
+          outcome: input.outcome,
+        })
+        continue
+      }
+
+      const unavailable = tool.unavailableReason?.()
+      if (unavailable)
+      {
+        this.recordToolOutcome({
+          invocation,
+          result: toolError(unavailable),
+          budget: input.budget,
+          events: input.events,
+          doomLoop: input.doomLoop,
+          outcome: input.outcome,
+        })
+        continue
+      }
+
+      let previewResolvedPath: string | null | undefined
+      let previewHash: string | null | undefined
       if (policy === 'require_approval')
       {
         let decision: ToolApprovalDecision
@@ -702,51 +872,55 @@ export class ToolRoundExecutor
         }
         catch (error)
         {
-          const message = input.signal?.aborted
-            ? 'Tool call interrupted'
-            : `Tool approval failed for ${invocation.name}: ${toErrorMessage(error)}`
+          if (interrupted(invocation)) break
           this.recordToolOutcome({
             invocation,
-            result: toolError(message),
+            result: toolError(
+              `Tool approval failed for ${invocation.name}: ${toErrorMessage(error)}`
+            ),
             budget: input.budget,
             events: input.events,
             doomLoop: input.doomLoop,
             outcome: input.outcome,
             trackDoom: false,
           })
-
-          if (input.signal?.aborted)
-          {
-            input.outcome.aborted = true
-            break
-          }
           continue
         }
 
-        const { approved, reason } = normalizeApprovalDecision(decision)
-        if (!approved)
+        const normalized = normalizeApprovalDecision(decision)
+        if (!normalized.approved)
         {
           this.recordToolOutcome({
             invocation,
-            result: toolError(rejectionError(reason)),
+            result: toolError(
+              this.interactive || normalized.reason
+                ? rejectionError(normalized.reason)
+                : NON_INTERACTIVE_APPROVAL_ERROR
+            ),
             budget: input.budget,
             events: input.events,
             doomLoop: input.doomLoop,
             outcome: input.outcome,
-            trackDoom: false,
+            denied: true,
           })
           continue
         }
+        previewHash = normalized.previewHash
+        previewResolvedPath = normalized.previewResolvedPath
       }
 
-      const result = await this.executeTool(
-        input.catalog,
-        invocation.name,
-        invocation.args,
-        crossesWorkspace,
-        input.outcome,
-        input.signal
-      )
+      if (interrupted(invocation)) break
+      const result = await this.executeTool({
+        catalog: input.catalog,
+        invocation,
+        events: input.events,
+        allowOutsideWorkspace: crossesWorkspace,
+        maxOutputChars: input.budget.maxOutputChars,
+        previewHash,
+        previewResolvedPath,
+        outcome: input.outcome,
+        signal: input.signal,
+      })
       this.recordToolOutcome({
         invocation,
         result,
@@ -760,18 +934,30 @@ export class ToolRoundExecutor
     if (input.signal?.aborted) input.outcome.aborted = true
     if (!input.outcome.aborted) return
 
+    // only the unannounced tail needs new cards. keep the same bounded args
+    // as history, & settle every result before notifying the host
+    const firstSkipped = toolIndex
     while (toolIndex < input.calls.length)
     {
       const pending = input.calls[toolIndex]!
       input.outcome.toolResults.push(
         this.buildToolMessage(
           pending.function.name,
-          '',
-          'Tool call interrupted',
+          toolError(TOOL_CALL_INTERRUPTED),
           input.budget
         )
       )
       toolIndex++
+    }
+    for (let index = firstSkipped; index < toolIndex; index++)
+    {
+      const call = input.storedCalls[index]!.function
+      input.events.onToolSkipped?.(
+        call.name,
+        call.arguments,
+        index,
+        TOOL_CALL_INTERRUPTED
+      )
     }
   }
 
@@ -817,67 +1003,129 @@ export class ToolRoundExecutor
     )
   }
 
-  private buildToolExecutionContext(
-    allowOutsideWorkspace: boolean,
+  private buildToolExecutionContext(input: {
+    allowOutsideWorkspace: boolean
+    maxOutputChars: number
+    bashAvailable: boolean
+    previewHash?: string | null
+    previewResolvedPath?: string | null
     signal?: AbortSignal
-  ): ToolExecutionContext
+  }): ToolExecutionContext
   {
     return {
       cwd: this.cwd,
       ollamaHost: this.ollamaHost,
-      allowOutsideWorkspace,
+      allowOutsideWorkspace: input.allowOutsideWorkspace,
       subagentRunner: this.subagentRunner,
       codeIntel: this.codeIntel,
       todoState: this.todoState,
       observeFile: this.observeFile,
-      signal,
+      matchesSeen: this.matchesSeen,
+      forgetFile: this.forgetFile,
+      previewHash: input.previewHash,
+      previewResolvedPath: input.previewResolvedPath,
+      maxOutputChars: input.maxOutputChars,
+      bashAvailable: input.bashAvailable,
+      signal: input.signal,
     }
   }
 
-  private async executeTool(
-    catalog: ToolCatalog,
-    toolName: string,
-    toolArgs: Record<string, unknown>,
-    allowOutsideWorkspace: boolean,
-    outcome: MutableToolRoundOutcome,
+  private executeTool(input: {
+    catalog: ToolCatalog
+    invocation: ToolInvocation
+    events: ToolRoundEvents
+    allowOutsideWorkspace: boolean
+    maxOutputChars: number
+    previewHash?: string | null
+    previewResolvedPath?: string | null
+    outcome: MutableToolRoundOutcome
     signal?: AbortSignal
-  ): Promise<ToolResult>
+  }): Promise<ToolResult>
   {
+    const {
+      catalog,
+      invocation,
+      allowOutsideWorkspace,
+      maxOutputChars,
+      previewHash,
+      previewResolvedPath,
+      outcome,
+      signal,
+    } = input
+    const { name: toolName, args: toolArgs } = invocation
+    const failed = (error: unknown) =>
+      toolError(
+        signal?.aborted
+          ? TOOL_CALL_INTERRUPTED
+          : `Tool execution failed for ${toolName}: ${toErrorMessage(error)}`
+      )
+    // file tools do not watch the signal, so nothing may start after an abort
+    if (signal?.aborted)
+      return Promise.resolve(toolError(TOOL_CALL_INTERRUPTED))
+    const tool = catalog.get(toolName)!
+    let validation
     try
     {
-      const tool = catalog.get(toolName)!
-      const validation = validateToolArgs(tool, toolArgs)
-      if (!validation.ok)
-      {
-        outcome.reliability.validationFailures++
-        return toolError(validation.error)
-      }
-
-      const result = await tool.execute(
-        validation.args,
-        this.buildToolExecutionContext(allowOutsideWorkspace, signal)
-      )
-      if (result.repaired) outcome.reliability.editRepairs++
-      return result
+      validation = validateToolArgs(tool, toolArgs)
     }
     catch (error)
     {
-      return toolError(
-        `Tool execution failed for ${toolName}: ${toErrorMessage(error)}`
+      return Promise.resolve(failed(error))
+    }
+    if (!validation.ok)
+    {
+      outcome.reliability.validationFailures++
+      return Promise.resolve(toolError(validation.error))
+    }
+
+    const bashAvailable =
+      catalog.has('bash') &&
+      getToolPolicy(this.permissions, 'bash') !== 'always_deny'
+    const context = this.buildToolExecutionContext({
+      allowOutsideWorkspace,
+      maxOutputChars,
+      bashAvailable,
+      previewHash,
+      previewResolvedPath,
+      signal,
+    })
+    // a throwing host callback still stops dispatch before another call starts
+    input.events.onToolStart?.(invocation.id)
+    if (signal?.aborted)
+      return Promise.resolve(toolError(TOOL_CALL_INTERRUPTED))
+    const run = async () =>
+    {
+      // stop each clock before waiting for the other calls in its batch
+      const started = performance.now()
+      let result: ToolResult
+      try
+      {
+        result = await tool.execute(validation.args, context)
+      }
+      finally
+      {
+        invocation.durationMs = Math.round(performance.now() - started)
+      }
+      if (result.repaired) outcome.reliability.editRepairs++
+      const isDynamic = catalog.getProfile(toolName)?.source === 'dynamic'
+      const unknown = isDynamic ? [] : unknownParameters(tool, toolArgs)
+      if (unknown.length === 0) return result
+      return withNote(
+        result,
+        `(Ignored unknown parameters: ${unknown.join(', ')})`
       )
     }
+    return run().catch(failed)
   }
 
   private buildToolMessage(
     toolName: string,
-    output: string,
-    error: string | undefined,
+    result: ToolResult,
     budget: MutableToolResultRoundBudget
   ): OllamaMessage
   {
-    const cappedError = error
-      ? trimTrailingHighSurrogate(capErrorMessage(error))
-      : error
+    const { output, error, omittedChars } = result
+    const cappedError = error ? capErrorMessage(error) : error
     const rawContent = formatStoredToolResult(output, cappedError)
     const minimumTokens = budget.minimumTokens[budget.nextResult]
     if (minimumTokens === undefined || budget.remainingCalls <= 0)
@@ -891,32 +1139,21 @@ export class ToolRoundExecutor
     )
     const maxTokens =
       minimumTokens + Math.floor(extraTokens / budget.remainingCalls)
-    const redactionNote = rawContent.includes('[redacted]')
-      ? '\n[redacted] content was present in omitted output'
-      : ''
-    const marker =
-      `\n\n[output truncated from ${rawContent.length} chars to fit request budget` +
-      ` — narrow the scope (e.g. diff a specific path) to see the rest]` +
-      `${redactionNote}\n\n`
-    const maxRetainedChars = Math.max(
-      Math.min(rawContent.length - 1, budget.maxOutputChars - marker.length),
-      0
+    // include chars dropped by the tool's own buffer cap so the outer marker
+    // reports the real size even when the inner notice is cut away
+    const priorOmitted =
+      omittedChars !== undefined && omittedChars > 0 ? omittedChars : 0
+    const { maxRetainedChars, truncate } = prepareToolTruncation(
+      rawContent,
+      budget.maxOutputChars,
+      toolName,
+      priorOmitted
     )
-    const messageForRetainedChars = (retainedChars: number): OllamaMessage =>
-    {
-      const headChars = Math.ceil(retainedChars * 0.75)
-      const tailChars = Math.max(retainedChars - headChars, 0)
-      const head = trimTrailingHighSurrogate(rawContent.slice(0, headChars))
-      const tail =
-        tailChars > 0
-          ? trimLeadingLowSurrogate(rawContent.slice(-tailChars))
-          : ''
-      return {
-        role: 'tool',
-        tool_name: toolName,
-        content: `${head}${marker}${tail}`,
-      }
-    }
+    const messageForRetainedChars = (retainedChars: number): OllamaMessage => ({
+      role: 'tool',
+      tool_name: toolName,
+      content: truncate(retainedChars),
+    })
     const full: OllamaMessage = {
       role: 'tool',
       tool_name: toolName,
@@ -926,10 +1163,26 @@ export class ToolRoundExecutor
           : messageForRetainedChars(maxRetainedChars).content,
     }
     let message = full
+    const whole = full.content === rawContent
+    const fits = estimateModelRequestMessageTokens(full) <= maxTokens
+    const page =
+      fits && whole
+        ? null
+        : fitPage(toolName, result, budget.maxOutputChars, maxTokens)
+    // a result cut in the middle or left out vouches for none of its lines
+    let shown =
+      (fits && whole) || !result.shown
+        ? result.shown
+        : { ...result.shown, to: result.shown.from - 1 }
 
-    if (estimateModelRequestMessageTokens(full) > maxTokens)
+    if (page)
     {
-      const notice = redactionNote
+      message = page.message
+      shown = page.shown
+    }
+    else if (!fits)
+    {
+      const notice = rawContent.includes('[redacted]')
         ? TOOL_RESULT_REDACTED_OMITTED
         : TOOL_RESULT_OMITTED
       const fallback: OllamaMessage = {
@@ -942,7 +1195,8 @@ export class ToolRoundExecutor
         throw new Error('Tool-result minimum exceeds its reserved round budget')
       }
 
-      let low = 0
+      // a cut failure keeps its error prefix & some text, or stays the fallback
+      let low = error ? MIN_RETAINED_ERROR_CHARS : 1
       let high = maxRetainedChars
       message = fallback
       while (low <= high)
@@ -966,6 +1220,7 @@ export class ToolRoundExecutor
     budget.remainingMinimumTokens -= minimumTokens
     budget.remainingCalls--
     budget.nextResult++
+    if (shown) this.observeLines?.(shown)
     return message
   }
 
@@ -977,6 +1232,8 @@ export class ToolRoundExecutor
     doomLoop: DoomLoopDetector
     outcome: MutableToolRoundOutcome
     trackDoom?: boolean
+    // the call was refused, by policy or by the user, & never ran
+    denied?: boolean
   }): void
   {
     this.stageToolOutcome(input)
@@ -990,19 +1247,22 @@ export class ToolRoundExecutor
     doomLoop: DoomLoopDetector
     outcome: MutableToolRoundOutcome
     trackDoom?: boolean
+    // the call was refused, by policy or by the user, & never ran
+    denied?: boolean
   }): void
   {
     input.outcome.toolResults.push(
-      this.buildToolMessage(
-        input.invocation.name,
-        input.result.output,
-        input.result.error,
-        input.budget
-      )
+      this.buildToolMessage(input.invocation.name, input.result, input.budget)
     )
     if (input.result.diff)
     {
-      input.outcome.effects.editDiffs.push(input.result.diff)
+      const { change, diff } = input.result
+      const path = change?.path ?? input.invocation.args.path
+      input.outcome.effects.editDiffs.push({
+        path: typeof path === 'string' ? path : input.invocation.name,
+        diff,
+        change,
+      })
     }
     if (input.result.change)
     {
@@ -1024,6 +1284,10 @@ export class ToolRoundExecutor
       }
     }
 
+    const shellWrite =
+      input.invocation.name === 'bash' &&
+      !input.result.error?.trim() &&
+      isPlainShellWrite(String(input.invocation.args.command ?? ''))
     const trip =
       input.trackDoom === false
         ? null
@@ -1032,8 +1296,11 @@ export class ToolRoundExecutor
             input.invocation.args,
             input.result.error,
             {
-              mutated: didMutateWorkspace(input.invocation.name, input.result),
+              mutated:
+                didMutateWorkspace(input.invocation.name, input.result) ||
+                shellWrite,
               output: input.result.output,
+              denied: input.denied,
             }
           )
     if (trip && !input.outcome.doomTrip) input.outcome.doomTrip = trip
@@ -1050,7 +1317,13 @@ export class ToolRoundExecutor
       result.output,
       result.error,
       invocation.id,
-      result.diff
+      result.diff,
+      invocation.durationMs === undefined
+        ? undefined
+        : {
+            durationMs: invocation.durationMs,
+            ...(result.resolvedPath && { resolvedPath: result.resolvedPath }),
+          }
     )
   }
 }

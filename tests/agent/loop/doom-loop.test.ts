@@ -70,7 +70,7 @@ function readRounds(count: number): OllamaMessage[]
         { function: { name: 'read_file', arguments: { path: 'a.ts' } } },
       ],
     },
-    { role: 'tool', content: 'body', tool_name: 'read_file' },
+    { role: 'tool', content: 'body '.repeat(40), tool_name: 'read_file' },
   ]).flat()
 }
 
@@ -110,4 +110,118 @@ test('a spaced-out loop over pruned results still ends', () =>
     d.noteCompaction([])
   }
   assert.equal(trippedAt, 21)
+})
+
+test('unique mutations count as progress while oscillating edits trip repeat-call', () =>
+{
+  // edit-test cycles keep progressing even when the same test command fails
+  const editTest = new DoomLoopDetector()
+  for (let i = 0; i < 4; i++)
+  {
+    assert.equal(
+      editTest.record(
+        'edit_file',
+        { path: 'a.ts', old_string: `v${i}`, new_string: `v${i + 1}` },
+        undefined,
+        { mutated: true }
+      ),
+      null
+    )
+    assert.equal(
+      editTest.record('bash', { command: 'npm test' }, '[exit code 1]', {
+        output: 'FAIL same',
+      }),
+      null
+    )
+  }
+
+  // read-edit and edit-stage cycles keep progressing on unique edits
+  const readEdit = new DoomLoopDetector()
+  for (let i = 0; i < 4; i++)
+  {
+    assert.equal(readEdit.record('read_file', { path: 'a.ts' }), null)
+    assert.equal(
+      readEdit.record(
+        'edit_file',
+        { path: 'a.ts', old_string: `v${i}`, new_string: `v${i + 1}` },
+        undefined,
+        { mutated: true }
+      ),
+      null
+    )
+  }
+
+  const editStage = new DoomLoopDetector()
+  for (const file of ['a.ts', 'b.ts', 'c.ts'])
+  {
+    assert.equal(
+      editStage.record(
+        'edit_file',
+        { path: file, old_string: 'x', new_string: 'y' },
+        undefined,
+        { mutated: true }
+      ),
+      null
+    )
+    assert.equal(
+      editStage.record('git_add', { paths: ['.'] }, undefined, {
+        mutated: true,
+      }),
+      null
+    )
+  }
+
+  // flipping the same two edits back and forth is oscillation, not progress
+  const osc = new DoomLoopDetector()
+  const xy = { path: 'a.ts', old_string: 'x', new_string: 'y' }
+  const yx = { path: 'a.ts', old_string: 'y', new_string: 'x' }
+  assert.equal(osc.record('edit_file', xy, undefined, { mutated: true }), null)
+  assert.equal(osc.record('edit_file', yx, undefined, { mutated: true }), null)
+  assert.equal(osc.record('edit_file', xy, undefined, { mutated: true }), null)
+  assert.equal(osc.record('edit_file', yx, undefined, { mutated: true }), null)
+  assert.equal(osc.record('edit_file', xy, undefined, { mutated: true }), null)
+  const trip = osc.record('edit_file', yx, undefined, { mutated: true })
+  assert.equal(trip?.kind, 'repeat-call')
+  assert.equal(trip?.detail, 'edit_file')
+  assert.equal(trip?.count, 3)
+})
+
+test('recovering after failures and distinct generic-exit outputs do not trip', () =>
+{
+  const recovery = new DoomLoopDetector()
+  const cmd = { command: 'npm test' }
+  assert.equal(recovery.record('bash', cmd, 'boom'), null)
+  assert.equal(recovery.record('bash', cmd, 'boom'), null)
+  assert.equal(recovery.record('bash', cmd), null)
+
+  const distinctOutput = new DoomLoopDetector()
+  for (const label of ['a', 'b', 'c'])
+  {
+    assert.equal(
+      distinctOutput.record('bash', { command: label }, '[exit code 1]', {
+        output: `failure ${label}`,
+      }),
+      null
+    )
+  }
+
+  // identical non-empty output under a generic exit code still trips
+  const sameOutput = new DoomLoopDetector()
+  assert.equal(
+    sameOutput.record('bash', { command: 'a' }, '[exit code 1]', {
+      output: 'same failure',
+    }),
+    null
+  )
+  assert.equal(
+    sameOutput.record('bash', { command: 'b' }, '[exit code 1]', {
+      output: 'same failure',
+    }),
+    null
+  )
+  const trip = sameOutput.record('bash', { command: 'c' }, '[exit code 1]', {
+    output: 'same failure',
+  })
+  assert.equal(trip?.kind, 'repeat-error')
+  assert.equal(trip?.count, 3)
 })

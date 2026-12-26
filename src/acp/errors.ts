@@ -2,6 +2,7 @@
 // stable ACP request errors and bounded diagnostics
 
 import { RequestError } from '@agentclientprotocol/sdk/unstable'
+import { ellipsize } from '../utils/ellipsize.js'
 import { sanitizeUntrustedText } from '../utils/untrusted-text.js'
 
 export type CoralAcpErrorCode =
@@ -36,6 +37,5 @@ export function boundedDiagnostic(error: unknown): string
   const message =
     error instanceof Error ? error.message : String(error ?? 'Unknown error')
   const sanitized = sanitizeUntrustedText(message)
-  if (sanitized.length <= MAX_DIAGNOSTIC_CHARS) return sanitized
-  return `${sanitized.slice(0, MAX_DIAGNOSTIC_CHARS)}...`
+  return ellipsize(sanitized, MAX_DIAGNOSTIC_CHARS, '...')
 }

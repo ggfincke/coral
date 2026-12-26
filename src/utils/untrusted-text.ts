@@ -29,10 +29,7 @@ function isInvisibleFormatChar(code: number): boolean
 
 function isHiddenChar(code: number): boolean
 {
-  return (
-    (isUnsafeTerminalControl(code) && code !== 0x09 && code !== 0x0a) ||
-    isInvisibleFormatChar(code)
-  )
+  return isUnsafeTerminalControl(code) || isInvisibleFormatChar(code)
 }
 
 function isCsiIntermediate(char: string | undefined): boolean
@@ -137,7 +134,11 @@ export function sanitizeUntrustedText(text: string): string
 
     const point = text.codePointAt(pos)!
     const char = String.fromCodePoint(point)
-    if (!isUnsafeTerminalControl(point)) sanitized += char
+    if (!isUnsafeTerminalControl(point))
+    {
+      // replace lone surrogates w/ U+FFFD so string-width matches terminal cells
+      sanitized += point >= 0xd800 && point <= 0xdfff ? '\ufffd' : char
+    }
     pos += char.length
   }
   return sanitized
@@ -158,6 +159,12 @@ function escapeHiddenChar(code: number): string
   return code < 0x80
     ? `\\x${code.toString(16).padStart(2, '0')}`
     : `\\u{${code.toString(16)}}`
+}
+
+// a diff's last line comes w/o its LF, so a CRLF file leaves a bare CR there
+export function closeDiffLine(diff: string): string
+{
+  return diff.endsWith('\r') ? `${diff}\n` : diff
 }
 
 // a CR right before LF is an ordinary CRLF line ending, not a hidden control

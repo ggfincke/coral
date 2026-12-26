@@ -3,15 +3,18 @@
 
 import { randomUUID } from 'node:crypto'
 import { execFile, spawn } from 'node:child_process'
-import { readdirSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { ensurePrivateDir } from '../utils/fs.js'
 import { toErrorMessage } from '../utils/errors.js'
 import { writeJsonFile } from '../utils/json.js'
 import {
   bootIdentity,
+  hasStartTime,
   isBootIdentity,
+  linuxProcessStartTime,
   processIdentity,
+  psLaunchError,
 } from '../utils/process-identity.js'
 import {
   BoundedOutput,
@@ -34,6 +37,8 @@ export interface OwnedJobProcess
   identity: string
   uniqueId?: string
   bootId?: string
+  // from linuxProcessStartTime; identity moves when the clock is set, this not
+  startTime?: string
 }
 
 export interface JobCommandOptions
@@ -59,10 +64,10 @@ function ps(args: string[], maxBuffer = OUTPUT_LIMIT): Promise<string>
     execFile(
       '/bin/ps',
       args,
-      { maxBuffer, env: { ...process.env, TZ: 'UTC', LC_ALL: 'C' } },
+      { maxBuffer, env: childProcessEnv({ TZ: 'UTC', LC_ALL: 'C' }) },
       (error, stdout) =>
       {
-        if (error && Number(error.code) !== 1) reject(error)
+        if (error && Number(error.code) !== 1) reject(psLaunchError(error))
         else resolve(stdout.trim())
       }
     )
@@ -91,7 +96,8 @@ async function tokenMembers(token: string): Promise<number[]>
 function identityStartMs(identity: string): number | undefined
 {
   const split = identity.trimEnd().lastIndexOf(' ')
-  const started = Date.parse(identity.slice(0, split))
+  // ps prints it in UTC, w/o naming the zone
+  const started = Date.parse(`${identity.slice(0, split)} UTC`)
   return split > 0 && Number.isFinite(started) ? started : undefined
 }
 
@@ -137,7 +143,14 @@ export async function captureOwnedProcess(
     }
   }
   const bootId = await bootIdentity()
-  return { pid, token, identity, ...(bootId ? { bootId } : {}) }
+  const startTime = linuxProcessStartTime(pid)
+  return {
+    pid,
+    token,
+    identity,
+    ...(bootId ? { bootId } : {}),
+    ...(startTime ? { startTime } : {}),
+  }
 }
 
 // kernel parent identities survive reparenting and cover protected macOS binaries
@@ -171,21 +184,50 @@ async function darwinDescendants(
   return descendants
 }
 
-export async function ownedGroupMembers(
-  owner: OwnedJobProcess
-): Promise<number[]>
+async function memberStartKey(pid: number): Promise<string | undefined>
+{
+  return linuxProcessStartTime(pid) ?? (await processIdentity(pid))
+}
+
+async function rememberGroupMembers(
+  members: number[],
+  seen?: Map<number, string>
+): Promise<void>
+{
+  if (!seen) return
+  for (const member of members)
+  {
+    const key = await memberStartKey(member)
+    if (key) seen.set(member, key)
+  }
+}
+
+async function inspectOwnedGroup(
+  owner: OwnedJobProcess,
+  seen?: Map<number, string>
+): Promise<{ members: number[]; groupOwned: boolean }>
 {
   decodeOwner(owner)
   if (owner.bootId)
   {
     const current = await bootIdentity()
-    if (current !== undefined && current !== owner.bootId) return []
+    if (current !== undefined && current !== owner.bootId)
+      return { members: [], groupOwned: false }
   }
   const members = await groupMembers(owner.pid)
   const detached = await tokenMembers(owner.token)
   const native = await darwinDescendants(owner)
   const proven = new Set([...detached, ...native.keys()])
-  if (!members.length) return [...proven]
+  if (seen?.size)
+  {
+    for (const member of members)
+    {
+      const expected = seen.get(member)
+      if (expected !== undefined && (await memberStartKey(member)) === expected)
+        proven.add(member)
+    }
+  }
+  if (!members.length) return { members: [...proven], groupOwned: false }
   const identity = await processIdentity(owner.pid)
   if (
     native.get(owner.pid) === owner.uniqueId &&
@@ -196,27 +238,43 @@ export async function ownedGroupMembers(
     throw new Error(
       `Cannot establish ownership of task process group ${owner.pid}; queue is blocked.`
     )
-  if (
-    identity === owner.identity &&
+  const sameStart = owner.startTime
+    ? hasStartTime(owner.pid, owner.startTime)
+    : undefined
+  const leaderOurs =
+    identity !== undefined &&
+    (sameStart ?? identity === owner.identity) &&
     (!owner.uniqueId || native.get(owner.pid) === owner.uniqueId)
-  )
-    return [...new Set([...members, ...proven])]
-  // * a pgid in use is never reallocated, so a leader pid that started later
-  // was reused after the recorded group emptied; never signal its members. a
-  // leader still holding our token is ours despite a wall-clock step
+  if (leaderOurs)
+  {
+    await rememberGroupMembers(members, seen)
+    return { members: [...new Set([...members, ...proven])], groupOwned: true }
+  }
+  // * a pgid in use is never reallocated, so a live leader pid w/ another start
+  // was reused after the recorded group emptied; never signal its members
   const recordedStart = identityStartMs(owner.identity)
   const liveStart =
     identity === undefined ? undefined : identityStartMs(identity)
-  if (
-    recordedStart !== undefined &&
-    liveStart !== undefined &&
-    liveStart > recordedStart &&
+  const reusedLeader =
+    identity !== undefined &&
     !proven.has(owner.pid) &&
-    (!owner.uniqueId || native.get(owner.pid) !== owner.uniqueId)
-  )
-    return [...proven]
+    (!owner.uniqueId || native.get(owner.pid) !== owner.uniqueId) &&
+    (sameStart === undefined
+      ? recordedStart !== undefined &&
+        liveStart !== undefined &&
+        liveStart > recordedStart
+      : !sameStart)
+  if (reusedLeader) return { members: [...proven], groupOwned: false }
 
-  // after the leader exits, every remaining descendant must retain the launch token
+  // once the leader exits and at least one live member of this pgid is proven
+  // ours, the pgid has never emptied or been reallocated, so the group is ours
+  if (identity === undefined && members.some((member) => proven.has(member)))
+  {
+    await rememberGroupMembers(members, seen)
+    return { members: [...new Set([...members, ...proven])], groupOwned: true }
+  }
+
+  // after the leader exits w/ no proven member yet, every descendant needs the token
   for (const member of members)
   {
     if (proven.has(member)) continue
@@ -230,36 +288,45 @@ export async function ownedGroupMembers(
       )
     }
   }
-  return [...new Set([...members, ...proven])]
+  return { members: [...new Set([...members, ...proven])], groupOwned: true }
+}
+
+export async function ownedGroupMembers(
+  owner: OwnedJobProcess
+): Promise<number[]>
+{
+  return (await inspectOwnedGroup(owner)).members
 }
 
 async function waitForGroup(
   owner: OwnedJobProcess,
-  durationMs: number
+  durationMs: number,
+  seen?: Map<number, string>
 ): Promise<boolean>
 {
-  const until = Date.now() + durationMs
+  const until = performance.now() + durationMs
   do
   {
-    if (!(await ownedGroupMembers(owner)).length) return true
+    if (!(await inspectOwnedGroup(owner, seen)).members.length) return true
     await new Promise((resolve) => setTimeout(resolve, 25))
-  } while (Date.now() < until)
-  return false
+  } while (performance.now() < until)
+  // the last sleep may have been a long one, as when the host was suspended
+  return !(await inspectOwnedGroup(owner, seen)).members.length
 }
 
 export async function terminateOwnedGroup(
   owner: OwnedJobProcess
 ): Promise<void>
 {
+  const seen = new Map<number, string>()
   for (const signal of ['SIGTERM', 'SIGKILL'] as const)
   {
-    const members = await ownedGroupMembers(owner)
+    const { members, groupOwned } = await inspectOwnedGroup(owner, seen)
     if (!members.length) return
     const native = await darwinDescendants(owner)
-    // * signal the whole group only when every live member is proven ours; a
-    // reused leader pid can head a foreign group while our token holders live on
-    const group = await groupMembers(owner.pid)
-    if (group.length && group.every((pid) => members.includes(pid)))
+    // * signal the whole group whenever this pass proved the group is ours;
+    // avoids comparing two ps snapshots while children are forking
+    if (groupOwned)
     {
       try
       {
@@ -272,19 +339,25 @@ export async function terminateOwnedGroup(
     }
     for (const member of members)
     {
-      const identity = await processIdentity(member)
-      if (!identity) continue
-      const args = await ps(['eww', '-p', String(member), '-o', 'args='])
-      if (!args.split(/\s+/).includes(`${PROCESS_TOKEN_KEY}=${owner.token}`))
+      const key = await memberStartKey(member)
+      if (!key) continue
+      const provenSeen = seen.get(member) === key
+      if (!provenSeen)
       {
-        const uniqueId = native.get(member)
+        const args = await ps(['eww', '-p', String(member), '-o', 'args='])
         if (
-          !uniqueId ||
-          (await queryDarwinProcesses([member]))[0]?.uniqueId !== uniqueId
+          !args.split(/\s+/).includes(`${PROCESS_TOKEN_KEY}=${owner.token}`)
         )
-          continue
+        {
+          const uniqueId = native.get(member)
+          if (
+            !uniqueId ||
+            (await queryDarwinProcesses([member]))[0]?.uniqueId !== uniqueId
+          )
+            continue
+        }
       }
-      if ((await processIdentity(member)) !== identity) continue
+      if ((await memberStartKey(member)) !== key) continue
       try
       {
         process.kill(member, signal)
@@ -294,7 +367,7 @@ export async function terminateOwnedGroup(
         if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error
       }
     }
-    if (await waitForGroup(owner, 1500)) return
+    if (await waitForGroup(owner, 1500, seen)) return
   }
   throw new Error(
     `Task process group ${owner.pid} has not stopped; queue is blocked.`
@@ -323,7 +396,9 @@ export function decodeOwner(value: unknown): OwnedJobProcess
       (typeof owner.uniqueId !== 'string' ||
         !/^[1-9][0-9]*$/.test(owner.uniqueId))) ||
     (owner.bootId !== undefined &&
-      (typeof owner.bootId !== 'string' || !isBootIdentity(owner.bootId)))
+      (typeof owner.bootId !== 'string' || !isBootIdentity(owner.bootId))) ||
+    (owner.startTime !== undefined &&
+      (typeof owner.startTime !== 'string' || !owner.startTime))
   )
     throw new Error('Invalid task process ownership record; queue is blocked.')
   return owner as OwnedJobProcess
@@ -331,7 +406,9 @@ export function decodeOwner(value: unknown): OwnedJobProcess
 
 export async function cleanupJobProcesses(id: string): Promise<void>
 {
-  const directory = processesDirectory(id)
+  // looking for leftovers must not recreate a task folder the user deleted
+  const directory = join(jobDirectory(id), 'processes')
+  if (!existsSync(directory)) return
   for (const name of readdirSync(directory))
   {
     if (!/^[0-9a-f-]{36}\.json$/.test(name)) continue
@@ -350,6 +427,18 @@ export async function cleanupJobProcesses(id: string): Promise<void>
     }
     rmSync(path)
   }
+}
+
+interface CommandExit
+{
+  code: number | null
+  signal: NodeJS.Signals | null
+}
+
+function exitNote({ code, signal }: CommandExit): string | undefined
+{
+  if (signal) return `Command killed by ${signal}.`
+  return code === 0 ? undefined : `Command exited with status ${String(code)}.`
 }
 
 export async function runJobCommand(
@@ -386,10 +475,10 @@ export async function runJobCommand(
   )
   child.stdin.on('error', () =>
   {})
-  const exited = new Promise<number | null>((resolve, reject) =>
+  const exited = new Promise<CommandExit>((resolve, reject) =>
   {
     child.once('error', reject)
-    child.once('exit', resolve)
+    child.once('exit', (code, signal) => resolve({ code, signal }))
   })
   // attach a rejection handler before awaiting process-identity I/O
   void exited.catch(() =>
@@ -398,10 +487,11 @@ export async function runJobCommand(
   let recordPath: string | undefined
   let stop: Promise<void> | undefined
   let stopError: unknown
-  let cancelled = false
-  const requestStop = () =>
+  let stopNote: string | undefined
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const requestStop = (note: string) =>
   {
-    cancelled = true
+    stopNote ??= note
     child.stdin.end()
     if (owner && !stop)
     {
@@ -413,7 +503,12 @@ export async function runJobCommand(
       })
     }
   }
-  let timer: ReturnType<typeof setTimeout> | undefined
+  const onAbort = () => requestStop('Command cancelled.')
+  const clearStopWatch = () =>
+  {
+    if (timer) clearTimeout(timer)
+    options.signal?.removeEventListener('abort', onAbort)
+  }
   try
   {
     if (!child.pid) throw new Error('Could not launch task command.')
@@ -423,14 +518,20 @@ export async function runJobCommand(
       recordPath = join(processesDirectory(options.jobId), `${token}.json`)
       writeJsonFile(recordPath, owner)
     }
-    options.signal?.addEventListener('abort', requestStop, { once: true })
+    options.signal?.addEventListener('abort', onAbort, { once: true })
     if (options.timeoutMs !== undefined)
     {
-      timer = setTimeout(requestStop, Math.max(1, options.timeoutMs))
+      const timeoutMs = Math.max(1, options.timeoutMs)
+      timer = setTimeout(
+        () => requestStop(`Command deadline expired after ${timeoutMs} ms.`),
+        timeoutMs
+      )
     }
-    if (options.signal?.aborted) requestStop()
+    if (options.signal?.aborted) onAbort()
     else child.stdin.end('start\n')
-    const code = await exited
+    const exit = await exited
+    // a finished command cannot time out or be cancelled during the checks below
+    clearStopWatch()
     // 'exit' can fire before the last reads; descendants left holding the
     // pipes are stopped below
     await drainChildOutput([child.stdout, child.stderr])
@@ -440,25 +541,24 @@ export async function runJobCommand(
     const leftover = (await ownedGroupMembers(owner)).length > 0
     if (leftover) await terminateOwnedGroup(owner)
     if (recordPath) rmSync(recordPath)
-    const text = output.toString()
-    const result =
-      text +
-      (cancelled ? '\nCommand cancelled or its deadline expired.' : '') +
-      (leftover
-        ? '\nBackground descendants were stopped; task commands must remain foreground.'
-        : '') +
-      (code !== 0 && !text
-        ? `\nCommand exited with status ${String(code)}.`
-        : '')
+    const notes = [
+      stopNote,
+      leftover
+        ? 'Background descendants were stopped; task commands must remain foreground.'
+        : undefined,
+      // a stopped command's own status only says that it was stopped
+      stopNote ? undefined : exitNote(exit),
+    ].filter((note) => note !== undefined)
     return {
-      ok: code === 0 && !cancelled && !leftover,
-      output: sanitizeUntrustedText(result).slice(-OUTPUT_LIMIT),
+      ok: exit.code === 0 && notes.length === 0,
+      output: sanitizeUntrustedText(
+        [output.toString(), ...notes].join('\n')
+      ).slice(-OUTPUT_LIMIT),
     }
   }
   finally
   {
-    if (timer) clearTimeout(timer)
-    options.signal?.removeEventListener('abort', requestStop)
+    clearStopWatch()
     child.stdin.end()
     if (owner)
     {

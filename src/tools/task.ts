@@ -2,6 +2,7 @@
 // delegate a bounded read-only research job to a fresh-context subagent
 
 import type { Tool, ToolResult } from './tool.js'
+import { excerpt } from '../utils/ellipsize.js'
 import { getSubagentRunner } from './subagent.js'
 
 export const taskTool: Tool = {
@@ -14,7 +15,9 @@ export const taskTool: Tool = {
     "the subagent's final report.",
   display: {
     label: 'Task',
-    summarize: (args) => String(args.description ?? ''),
+    summarize: (args) =>
+      String(args.description ?? '').trim() ||
+      excerpt(String(args.prompt ?? ''), 60),
   },
   parameters: {
     type: 'object',
@@ -48,10 +51,12 @@ export const taskTool: Tool = {
 
     // forward the run's abort signal so Escape interrupts the subagent
     const result = await runner(prompt, context?.signal)
-    if (result.error)
-    {
-      return { output: result.text, error: result.error }
-    }
+    const error =
+      result.error ??
+      (result.aborted || context?.signal?.aborted
+        ? 'Subagent task interrupted'
+        : undefined)
+    if (error) return { output: result.text, error }
     return { output: result.text || '(subagent returned no output)' }
   },
 }

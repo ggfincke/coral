@@ -25,7 +25,7 @@ fit together is in [`docs/architecture.md`](docs/architecture.md).
 - A running [Ollama](https://ollama.com/) server
 - At least one model already pulled into Ollama
 - [ripgrep](https://github.com/BurntSushi/ripgrep) (`rg`) for the `grep` and
-  `glob` tools
+  `glob` tools, and to list files for `@` and search outside a git repository
 - Optional: the executable or container runtime required by any MCP server you
   configure
 - Optional: `nomic-embed-text` (or another configured Ollama embedding model)
@@ -45,19 +45,28 @@ npm install
 npm run dev
 ```
 
-The startup picker lists models already installed in Ollama. Pass one directly
-when you do not want the picker:
+The checkout itself is the workspace unless you pass another project:
+
+```bash
+npm run dev -- -C /path/to/project
+```
+
+The startup picker lists the chat models installed in Ollama, plus hosted ones
+when a provider key is set. Pass one directly when you do not want the picker:
 
 ```bash
 npm run dev -- --model gemma4:31b-mlx
 ```
 
-To run the compiled CLI:
+To get the `coral` command used in the rest of this README, build and link it
+once. Then run `coral` from any project directory:
 
 ```bash
 npm run build
-npm start
+npm link
 ```
+
+Without the link, `npm start -- -C /path/to/project` runs the compiled CLI.
 
 For semantic search, pull the default embedding model once:
 
@@ -76,7 +85,7 @@ ollama pull nomic-embed-text
 | `--no-think`            | Disable streamed reasoning requests                                                  |
 | `--yolo`                | Auto-approve gated calls; denies stay blocked; use exact pre-trusted MCP `yoloTools` |
 | `--resume`              | Resume the most recent usable session                                                |
-| `--session <id>`        | Resume one exact session ID                                                          |
+| `--session <id>`        | Resume an exact session ID or a unique start of one                                  |
 | `--sessions`            | List saved sessions and exit                                                         |
 | `--theme <name>`        | Select a color theme; `/theme` lists available names                                 |
 | `-h`, `--help`          | Show CLI help                                                                        |
@@ -106,8 +115,8 @@ The default `read-only` profile exposes file/search/code-intelligence tools plus
 Git status, diff, and log. `workspace-write` additionally exposes in-workspace
 write/edit tools and `bash`; it excludes Coral's task subagent and Git mutation
 tools. Every unexpected tool or MCP launch approval is rejected instead of
-opening an interactive prompt. MCP is off by default; `--mcp` admits only
-pre-trusted servers and exact dynamic tools configured as `always_allow`.
+opening an interactive prompt. MCP is off by default; `--mcp` starts only
+pre-trusted servers and runs only their tools configured as `always_allow`.
 `--no-mcp` remains available when an orchestrator wants to state that isolation
 requirement explicitly.
 
@@ -218,10 +227,10 @@ sandboxing and automatic integration are not included.
 
 ## Interactive use
 
-The header identifies the workspace, active model, and permission mode. Above
-the framed composer, separate rows show activity and elapsed time, the latest
-reported decode and prefill speeds, context usage, and cumulative session
-tokens. Statistics wrap onto additional rows in narrow terminals; unavailable
+The header identifies the workspace, active model, and permission mode. A
+status row above the message box shows activity and elapsed time. Below it are
+the latest reported decode and prefill speeds, context usage, and cumulative
+session tokens, then the keys that work right now. Statistics wrap onto additional rows in narrow terminals; unavailable
 measurements show a dash. `/status` includes the session ID and message count.
 
 - Type a normal prompt to start an agent turn.
@@ -233,8 +242,9 @@ measurements show a dash. `/status` includes the session ID and message count.
 - Interactive sessions refresh the file picker after file creation or deletion.
   When a recently read, attached, or edited workspace file changes on disk,
   Coral gives the model a bounded notice before its next request so it can
-  reread the file. Notices are temporary context and reset with the session;
-  they do not prevent concurrent edits or refresh the semantic index.
+  reread the file, and `write_file` refuses to overwrite it until then. Notices
+  are temporary context and reset with the session; they do not refresh the
+  semantic index.
 - Press `Ctrl+P` to search commands and keybindings in the command palette.
 - Approval boxes show pending write/edit diffs when a preview is available.
 - In ask mode, the first or changed launch of each MCP server shows its full
@@ -242,79 +252,98 @@ measurements show a dash. `/status` includes the session ID and message count.
   Yolo never opens or persists launch trust; commission the identity in ask
   first.
 - Press `Ctrl+C` or `Esc` during a run to interrupt it. While idle, `Ctrl+C`
-  exits and pressing `Esc` twice opens the fork picker. Forking saves the original conversation and restores the selected prompt in a fresh session; files and todos stay current.
+  exits, asking again first if a draft or a held queue would be lost, and pressing `Esc` twice opens the fork picker. Forking saves the original conversation and restores the selected prompt in a fresh session; files and todos stay current.
 - Submit during a run to queue a follow-up. Coral sends it after the active
-  turn succeeds. Interruptions and failures pause the queue until `/queue resume`; `/queue` lists controls. `Meta+Backspace` pauses and restores the newest entry for editing.
+  turn succeeds. Interruptions and failures hold the waiting messages until `/queue resume`; `/queue` lists controls. `Alt+Backspace` restores the newest entry for editing and pauses the rest. On macOS, `Alt` is the Option key; Terminal and iTerm2 need "Use Option as Meta key" for it.
 - The composer follows the cursor through up to eight wrapped draft rows.
   Resizing preserves the draft; if the controls and statistics cannot fit,
   Coral asks you to enlarge the terminal before accepting further input.
-- Pastes up to 1,000 characters stay inline; larger pastes collapse. Multiline and large pastes require two Enters to send, even after editing.
-  `Ctrl+J` or `Meta+Enter` inserts a newline; `Shift+Enter` also works when the
-  terminal reports it distinctly. `Ctrl+G` opens the draft in `$VISUAL` or
-  `$EDITOR`, and `/vim` toggles modal editing.
+- Pastes up to 1,000 characters stay inline; larger pastes collapse to a label that is deleted as a whole. Multiline and large pastes require two Enters to send, even after editing.
+  `Ctrl+J` or `Alt+Enter` inserts a newline; `Shift+Enter` also works when the
+  terminal reports it distinctly; inside tmux that needs `extended-keys on`.
+  `Ctrl+G` opens the draft in `$VISUAL` or
+  `$EDITOR`, and `/vim` toggles modal editing. `Ctrl+_` undoes a draft edit and
+  `Alt+Z` redoes it. In Vim NORMAL, `Ctrl+R` redoes too, and history search
+  opens from INSERT.
 - Use `PageUp`/`PageDown` to move through the transcript. Up/Down move through visual draft rows and recall history only beyond the first/last row. Completion menus temporarily own arrows, Tab, Enter, and Esc.
 
 ### Slash commands
 
-| Command                                                   | Behavior                                                                |
-| --------------------------------------------------------- | ----------------------------------------------------------------------- |
-| `/help`                                                   | List commands and keybindings                                           |
-| `/clear` (`/reset`)                                       | Clear conversation history and the transcript                           |
-| `/compact`                                                | Summarize older conversation history to free context                    |
-| `/status`                                                 | Show model, session, token, context, permission, and Git branch info    |
-| `/mcp`                                                    | Show MCP config, launch, server, and available-tool status              |
-| `/skills`                                                 | Show skill winners and rejected name collisions                         |
-| `/model [name]`                                           | Open the model picker or switch to a named installed model              |
-| `/permissions [ask\|yolo]` (`/perm`, `/perms`)            | Show or change approval mode                                            |
-| `/verify [on\|off]`                                       | Toggle the post-edit read-only self-check                               |
-| `/theme [name]`                                           | List or switch color themes                                             |
-| `/undo`                                                   | Remove the latest live turn and safely revert captured edits            |
-| `/redo`                                                   | Restore the latest undone turn and captured edits                       |
-| `/diff`                                                   | Render staged and unstaged changes, then list untracked files           |
-| `/copy [code]`                                            | Copy the last response or its last fenced code block                    |
-| `/todo [clear]`                                           | Show or clear the model-maintained task list                            |
-| `/index [rebuild\|force]`                                 | Refresh the semantic code index; `rebuild` or `force` rebuilds it fully |
-| `/sessions [count]` (`/ls`)                               | List recent saved sessions                                              |
-| `/resume [id]`                                            | Resume by ID, or open the searchable session picker                     |
-| `/rename <title>`                                         | Rename the current saved session                                        |
-| `/new`                                                    | Save the current session and start a new conversation                   |
-| `/telemetry`                                              | Show local lifetime reliability counters per model                      |
-| `/exit` (`/quit`)                                         | Exit Coral                                                              |
-| `/export [file\|--file "path.md"] [--tools] [--thinking]` | Export Markdown to clipboard or a new workspace file                    |
-| `/raw [on\|off]`                                          | Switch to plain transcript output for native terminal selection         |
-| `/vim [on\|off]`                                          | Toggle modal editing in the composer                                    |
-| `/keybindings`                                            | Show effective keybinding overrides and configuration errors            |
+| Command                                                                    | Behavior                                                                |
+| -------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| `/help`                                                                    | List commands and keybindings                                           |
+| `/queue [pause\|resume\|edit <id>\|remove <id>\|clear]`                    | List or manage queued messages                                          |
+| `/clear` (`/reset`)                                                        | Clear conversation history and the transcript                           |
+| `/compact`                                                                 | Summarize older conversation history to free context                    |
+| `/status`                                                                  | Show model, session, token, context, permission, and Git branch info    |
+| `/mcp`                                                                     | Show MCP config, launch, server, and available-tool status              |
+| `/skills`                                                                  | Show skill winners, rejected name collisions, and skipped packages      |
+| `/model [name]`                                                            | Open the model picker or switch to a named installed model              |
+| `/permissions [ask\|yolo\|grants\|revoke <tool\|all>]` (`/perm`, `/perms`) | Show or change approval mode, or list and revoke "allow always" grants  |
+| `/verify [on\|off]`                                                        | Toggle the post-edit read-only self-check                               |
+| `/theme [name]`                                                            | List or switch color themes                                             |
+| `/keybindings`                                                             | Show effective keybinding overrides and configuration errors            |
+| `/undo`                                                                    | Remove the latest live turn and safely revert captured edits            |
+| `/redo`                                                                    | Restore the latest undone turn and captured edits                       |
+| `/diff`                                                                    | Render staged and unstaged changes, then list untracked files           |
+| `/copy [code]`                                                             | Copy the last response or its last fenced code block                    |
+| `/export [file\|--file "path.md"] [--tools] [--thinking]`                  | Export Markdown to clipboard or a new workspace file                    |
+| `/raw [on\|off]`                                                           | Switch to plain transcript output for native terminal selection         |
+| `/vim [on\|off]`                                                           | Toggle modal editing in the composer                                    |
+| `/todo [clear]`                                                            | Show or clear the model-maintained task list                            |
+| `/index [rebuild\|force]`                                                  | Refresh the semantic code index; `rebuild` or `force` rebuilds it fully |
+| `/sessions [count]` (`/ls`)                                                | List recent saved sessions                                              |
+| `/resume [id]`                                                             | Resume by ID, or open the searchable session picker                     |
+| `/rename <title>`                                                          | Rename the current saved session                                        |
+| `/new`                                                                     | Save the current session and start a new conversation                   |
+| `/jobs`                                                                    | Open the durable task panel                                             |
+| `/transcript`                                                              | Open the full-screen, searchable transcript                             |
+| `/telemetry`                                                               | Show local lifetime reliability counters per model                      |
+| `/exit` (`/quit`)                                                          | Exit Coral                                                              |
 
 ### Keybindings
 
-| Keys                   | Behavior                                          |
-| ---------------------- | ------------------------------------------------- |
-| `Ctrl+P`               | Open the command palette                          |
-| `Ctrl+Y`               | Toggle `ask` / `yolo` permission mode             |
-| `Ctrl+T`               | Toggle streamed reasoning visibility              |
-| `Ctrl+C`               | Interrupt a run, or exit while idle               |
-| `Esc`                  | Interrupt a run; twice while idle opens backtrack |
-| Up/Down                | Move visual rows; history at draft boundaries     |
-| PageUp/PageDown        | Page through the transcript                       |
-| `Ctrl+J`, `Meta+Enter` | Insert a newline                                  |
-| `Ctrl+R`               | Search prompt history                             |
-| `Ctrl+G`               | Edit the draft in an external editor              |
-| `Ctrl+V`               | Yank the most recently killed text                |
-| `Meta+Y`               | Cycle the previous yank through the kill ring     |
-| `Ctrl+O`               | Expand or collapse the targeted visible result    |
-| `Ctrl+Z`               | Suspend on Unix; use the shell's `fg` to resume   |
+| Keys                         | Behavior                                                         |
+| ---------------------------- | ---------------------------------------------------------------- |
+| `Ctrl+P`                     | Open the command palette                                         |
+| `Ctrl+Y`                     | Toggle `ask` / `yolo` permission mode                            |
+| `Ctrl+T`                     | Toggle streamed reasoning visibility                             |
+| `Ctrl+C`                     | Interrupt a run or model switch, or exit while idle              |
+| `Esc`                        | Interrupt a run; twice while idle opens backtrack                |
+| Up/Down                      | Move visual rows; history at draft boundaries                    |
+| `Ctrl+R`                     | Search prompt history (redo in Vim NORMAL)                       |
+| `Ctrl+J`, `Alt+Enter`        | Insert a newline                                                 |
+| `\` then `Enter`             | Continue the draft on a new line                                 |
+| `Ctrl+W`, `Ctrl+U`, `Ctrl+K` | Delete the word before the cursor, to line start, or to line end |
+| `Ctrl+V`                     | Yank the most recently killed text                               |
+| `Alt+Y`                      | Cycle the previous yank through the kill ring                    |
+| `Ctrl+_`, `Alt+Z`            | Undo or redo a draft edit                                        |
+| `Ctrl+O`                     | Expand or collapse the targeted visible result                   |
+| `Ctrl+G`                     | Edit the draft in an external editor                             |
+| `Ctrl+L`                     | Open the full-screen transcript                                  |
+| `Alt+Backspace`              | With an empty message box, edit the newest queued message        |
+| PageUp/PageDown              | Page through the transcript                                      |
+| `Alt+Up`, `Alt+Down`         | Move the transcript half a page                                  |
+| `Ctrl+Home`, `Ctrl+End`      | Jump to the top or bottom of the transcript                      |
+| `Ctrl+Z`                     | Suspend on Unix; use the shell's `fg` to resume                  |
 
 User keybinding overrides are an array of `{ "action": "open-editor",
 "chord": "ctrl+e" }` entries in `keybindings` in `~/.coral/prefs.json`
 (or `$CORAL_HOME/prefs.json`). Restart Coral after editing this file.
-`/keybindings` reports unsupported actions, reserved shortcuts, and conflicts.
+Hints, `/help`, and the command palette show your chords. `/keybindings` reports
+unsupported actions, reserved shortcuts, conflicts, and chords that would block
+typing, such as `shift+a`; Coral also lists them at startup.
 
-Completion and approval notifications are quiet while the terminal reports
-that it is focused. Terminals without focus reporting retain notifications;
-set `notifications` to `false` in the same preferences file to disable them.
+Completion, failure, and approval notifications are quiet while the terminal
+reports that it is focused. A turn you interrupt sends none. Inside tmux they
+need `set -g allow-passthrough on`, or `all` to also arrive from background
+windows. Terminals without focus reporting retain notifications; set
+`notifications` to `false` in the same preferences file to disable them.
 `CORAL_KITTY_KEYBOARD=1` enables the optional extended keyboard protocol,
-`CORAL_HYPERLINKS=1` enables file hyperlinks, and
+`CORAL_HYPERLINKS=1` enables file hyperlinks (never over ssh), and
 `CORAL_REDUCED_MOTION=1` disables animated shimmer and spinner frames.
+`NO_COLOR=1` turns off colors, bold, and dim text. See
+[Accessibility](docs/tui.md#accessibility).
 
 ## Agent capabilities
 
@@ -322,15 +351,17 @@ Coral exposes a small structured toolset to the model:
 
 - File reads, writes, surgical edits, directory listings, text search, and glob
   search
-- Git status, diff, log, add, commit, branch switching, and push
+- Git status, diff, log, add, commit, branch switching, and push; local models
+  get the last four only with `tools.localGitWrite`
 - Shell execution with bounded output, timeouts, and interrupt support
 - Semantic `search_code` over a local Ollama embedding index
 - On-demand `skill` instruction packs from `AGENTS_HOME/skills` and project
   skill directories
 - TypeScript/JavaScript `code_intel` for definitions, references, hover/type
-  information, and per-file diagnostics
+  information, and per-file diagnostics, when the project root has a
+  `tsconfig.json`, `jsconfig.json`, or `package.json`
 - A read-only `task` subagent for bounded research that should not consume the
-  parent conversation's context
+  parent conversation's context; local models get it only with `tools.localTask`
 - A persistent `todo_write` plan rendered in the TUI
 - Trusted, explicitly allowlisted MCP tools from local stdio server processes;
   MCP tools are namespaced as `mcp__<server>__<tool>`, executed serially, and
@@ -338,10 +369,11 @@ Coral exposes a small structured toolset to the model:
   budget, and never exposed to read-only subagents
 
 `code_intel` starts its bundled TypeScript language server only on first use,
-shares it with read-only subagents, and shuts it down when Coral disposes the
-owning Agent. It supports `.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`,
-and `.cjs`. Other languages, code actions, rename/refactor operations, and
-workspace-wide diagnostics are not part of the current MVP.
+shares it with read-only subagents, and shuts it down after 5 idle minutes or
+when Coral disposes the owning Agent. It supports `.ts`, `.tsx`, `.mts`, `.cts`,
+`.js`, `.jsx`, `.mjs`, and `.cjs`. Other languages, code actions,
+rename/refactor operations, and workspace-wide diagnostics are not part of the
+current MVP.
 
 ## Permissions and safety
 
@@ -392,7 +424,8 @@ paths outside the active workspace even when their normal policy is
 `always_allow`. Symlink paths that escape the workspace fail closed.
 
 Undo/redo verifies that the current file still matches Coral's recorded state
-before changing it. Session snapshots used by undo can duplicate edited file
+before changing it, and refuses a turn in which something else changed a file
+between two of Coral's edits. Session snapshots used by undo can duplicate edited file
 contents, including secrets, under `~/.coral/sessions/` (or `CORAL_HOME`). Treat
 that directory with the same care as the workspace.
 
@@ -400,10 +433,10 @@ that directory with the same care as the workspace.
 
 Coral reads JSON configuration from two places:
 
-- `~/.coral.json`: user-level permission defaults, MCP server definitions, and
-  context limits
-- `<workspace>/.coral.json`: project permissions plus retrieval, context, and
-  verification settings
+- `~/.coral.json`: user-level permission defaults, MCP server definitions,
+  context limits, and `tools`, `providers`, `ollama`, and `skills` settings
+- `<workspace>/.coral.json`: project permissions plus tools, retrieval, context,
+  and verification settings
 
 Project permission settings may tighten user/default policy but cannot loosen
 it. For example, a cloned project may deny `bash`, but it cannot silently make a
@@ -484,11 +517,11 @@ launch through `<workspace>/.coral.json`.
         ],
         "enabledTools": ["get_me", "get_file_contents", "pull_request_read"],
         "yoloTools": ["get_me", "get_file_contents"],
-        "passEnv": [
-          "GITHUB_PERSONAL_ACCESS_TOKEN",
-          "GITHUB_READ_ONLY",
-          "GITHUB_TOOLS"
-        ],
+        "env": {
+          "GITHUB_READ_ONLY": "1",
+          "GITHUB_TOOLS": "get_me,get_file_contents,pull_request_read"
+        },
+        "passEnv": ["GITHUB_PERSONAL_ACCESS_TOKEN"],
         "startupTimeoutMs": 30000,
         "toolTimeoutMs": 60000
       }
@@ -500,13 +533,11 @@ launch through `<workspace>/.coral.json`.
 }
 ```
 
-Set the values in the environment that starts Coral; do not put secret values
-in the JSON file:
+Set secrets in the environment that starts Coral; `env` in the JSON file is only
+for values that anyone may see:
 
 ```bash
 export GITHUB_PERSONAL_ACCESS_TOKEN="$(gh auth token)"
-export GITHUB_READ_ONLY=1
-export GITHUB_TOOLS=get_me,get_file_contents,pull_request_read
 npm run dev
 ```
 
@@ -527,6 +558,7 @@ Server fields:
 | `args`             | Ordered argument array; defaults to `[]`; maximum 64 items                                                                                     |
 | `enabledTools`     | Required exact names using 1–128 letters, digits, `_`, or `-`; wildcards are rejected                                                          |
 | `yoloTools`        | Optional exact unique subset of `enabledTools`; defaults to `[]`, which prevents that server from starting in yolo                             |
+| `env`              | Optional literal values that are not secret, up to 32; shown by `/mcp` and in the launch prompt; no name may also be in `passEnv`              |
 | `passEnv`          | Environment-variable names to forward; values are read at launch and never shown by `/mcp`                                                     |
 | `startupTimeoutMs` | Total server startup/discovery timeout; default 10,000; allowed range 1,000–60,000                                                             |
 | `toolTimeoutMs`    | Per-call timeout; default 60,000; allowed range 1,000–600,000                                                                                  |
@@ -544,12 +576,13 @@ fresh manager or session.
 
 On first use, Coral resolves the executable to its real path and asks you to
 approve the alias, configured command, resolved executable, complete ordered
-arguments, neutral home-directory working directory, environment names,
-enabled tools, yolo-eligible tools, and SHA-256 launch fingerprint. Approvals
-are stored as per-alias records under `CORAL_HOME/mcp-trust.d/`. A nonempty `yoloTools` list is
-fingerprinted, so adding, widening, narrowing, or removing yolo authority
-requires ask-mode approval again. Missing or empty `yoloTools` is omitted from
-the hash so unchanged v0.13 ask-only trust records stay valid. The fingerprint
+arguments, neutral home-directory working directory, `env` values, forwarded
+environment names, enabled tools, yolo-eligible tools, and SHA-256 launch fingerprint. Approvals
+are stored as one record per approved launch under `CORAL_HOME/mcp-trust.d/`. A
+nonempty `yoloTools` list is fingerprinted, so adding, widening, narrowing, or
+removing yolo authority requires ask-mode approval again unless that exact
+launch was approved before. The same goes for `env`. When either is missing or
+empty it is omitted from the hash, so older trust records stay valid. The fingerprint
 does not hash executable contents or resolve a mutable container tag, so an
 update at the same path or tag does not trigger reapproval.
 
@@ -602,14 +635,17 @@ By default Coral stores:
 | Path                                              | Contents                                                               |
 | ------------------------------------------------- | ---------------------------------------------------------------------- |
 | `~/.coral/sessions/*.json`                        | Authoritative saved conversations, todos, and bounded undo/redo        |
+| `~/.coral/sessions/leases.sqlite`                 | Which sessions an ACP client holds, and the session write lock         |
 | `~/.coral/history.jsonl`                          | Append-only prompt history; navigation loads the newest 500 valid rows |
 | `~/.coral/prefs.json`                             | Mutable UI preferences such as the selected theme                      |
 | `~/.coral/telemetry.d/`                           | Immutable per-Agent-lifetime counter deltas                            |
 | `~/.coral/eval-telemetry.d/`                      | Optional immutable eval counter deltas                                 |
-| `~/.coral/retrieval/v2/spaces/*.chunks-v2.sqlite` | Semantic indexes isolated by embedding space and chunker version       |
+| `~/.coral/eval-runs/`                             | Finished reps of an eval run in progress                               |
+| `~/.coral/retrieval/v2/spaces/*.chunks-v3.sqlite` | Semantic indexes isolated by embedding space and chunker version       |
 | `~/.coral/retrieval/index.sqlite`                 | Preserved legacy retrieval cache; current Coral does not open it       |
-| `~/.coral/mcp-trust.d/<alias>.json`               | Atomic per-alias MCP launch approval records                           |
+| `~/.coral/mcp-trust.d/<alias>.<fingerprint>.json` | Atomic MCP launch approval records, one per approved launch            |
 | `~/.coral/calibration.d/*.json`                   | Context-window measurements, one file per model and server             |
+| `~/.coral/tool-grants.d/<sha256>.json`            | One persistent grant per tool and workspace                            |
 | `~/.coral/jobs/<id>/`                             | Durable task records, events, checkpoints, command output, worktree    |
 
 Personal skills live under `AGENTS_HOME/skills` (default
@@ -619,7 +655,7 @@ Those user-owned paths are not relocated by `CORAL_HOME`.
 `CORAL_HOME` relocates every path in this table. The separate read-only user
 configuration remains `~/.coral.json`.
 
-Durable tasks also keep a private control directory at
+Durable tasks also keep a private directory for the control socket at
 `/tmp/coral-jobs-<uid>-<hash>/`, a locked worktree for each task in the source
 repository's worktree list, and a `coral/job-<id>` branch. Coral retains all of
 these after a task settles. See [Durable coding tasks](docs/jobs.md).
@@ -631,11 +667,12 @@ processes coexist; the next search or `/index` builds the new cache.
 Multiple Coral processes may share one `CORAL_HOME`. Atomic replacements use
 private unique temporary files. Session discovery scans the authoritative
 session files, so a stale legacy `sessions/index.json` cannot hide a session;
-concurrent saves of the same session ID are complete-file last-writer-wins and
-do not merge divergent conversations. Telemetry deltas and per-alias trust
-records avoid unrelated lost updates. Preferences remain whole-file
-last-writer-wins. History is not compacted during ordinary reads, so its file
-can grow beyond the 500 entries retained for navigation.
+two processes working on the same session ID are not merged; the second one to
+save continues under a new ID. A session that an ACP client holds cannot be
+opened, saved, or renamed by another process. Telemetry deltas and per-launch
+trust records avoid unrelated lost updates. Preferences remain whole-file last-writer-wins.
+History is not compacted during ordinary reads, so its file can grow beyond the
+500 entries retained for navigation.
 
 Retrieval databases use a bounded SQLite wait and WAL transactions when two
 processes index the same workspace and embedding space. Coral preserves old and
@@ -643,9 +680,10 @@ superseded caches because deleting a database another process may still have
 open is unsafe. To clear them, first close every Coral process, then remove the
 desired files under `CORAL_HOME/retrieval/`; they are reproducible caches.
 
-Coral does not upload these files or emit remote telemetry. If you set `--host`
-to a non-local Ollama server, prompts, attached files, tool results, and
-conversation context are sent to that configured server. If you enable MCP,
+Coral does not upload these files or emit remote telemetry. If you use a hosted
+`anthropic/<id>` or `openai/<id>` model, prompts, attached files, tool results,
+and conversation context are sent to that provider. If you set `--host` to a
+non-local Ollama server, they are sent to that server. If you enable MCP,
 Coral sends model-generated MCP arguments to the trusted subprocess and returns
 its results to the model, so any remote service used by that subprocess becomes
 an additional data boundary.

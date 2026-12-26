@@ -84,8 +84,8 @@ export interface CalibrationAccuracy
   // ACCURACY_WORKLOAD_VERSION of the questions behind these scores
   workloadVersion: number
   scores: CalibrationScore[]
-  // largest window that kept its accuracy, set only when aggressive had to
-  // step down; no profile picks a window above it
+  // highest checked window that kept its accuracy, set only when aggressive had
+  // to step down; no profile picks a window above it
   capWindow?: number
 }
 
@@ -114,6 +114,8 @@ export interface CalibrationRecord extends CalibrationConditions
   measuredAt: string
   trials: CalibrationTrial[]
   accuracy?: CalibrationAccuracy
+  // why the answers at the aggressive window were not checked
+  accuracySkipped?: string
 }
 
 export type CalibrationCheck =
@@ -147,6 +149,28 @@ export function isFilledTrial(trial: CalibrationTrial): boolean
   )
 }
 
+// windows whose every full prompt finished inside a profile's limit. a window
+// can be filled twice, & one miss outweighs an earlier pass
+export function passingWindows(
+  trials: readonly CalibrationTrial[],
+  memoryKind: MemoryKind,
+  profile: ContextProfile
+): number[]
+{
+  const passes = new Map<number, boolean>()
+  for (const trial of trials)
+  {
+    if (trial.kind !== 'confirm') continue
+    const pass =
+      isFilledTrial(trial) && trialMeetsProfile(trial, memoryKind, profile)
+    passes.set(trial.window, pass && (passes.get(trial.window) ?? true))
+  }
+  return [...passes]
+    .filter(([, pass]) => pass)
+    .map(([window]) => window)
+    .sort((left, right) => left - right)
+}
+
 // pick the largest confirmed window inside each profile's limit, or undefined
 // when none passes aggressive. each limit contains the stricter ones, so
 // starting from the smallest passing window keeps safe <= default <= aggressive
@@ -157,14 +181,9 @@ export function selectCalibratedWindows(
 ): CalibratedWindows | undefined
 {
   const passing = (profile: ContextProfile) =>
-    trials
-      .filter(
-        (trial) =>
-          isFilledTrial(trial) &&
-          trial.window <= capWindow &&
-          trialMeetsProfile(trial, memoryKind, profile)
-      )
-      .map((trial) => trial.window)
+    passingWindows(trials, memoryKind, profile).filter(
+      (window) => window <= capWindow
+    )
   const usable = passing('aggressive')
   if (usable.length === 0) return undefined
   const smallest = usable.reduce((low, window) => Math.min(low, window))
@@ -188,6 +207,13 @@ export function checkCalibration(
   const mismatch = conditionMismatch(record, current)
   if (mismatch) return { status: 'ignored', reason: mismatch }
 
+  if (!record.machine.gpu || !current.machine.gpu)
+  {
+    return {
+      status: 'stale',
+      reason: `the ${record.machine.platform === 'darwin' ? 'Mac chip' : 'GPU'} is unknown`,
+    }
+  }
   if (!record.ollamaVersion || !current.ollamaVersion)
     return { status: 'stale', reason: 'the Ollama version is unknown' }
   if (record.ollamaVersion !== current.ollamaVersion)
@@ -212,7 +238,9 @@ function conditionMismatch(
   const now = current.machine
   if (was.platform !== now.platform || was.arch !== now.arch)
     return 'the operating system or CPU type changed'
-  if (was.memoryKind !== now.memoryKind || was.gpu !== now.gpu)
+  // a name that could not be read is no proof of other hardware
+  const otherGpu = was.gpu && now.gpu && was.gpu !== now.gpu
+  if (was.memoryKind !== now.memoryKind || otherGpu)
     return `the ${was.platform === 'darwin' ? 'Mac chip' : 'GPU'} changed`
   if (was.memoryBytes !== now.memoryBytes)
     return `the amount of ${was.memoryKind === 'discrete' ? 'VRAM' : 'RAM'} changed`
@@ -235,6 +263,12 @@ function recordPath(digest: string, server: string): string
     .update(JSON.stringify({ digest, server }))
     .digest('hex')
   return coralHomePath('calibration.d', `${name}.json`)
+}
+
+// path to the stored record for one model on one host
+export function calibrationRecordPath(digest: string, host: string): string
+{
+  return recordPath(digest, normalizeOllamaHost(host))
 }
 
 // the record for this model on this server; a missing, corrupt, or
@@ -279,6 +313,7 @@ function parseRecord(value: unknown): CalibrationRecord | undefined
     typeof value.kvCacheType !== 'string' ||
     !isOptionalString(value.ollamaVersion) ||
     !isOptionalString(value.runner) ||
+    !isOptionalString(value.accuracySkipped) ||
     !isMachine(value.machine) ||
     !Array.isArray(value.trials) ||
     !value.trials.every(isTrial)

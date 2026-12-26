@@ -1,7 +1,11 @@
 // src/acp/events.ts
 // project Coral run callbacks into ordered ACP session updates
 
-import { completeCost, type SessionInsights } from './session-insights.js'
+import {
+  measuredPromptTokens,
+  completeCost,
+  type SessionInsights,
+} from './session-insights.js'
 import { randomUUID } from 'node:crypto'
 import { isAbsolute, resolve } from 'node:path'
 import type {
@@ -13,19 +17,32 @@ import type {
   Usage,
 } from '@agentclientprotocol/sdk/unstable'
 import { methods } from '@agentclientprotocol/sdk/unstable'
-import { SURFACE_MAX_ITERATIONS, type AgentEvents } from '../agent/contracts.js'
+import {
+  SURFACE_MAX_ITERATIONS,
+  type AgentEvents,
+  type ToolApprovalDecision,
+} from '../agent/contracts.js'
 import type {
   CompactionResult,
   CompactionStop,
 } from '../agent/state/compaction.js'
 import { sessionToolGrantFingerprint } from '../runtime/interactive-session.js'
+import { previewToolDiff } from '../tools/preview.js'
+import { formatWritePath } from '../shared/workspace-path.js'
 import { getBuiltInToolRegistration } from '../tools/catalog.js'
+import { describeCommit, describePush } from '../tools/git.js'
 import type { ToolCallPresentation } from '../tools/tool.js'
 import type { SessionCostSnapshot } from '../types/session-cost.js'
 import type { TodoItem } from '../types/todo.js'
-import { truncateToLineBoundary } from '../utils/truncate-output.js'
+import { ellipsize } from '../utils/ellipsize.js'
+import { tryParseJson } from '../utils/json.js'
+import {
+  capStoredOutput,
+  truncateToLineBoundary,
+} from '../utils/truncate-output.js'
 import {
   flattenUntrustedText,
+  revealUntrustedText,
   sanitizeUntrustedText,
   stringifyForDisplay,
 } from '../utils/untrusted-text.js'
@@ -36,6 +53,8 @@ import {
 } from './session-policy.js'
 
 const MAX_TOOL_OUTPUT_CHARS = 32_768
+const MAX_TOOL_INPUT_CHARS = MAX_TOOL_OUTPUT_CHARS
+const MAX_TOOL_INPUT_FIELD_CHARS = 4_000
 const MAX_TOOL_TITLE_CHARS = 240
 
 interface ActiveToolCall
@@ -106,36 +125,92 @@ function toolKind(name: string): ToolKind
 }
 
 // controls show escaped so the title never hides part of what will run
-function toolTitle(name: string, presentation?: ToolCallPresentation): string
+function fullToolTitle(
+  name: string,
+  presentation?: ToolCallPresentation
+): string
 {
   const label = presentation?.label || name
   const title = presentation?.summary
     ? `${label}: ${presentation.summary}`
     : label
-  return flattenUntrustedText(title).slice(0, MAX_TOOL_TITLE_CHARS)
+  return flattenUntrustedText(title)
 }
 
-function toolLocation(
+function toolTitle(name: string, presentation?: ToolCallPresentation): string
+{
+  return ellipsize(fullToolTitle(name, presentation), MAX_TOOL_TITLE_CHARS)
+}
+
+// the whole call as text when the title could not hold it; a command comes from
+// the raw argument because the summary has its own cap
+function permissionDetails(call: ActiveToolCall): string | undefined
+{
+  const title = fullToolTitle(call.name, call.presentation)
+  if (title.length <= MAX_TOOL_TITLE_CHARS) return undefined
+  return call.name === 'bash' && typeof call.args.command === 'string'
+    ? revealUntrustedText(call.args.command)
+    : title
+}
+
+// only tools that accept a workspace path argument emit ACP locations
+function toolLocations(
+  name: string,
   cwd: string,
   args: Record<string, unknown>
 ): Array<{ path: string }> | undefined
 {
-  const candidate = [args.path, args.file_path].find(
-    (value): value is string => typeof value === 'string' && value.length > 0
-  )
-  if (!candidate) return undefined
-  return [{ path: isAbsolute(candidate) ? candidate : resolve(cwd, candidate) }]
+  const rule = getBuiltInToolRegistration(name)?.workspacePath
+  if (!rule) return undefined
+  let value = args[rule.argument]
+  if (rule.argument === 'paths' && typeof value === 'string')
+  {
+    const parsed = tryParseJson(value)
+    if (Array.isArray(parsed)) value = parsed
+  }
+  const entries =
+    rule.argument === 'paths' ? (Array.isArray(value) ? value : []) : [value]
+  const seen = new Set<string>()
+  const locations: Array<{ path: string }> = []
+  for (const entry of entries)
+  {
+    if (typeof entry !== 'string' || entry.length === 0) continue
+    const resolved = isAbsolute(entry) ? entry : resolve(cwd, entry)
+    if (seen.has(resolved)) continue
+    seen.add(resolved)
+    locations.push({ path: resolved })
+  }
+  return locations.length > 0 ? locations : undefined
 }
+
+// room for truncation markers so bounded tool text stays within its cap
+const TRUNCATION_MARKER_RESERVE = 64
 
 function boundedToolOutput(output: string): string
 {
   const sanitized = sanitizeUntrustedText(output)
-  const truncated = truncateToLineBoundary(sanitized, MAX_TOOL_OUTPUT_CHARS)
-  if (!truncated.truncated) return truncated.head
+  if (sanitized.length <= MAX_TOOL_OUTPUT_CHARS) return sanitized
+  return capStoredOutput(
+    sanitized,
+    MAX_TOOL_OUTPUT_CHARS - TRUNCATION_MARKER_RESERVE
+  ).text
+}
+
+// a patch is only readable from its start, so it keeps the head
+function boundedDiff(diff: string): string
+{
+  const sanitized = sanitizeUntrustedText(diff)
+  if (sanitized.length <= MAX_TOOL_OUTPUT_CHARS) return sanitized
+  const truncated = truncateToLineBoundary(
+    sanitized,
+    MAX_TOOL_OUTPUT_CHARS - TRUNCATION_MARKER_RESERVE
+  )
   return `${truncated.head}\n\n[${truncated.omitted} characters omitted]`
 }
 
-function toolInput(call: ActiveToolCall): Record<string, unknown>
+type ToolInput = Pick<ActiveToolCall, 'name' | 'args'>
+
+function toolInput(call: ToolInput): Record<string, unknown>
 {
   return {
     toolName: call.name,
@@ -147,19 +222,64 @@ function toolInput(call: ActiveToolCall): Record<string, unknown>
   }
 }
 
+// bound tool_call notifications so large writes stay small; approvals stay whole
+function boundedToolInput(call: ToolInput): Record<string, unknown>
+{
+  const raw = toolInput(call)
+  const text = stringifyForDisplay(raw)
+  if (text.length <= MAX_TOOL_INPUT_CHARS) return raw
+  const shortened = JSON.parse(text, (_key, value: unknown) =>
+    typeof value === 'string'
+      ? capStoredOutput(value, MAX_TOOL_INPUT_FIELD_CHARS).text
+      : value
+  ) as Record<string, unknown>
+  const bounded = { ...shortened, truncated: true }
+  if (stringifyForDisplay(bounded).length <= MAX_TOOL_INPUT_CHARS)
+    return bounded
+  // many short values: show how the arguments start instead
+  return {
+    toolName: call.name,
+    truncated: true,
+    argumentsPreview: ellipsize(
+      stringifyForDisplay(call.args),
+      MAX_TOOL_INPUT_FIELD_CHARS,
+      '… [truncated]'
+    ),
+  }
+}
+
+export function buildPlanUpdate(todos: readonly TodoItem[]): SessionUpdate
+{
+  return {
+    sessionUpdate: 'plan',
+    entries: todos.map((todo) => ({
+      content: flattenUntrustedText(todo.content),
+      priority: 'medium',
+      status: todo.status,
+    })),
+  }
+}
+
 // a protected write is labelled in the title, as the TUI approval box does
 function permissionToolCall(
   call: ActiveToolCall,
-  protectedPath: boolean
+  protectedPath: boolean,
+  note?: string
 ): ToolCallUpdate
 {
   const title = toolTitle(call.name, call.presentation)
+  const text = [permissionDetails(call), note].filter(Boolean).join('\n\n')
   return {
     toolCallId: call.acpId,
     kind: toolKind(call.name),
     status: 'pending',
     title: protectedPath ? `Protected path: ${title}` : title,
     rawInput: toolInput(call),
+    ...(text
+      ? {
+          content: [{ type: 'content', content: { type: 'text', text } }],
+        }
+      : {}),
   }
 }
 
@@ -179,10 +299,13 @@ function trimNotice(
 ): ContentBlock[] | undefined
 {
   if (replacement?.type !== 'trimmed') return undefined
+  const reason = replacement.trimReason
   const text =
-    replacement.trimReason === 'message_limit'
+    reason === 'message_limit'
       ? 'Context trimmed to recent history (message limit reached)'
-      : 'Context trimmed to recent history (summarization unavailable)'
+      : reason === 'summary_too_large'
+        ? 'Context trimmed to recent history (summary would not fit)'
+        : 'Context trimmed to recent history (summarization unavailable)'
   return [{ type: 'text', text }]
 }
 
@@ -193,13 +316,14 @@ export class AcpEventProjection
   private assistantMessageId?: string
   private thoughtMessageId?: string
   private latestUsage?: Usage
+  private latestContextTokens?: number
   private promptInputTokens = 0
   private promptOutputTokens = 0
   private promptCachedReadTokens?: number
   private promptCachedWriteTokens?: number
   private agentError?: Error
   private openCompactionId?: string
-  // the newest history replacement the current operation reported
+  // latest history replacement in this operation, keeping its initial beforeTokens
   private replacement?: CompactionResult
   private settled = false
 
@@ -224,6 +348,22 @@ export class AcpEventProjection
     // observe failures immediately while retaining the rejection for drain
     void this.notificationTail.catch(() =>
     {})
+  }
+
+  private reportUsage(meta: Record<string, unknown> | undefined): void
+  {
+    const size = this.options.getContextWindow()
+    if (size <= 0) return
+    const used =
+      this.latestContextTokens ?? this.options.insights?.contextTokens() ?? 0
+    const cost = completeCost(this.options.getSessionCost?.())
+    this.enqueue({
+      sessionUpdate: 'usage_update',
+      used: Math.min(Math.max(used, 0), size),
+      size,
+      ...(cost ? { cost } : {}),
+      ...(meta ? { _meta: meta } : {}),
+    })
   }
 
   private resetMessageSegments(): void
@@ -259,28 +399,30 @@ export class AcpEventProjection
   // replacement may send it; a trim w/o a summary request has no start to reuse
   private endCompaction(stop: CompactionStop): void
   {
+    const replacement = this.replacement
+    const compactionId = this.openCompactionId
+    this.openCompactionId = undefined
+    this.replacement = undefined
     if (stop.status !== 'completed') this.options.insights?.record(stop.status)
     if (!this.options.supportsCompaction) return
     this.resetMessageSegments()
     const summary =
-      trimNotice(this.replacement) ??
-      (this.options.insights && this.replacement?.type === 'summarized'
+      trimNotice(replacement) ??
+      (this.options.insights && replacement?.type === 'summarized'
         ? [
             {
               type: 'text' as const,
-              text: `History summarized automatically (~${this.replacement.beforeTokens} to ~${this.replacement.afterTokens} tokens)`,
+              text: `History summarized automatically (~${replacement.beforeTokens} to ~${replacement.afterTokens} tokens)`,
             },
           ]
         : undefined)
     this.enqueue({
       sessionUpdate: 'compaction_update',
-      compactionId: this.openCompactionId ?? this.ids.next('compaction'),
+      compactionId: compactionId ?? this.ids.next('compaction'),
       status: stop.status,
       ...(summary ? { summary } : {}),
       ...(stop.status === 'failed' ? { error: stop.error } : {}),
     })
-    this.openCompactionId = undefined
-    this.replacement = undefined
   }
 
   // end a compaction the turn left open
@@ -302,7 +444,7 @@ export class AcpEventProjection
     callId: number | undefined,
     crossesWorkspace: boolean,
     protectedPath: boolean
-  ): Promise<boolean>
+  ): Promise<ToolApprovalDecision>
   {
     if (callId === undefined) return false
     const call = this.tools.get(callId)
@@ -335,9 +477,46 @@ export class AcpEventProjection
     {
       return true
     }
+    // the arguments alone may not say which branch a push lands on,
+    // what is staged for a commit, or which repo hooks will run
+    const note =
+      name === 'git_push'
+        ? await describePush(args, this.options.cwd)
+        : name === 'git_commit'
+          ? boundedToolOutput(
+              revealUntrustedText(await describeCommit(this.options.cwd))
+            )
+          : undefined
     await this.drain()
     if (!this.options.isCurrent()) return false
 
+    const preview =
+      name === 'write_file' || name === 'edit_file'
+        ? await previewToolDiff(name, args, {
+            cwd: this.options.cwd,
+            allowOutsideWorkspace: crossesWorkspace,
+          })
+        : null
+    if (!this.options.isCurrent()) return false
+    const target = preview?.resolvedPath
+    const approval =
+      preview?.beforeHash === undefined
+        ? true
+        : {
+            approved: true,
+            previewHash: preview.beforeHash,
+            previewResolvedPath: target ?? null,
+          }
+    const permission = permissionToolCall(
+      call,
+      protectedPath,
+      target ? formatWritePath(String(args.path), target) : note
+    )
+    if (target)
+      permission.locations = [
+        ...(toolLocations(name, this.options.cwd, args) ?? []),
+        { path: target },
+      ]
     const allowId = `${call.acpId}:allow-once`
     const alwaysId = `${call.acpId}:allow-always`
     const rejectId = `${call.acpId}:reject-once`
@@ -345,7 +524,7 @@ export class AcpEventProjection
       methods.client.session.requestPermission,
       {
         sessionId: this.options.sessionId,
-        toolCall: permissionToolCall(call, protectedPath),
+        toolCall: permission,
         options: [
           {
             optionId: allowId,
@@ -378,26 +557,20 @@ export class AcpEventProjection
     if (response.outcome.optionId === alwaysId && !protectedPath)
     {
       this.options.sessionToolGrants.add(grantKey)
-      return true
+      return approval
     }
-    return response.outcome.optionId === allowId
+    return response.outcome.optionId === allowId ? approval : false
   }
 
   private emitPlan(): void
   {
-    this.enqueue({
-      sessionUpdate: 'plan',
-      entries: this.options.getTodos().map((todo) => ({
-        content: flattenUntrustedText(todo.content),
-        priority: 'medium',
-        status: todo.status,
-      })),
-    })
+    this.enqueue(buildPlanUpdate(this.options.getTodos()))
   }
 
   events(): AgentEvents
   {
     return {
+      onRetryBoundary: () => this.resetMessageSegments(),
       onToken: (token) =>
       {
         this.thoughtMessageId = undefined
@@ -435,27 +608,69 @@ export class AcpEventProjection
           title: toolTitle(name, presentation),
           kind: toolKind(name),
           status: 'pending',
-          locations: toolLocation(this.options.cwd, args),
-          rawInput: toolInput(call),
+          locations: toolLocations(name, this.options.cwd, args),
+          rawInput: boundedToolInput(call),
         })
       },
-      onToolResult: (name, result, error, callId, diff) =>
+      onToolStart: (callId) =>
+      {
+        const call = this.tools.get(callId)
+        if (!call) return
+        this.enqueue({
+          sessionUpdate: 'tool_call_update',
+          toolCallId: call.acpId,
+          status: 'in_progress',
+        })
+      },
+      onToolSkipped: (name, args, _callId, error) =>
+      {
+        this.resetMessageSegments()
+        const output = boundedToolOutput(error)
+        this.enqueue({
+          sessionUpdate: 'tool_call',
+          toolCallId: this.ids.next('tool'),
+          title: toolTitle(name),
+          kind: toolKind(name),
+          status: 'failed',
+          rawInput: boundedToolInput({ name, args }),
+          content: [
+            { type: 'content', content: { type: 'text', text: output } },
+          ],
+          rawOutput: { output: '', error: output },
+        })
+      },
+      onToolResult: (name, result, error, callId, diff, details) =>
       {
         this.resetMessageSegments()
         const call = this.tools.get(callId)
         const toolCallId = call?.acpId ?? this.ids.next('tool')
-        const output = boundedToolOutput(error ? `${error}\n${result}` : result)
+        const target = details?.resolvedPath
+        const output = boundedToolOutput(
+          error ? (result ? `${error}\n${result}` : error) : result
+        )
         this.enqueue({
           sessionUpdate: 'tool_call_update',
           toolCallId,
           status: error ? 'failed' : 'completed',
+          ...(target && {
+            locations: [
+              ...(toolLocations(name, this.options.cwd, call?.args ?? {}) ??
+                []),
+              { path: target },
+            ],
+            title: toolTitle(name, {
+              label: call?.presentation?.label ?? name,
+              mcp: false,
+              summary: formatWritePath(String(call?.args.path ?? name), target),
+            }),
+          }),
           content: output
             ? [{ type: 'content', content: { type: 'text', text: output } }]
             : undefined,
           rawOutput: {
             output,
             ...(error ? { error: boundedToolOutput(error) } : {}),
-            ...(diff ? { diff: boundedToolOutput(diff) } : {}),
+            ...(diff ? { diff: boundedDiff(diff) } : {}),
           },
         })
         this.tools.delete(callId)
@@ -507,24 +722,23 @@ export class AcpEventProjection
             ? { cachedWriteTokens: this.promptCachedWriteTokens }
             : {}),
         }
-        const size = this.options.getContextWindow()
-        if (size <= 0) return
-        const cost = completeCost(this.options.getSessionCost?.())
-        const meta = this.options.insights?.observe(usage, this.latestUsage)
-        this.enqueue({
-          sessionUpdate: 'usage_update',
-          used: Math.min(Math.max(usage.contextTokens, 0), size),
-          size,
-          ...(cost ? { cost } : {}),
-          ...(meta ? { _meta: meta } : {}),
-        })
+        this.latestContextTokens =
+          measuredPromptTokens(usage) ?? usage.contextTokens
+        this.reportUsage(
+          this.options.insights?.observe(usage, this.latestUsage)
+        )
       },
       onCompactionStart: () => this.startCompaction(),
       // pruning keeps the client's instructions, so it is not reported
       onCompaction: (result) =>
       {
         this.options.insights?.record(result.type, result)
-        if (result.type !== 'pruned') this.replacement = result
+        if (result.type !== 'pruned')
+        {
+          this.replacement = this.replacement
+            ? { ...result, beforeTokens: this.replacement.beforeTokens }
+            : result
+        }
       },
       onCompactionStop: (stop) => this.endCompaction(stop),
       onDone: () =>
@@ -580,6 +794,8 @@ export class AcpEventProjection
     }
     this.tools.clear()
     this.closeOpenCompaction()
+    const lateCost = this.options.insights?.finishTurn(this.latestUsage)
+    if (lateCost) this.reportUsage(lateCost)
     this.settled = true
     await this.drain()
   }

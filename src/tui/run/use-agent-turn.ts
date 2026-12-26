@@ -11,8 +11,14 @@ import {
   type SetStateAction,
 } from 'react'
 import type { Agent } from '../../agent/agent.js'
-import type { AcceptedTurn, AgentEvents } from '../../agent/contracts.js'
+import { idleContext, requestContext } from './status-line.js'
+import type {
+  AcceptedTurn,
+  AgentEvents,
+  TokenUsage,
+} from '../../agent/contracts.js'
 import type { SessionData } from '../../session/types.js'
+import { formatWritePath } from '../../shared/workspace-path.js'
 import { previewToolDiff } from '../../tools/preview.js'
 import { pluralize } from '../../utils/pluralize.js'
 import { toErrorMessage } from '../../utils/errors.js'
@@ -29,6 +35,8 @@ import { style } from '../theme.js'
 import { buildRestoredBlocks } from '../transcript/restored-blocks.js'
 import { failPendingToolCalls } from '../transcript/transcript.js'
 import { capStoredOutput } from '../../utils/truncate-output.js'
+import { sanitizeUntrustedLine } from '../../utils/untrusted-text.js'
+import { sanitizeUntrustedText } from '../transcript/sanitize.js'
 import type {
   DiffBlock,
   OutputBlock,
@@ -41,6 +49,8 @@ import { useStreamBuffer, type StreamBuffer } from './use-stream-buffer.js'
 const FLUSH_INTERVAL = 32
 // silence threshold before the status line flags the stream as stalled
 const STALL_WARNING_MS = 3_000
+// poll cadence while waiting for tokens; skipped entirely in inactive stages
+const STALL_POLL_INTERVAL = 250
 
 const SPINNER_INTERVAL = 80
 
@@ -55,8 +65,12 @@ function useStalledFlag(
 ): boolean
 {
   const [stalled, setStalled] = useState(false)
+  const stageActive =
+    runStage === 'responding' ||
+    runStage === 'thinking' ||
+    runStage === 'waiting'
   // the interval reads these through a ref so a token flush or animation
-  // render never restarts it (a restart every <80 ms would starve the poll)
+  // render never restarts it (a restart every <250 ms would starve the poll)
   const latest = useRef({ lastTokenAt, waitStartedAt, promptActive })
   useEffect(() =>
   {
@@ -65,17 +79,24 @@ function useStalledFlag(
 
   useEffect(() =>
   {
-    const stageActive =
-      runStage === 'responding' ||
-      runStage === 'thinking' ||
-      runStage === 'waiting'
+    let cancelled = false
+    if (!stageActive)
+    {
+      // clear any latched flag once off the effect turn, then skip polling
+      queueMicrotask(() =>
+      {
+        if (!cancelled) setStalled(false)
+      })
+      return () =>
+      {
+        cancelled = true
+      }
+    }
 
-    // polled (never set synchronously) so the flag both latches and clears
-    // without cascading renders
-    const timer = setInterval(() =>
+    const check = () =>
     {
       const current = latest.current
-      if (!stageActive || current.promptActive)
+      if (current.promptActive)
       {
         setStalled(false)
         return
@@ -84,12 +105,22 @@ function useStalledFlag(
       const since =
         runStage === 'waiting' ? current.waitStartedAt : current.lastTokenAt
       setStalled(since !== null && Date.now() - since > STALL_WARNING_MS)
-    }, SPINNER_INTERVAL)
+    }
 
-    return () => clearInterval(timer)
-  }, [runStage])
+    queueMicrotask(() =>
+    {
+      if (!cancelled) check()
+    })
+    const timer = setInterval(check, STALL_POLL_INTERVAL)
 
-  return stalled
+    return () =>
+    {
+      cancelled = true
+      clearInterval(timer)
+    }
+  }, [runStage, stageActive])
+
+  return stageActive && !promptActive && stalled
 }
 
 type VerificationResult = Parameters<
@@ -105,7 +136,9 @@ function formatVerification(result: VerificationResult): string
   }
   if (result.status === 'fail')
   {
-    const reason = result.reason ?? 'change may not match the request'
+    const reason =
+      (result.reason ? sanitizeUntrustedLine(result.reason) : '') ||
+      'change may not match the request'
     return `${style('warning')(`⚠ self-check flagged ${label}`)}: ${reason}${
       result.retrying ? ' — asking the model to fix it' : ''
     }`
@@ -114,28 +147,43 @@ function formatVerification(result: VerificationResult): string
   if (result.errored)
   {
     // the Agent's reason repeats the label; keep only the error text
-    const detail = (result.reason ?? 'unknown error').replace(
-      /^self-check failed: /,
-      ''
-    )
+    const detail =
+      sanitizeUntrustedLine(
+        (result.reason ?? 'unknown error').replace(/^self-check failed: /, '')
+      ) || 'unknown error'
     return `${style('warning')('⚠ self-check errored')}, ${label} not reviewed: ${detail}`
   }
   return `self-check inconclusive — ${label} reviewed`
 }
 
-// a refused snapshot (one that would not load back) says so once; later
-// failures keep the generic line
+// a refused snapshot (one that would not load back) says so once; any other
+// failure names its cause, & a move to a new session names both
 function persistenceBlocks(completion: TurnCompletion): OutputBlock[]
 {
-  if (completion.persistence !== 'error') return []
-  return [
-    {
+  const blocks: OutputBlock[] = []
+  if (completion.copiedFrom && completion.session)
+  {
+    blocks.push({
+      type: 'system',
+      content: `Another Coral process changed session ${completion.copiedFrom}, so this conversation continues as session ${completion.session.id}. Both are saved.`,
+    })
+  }
+  for (const notice of completion.saveNotices ?? [])
+  {
+    blocks.push({ type: 'system', content: notice })
+  }
+  if (completion.persistence === 'error')
+  {
+    blocks.push({
       type: 'error',
       content: completion.saveRefused
         ? 'Session save refused: the conversation would not load back from disk, so the last good save is kept.'
-        : 'Session save failed; this turn may not be available after exit.',
-    },
-  ]
+        : completion.saveFailure
+          ? `Session save failed: ${completion.saveFailure}. This turn may not be available after exit.`
+          : 'Session save failed; this turn may not be available after exit.',
+    })
+  }
+  return blocks
 }
 
 export interface TokenUsageView
@@ -176,6 +224,8 @@ export interface RunAgentTurnOptions
   displayContent?: string
 }
 
+export type TurnOutcome = 'complete' | 'failed' | 'interrupted'
+
 export interface AgentTurnController
 {
   output: OutputBlock[]
@@ -193,6 +243,8 @@ export interface AgentTurnController
   rebuildTranscript: (agent?: Agent | null) => void
   run: (value: string, options: RunAgentTurnOptions) => Promise<void>
   isRunning: boolean
+  // how the last turn ended; null before the first one & while one runs
+  lastOutcome: TurnOutcome | null
   // true while tokens have stopped flowing past the stall threshold
   stalled: boolean
 }
@@ -218,22 +270,27 @@ export function useAgentTurn(
   } = options
   const {
     agent,
+    activeModel,
     activePrompt,
     acceptsEvent,
     beginOperation,
+    checkpointTurn,
     completeTurn,
     getSessionId,
+    isCurrentOperation,
     isYolo,
     requestPrompt,
     requestToolApproval,
     runOperation,
   } = session
+  // w/o an agent the model picker is up, & adopting one restores the session
   const [output, setOutput] = useState<OutputBlock[]>(() =>
-    initialSession
-      ? buildRestoredBlocks(initialSession.messages, initialSession.undo)
+    initialSession && agent
+      ? buildRestoredBlocks(initialSession.messages, initialSession.undo, agent)
       : []
   )
   const [runStage, setRunStage] = useState<RunStage>('idle')
+  const [lastOutcome, setLastOutcome] = useState<TurnOutcome | null>(null)
   const [transcriptEpoch, setTranscriptEpoch] = useState(0)
   const [waitStartedAt, setWaitStartedAt] = useState<number | null>(null)
   // read by prompt callbacks that resolve after the render that opened them
@@ -247,8 +304,28 @@ export function useAgentTurn(
     ...EMPTY_TOKEN_USAGE,
     context: agent?.getEstimatedTokens() ?? 0,
   }))
+  // an in-place /model switch keeps the same Agent & cumulative totals, while
+  // the prior model's speeds & measured context no longer apply
+  const [modelTrack, setModelTrack] = useState({ agent, model: activeModel })
+  if (modelTrack.agent !== agent || modelTrack.model !== activeModel)
+  {
+    const switchedInPlace =
+      modelTrack.agent === agent &&
+      agent !== null &&
+      modelTrack.model !== activeModel
+    setModelTrack({ agent, model: activeModel })
+    if (switchedInPlace)
+    {
+      setTokenUsage((previous) => ({
+        ...previous,
+        context: agent.getEstimatedTokens(),
+        contextEstimated: true,
+        lastPrefillTps: 0,
+        lastDecodeTps: 0,
+      }))
+    }
+  }
   const runStartTimeRef = useRef<number | null>(null)
-  const toolStartTimesRef = useRef<Map<number, number>>(new Map())
   const {
     streamBuf,
     appendText,
@@ -289,15 +366,17 @@ export function useAgentTurn(
     setRunStage('idle')
     setWaitStartedAt(null)
     runStartTimeRef.current = null
-    toolStartTimesRef.current.clear()
   }, [resetAnimation, resetStreamBuffer])
 
   const restoreSession = useCallback(
-    (restored: SessionData, estimatedTokens: number) =>
+    (restored: SessionData, target: Agent) =>
     {
-      setOutput(buildRestoredBlocks(restored.messages, restored.undo))
+      setOutput(buildRestoredBlocks(restored.messages, restored.undo, target))
       setTranscriptEpoch((epoch) => epoch + 1)
-      setTokenUsage({ ...EMPTY_TOKEN_USAGE, context: estimatedTokens })
+      setTokenUsage({
+        ...EMPTY_TOKEN_USAGE,
+        context: target.getEstimatedTokens(),
+      })
       resetRunState()
       scrollToLatest()
     },
@@ -323,23 +402,34 @@ export function useAgentTurn(
     [clearSession, resetTokenUsage, restoreSession]
   )
 
+  // the scroll position is left alone, so an automatic compaction does not
+  // move someone who is reading further up
+  const replaceTranscript = useCallback((target: Agent | null) =>
+  {
+    setOutput(
+      target
+        ? buildRestoredBlocks(
+            target.getMessages(),
+            target.getUndoStack(),
+            target
+          )
+        : []
+    )
+    setTranscriptEpoch((epoch) => epoch + 1)
+    setTokenUsage((previous) => ({
+      ...previous,
+      context: target?.getEstimatedTokens() ?? 0,
+      contextEstimated: true,
+    }))
+  }, [])
+
   const rebuildTranscript = useCallback(
     (target: Agent | null = agent) =>
     {
-      setOutput(
-        target
-          ? buildRestoredBlocks(target.getMessages(), target.getUndoStack())
-          : []
-      )
-      setTranscriptEpoch((epoch) => epoch + 1)
-      setTokenUsage((previous) => ({
-        ...previous,
-        context: target?.getEstimatedTokens() ?? 0,
-        contextEstimated: true,
-      }))
+      replaceTranscript(target)
       scrollToLatest()
     },
-    [agent, scrollToLatest]
+    [agent, replaceTranscript, scrollToLatest]
   )
 
   useEffect(() =>
@@ -377,6 +467,8 @@ export function useAgentTurn(
       const runAgent = operation.agent
       const presentedContent = runOptions.displayContent ?? value
       let acceptedTurn: AcceptedTurn | null = null
+      // only needed if the turn fails before a started call reports its result
+      const runningTools = new Map<number, number>()
 
       const completeFailedTurn = (message: string) =>
       {
@@ -385,9 +477,15 @@ export function useAgentTurn(
         if (acceptedTurn) runAgent.releaseAcceptedTurn(acceptedTurn)
         const completion = completeTurn(operation)
         if (!completion.accepted) return
+        setLastOutcome(completion.aborted ? 'interrupted' : 'failed')
+        setTokenUsage((previous) => ({
+          ...previous,
+          context: runAgent.getEstimatedTokens(),
+          contextEstimated: true,
+        }))
         onInterrupted()
         const pendingBlocks = consumeBufferedBlocks()
-        const toolStarts = new Map(toolStartTimesRef.current)
+        const toolStarts = new Map(runningTools)
         const finishedAt = Date.now()
         setOutput((previous) => [
           ...failPendingToolCalls(previous, toolStarts, finishedAt),
@@ -412,6 +510,22 @@ export function useAgentTurn(
         return
       }
       const turn = acceptedTurn
+      // the loop the user declined to continue; the run then ends w/o an abort
+      let declinedLoop: string | null = null
+      let answered = false
+      let summaryFailureShown = false
+
+      // reserving room for tools can replace history several times before the
+      // streamed reply belongs to it. keep that reply across those rebuilds
+      let unstoredReply: OutputBlock[] = []
+      const flushReply = (notice?: string, rebuilt = false) =>
+      {
+        const pending = consumeBufferedBlocks()
+        unstoredReply.push(...pending)
+        const blocks = rebuilt ? [...unstoredReply] : pending
+        if (notice) blocks.push({ type: 'system', content: notice })
+        if (blocks.length) setOutput((previous) => [...previous, ...blocks])
+      }
 
       // a settled launch or doom prompt hands a live turn back to prefill
       // (a declined doom prompt ends it right after), so the wait indicator
@@ -425,6 +539,9 @@ export function useAgentTurn(
         return settlementApproved(settlement)
       }
 
+      // the turn is admitted, so clear now: the work below first waits for a
+      // title request, & a later clear would take newly typed words w/ it
+      if (!runOptions.preserveInput) clearInput()
       const task = runOperation(operation, async () =>
       {
         // prompt history is a convenience; a full or read-only disk must not
@@ -442,7 +559,6 @@ export function useAgentTurn(
           }
         }
 
-        if (!runOptions.preserveInput) clearInput()
         scrollToLatest()
         setOutput((previous) => [
           ...previous,
@@ -451,253 +567,370 @@ export function useAgentTurn(
             ? [{ type: 'system' as const, content: historyError }]
             : []),
         ])
+        setLastOutcome(null)
         setRunStage('waiting')
         runStartTimeRef.current = Date.now()
         beginWait()
         resetStreamBuffer()
 
-        await runAgent.runAcceptedTurn(
-          turn,
+        let latestUsage: TokenUsage | undefined
+        let answerUsage: TokenUsage | undefined
+        const events: AgentEvents = {
+          onAttachments(expansion)
           {
-            onAttachments(expansion)
+            if (!acceptsEvent(operation)) return
+            const notice = formatMentionNotice(expansion)
+            if (notice)
             {
-              if (!acceptsEvent(operation)) return
-              const notice = formatMentionNotice(expansion)
-              if (notice)
+              setOutput((previous) => [
+                ...previous,
+                { type: 'system', content: notice },
+              ])
+            }
+          },
+          onThinking(thinking)
+          {
+            if (!acceptsEvent(operation)) return
+            stopWaiting()
+            setRunStage('thinking')
+            appendThinking(thinking)
+          },
+          onToken(token)
+          {
+            if (!acceptsEvent(operation)) return
+            stopWaiting()
+            setRunStage('responding')
+            appendText(token)
+          },
+          onRetryBoundary()
+          {
+            if (!acceptsEvent(operation)) return
+            flushReply()
+            unstoredReply = []
+            setRunStage('waiting')
+            beginWait()
+          },
+          onAnswer()
+          {
+            if (acceptsEvent(operation))
+            {
+              answered = true
+              answerUsage = latestUsage
+            }
+          },
+          onToolCall(name, args, callId, presentation)
+          {
+            if (!acceptsEvent(operation)) return
+            stopWaiting()
+            const pendingBlocks = consumeBufferedBlocks()
+            setRunStage(`tool:${presentation?.label ?? name}`)
+            unstoredReply = []
+            setOutput((previous) => [
+              ...previous,
+              ...pendingBlocks,
               {
-                setOutput((previous) => [
-                  ...previous,
-                  { type: 'system', content: notice },
-                ])
+                type: 'tool_call',
+                toolName: name,
+                args,
+                callId,
+                display: presentation,
+              } satisfies ToolCallBlock,
+            ])
+          },
+          onToolStart(callId)
+          {
+            if (acceptsEvent(operation)) runningTools.set(callId, Date.now())
+          },
+          onToolSkipped(name, args, callId, error)
+          {
+            if (!isCurrentOperation(operation)) return
+            const pendingBlocks = consumeBufferedBlocks()
+            const display = runAgent.presentToolCall(name, args)
+            setOutput((previous) => [
+              ...previous,
+              ...pendingBlocks,
+              {
+                type: 'tool_call',
+                toolName: name,
+                args,
+                callId,
+                display,
+                status: 'error',
+              },
+              {
+                type: 'tool_result',
+                toolName: name,
+                callId,
+                content: error,
+                isError: true,
+              },
+            ])
+          },
+          async onToolApproval(
+            name,
+            args,
+            presentation,
+            _callId,
+            promoted,
+            protectedPath
+          )
+          {
+            if (!acceptsEvent(operation)) return false
+            if (isYolo()) return true
+            // an outside-workspace write still shows its content before
+            // the user approves it
+            const preview = await previewToolDiff(name, args, {
+              cwd: runAgent.getCwd(),
+              allowOutsideWorkspace: promoted === true,
+            })
+            if (!acceptsEvent(operation)) return false
+            const decision = await requestToolApproval(operation, {
+              toolName: name,
+              args,
+              diff: preview?.kind === 'diff' ? preview.diff : undefined,
+              previewMessage:
+                preview?.kind === 'message' ? preview.message : undefined,
+              previewOmitted:
+                preview?.kind === 'message' && preview.omitted === true,
+              resolvedPath: preview?.resolvedPath,
+              presentation,
+              promoted: promoted === true,
+              protectedPath: protectedPath === true,
+            })
+            // the yes counts for the file as previewed; a change since is refused
+            return decision === true && preview?.beforeHash !== undefined
+              ? {
+                  approved: true,
+                  previewHash: preview.beforeHash,
+                  previewResolvedPath: preview.resolvedPath ?? null,
+                }
+              : decision
+          },
+          onMcpNotice(notices)
+          {
+            if (!acceptsEvent(operation) || notices.length === 0) return
+            setOutput((previous) => [
+              ...previous,
+              { type: 'system', content: notices.join('\n') },
+            ])
+          },
+          onMcpLaunchApproval(request)
+          {
+            if (!acceptsEvent(operation)) return Promise.resolve(false)
+            // yolo may use only launch identities commissioned in ask mode
+            if (isYolo()) return Promise.resolve(false)
+            stopWaiting()
+            return requestPrompt(operation, { kind: 'mcp', request }).then(
+              resumeWaiting
+            )
+          },
+          onDoomLoop(message)
+          {
+            if (!acceptsEvent(operation)) return Promise.resolve(false)
+            stopWaiting()
+            return requestPrompt(operation, { kind: 'doom', message }).then(
+              (settlement) =>
+              {
+                const approved = resumeWaiting(settlement)
+                if (!approved && acceptsEvent(operation)) declinedLoop = message
+                return approved
               }
-            },
-            onThinking(thinking)
+            )
+          },
+          onVerification(result)
+          {
+            if (!acceptsEvent(operation)) return
+            flushReply(formatVerification(result))
+          },
+          onToolResult(name, result, error, callId, diff, details)
+          {
+            // an interrupted tool still reports what it did before it stopped
+            if (!isCurrentOperation(operation)) return
+            runningTools.delete(callId)
+            if (acceptsEvent(operation))
             {
-              if (!acceptsEvent(operation)) return
-              stopWaiting()
-              setRunStage('thinking')
-              appendThinking(thinking)
-            },
-            onToken(token)
+              setRunStage('waiting')
+              beginWait()
+            }
+            setOutput((previous) =>
             {
-              if (!acceptsEvent(operation)) return
-              stopWaiting()
-              setRunStage('responding')
-              appendText(token)
-            },
-            onToolCall(name, args, callId, presentation)
+              const next = [...previous]
+              for (let index = next.length - 1; index >= 0; index--)
+              {
+                const block = next[index]!
+                if (
+                  block.type === 'tool_call' &&
+                  block.callId === callId &&
+                  !block.status
+                )
+                {
+                  next[index] = {
+                    ...block,
+                    status: error ? 'error' : 'success',
+                    duration: details?.durationMs,
+                    ...(details?.resolvedPath && {
+                      display: {
+                        label: block.display?.label ?? name,
+                        mcp: false,
+                        summary: formatWritePath(
+                          String(block.args.path),
+                          details.resolvedPath
+                        ),
+                      },
+                    }),
+                  }
+                  break
+                }
+              }
+
+              if (error)
+              {
+                next.push({
+                  type: 'tool_result',
+                  toolName: name,
+                  callId,
+                  content: failedToolResultText(error, result),
+                  isError: true,
+                })
+              }
+              else if (diff)
+              {
+                next.push({
+                  type: 'diff',
+                  callId,
+                  unified: diff,
+                } satisfies DiffBlock)
+              }
+              else if (result)
+              {
+                // blocks keep the full (bounded) result; collapse is a
+                // render-time decision so ctrl+o can reach the rest
+                next.push({
+                  type: 'tool_result',
+                  toolName: name,
+                  callId,
+                  content: capStoredOutput(result).text,
+                })
+              }
+              return next
+            })
+          },
+          onToolRound()
+          {
+            checkpointTurn(operation)
+          },
+          onUsage(usage)
+          {
+            latestUsage = usage
+            if (!acceptsEvent(operation)) return
+            const prefillTps = computeTokensPerSecond(
+              usage.promptTokens,
+              usage.promptEvalDurationNs
+            )
+            const decodeTps = computeTokensPerSecond(
+              usage.completionTokens,
+              usage.evalDurationNs
+            )
+            setTokenUsage((previous) => ({
+              prompt: usage.totalPromptTokens,
+              completion: usage.totalCompletionTokens,
+              ...requestContext(usage),
+              lastPrefillTps:
+                prefillTps > 0 ? prefillTps : previous.lastPrefillTps,
+              lastDecodeTps: decodeTps > 0 ? decodeTps : previous.lastDecodeTps,
+            }))
+          },
+          onCompactionStart()
+          {
+            if (!acceptsEvent(operation)) return
+            setRunStage('compacting')
+          },
+          onCompaction(result)
+          {
+            latestUsage = answerUsage = undefined
+            if (!acceptsEvent(operation)) return
+            replaceTranscript(runAgent)
+            flushReply(formatAutoCompactionResult(result), true)
+            // another summary may follow a replacement, so its stage lasts
+            // until the operation stops
+            if (result.type !== 'pruned') return
+            setRunStage('waiting')
+            beginWait()
+          },
+          onCompactionStop(stop)
+          {
+            if (!acceptsEvent(operation)) return
+            // a committed trim ends as completed & already explains the loss
+            if (stop.status === 'failed' && !summaryFailureShown)
             {
-              if (!acceptsEvent(operation)) return
-              stopWaiting()
-              const pendingBlocks = consumeBufferedBlocks()
-              setRunStage(`tool:${presentation?.label ?? name}`)
-              toolStartTimesRef.current.set(callId, Date.now())
+              summaryFailureShown = true
+              flushReply(`Older context was not summarized: ${stop.error}`)
+            }
+            setRunStage('waiting')
+            beginWait()
+          },
+          onDone()
+          {
+            const completion = completeTurn(operation)
+            if (!completion.accepted) return
+            setTokenUsage((previous) => ({
+              ...previous,
+              ...idleContext(
+                runAgent.getEstimatedTokens(),
+                completion.aborted ? undefined : answerUsage
+              ),
+            }))
+            const pendingBlocks = consumeBufferedBlocks()
+            const savedBlocks = persistenceBlocks(completion)
+            if (completion.aborted)
+            {
+              setLastOutcome('interrupted')
+              onInterrupted()
+              const toolStarts = new Map(runningTools)
+              const finishedAt = Date.now()
+              setOutput((previous) => [
+                ...failPendingToolCalls(previous, toolStarts, finishedAt),
+                ...pendingBlocks,
+                { type: 'system', content: 'Generation interrupted' },
+                ...savedBlocks,
+              ])
+            }
+            else
+            {
+              const unanswered = !answered && declinedLoop === null
+              setLastOutcome(unanswered ? 'failed' : 'complete')
+              const stopNotice: OutputBlock[] = []
+              if (declinedLoop !== null)
+              {
+                onInterrupted()
+                stopNotice.push({
+                  type: 'system',
+                  content: `Stopped by the doom-loop guard: ${sanitizeUntrustedText(declinedLoop)}`,
+                })
+              }
+              else if (unanswered)
+              {
+                onInterrupted()
+                stopNotice.push({
+                  type: 'system',
+                  content: 'The model ended its turn without an answer.',
+                })
+              }
               setOutput((previous) => [
                 ...previous,
                 ...pendingBlocks,
-                {
-                  type: 'tool_call',
-                  toolName: name,
-                  args,
-                  callId,
-                  display: presentation,
-                } satisfies ToolCallBlock,
+                ...stopNotice,
+                ...savedBlocks,
               ])
-            },
-            async onToolApproval(
-              name,
-              args,
-              presentation,
-              _callId,
-              promoted,
-              protectedPath
-            )
-            {
-              if (!acceptsEvent(operation)) return false
-              if (isYolo()) return true
-              // an outside-workspace write still shows its content before
-              // the user approves it
-              const preview = await previewToolDiff(name, args, {
-                cwd: runAgent.getCwd(),
-                allowOutsideWorkspace: promoted === true,
-              })
-              if (!acceptsEvent(operation)) return false
-              return requestToolApproval(operation, {
-                toolName: name,
-                args,
-                diff: preview?.kind === 'diff' ? preview.diff : undefined,
-                previewMessage:
-                  preview?.kind === 'message' ? preview.message : undefined,
-                presentation,
-                promoted: promoted === true,
-                protectedPath: protectedPath === true,
-              })
-            },
-            onMcpLaunchApproval(request)
-            {
-              if (!acceptsEvent(operation)) return Promise.resolve(false)
-              // yolo may use only launch identities commissioned in ask mode
-              if (isYolo()) return Promise.resolve(false)
-              stopWaiting()
-              return requestPrompt(operation, { kind: 'mcp', request }).then(
-                resumeWaiting
-              )
-            },
-            onDoomLoop(message)
-            {
-              if (!acceptsEvent(operation)) return Promise.resolve(false)
-              stopWaiting()
-              return requestPrompt(operation, { kind: 'doom', message }).then(
-                resumeWaiting
-              )
-            },
-            onVerification(result)
-            {
-              if (!acceptsEvent(operation)) return
-              setOutput((previous) => [
-                ...previous,
-                { type: 'system', content: formatVerification(result) },
-              ])
-            },
-            onToolResult(name, result, error, callId, diff)
-            {
-              if (!acceptsEvent(operation)) return
-              const startedAt = toolStartTimesRef.current.get(callId)
-              const duration =
-                startedAt != null ? Date.now() - startedAt : undefined
-              toolStartTimesRef.current.delete(callId)
-              setRunStage('waiting')
-              beginWait()
-              setOutput((previous) =>
-              {
-                const next = [...previous]
-                for (let index = next.length - 1; index >= 0; index--)
-                {
-                  const block = next[index]!
-                  if (
-                    block.type === 'tool_call' &&
-                    block.callId === callId &&
-                    !block.status
-                  )
-                  {
-                    next[index] = {
-                      ...block,
-                      status: error ? 'error' : 'success',
-                      duration,
-                    }
-                    break
-                  }
-                }
-
-                if (error)
-                {
-                  next.push({
-                    type: 'tool_result',
-                    toolName: name,
-                    content: failedToolResultText(error, result),
-                    isError: true,
-                  })
-                }
-                else if (diff)
-                {
-                  next.push({ type: 'diff', unified: diff } satisfies DiffBlock)
-                }
-                else if (result)
-                {
-                  // blocks keep the full (bounded) result; collapse is a
-                  // render-time decision so ctrl+o can reach the rest
-                  next.push({
-                    type: 'tool_result',
-                    toolName: name,
-                    content: capStoredOutput(result).text,
-                  })
-                }
-                return next
-              })
-            },
-            onUsage(usage)
-            {
-              if (!acceptsEvent(operation)) return
-              const prefillTps = computeTokensPerSecond(
-                usage.promptTokens,
-                usage.promptEvalDurationNs
-              )
-              const decodeTps = computeTokensPerSecond(
-                usage.completionTokens,
-                usage.evalDurationNs
-              )
-              setTokenUsage((previous) => ({
-                prompt: usage.totalPromptTokens,
-                completion: usage.totalCompletionTokens,
-                context: usage.contextTokens,
-                contextEstimated: false,
-                lastPrefillTps:
-                  prefillTps > 0 ? prefillTps : previous.lastPrefillTps,
-                lastDecodeTps:
-                  decodeTps > 0 ? decodeTps : previous.lastDecodeTps,
-              }))
-            },
-            onCompactionStart()
-            {
-              if (!acceptsEvent(operation)) return
-              setRunStage('compacting')
-            },
-            onCompaction(result)
-            {
-              if (!acceptsEvent(operation)) return
-              rebuildTranscript(runAgent)
-              setOutput((previous) => [
-                ...previous,
-                { type: 'system', content: formatAutoCompactionResult(result) },
-              ])
-              // another summary may follow a replacement, so its stage lasts
-              // until the operation stops
-              if (result.type !== 'pruned') return
-              setRunStage('waiting')
-              beginWait()
-            },
-            onCompactionStop()
-            {
-              if (!acceptsEvent(operation)) return
-              setRunStage('waiting')
-              beginWait()
-            },
-            onDone()
-            {
-              const completion = completeTurn(operation)
-              if (!completion.accepted) return
-              const pendingBlocks = consumeBufferedBlocks()
-              const savedBlocks = persistenceBlocks(completion)
-
-              if (completion.aborted)
-              {
-                onInterrupted()
-                const toolStarts = new Map(toolStartTimesRef.current)
-                const finishedAt = Date.now()
-                setOutput((previous) => [
-                  ...failPendingToolCalls(previous, toolStarts, finishedAt),
-                  ...pendingBlocks,
-                  { type: 'system', content: 'Generation interrupted' },
-                  ...savedBlocks,
-                ])
-              }
-              else
-              {
-                setOutput((previous) => [
-                  ...previous,
-                  ...pendingBlocks,
-                  ...savedBlocks,
-                ])
-              }
-              resetRunState()
-            },
-            onError(error)
-            {
-              completeFailedTurn(error.message)
-            },
+            }
+            resetRunState()
           },
-          operation.signal
-        )
+          onError(error)
+          {
+            completeFailedTurn(error.message)
+          },
+        }
+        await runAgent.runAcceptedTurn(turn, events, operation.signal)
       })
 
       await task.catch((error: unknown) =>
@@ -712,13 +945,15 @@ export function useAgentTurn(
       appendThinking,
       beginOperation,
       beginWait,
+      checkpointTurn,
       clearInput,
       completeTurn,
       consumeBufferedBlocks,
       getSessionId,
+      isCurrentOperation,
       isYolo,
       onInterrupted,
-      rebuildTranscript,
+      replaceTranscript,
       requestPrompt,
       requestToolApproval,
       resetRunState,
@@ -744,6 +979,7 @@ export function useAgentTurn(
     rebuildTranscript,
     run,
     isRunning: runStage !== 'idle',
+    lastOutcome,
     stalled,
   }
 }

@@ -155,6 +155,7 @@ test(
         terminateOwnedGroup({
           ...owner,
           identity: 'unproven owner',
+          startTime: undefined,
           token: randomUUID(),
         }),
         /ownership/

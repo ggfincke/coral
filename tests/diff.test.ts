@@ -405,8 +405,11 @@ test('describeEditMiss points at a partial match or its absence', () =>
     'let x = 1\nlet y = 2\n',
     'let x = 1\nlet z = 9'
   )
-  assert.match(partial, /file line 1/)
-  assert.match(partial, /later lines differ/)
+  assert.match(
+    partial,
+    /Line 1 is the earliest match for the first nonblank line/
+  )
+  assert.match(partial, /Re-read the intended region and copy the exact text/)
 
   const absent = describeEditMiss('let x = 1\n', 'totally unrelated')
   assert.match(absent, /No file line matches/)

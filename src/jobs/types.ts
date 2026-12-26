@@ -42,6 +42,8 @@ export interface JobRepository
   source: string
   commonDir: string
   commit: string
+  // the folder the task was planned from, relative to source; absent at its root
+  folder?: string
 }
 
 export interface JobSpec
@@ -162,6 +164,7 @@ export interface JobPlanOptions
 
 export type JobRequest =
   | { action: 'ping' }
+  | { action: 'retire_if_idle' }
   | { action: 'edit'; id: string; digest: string; spec: JobSpec }
   | {
       action: 'start'

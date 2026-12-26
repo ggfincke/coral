@@ -16,6 +16,7 @@ import type { AgentMcpManager, AgentMcpManagerFactory } from './contracts.js'
 
 export interface McpToolAdmission
 {
+  maxToolNameLength?: number
   maxDynamicToolTokens: number
   signal?: AbortSignal
   onLaunchApproval?: (request: McpLaunchApprovalRequest) => Promise<boolean>
@@ -49,6 +50,8 @@ export class McpToolScope
   // the running bootstrap & the composite signal joiners check for its abort
   private activeBootstrap?: { promise: Promise<void>; signal: AbortSignal }
   private readonly retirements = new Set<Promise<void>>()
+  // servers of an interrupted start that are still exiting
+  private interruptedExit: Promise<void> = Promise.resolve()
   private readonly managerRetirements = new WeakMap<
     AgentMcpManager,
     Promise<void>
@@ -235,6 +238,8 @@ export class McpToolScope
   {
     const mode = this.mode
     if (mode === 'off') return
+    // do not start a second copy of a server that is still shutting down
+    await raceAbort(this.interruptedExit, signal).catch(() => undefined)
     const existing = this.currentManager
     const manager =
       existing ?? (await this.createManager(options.maxDynamicToolTokens, mode))
@@ -265,13 +270,14 @@ export class McpToolScope
     try
     {
       tools = await manager.initialize({
+        maxToolNameLength: options.maxToolNameLength,
         signal,
         onLaunchApproval: mode === 'ask' ? options.onLaunchApproval : undefined,
       })
     }
     catch (error)
     {
-      await this.retireUninstalledManager(manager).catch(() => undefined)
+      this.retireInterrupted(manager)
       throw error
     }
 
@@ -287,7 +293,7 @@ export class McpToolScope
     }
     if (!this.isEnabled() || this.mode !== mode || signal.aborted)
     {
-      await this.retireUninstalledManager(manager)
+      this.retireInterrupted(manager)
       return
     }
 
@@ -315,6 +321,14 @@ export class McpToolScope
       this.mode === 'ask'
         ? server.enabledTools.length > 0
         : server.yoloTools.length > 0
+    )
+  }
+
+  // an interrupted turn does not wait for its servers to exit; disposal does
+  private retireInterrupted(manager: AgentMcpManager): void
+  {
+    this.interruptedExit = this.retireUninstalledManager(manager).catch(
+      () => undefined
     )
   }
 

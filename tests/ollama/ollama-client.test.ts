@@ -3,6 +3,7 @@
 
 import { strict as assert } from 'node:assert'
 import { test } from 'node:test'
+import { estimateKvBytesPerToken } from '../../src/config/context.js'
 import { OllamaClient } from '../../src/ollama/client.js'
 import { normalizeOllamaHost } from '../../src/ollama/host.js'
 import type { ChatRequest } from '../../src/types/inference.js'
@@ -612,6 +613,52 @@ test('metadata requests pass the abort signal to fetch', async () =>
       assert.deepEqual(seenSignals, [controller.signal, controller.signal])
     }
   )
+})
+
+test('showModel sizes the KV cache from hybrid and per-layer attention metadata', async () =>
+{
+  for (const [fields, bytes] of [
+    [
+      {
+        'qwen.block_count': 64,
+        'qwen.full_attention_interval': 4,
+        'qwen.attention.head_count_kv': 8,
+        'qwen.attention.key_length': 128,
+        'qwen.attention.value_length': 128,
+      },
+      16 * 8 * 256 * 2,
+    ],
+    [
+      {
+        'qwen.block_count': 4,
+        'qwen.attention.head_count_kv': [0, 8, 0, 8],
+        'qwen.attention.head_count': [0, 32, 0, 32],
+        'qwen.embedding_length': 4096,
+      },
+      16 * 256 * 2,
+    ],
+  ] as const)
+  {
+    await withFetch(
+      () =>
+        Response.json({
+          model_info: {
+            'general.architecture': 'qwen',
+            'clip.context_length': 77,
+            'qwen.context_length': 131_072,
+            ...fields,
+          },
+        }),
+      async () =>
+      {
+        const info = await new OllamaClient('http://ollama.test').showModel(
+          'qwen'
+        )
+        assert.equal(info.contextLength, 131_072)
+        assert.equal(estimateKvBytesPerToken(info), bytes)
+      }
+    )
+  }
 })
 
 test('showModel sizes the system RAM table only for its confirmed architecture', async () =>

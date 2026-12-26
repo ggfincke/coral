@@ -1,7 +1,7 @@
 // scripts/check-architecture.mjs
 // validate local source resolution, runtime cycles, & dependency direction
 
-import { readFileSync, readdirSync } from 'node:fs'
+import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { dirname, extname, relative, resolve, sep } from 'node:path'
 import ts from 'typescript'
 
@@ -34,6 +34,7 @@ const SESSION_CODEC_RUNTIME_DEPS = new Set([
   'src/session/types.ts',
   'src/session/undo-state.ts',
   'src/types/attachments.ts',
+  'src/types/inference.ts',
   'src/types/todo.ts',
   'src/utils/guards.ts',
 ])
@@ -45,6 +46,32 @@ const HOSTED_CLIENTS = [
   'src/providers/anthropic/client.ts',
   'src/providers/openai/client.ts',
 ]
+const KNOWN_HOSTED_PROVIDERS = new Set(
+  HOSTED_CLIENTS.map((client) => client.split('/')[2])
+)
+const KNOWN_SOURCE_LAYERS = new Set([
+  'acp',
+  'agent',
+  'calibration',
+  'cli',
+  'config',
+  'inventory',
+  'jobs',
+  'lsp',
+  'mcp',
+  'ollama',
+  'providers',
+  'retrieval',
+  'runtime',
+  'session',
+  'shared',
+  'skills',
+  'telemetry',
+  'tools',
+  'tui',
+  'types',
+  'utils',
+])
 // calibration measures a server directly, so it takes only sizing policy from
 // the Agent & no runtime
 const CALIBRATION_DEPS = ['calibration', 'config', 'ollama', 'types', 'utils']
@@ -53,8 +80,9 @@ const SESSION_LAYER_RANKS = new Map([
   ['src/session/types.ts', 0],
   ['src/session/undo-state.ts', 1],
   ['src/session/codec.ts', 2],
-  ['src/session/store.ts', 3],
-  ['src/session/resume.ts', 4],
+  ['src/session/lease.ts', 3],
+  ['src/session/store.ts', 4],
+  ['src/session/resume.ts', 5],
 ])
 
 function toRepoPath(path)
@@ -519,7 +547,7 @@ function dependencyErrors(edges)
       }
     }
     if (
-      ['tui', 'cli', 'session', 'jobs'].includes(source) &&
+      ['tui', 'cli', 'session', 'jobs', 'acp', 'runtime'].includes(source) &&
       (edge.target.startsWith('src/agent/effects/') ||
         edge.target.startsWith('src/agent/loop/'))
     )
@@ -825,12 +853,120 @@ function externalDependencyErrors(external)
   return errors
 }
 
+// runtime-loaded modules reachable from a starting module, with shortest trails
+function runtimeClosure(root, runtimeEdges)
+{
+  const trails = new Map([[root, [root]]])
+  const queue = [root]
+  while (queue.length > 0)
+  {
+    const current = queue.shift()
+    const trail = trails.get(current)
+    for (const next of runtimeEdges.get(current) ?? [])
+    {
+      if (trails.has(next)) continue
+      trails.set(next, [...trail, next])
+      queue.push(next)
+    }
+  }
+  return trails
+}
+
+// I/O-free Agent state must not reach builtins, packages, effects, or loop
+// modules through helper imports (direct edges are reported above)
+function agentStateTransitiveErrors(files, edges, external)
+{
+  const runtimeEdges = new Map()
+  for (const edge of edges)
+  {
+    if (!edge.runtime) continue
+    let targets = runtimeEdges.get(edge.source)
+    if (!targets)
+    {
+      targets = new Set()
+      runtimeEdges.set(edge.source, targets)
+    }
+    targets.add(edge.target)
+  }
+
+  const externalRuntime = new Map()
+  for (const edge of external)
+  {
+    if (!edge.runtime) continue
+    let specs = externalRuntime.get(edge.source)
+    if (!specs)
+    {
+      specs = new Set()
+      externalRuntime.set(edge.source, specs)
+    }
+    specs.add(edge.specifier)
+  }
+
+  const errors = []
+  for (const file of files)
+  {
+    const root = toRepoPath(file)
+    if (!root.startsWith('src/agent/state/')) continue
+    for (const [node, trail] of runtimeClosure(root, runtimeEdges))
+    {
+      if (node === root) continue
+      if (
+        trail.length > 2 &&
+        (node.startsWith('src/agent/effects/') ||
+          node.startsWith('src/agent/loop/'))
+      )
+      {
+        errors.push(
+          `Agent state cannot transitively depend on effects or loop coordination: ${trail.join(' -> ')}`
+        )
+      }
+      for (const specifier of externalRuntime.get(node) ?? [])
+      {
+        errors.push(
+          `Agent state cannot transitively load external runtime dependencies: ${trail.join(' -> ')} -> ${specifier}`
+        )
+      }
+    }
+  }
+  return errors
+}
+
+function directoryErrors(sourceRoot)
+{
+  const errors = []
+  for (const entry of readdirSync(sourceRoot, { withFileTypes: true }))
+  {
+    if (entry.isDirectory() && !KNOWN_SOURCE_LAYERS.has(entry.name))
+    {
+      errors.push(
+        `unknown top-level source directory (register its boundary rules in check-architecture.mjs): src/${entry.name}`
+      )
+    }
+  }
+  const providersRoot = resolve(sourceRoot, 'providers')
+  if (existsSync(providersRoot))
+  {
+    for (const entry of readdirSync(providersRoot, { withFileTypes: true }))
+    {
+      if (entry.isDirectory() && !KNOWN_HOSTED_PROVIDERS.has(entry.name))
+      {
+        errors.push(
+          `unknown hosted provider directory (register its SDK and lazy-load boundary in check-architecture.mjs): src/providers/${entry.name}`
+        )
+      }
+    }
+  }
+  return errors
+}
+
 const files = collectSourceFiles(SOURCE_ROOT)
 const { edges, external, unresolved, opaque } = collectEdges(files)
 const cycles = runtimeCycles(files, edges)
 const errors = [
+  ...directoryErrors(SOURCE_ROOT),
   ...dependencyErrors(edges),
   ...externalDependencyErrors(external),
+  ...agentStateTransitiveErrors(files, edges, external),
 ]
 
 for (const item of unresolved)

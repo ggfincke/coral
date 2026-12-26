@@ -1,10 +1,10 @@
 // tests/scripts/eval/hard-checks.ts
 // hold the hard tasks' expected outputs & compare them w/ a sandboxed run
 
-import { copyFile, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { readFileSync } from 'node:fs'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { fileURLToPath } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
 import { tryParseJson } from '../../../src/utils/json.js'
 import type {
@@ -37,7 +37,8 @@ export interface CheckCase<Input = unknown>
   expected: unknown
 }
 
-const CHILD_SOURCE = fileURLToPath(new URL('check-child.ts', import.meta.url))
+// read once at startup so a mid-run edit or branch switch cannot change grading
+const CHILD_SOURCE = readFileSync(new URL('check-child.ts', import.meta.url))
 
 // === Seeded inputs ===
 
@@ -257,6 +258,22 @@ function endlessCase(): CheckCase<MergeInput>
   }
 }
 
+// two endless feeds sharing the same ids still must stay lazy
+function endlessRepeatedIdCase(): CheckCase<MergeInput>
+{
+  const limit = 4
+  return {
+    name: 'endless feeds with repeated ids',
+    input: { feeds: [0, 0], limit, countReads: false },
+    expected: [
+      ...range(limit).map((at) => ({
+        event: [at * 2, String(at * 2), 'feed 0'] as FeedEvent,
+      })),
+      { done: true },
+    ],
+  }
+}
+
 // a repeated id lets a correct solution read further ahead, so these cases
 // compare only the events
 function repeatedIdCases(): CheckCase<MergeInput>[]
@@ -303,6 +320,7 @@ export function mergeCases(): CheckCase<MergeInput>[]
       9
     ),
     endlessCase(),
+    endlessRepeatedIdCase(),
     ...range(30).map((seed) =>
       mergeCase(
         `random feeds ${seed}`,
@@ -368,6 +386,7 @@ const SSE_BLOCKS: [text: string, event: SseEvent | null][] = [
     { type: ' padded ', data: 'spaces kept', id: ' 9 ' },
   ],
   ['id\ndata: cleared\n\n', { type: 'message', data: 'cleared', id: '' }],
+  ['data: a\rb\n\n', { type: 'message', data: 'a\rb', id: '' }],
 ]
 
 // what finish() returns for each way a stream can stop
@@ -693,6 +712,27 @@ function poolOrderCases(): CheckCase<PoolInput>[]
         ['take', 'done'],
       ]
     ),
+    poolCase(
+      'concurrency 1 runs one worker at a time',
+      { items: ['a', 'b', 'c'], concurrency: 1 },
+      [
+        ['next'],
+        ['started', 1],
+        ['waiting'],
+        ['resolve', 0],
+        ['result', value('a', 0)],
+        ['next'],
+        ['started', 2],
+        ['waiting'],
+        ['resolve', 1],
+        ['result', value('b', 1)],
+        ['next'],
+        ['started', 3],
+        ['resolve', 2],
+        ['result', value('c', 2)],
+        ['take', 'done'],
+      ]
+    ),
   ]
 }
 
@@ -750,6 +790,23 @@ function poolFailureCases(): CheckCase<PoolInput>[]
     poolCase('return() before the first next()', { signal: true }, [
       ['return'],
       ['take', 'done'],
+    ]),
+    poolCase('a failure leaves no abort listener', { signal: true }, [
+      ['next'],
+      ['started', 2],
+      ['reject', 0],
+      ['result', { error: 'worker 0' }],
+      ['take', 'done'],
+      ['reject', 1],
+    ]),
+    poolCase('an abort after a failure changes nothing', { signal: true }, [
+      ['next'],
+      ['started', 2],
+      ['reject', 0],
+      ['result', { error: 'worker 0' }],
+      ['abort'],
+      ['take', 'done'],
+      ['reject', 1],
     ]),
   ]
 }
@@ -834,6 +891,30 @@ function poolAbortCases(): CheckCase<PoolInput>[]
         ['result', value('a', 0)],
         ['take', 'done'],
         ['abort'],
+        ['take', 'done'],
+      ]
+    ),
+    poolCase('an abort after return() changes nothing', { signal: true }, [
+      ['next'],
+      ['started', 2],
+      ['resolve', 0],
+      ['result', value('a', 0)],
+      ['return'],
+      ['abort'],
+      ['take', 'done'],
+      ['reject', 1],
+    ]),
+    poolCase(
+      'an abort beats a worker failure not returned yet',
+      { signal: true },
+      [
+        ['next'],
+        ['started', 2],
+        ['reject', 1],
+        ['resolve', 0],
+        ['result', value('a', 0)],
+        ['abort'],
+        ['take', REASON],
         ['take', 'done'],
       ]
     ),
@@ -977,7 +1058,7 @@ export async function gradeModule(
   {
     await writeFile(join(staging, check.module), source)
     await writeFile(join(staging, 'input.json'), JSON.stringify(input))
-    await copyFile(CHILD_SOURCE, join(staging, 'check-child.mts'))
+    await writeFile(join(staging, 'check-child.mts'), CHILD_SOURCE)
     const result = await runSandboxed(staging, ['check-child.mts'])
     return compareReport(check, cases, result)
   }

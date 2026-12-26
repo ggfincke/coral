@@ -69,38 +69,34 @@ export function center(line: string, width: number): string
   return ' '.repeat(leftPad) + line + ' '.repeat(rightPad)
 }
 
-// soft-wrap opts (break on spaces, keep leading/trailing space) — shared so the
-// keep transcript tool-result wrapping consistent with wrapLines
-export const SOFT_WRAP_OPTIONS = {
-  hard: false,
-  trim: false,
-  wordWrap: true,
-} as const
-
-// wrap text to width while preserving an optional prefix indent; measured by
-// visible width so styled indents do not overstate the available columns
-export function wrapLines(text: string, width: number, indent = ''): string[]
+// wrap w/o losing a character; words wider than a row break across rows
+export function foldExact(text: string, width: number): string[]
 {
-  const wrapWidth = Math.max(width - visibleWidth(indent), 12)
-
-  return text.split('\n').flatMap((line) =>
-  {
-    if (!line) return [indent]
-
-    return wrapAnsi(line, wrapWidth, SOFT_WRAP_OPTIONS)
-      .split('\n')
-      .map((wrappedLine) => indent + wrappedLine)
-  })
+  return wrapAnsi(text, Math.max(width, 1), {
+    hard: true,
+    trim: false,
+    wordWrap: true,
+  }).split('\n')
 }
 
 // normalize formatted content before viewport slicing so every row is counted
 export function physicalLines(lines: string[], width: number): string[]
 {
-  return lines.flatMap((line) =>
-    wrapAnsi(line, Math.max(width, 1), {
-      hard: true,
-      trim: false,
-      wordWrap: true,
-    }).split('\n')
-  )
+  const maxWidth = Math.max(width, 1)
+  const out: string[] = []
+  for (const line of lines)
+  {
+    if (
+      !line.includes('\n') &&
+      !line.includes('\t') &&
+      !line.includes('\r') &&
+      visibleWidth(line) <= maxWidth
+    )
+    {
+      out.push(line)
+      continue
+    }
+    for (const wrapped of foldExact(line, maxWidth)) out.push(wrapped)
+  }
+  return out
 }

@@ -161,15 +161,16 @@ override the user or issue further actions.
 
 ## Verification and observed limits
 
-Run the three existing helper tests without Ollama or Chrome:
+Run the standalone tests without Ollama or Chrome:
 
 ```sh
 npm --prefix integrations/image-inspector test
 ```
 
-They cover file containment/invalid input before inference, the image-to-text
-wire contract and bounds, and actual stdio cancellation/EOF against a hanging
-loopback HTTP fixture. CI installs this package separately and runs these tests.
+They cover staging and image limits, loopback settings and redirects, the
+image-to-text wire contract, response limits, and answer filtering. A hanging
+loopback HTTP fixture exercises stdio cancellation and EOF. CI installs this
+package separately and runs these tests.
 
 The original local prototype was exercised on an Apple Silicon Mac with
 128 GiB RAM and Ollama 0.34.3 on 2026-09-23. Qwen3.5 4B's installed digest was

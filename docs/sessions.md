@@ -1,6 +1,6 @@
 # Sessions
 
-Coral saves conversations as JSON under `CORAL_HOME/sessions/` (default `~/.coral/sessions/`). Interactive turns persist after completion. `coral exec` never writes a session.
+Coral saves conversations as JSON under `CORAL_HOME/sessions/` (default `~/.coral/sessions/`). Interactive turns persist after completion, and their finished tool rounds while they run. `coral exec` never writes a session.
 
 ---
 
@@ -8,7 +8,7 @@ Coral saves conversations as JSON under `CORAL_HOME/sessions/` (default `~/.cora
 
 - 8 lowercase hex characters (`[0-9a-f]{8}`), from 4 random bytes
 - Filename `{id}.json` must match `meta.id`
-- No uniqueness check before write (collision would overwrite)
+- A new ID that is already saved or in use is drawn again
 
 Title is derived from the first user message (ellipsized to 80 characters), or `(empty session)`.
 
@@ -19,11 +19,12 @@ Title is derived from the first user message (ellipsized to 80 characters), or `
 `SessionData`:
 
 - **meta:** `id`, `model`, `cwd`, `createdAt`, `updatedAt`, `title`, `messageCount` (non-system messages), optional `compactionCount`, `lastCompactedAt`
-- **messages:** `system` \| `user` \| `assistant` \| `tool` with `content`; optional `displayContent`, `thinking`, `tool_name`, `tool_calls`, `attachmentReport`, `gitContext` (the Git snapshot sent with that user turn)
+- **messages:** `system` \| `user` \| `assistant` \| `tool` with `content`; optional `displayContent`, `thinking`, `tool_name`, `tool_calls`, `attachmentReport`, `gitContext` (the Git snapshot sent with that user turn), `providerState` (what a hosted provider needs back on the next request)
+- **sessionCost:** optional estimated spend on hosted models, by model
 - **todos:** `{ content, status }` with `pending` \| `in_progress` \| `completed`
-- **undo / redo:** up to **10** live-tail turns; persisted JSON byte cap **8 MiB**. File `before`/`after` snapshots can duplicate secrets. Aligned undo may omit redundant `messages` and rehydrate from history; redo always stores messages
+- **undo / redo:** up to **10** live-tail turns; persisted JSON byte cap **8 MiB**; Coral says so when the newest turn alone is larger and cannot be undone after a restart. File `before`/`after` snapshots can duplicate secrets. A turn that changed the task list also keeps that change (`todoChange`). Aligned undo may omit redundant `messages` and rehydrate from history; redo always stores messages
 
-Invalid files are skipped on list/load.
+Invalid files are skipped in lists. Opening one by its full ID says that it is damaged or from a newer Coral and names the file.
 
 ### Not stored in the session file
 
@@ -37,11 +38,13 @@ Successful compaction count and timestamp survive first save, TUI/ACP resume, an
 
 ## When Coral writes
 
-- After every completed Agent **turn**
+- After every completed Agent **turn**, and during a turn in the terminal UI after each finished tool round, at most once a second. A round that finishes sooner is saved when the second is over
 - After `/compact`, `/undo`, `/redo`, `/todo clear`, `/new` (save then unbind), `/resume` (save current first), `/model` (persist current)
+- On `/rename`, when an automatic title arrives, on a fork (the original, then the new session), and at shutdown
 - Skipped if there are zero non-system messages **and** no bound session id (`empty`)
+- Skipped if nothing changed since the session was loaded or last saved, so opening and quitting leaves the file alone
 
-Writes: unique same-dir temp + rename, file mode `0o600`. Concurrent saves of the same ID are whole-file last-writer-wins (no merge).
+Writes: unique same-dir temp, flushed to disk, then renamed, file mode `0o600`. If another process saved the session since this one loaded or saved it, the file is kept and this conversation continues under a new ID. Nothing is merged. Temps left by a killed process are removed after a day.
 
 Discovery lists `sessions/*.json`. A legacy `sessions/index.json` is not read or written.
 
@@ -53,10 +56,10 @@ Discovery lists `sessions/*.json`. A legacy `sessions/index.json` is not read or
 | ----------------------- | ---------- | --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `coral --sessions`      | n/a        | n/a             | All sessions, newest `updatedAt` first, then exit. Hint: `coral --session <id>`                                                                           |
 | `/sessions [n]` (`/ls`) | n/a        | n/a             | Default **10**. Hint: `/resume <id>`                                                                                                                      |
-| `coral --resume`        | n/a        | **yes**         | Newest usable session; skips unavailable directories; `-C` filters workspace                                                                              |
+| `coral --resume`        | n/a        | **yes**         | Newest usable session; skips unavailable directories, sessions without messages, and sessions another process holds; `-C` filters workspace               |
 | `coral --session <id>`  | **yes**    | **yes**         | Wins over `--resume`                                                                                                                                      |
 | `/resume [id]`          | **yes**    | **yes**         | No args: searchable global picker; Tab filters the current project. Saves current first; save error cancels resume                                        |
-| `/rename <title>`       | n/a        | n/a             | Needs a bound session                                                                                                                                     |
+| `/rename <title>`       | n/a        | n/a             | Needs a bound session; line breaks and control codes are removed; refused if nothing is left, or if another process changed the session since             |
 | `/new`                  | n/a        | n/a             | Save first; on save error/stale **abort** (`Current session could not be saved; the new conversation was not started.`). Success: `clearHistory` + unbind |
 | `/clear` (`/reset`)     | n/a        | n/a             | Clear history/todos/undo/metrics, unbind. Does not rewrite or delete the old file                                                                         |
 
@@ -64,13 +67,13 @@ Discovery lists `sessions/*.json`. A legacy `sessions/index.json` is not read or
 
 There is **no delete-session command**. `/clear` and `/new` leave the old file on disk. “Retirement” in the runtime means MCP managers and Agent dispose, not garbage-collecting session JSON.
 
-If an explicitly selected stored cwd is unavailable: CLI prints `Cannot resume session {id}.` / `Working directory no longer exists: {cwd}`; TUI shows `Session unavailable: {id}`.
+If the folder of an explicitly selected session is gone, Coral prints `Cannot resume session {id}.` / `Working directory no longer exists: {cwd}` (TUI: `Session unavailable: {id}`) and how to move it: `coral --session <id> -C <dir>` binds the session to `<dir>` and says so. A folder that exists but cannot be read gives `Working directory cannot be read: {cwd}`, and its session stays where it is.
 
 ---
 
 ## Multi-process
 
-Several Coral processes may share `CORAL_HOME`. Session files are complete snapshots. Do not expect merged histories if two processes write the same id.
+Several Coral processes may share `CORAL_HOME`. Session files are complete snapshots. Histories are never merged: if two processes work on the same ID, the second one to save continues under a new ID. An ACP client holds its session exclusively: until it closes the session or its process ends, other Coral processes cannot open, save, or rename it.
 
 ---
 
@@ -78,7 +81,7 @@ Several Coral processes may share `CORAL_HOME`. Session files are complete snaps
 
 Session JSON is local. Coral does not upload it.
 
-If `--host` points at a non-local Ollama server, prompts, attachments, tool results, and history go to that server. If MCP is enabled, model-generated arguments go to that subprocess (and onward to whatever it calls).
+With an `anthropic/<id>` or `openai/<id>` model, prompts, attachments, tool results, and history go to that provider. If `--host` points at a non-local Ollama server, the same data goes there. If MCP is enabled, model-generated arguments go to that subprocess (and onward to whatever it calls).
 
 Treat `CORAL_HOME/sessions/` like the workspace: undo snapshots can contain file contents, including secrets.
 

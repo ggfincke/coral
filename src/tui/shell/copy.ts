@@ -30,7 +30,8 @@ export function lastCodeBlock(markdown: string): string | null
   {
     for (const token of tokens)
     {
-      if (token.type === 'code')
+      // indented prose parses as code too, but only fences were meant as code
+      if (token.type === 'code' && token.codeBlockStyle !== 'indented')
       {
         last = (token as { text: string }).text
       }

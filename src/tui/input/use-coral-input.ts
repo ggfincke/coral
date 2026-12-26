@@ -6,6 +6,8 @@ import { useEffect, useLayoutEffect, useRef } from 'react'
 import { useStdin } from 'ink'
 import { terminalControlEvents } from './control-tap.js'
 import {
+  createTerminalReplyFilter,
+  joinHeldTail,
   tokenizeTerminalChunk,
   toInputEvent,
   type CoralKey,
@@ -34,6 +36,7 @@ export function useCoralInput(
     useStdin() as unknown as CoralStdinContext
   const { isActive = true, onPaste } = options
   const pendingRef = useRef('')
+  const pendingAtRef = useRef(0)
   const handlerRef = useRef(handler)
   const pasteRef = useRef(onPaste)
 
@@ -61,11 +64,13 @@ export function useCoralInput(
   {
     if (!isActive) return
 
-    const handleData = (data: string | Buffer) =>
+    const deliverRaw = (raw: string) =>
     {
-      const raw = typeof data === 'string' ? data : data.toString()
-      const { tokens, pending } = tokenizeTerminalChunk(raw, pendingRef.current)
+      const { tokens, pending } = tokenizeTerminalChunk(
+        joinHeldTail(pendingRef.current, raw, pendingAtRef.current)
+      )
       pendingRef.current = pending
+      pendingAtRef.current = Date.now()
 
       for (const token of tokens)
       {
@@ -77,6 +82,17 @@ export function useCoralInput(
         }
 
         handlerRef.current(event.input, event.key)
+      }
+    }
+
+    const replyFilter = createTerminalReplyFilter(deliverRaw)
+
+    const handleData = (data: string | Buffer) =>
+    {
+      const raw = typeof data === 'string' ? data : data.toString()
+      for (const chunk of replyFilter.push(raw))
+      {
+        deliverRaw(chunk)
       }
     }
 
@@ -98,6 +114,7 @@ export function useCoralInput(
 
     return () =>
     {
+      replyFilter.reset()
       pendingRef.current = ''
       internal_eventEmitter.removeListener('input', handleData)
       internal_eventEmitter.removeListener('paste', handlePaste)

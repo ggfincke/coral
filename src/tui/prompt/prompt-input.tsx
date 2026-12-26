@@ -9,8 +9,10 @@ import {
   useRef,
   useState,
 } from 'react'
-import { Box, Text, usePaste } from 'ink'
-import { style } from '../theme.js'
+import { useCursor, usePaste, type CursorPosition } from 'ink'
+import { LineList } from '../components/line-list.js'
+import { inverse, style } from '../theme.js'
+import { visibleWidth } from '../wrap.js'
 import { useCoralInput } from '../input/use-coral-input.js'
 import { useLiveState } from '../input/use-live-state.js'
 import { buildKey, type CoralKey } from '../input/terminal-input.js'
@@ -26,6 +28,7 @@ import {
 import {
   EMPTY_EDITOR_MEMORY,
   nextKillIndex,
+  popRedo,
   popUndo,
   pushKill,
   pushUndo,
@@ -50,7 +53,10 @@ import {
   applyVimInput,
   createVimEngine,
   materializeVimRegister,
+  pasteInVim,
+  vimHasPending,
   vimRegister,
+  vimSkipsText,
   vimView,
   syncVimDraft,
   type VimEngine,
@@ -59,10 +65,12 @@ import {
   boundPastedText,
   buildPastePlaceholder,
   expandPastePlaceholders,
+  keepPasteLabelsWhole,
   MAX_STORED_PASTES,
   referencedPasteIds,
   sanitizePastedText,
   shouldPlaceholderize,
+  type DraftEdit,
 } from './paste.js'
 import {
   applyCompletion,
@@ -72,7 +80,14 @@ import {
   type CommandSummary,
   type CompletionItem,
 } from './completion.js'
-import CompletionMenu, { buildCompletionMenuRows } from './completion-menu.js'
+import {
+  buildCompletionMenuRows,
+  renderCompletionRow,
+} from './completion-menu.js'
+import {
+  MAX_SUGGESTION_FILES,
+  type ProjectFileSuggestions,
+} from './file-suggestions.js'
 import {
   buildPromptRenderModel,
   movePromptVertically,
@@ -81,6 +96,22 @@ import {
 } from './prompt-render.js'
 
 export type PromptSubmitKind = 'standard' | 'vim'
+export type { CursorPosition }
+
+function InkCursor(position: CursorPosition)
+{
+  useCursor().setCursorPosition(position)
+  return null
+}
+
+// Ink clears its shared position on unmount. let the previous field finish
+// that cleanup even if the newly focused field comes first in the tree
+export function InputCursor(position: CursorPosition)
+{
+  const [ready, setReady] = useState(false)
+  useLayoutEffect(() => queueMicrotask(() => setReady(true)), [])
+  return ready ? <InkCursor {...position} /> : null
+}
 
 export interface PromptReset
 {
@@ -98,14 +129,19 @@ export interface PromptInputProps
   maxHeight?: number
   allocatedHeight?: number
   onHeightChange?: (rows: number) => void
+  // paint one composer row edge to edge, blank allocated rows included
+  frameRow?: (row: string, index: number) => string
+  // first draft cell in the live Ink frame
+  contentOrigin?: CursorPosition
   filesCacheKey?: string
   completionCommands?: CommandSummary[]
-  refreshFiles?: () => Promise<string[]>
+  refreshFiles?: () => Promise<readonly string[] | ProjectFileSuggestions>
   onChange: (value: string) => void
   onSubmit: (value: string, kind: PromptSubmitKind) => void
   reset?: PromptReset
-  onEscape: () => void
-  onInterrupt: () => void
+  // gets the draft w/ stored pastes expanded, like onSubmit
+  onEscape: (value: string) => void
+  onInterrupt: (value: string) => void
   onPageUp: () => void
   onPageDown: () => void
   onJumpTop: () => void
@@ -119,8 +155,9 @@ export interface PromptInputProps
   onTogglePermissions: () => void
   onOpenPalette: () => void
   onOpenTranscript?: () => void
-  onHistoryUp: () => void
-  onHistoryDown: () => void
+  // both return the recalled text, so later keys of the same read edit it
+  onHistoryUp: (draft: string) => string | null | void
+  onHistoryDown: () => string | null | void
   // pull the newest queued message into an empty composer; false = no queue
   onQueueEdit?: () => boolean
   // newest-500 history entries for ctrl+r reverse search; absent = disabled
@@ -157,6 +194,18 @@ const EMPTY_HISTORY_ENTRIES: readonly HistoryEntry[] = []
 // eslint-disable-next-line no-control-regex
 const TYPED_CONTROL_RE = /[\x00-\x1f\x7f]/
 const INITIAL_RESET: PromptReset = { epoch: 0, kind: 'external' }
+const PASTE_LIMIT_HINT =
+  'Paste limit reached; send this draft before another large paste'
+const TRUNCATED_FILES_NOTE = `First ${MAX_SUGGESTION_FILES.toLocaleString('en-US')} files only; type a path directly to attach others`
+
+// the picked suggestion if it is still listed, else the first one
+function pickedIndex(items: CompletionItem[], picked: string | null): number
+{
+  return Math.max(
+    0,
+    items.findIndex((item) => item.value === picked)
+  )
+}
 
 export default function PromptInput({
   value,
@@ -166,7 +215,9 @@ export default function PromptInput({
   width = 80,
   maxHeight = 17,
   allocatedHeight = maxHeight,
+  contentOrigin,
   onHeightChange,
+  frameRow = (row) => row,
   filesCacheKey,
   completionCommands = [],
   refreshFiles,
@@ -206,11 +257,12 @@ export default function PromptInput({
   // * key handlers edit draftRef, never the render closure: Ink delivers every
   // key of one stdin read before React renders, so `value` can be stale
   const draftRef = useRef<LiveDraft>({ value, cursorOffset: value.length })
-  const [selectedIndex, selectedIndexRef, setSelectedIndex] = useLiveState(0)
+  // the picked suggestion by value, so a reloaded list keeps it; null = first
+  const [picked, pickedRef, setPicked] = useLiveState<string | null>(null)
   const [dismissed, dismissedRef, setDismissed] = useLiveState(false)
-  const [files, setFiles] = useState<string[]>([])
+  const [files, filesRef, setFiles] = useLiveState<string[]>([])
+  const [filesTruncated, setFilesTruncated] = useState(false)
   const filesCacheKeyRef = useRef(filesCacheKey)
-  const fileRequestIdRef = useRef(0)
   const mountedRef = useRef(true)
   // paste tokens map to their stored full text for send-time expansion; ids
   // stay monotonic so a hand-typed lookalike can never resolve to a token
@@ -219,7 +271,13 @@ export default function PromptInput({
   const [pendingPasteConfirm, pasteConfirmRef, setPendingPasteConfirm] =
     useLiveState(false)
   const [droppedChars, setDroppedChars] = useState(0)
-  const [pasteRejected, setPasteRejected] = useState(false)
+  // why the last paste or send was refused, until the next key
+  const [pasteRefusal, setPasteRefusal] = useState<string | null>(null)
+  const expandPastes = useCallback(
+    (text: string) =>
+      expandPastePlaceholders(text, (id) => pasteRegistryRef.current.get(id)),
+    []
+  )
   const resetEpochRef = useRef(reset.epoch)
   // editor memory: undo coalescing, kill ring, yank-pop span, column intent
   const memoryRef = useRef<EditorMemory>(EMPTY_EDITOR_MEMORY)
@@ -270,10 +328,8 @@ export default function PromptInput({
   {
     if (resetEpochRef.current === reset.epoch) return
     resetEpochRef.current = reset.epoch
-    const expandText = (text: string) =>
-      expandPastePlaceholders(text, (id) => pasteRegistryRef.current.get(id))
     killRingRef.current =
-      reset.kind === 'standard' ? [] : killRingRef.current.map(expandText)
+      reset.kind === 'standard' ? [] : killRingRef.current.map(expandPastes)
     if (vimEngineRef.current)
     {
       if (reset.kind === 'vim')
@@ -284,7 +340,7 @@ export default function PromptInput({
       }
       else
       {
-        materializeVimRegister(vimEngineRef.current, expandText)
+        materializeVimRegister(vimEngineRef.current, expandPastes)
         syncVimDraft(vimEngineRef.current, value, value.length)
       }
       setViStatusHint(vimView(vimEngineRef.current).statusHint)
@@ -300,27 +356,42 @@ export default function PromptInput({
     setCursor({ value, cursorOffset: value.length, cursorWidth: 0 })
     setPendingPasteConfirm(false)
     setDroppedChars(0)
-    setPasteRejected(false)
+    setPasteRefusal(null)
     setDismissed(false)
-    setSelectedIndex(0)
+    setPicked(null)
   }, [
     reset.epoch,
     reset.kind,
     value,
+    expandPastes,
     setDismissed,
     setPendingPasteConfirm,
     setSearch,
-    setSelectedIndex,
+    setPicked,
   ])
-  // move the cursor to the end when external value changes invalidate its
-  // controlled position; own edits always set value & cursor together
+  // * the live draft follows every value the parent commits, or keys would edit
+  // & send text that is not on screen; own edits already match here
   const hasExternalValue = value !== cursor.value
-  useLayoutEffect(() =>
+  const adoptValue = useCallback((next: string) =>
   {
-    if (!hasExternalValue) return
-    draftRef.current = { value, cursorOffset: value.length }
+    const replaced = draftRef.current
+    if (next === replaced.value) return
+    if (replaced.value)
+    {
+      memoryRef.current = pushUndo(memoryRef.current, replaced, 'other')
+    }
+    draftRef.current = { value: next, cursorOffset: next.length }
+    // only a return to the value `cursor` still holds needs a move; any other
+    // recall keeps the completion menu shut so arrows go on through history
+    setCursor((current) =>
+      current.value === next
+        ? { value: next, cursorOffset: next.length, cursorWidth: 0 }
+        : current
+    )
     lastYankRef.current = null
-  }, [hasExternalValue, value])
+    preferredColRef.current = null
+  }, [])
+  useLayoutEffect(() => adoptValue(value), [adoptValue, cursor, value])
   const resolvedCursor = useMemo(
     () => ({
       value,
@@ -345,17 +416,19 @@ export default function PromptInput({
       return rankCommands(query.token, completionCommands)
     return rankFiles(query.token, files)
   }, [query, completionCommands, files])
+  const completionFooter =
+    query?.kind === 'file' && filesTruncated ? TRUNCATED_FILES_NOTE : undefined
   const menuRequested =
     focus &&
     showCursor &&
     !dismissed &&
     !hasExternalValue &&
     !search.active &&
-    !pasteRejected &&
+    !pasteRefusal &&
     (!viMode || vimMode === 'insert') &&
     query !== null &&
-    items.length > 0
-  const safeIndex = Math.min(selectedIndex, items.length - 1)
+    (items.length > 0 || completionFooter !== undefined)
+  const safeIndex = pickedIndex(items, picked)
 
   // reset cwd-bound completion state before starting a new-cwd refresh
   const needFiles = query?.kind === 'file'
@@ -363,12 +436,12 @@ export default function PromptInput({
   {
     if (filesCacheKeyRef.current === filesCacheKey) return
     filesCacheKeyRef.current = filesCacheKey
-    fileRequestIdRef.current += 1
 
     setFiles([])
-    setSelectedIndex(0)
+    setFilesTruncated(false)
+    setPicked(null)
     setDismissed(false)
-  }, [filesCacheKey, setDismissed, setSelectedIndex])
+  }, [filesCacheKey, setDismissed, setFiles, setPicked])
 
   useEffect(() =>
   {
@@ -382,33 +455,40 @@ export default function PromptInput({
   // refresh whenever a fresh @-mention query opens
   useEffect(() =>
   {
-    if (!needFiles || !refreshFiles)
-    {
-      fileRequestIdRef.current += 1
-      return
-    }
+    if (!needFiles || !refreshFiles) return
 
-    const requestId = ++fileRequestIdRef.current
-    const requestCacheKey = filesCacheKey
+    let stale = false
     void refreshFiles()
       .then((loaded) =>
       {
-        if (
-          mountedRef.current &&
-          fileRequestIdRef.current === requestId &&
-          filesCacheKeyRef.current === requestCacheKey
-        )
+        if (stale) return
+        // the new ranking may move the highlighted path: pin it by name
+        const { value: live, cursorOffset } = draftRef.current
+        const open = detectCompletion(live, cursorOffset)
+        if (open?.kind === 'file')
         {
-          setFiles(loaded)
+          const shown = rankFiles(open.token, filesRef.current)
+          setPicked(shown[pickedIndex(shown, pickedRef.current)]?.value ?? null)
         }
+        const nextFiles = 'files' in loaded ? [...loaded.files] : [...loaded]
+        setFiles(nextFiles)
+        setFilesTruncated('files' in loaded ? loaded.truncated : false)
       })
       .catch(() => undefined)
 
     return () =>
     {
-      if (fileRequestIdRef.current === requestId) fileRequestIdRef.current += 1
+      stale = true
     }
-  }, [filesCacheKey, needFiles, refreshFiles])
+  }, [
+    filesCacheKey,
+    filesRef,
+    needFiles,
+    pickedRef,
+    refreshFiles,
+    setFiles,
+    setPicked,
+  ])
 
   // every draft or cursor change lands here first, so the next key of the same
   // stdin read sees it; returns whether the text changed
@@ -429,46 +509,74 @@ export default function PromptInput({
   // keys after a submit in the same stdin read wait for the commit that
   // carries the parent's answer (clear, queue, or keep), then replay
   const heldKeysRef = useRef<HeldKey[] | null>(null)
+  const pendingSubmitRef = useRef<{
+    resetEpoch: number
+    ready: boolean
+    timer: ReturnType<typeof setImmediate> | null
+  } | null>(null)
   const [submitCount, setSubmitCount] = useState(0)
+  const clearPendingSubmit = useCallback(() =>
+  {
+    const pending = pendingSubmitRef.current
+    if (!pending) return
+    if (pending.timer) clearImmediate(pending.timer)
+    pendingSubmitRef.current = null
+  }, [])
+  useEffect(() => clearPendingSubmit, [clearPendingSubmit])
   const submitDraft = useCallback(
     (text: string, kind: PromptSubmitKind) =>
     {
+      clearPendingSubmit()
       heldKeysRef.current = []
-      setSubmitCount((count) => count + 1)
-      onSubmit(text, kind)
+      // wait past microtasks so async clearInput() lands before held keys
+      // replay, even when submitDraft runs inside a layout-effect replay
+      const pending: {
+        resetEpoch: number
+        ready: boolean
+        timer: ReturnType<typeof setImmediate> | null
+      } = {
+        resetEpoch: resetEpochRef.current,
+        ready: false,
+        timer: null,
+      }
+      pending.timer = setImmediate(() =>
+      {
+        pending.timer = null
+        if (pendingSubmitRef.current !== pending) return
+        pending.ready = true
+        setSubmitCount((count) => count + 1)
+      })
+      pendingSubmitRef.current = pending
+      onSubmit(expandPastes(text), kind)
     },
-    [onSubmit]
+    [clearPendingSubmit, expandPastes, onSubmit]
   )
 
-  // splice the highlighted suggestion into the prompt and close the menu; the
-  // caller checked that the rendered menu still matches the live draft
-  const acceptCompletion = useCallback(() =>
-  {
-    if (!query || items.length === 0) return
-    const item = items[Math.min(selectedIndexRef.current, items.length - 1)]!
-    const next = applyCompletion(draftRef.current.value, query, item)
-    setSelectedIndex(0)
-    applyDraft(next.value, next.cursorOffset)
-  }, [applyDraft, items, query, selectedIndexRef, setSelectedIndex])
+  const isViInsert = useCallback(
+    () =>
+      viMode &&
+      vimEngineRef.current !== null &&
+      vimView(vimEngineRef.current).mode === 'insert',
+    [viMode]
+  )
 
   // every mutation funnels through here so undo capture, menu state, & the
   // vertical column intent stay consistent
   const commitEdit = useCallback(
-    (
-      next: {
-        value: string
-        cursorOffset: number
-        cursorWidth: number
-        killed?: string
-      },
-      op: EditOpKind
-    ) =>
+    (next: DraftEdit, op: EditOpKind) =>
     {
-      // cursor-only moves end a typing run but never cost an undo press
+      // cursor-only moves end a typing run; a no-op edit in vi INSERT (like
+      // backspace at offset 0) keeps the session's single undo step intact
       const before = draftRef.current
+      const keepInsertRun =
+        next.value === before.value &&
+        next.cursorOffset === before.cursorOffset &&
+        isViInsert()
       memoryRef.current =
         next.value === before.value
-          ? { ...memoryRef.current, lastOpCharInsert: false }
+          ? keepInsertRun
+            ? memoryRef.current
+            : { ...memoryRef.current, lastOpCharInsert: false }
           : pushUndo(memoryRef.current, before, op)
       if (next.killed)
       {
@@ -486,35 +594,73 @@ export default function PromptInput({
           setDroppedChars(0)
         }
         setDismissed(false)
-        setSelectedIndex(0)
+        setPicked(null)
       }
     },
-    [applyDraft, setDismissed, setPendingPasteConfirm, setSelectedIndex]
+    [applyDraft, isViInsert, setDismissed, setPendingPasteConfirm, setPicked]
   )
 
-  const undoEdit = useCallback(() =>
-  {
-    const live = draftRef.current
-    const popped = popUndo(memoryRef.current, live)
-    memoryRef.current = popped.memory
-    const restore = popped.restore
-    if (restore.value === live.value) return
+  // an edit made at the cursor, unlike one that replaces the whole draft. those
+  // of one vi INSERT session undo together, but as in nvim a kill starts a new
+  // step, so undo can bring the killed text back
+  const commitCursorEdit = useCallback(
+    (next: DraftEdit, op: EditOpKind) =>
+    {
+      const inserting = isViInsert()
+      if (inserting && next.killed)
+      {
+        memoryRef.current = { ...memoryRef.current, lastOpCharInsert: false }
+      }
+      commitEdit(
+        keepPasteLabelsWhole(draftRef.current.value, next, (id) =>
+          pasteRegistryRef.current.has(id)
+        ),
+        inserting ? 'char-insert' : op
+      )
+    },
+    [commitEdit, isViInsert]
+  )
 
-    applyDraft(restore.value, restore.cursorOffset)
-    setDismissed(false)
-    setSelectedIndex(0)
-  }, [applyDraft, setDismissed, setSelectedIndex])
+  // splice the highlighted suggestion into the prompt and close the menu; the
+  // caller checked that the rendered menu still matches the live draft
+  const acceptCompletion = useCallback(() =>
+  {
+    if (!query || items.length === 0) return
+    const item = items[pickedIndex(items, pickedRef.current)]!
+    const next = applyCompletion(draftRef.current.value, query, item)
+    commitEdit(
+      { ...next, cursorWidth: 0 },
+      isViInsert() ? 'char-insert' : 'other'
+    )
+  }, [commitEdit, isViInsert, items, query, pickedRef])
+
+  const stepHistory = useCallback(
+    (pop: typeof popUndo) =>
+    {
+      const live = draftRef.current
+      const popped = pop(memoryRef.current, live)
+      memoryRef.current = popped.memory
+      const restore = popped.restore
+      if (restore.value === live.value) return
+
+      applyDraft(restore.value, restore.cursorOffset)
+      setDismissed(false)
+      setPicked(null)
+    },
+    [applyDraft, setDismissed, setPicked]
+  )
 
   const yankText = useCallback(
     (text: string) =>
     {
       if (!text) return
-      const start = draftRef.current.cursorOffset
-      commitEdit(insertTextAt(draftRef.current.value, start, text), 'other')
-      lastYankRef.current = { start, end: start + text.length }
+      const { value: before, cursorOffset } = draftRef.current
+      commitCursorEdit(insertTextAt(before, cursorOffset, text), 'other')
+      const end = draftRef.current.cursorOffset
+      lastYankRef.current = { start: end - text.length, end }
       killIndexRef.current = 0
     },
-    [commitEdit]
+    [commitCursorEdit]
   )
 
   const yankPopCycle = useCallback(() =>
@@ -584,7 +730,13 @@ export default function PromptInput({
       if (key.return)
       {
         const preview = historySearchPreview(entries, searchRef.current)
-        if (preview !== null) applyDraft(preview, preview.length)
+        if (preview !== null)
+        {
+          commitEdit(
+            { value: preview, cursorOffset: preview.length, cursorWidth: 0 },
+            'other'
+          )
+        }
         setSearch(IDLE_HISTORY_SEARCH)
         return
       }
@@ -614,7 +766,7 @@ export default function PromptInput({
         )
       )
     },
-    [applyDraft, finishSearch, getHistoryEntries, searchRef, setSearch]
+    [commitEdit, finishSearch, getHistoryEntries, searchRef, setSearch]
   )
 
   // splice pasted text at the cursor through the same edit path as typing so
@@ -623,6 +775,15 @@ export default function PromptInput({
     (text: string) =>
     {
       const live = draftRef.current
+      const engine = viMode ? vimEngineRef.current : null
+      if (engine && vimView(engine).mode === 'normal')
+      {
+        syncVimDraft(engine, live.value, live.cursorOffset)
+        const { value, cursorOffset, statusHint } = pasteInVim(engine, text)
+        setViStatusHint(statusHint)
+        commitCursorEdit({ value, cursorOffset, cursorWidth: 0 }, 'other')
+        return
+      }
       const nextState = applyPromptEdit({
         value: live.value,
         input: text,
@@ -630,9 +791,9 @@ export default function PromptInput({
         cursor: { cursorOffset: live.cursorOffset, cursorWidth: 0 },
       })
       if (!nextState || nextState.value === live.value) return
-      commitEdit(nextState, 'other')
+      commitCursorEdit(nextState, 'other')
     },
-    [commitEdit]
+    [commitCursorEdit, viMode]
   )
 
   // bracketed pastes arrive on a channel useInput never sees; DECSET 2004
@@ -640,6 +801,7 @@ export default function PromptInput({
   const handlePaste = useCallback(
     (raw: string) =>
     {
+      if (editorBusyRef.current) return
       if (heldKeysRef.current)
       {
         heldKeysRef.current.push({ paste: raw })
@@ -649,32 +811,45 @@ export default function PromptInput({
       if (!text) return
       if (searchRef.current.active)
       {
+        // drop trailing line breaks from copied lines; pure line breaks keep
+        // the current match instead of resetting to the newest hit
+        let end = text.length
+        while (end > 0 && text[end - 1] === '\n') end--
+        if (end === 0) return
         const entries = getHistoryEntries?.() ?? []
         setSearch((current) =>
-          updateHistorySearchQuery(entries, current, current.query + text)
+          updateHistorySearchQuery(
+            entries,
+            current,
+            current.query + text.slice(0, end)
+          )
         )
         return
       }
 
+      const engine = viMode ? vimEngineRef.current : null
+      if (engine && vimSkipsText(engine)) return
+
       if (!shouldPlaceholderize(text))
       {
-        setPasteRejected(false)
+        setPasteRefusal(null)
         if (text.includes('\n')) setPendingPasteConfirm(true)
         insertPastedText(text)
         return
       }
 
       const registry = pasteRegistryRef.current
+      const { undoStack, redoStack } = memoryRef.current
+      const referenced = referencedPasteIds([
+        draftRef.current.value,
+        searchSavedRef.current.value,
+        ...[...undoStack, ...redoStack].map((snapshot) => snapshot.value),
+        ...killRingRef.current,
+        ...(vimEngineRef.current ? [vimRegister(vimEngineRef.current)] : []),
+      ])
       if (registry.size >= MAX_STORED_PASTES)
       {
-        // release payloads no draft, undo, yank, or vi register can reach
-        const referenced = referencedPasteIds([
-          draftRef.current.value,
-          searchSavedRef.current.value,
-          ...memoryRef.current.undoStack.map((snapshot) => snapshot.value),
-          ...killRingRef.current,
-          ...(vimEngineRef.current ? [vimRegister(vimEngineRef.current)] : []),
-        ])
+        // release payloads no draft, undo, redo, yank, or vi register can reach
         for (const id of registry.keys())
         {
           if (!referenced.has(id)) registry.delete(id)
@@ -682,18 +857,23 @@ export default function PromptInput({
       }
       if (registry.size >= MAX_STORED_PASTES)
       {
-        setPasteRejected(true)
+        setPasteRefusal(PASTE_LIMIT_HINT)
         return
       }
-      setPasteRejected(false)
-      const id = nextPasteIdRef.current
-      nextPasteIdRef.current += 1
+      setPasteRefusal(null)
+      // a label quoted inside a paste must never name a stored one: the text
+      // the editor returns still holds it when the draft is sent
+      const quoted = referencedPasteIds([text, ...registry.values()])
+      let id = nextPasteIdRef.current
+      while (quoted.has(id) || referenced.has(id)) id += 1
+      nextPasteIdRef.current = id + 1
       const bounded = boundPastedText(text)
       setDroppedChars((count) => count + bounded.truncatedChars)
 
+      const label = buildPastePlaceholder(id, text)
       registry.set(id, bounded.text)
 
-      insertPastedText(buildPastePlaceholder(id, text))
+      insertPastedText(label)
       setPendingPasteConfirm(true)
     },
     [
@@ -702,6 +882,7 @@ export default function PromptInput({
       searchRef,
       setPendingPasteConfirm,
       setSearch,
+      viMode,
     ]
   )
   usePaste(handlePaste, { isActive: focus })
@@ -726,10 +907,11 @@ export default function PromptInput({
     search.query,
     Math.max(1, contentWidth - searchLabel.length - searchActions.length - 3)
   )
-  const hint = pasteRejected
-    ? 'Paste limit reached; send this draft before another large paste'
+  const searchPrefix = `${searchLabel} '${searchQuery}`
+  const hint = pasteRefusal
+    ? pasteRefusal
     : search.active
-      ? `${searchLabel} '${searchQuery}'${searchActions}`
+      ? `${searchPrefix}'${searchActions}`
       : focus && pendingPasteConfirm
         ? `paste · ${viMode ? ':wq confirms, Enter sends' : 'Enter confirms, next Enter sends'}${droppedChars ? ` · ${droppedChars} chars dropped` : ''}`
         : viMode && viStatusHint
@@ -738,6 +920,16 @@ export default function PromptInput({
             ? `${droppedChars} pasted characters dropped · Ctrl+G to inspect`
             : null
   const hintRows = hint && rowBudget > 1 ? 1 : 0
+  const allocatedRows = Math.max(
+    1,
+    Math.min(rowBudget, Math.floor(allocatedHeight))
+  )
+  const visibleHintRows = hint && allocatedRows > 1 ? 1 : 0
+  const searchCursor =
+    search.active &&
+    !pasteRefusal &&
+    visibleHintRows > 0 &&
+    visibleWidth(searchPrefix) < contentWidth - 1
   const displayPlaceholder = displayValue.length === 0 && placeholder.length > 0
   const draft = useMemo(
     () =>
@@ -753,7 +945,7 @@ export default function PromptInput({
         0,
         contentWidth,
         Math.min(MAX_PROMPT_VIEW_ROWS, rowBudget - hintRows),
-        showCursor && focus
+        showCursor && focus && !searchCursor
       ),
     [
       contentWidth,
@@ -764,6 +956,7 @@ export default function PromptInput({
       placeholder,
       resolvedCursor.cursorOffset,
       rowBudget,
+      searchCursor,
       searchPreviewText,
       showCursor,
     ]
@@ -776,10 +969,12 @@ export default function PromptInput({
             safeIndex,
             query.kind,
             contentWidth,
-            rowBudget - draft.rows.length - hintRows
+            rowBudget - draft.rows.length - hintRows,
+            completionFooter
           )
         : [],
     [
+      completionFooter,
       contentWidth,
       draft.rows.length,
       hintRows,
@@ -801,11 +996,6 @@ export default function PromptInput({
 
   // the parent applies desired height on a later frame; keep the cursor visible
   // within its current allocation without segmenting the draft a second time
-  const allocatedRows = Math.max(
-    1,
-    Math.min(rowBudget, Math.floor(allocatedHeight))
-  )
-  const visibleHintRows = hint && allocatedRows > 1 ? 1 : 0
   const visibleDraftRows = Math.min(
     draft.rows.length,
     allocatedRows - visibleHintRows
@@ -830,7 +1020,8 @@ export default function PromptInput({
             safeIndex,
             query.kind,
             contentWidth,
-            allocatedRows - displayedDraft.length - visibleHintRows
+            allocatedRows - displayedDraft.length - visibleHintRows,
+            completionFooter
           )
         : []
   // a hidden suggestion must never consume Enter or navigation keys
@@ -839,12 +1030,14 @@ export default function PromptInput({
   const handleInput = useCallback(
     function handleKey(input: string, key: CoralKey): void
     {
+      // an earlier key of this read handed the draft to the external editor
+      if (editorBusyRef.current) return
       if (heldKeysRef.current)
       {
         heldKeysRef.current.push({ input, key })
         return
       }
-      setPasteRejected(false)
+      setPasteRefusal(null)
       const live = draftRef.current
       // the menu on screen was built for the rendered draft; once an earlier
       // key of this stdin read changed the draft it no longer applies
@@ -853,13 +1046,13 @@ export default function PromptInput({
         !dismissedRef.current &&
         live.value === value &&
         live.cursorOffset === resolvedCursor.cursorOffset
-      const menuIndex = Math.min(selectedIndexRef.current, items.length - 1)
+      const menuIndex = pickedIndex(items, pickedRef.current)
       const searching = searchRef.current.active
 
       if (key.ctrl && input === 'c')
       {
         if (searching) finishSearch(true)
-        onInterrupt()
+        onInterrupt(expandPastes(draftRef.current.value))
         return
       }
       // the App-lifetime terminal owner handles job-control input
@@ -939,50 +1132,61 @@ export default function PromptInput({
       }
       if (binding === 'open-editor' && onOpenEditor)
       {
-        if (!editorBusyRef.current)
-        {
-          editorBusyRef.current = true
-          const editorEpoch = resetEpochRef.current
-          void onOpenEditor(
-            expandPastePlaceholders(live.value, (id) =>
-              pasteRegistryRef.current.get(id)
+        // a search left open would put its saved draft over the edit
+        if (searching) finishSearch(true)
+        editorBusyRef.current = true
+        const editorEpoch = resetEpochRef.current
+        void onOpenEditor(expandPastes(draftRef.current.value))
+          .then((edited) =>
+          {
+            if (
+              edited !== null &&
+              mountedRef.current &&
+              editorEpoch === resetEpochRef.current
             )
-          )
-            .then((edited) =>
             {
-              if (
-                edited !== null &&
-                mountedRef.current &&
-                editorEpoch === resetEpochRef.current
+              commitEdit(
+                {
+                  value: edited,
+                  cursorOffset: edited.length,
+                  cursorWidth: 0,
+                },
+                'other'
               )
-              {
-                commitEdit(
-                  {
-                    value: edited,
-                    cursorOffset: edited.length,
-                    cursorWidth: 0,
-                  },
-                  'other'
-                )
-                if (edited.includes('\n') || shouldPlaceholderize(edited))
-                  setPendingPasteConfirm(true)
-              }
-              else if (edited !== null && mountedRef.current)
-              {
-                onEditorDiscarded?.()
-              }
-            })
-            .finally(() =>
+              if (edited.includes('\n') || shouldPlaceholderize(edited))
+                setPendingPasteConfirm(true)
+            }
+            else if (edited !== null && mountedRef.current)
             {
-              editorBusyRef.current = false
-            })
-        }
+              onEditorDiscarded?.()
+            }
+          })
+          .finally(() =>
+          {
+            editorBusyRef.current = false
+          })
         return
       }
 
-      // ctrl+r opens reverse search over history; an active search owns every
-      // key except ctrl+c, which cancels first then still interrupts
-      if (!searching && getHistoryEntries && key.ctrl && input === 'r')
+      // the engine's mode is live; the vimMode state only drives rendering
+      const engine = viMode ? vimEngineRef.current : null
+      const before = engine ? vimView(engine) : null
+      const ctrl = key.ctrl && !key.meta
+      const undoPressed = ctrl && input === '_'
+      const redoPressed =
+        (key.meta && input === 'z') ||
+        (before?.mode === 'normal' && ctrl && input === 'r')
+
+      // ctrl+r opens reverse search over history (vi NORMAL redoes instead); an
+      // active search owns every key except ctrl+c, which cancels first then
+      // still interrupts
+      if (
+        !searching &&
+        !redoPressed &&
+        getHistoryEntries &&
+        ctrl &&
+        input === 'r'
+      )
       {
         searchSavedRef.current = live
         setSearch(startHistorySearch())
@@ -994,9 +1198,6 @@ export default function PromptInput({
         return
       }
 
-      // the engine's mode is live; the vimMode state only drives rendering
-      const engine = viMode ? vimEngineRef.current : null
-      const before = engine ? vimView(engine) : null
       // application shortcuts keep priority in vi mode; only editor input
       // reaches the engine, so ctrl/meta keys cannot become literal letters
       if (
@@ -1007,35 +1208,50 @@ export default function PromptInput({
       {
         // NORMAL edits share the composer's undo history; the restored cursor
         // is clamped back onto a character
-        const undoInNormal = () =>
+        const stepInNormal = (pop: typeof popUndo) =>
         {
-          undoEdit()
+          // a half-typed command must not go on over the restored text
+          setViStatusHint(applyVimInput(engine, { escape: true }).statusHint)
+          stepHistory(pop)
           const restored = draftRef.current
           syncVimDraft(engine, restored.value, restored.cursorOffset)
           applyDraft(restored.value, vimView(engine).cursorOffset)
         }
-        if (key.ctrl && input === '_')
+        if (before.mode === 'normal' && (undoPressed || redoPressed))
         {
-          undoInNormal()
+          stepInNormal(undoPressed ? popUndo : popRedo)
           return
         }
+        // two Esc in one read arrive as escape + meta
         if (
           (key.ctrl || key.meta) &&
           !(key.ctrl && input === 'j') &&
-          !key.return
+          !key.return &&
+          !key.escape
         )
           return
 
+        // w/ nothing of the engine's to end, Esc is the application's
+        if (key.escape && !vimHasPending(engine))
+        {
+          setViStatusHint(applyVimInput(engine, { escape: true }).statusHint)
+          onEscape(expandPastes(live.value))
+          return
+        }
+
         // a coalesced NORMAL run is a command sequence (`dw`, `ihello`);
         // replay it one grapheme at a time so `i` hands the rest to INSERT
-        const offsets = before.mode === 'normal' ? graphemeOffsets(input) : []
-        if (offsets.length > 2)
+        if (before.mode === 'normal' && input.length > 1)
         {
-          for (let index = 0; index + 1 < offsets.length; index++)
+          const offsets = graphemeOffsets(input)
+          if (offsets.length > 2)
           {
-            handleKey(input.slice(offsets[index], offsets[index + 1]), key)
+            for (let index = 0; index + 1 < offsets.length; index++)
+            {
+              handleKey(input.slice(offsets[index], offsets[index + 1]), key)
+            }
+            return
           }
-          return
         }
 
         if (
@@ -1046,12 +1262,19 @@ export default function PromptInput({
           syncVimDraft(engine, live.value, live.cursorOffset)
         }
 
+        const plain = !key.shift && before.mode === 'normal'
         const next = applyVimInput(engine, {
           input: key.return ? '' : key.ctrl && input === 'j' ? '\n' : input,
           escape: key.escape,
           return: key.return,
           backspace: key.backspace,
           delete: key.delete,
+          leftArrow: plain && key.leftArrow,
+          rightArrow: plain && key.rightArrow,
+          upArrow: plain && key.upArrow,
+          downArrow: plain && key.downArrow,
+          home: plain && key.home,
+          end: plain && key.end,
         })
         setVimMode(next.mode)
         setViStatusHint(next.statusHint)
@@ -1063,21 +1286,16 @@ export default function PromptInput({
             setPendingPasteConfirm(false)
             return
           }
-          submitDraft(
-            expandPastePlaceholders(next.value, (id) =>
-              pasteRegistryRef.current.get(id)
-            ),
-            'vim'
-          )
+          submitDraft(next.value, 'vim')
           return
         }
 
         if (next.undoRequested)
         {
-          undoInNormal()
+          stepInNormal(popUndo)
           return
         }
-        commitEdit(
+        commitCursorEdit(
           {
             value: next.value,
             cursorOffset: Math.min(next.cursorOffset, next.value.length),
@@ -1085,32 +1303,25 @@ export default function PromptInput({
           },
           'other'
         )
-        // a change that enters INSERT (`cw`, `o`) and the text typed after it
-        // undo as one step, so the typing run joins the change's snapshot
-        if (next.mode === 'insert' && next.value !== live.value)
-        {
-          memoryRef.current = { ...memoryRef.current, lastOpCharInsert: true }
-        }
         return
       }
 
       if (key.return && (key.meta || key.shift))
       {
-        commitEdit(insertTextAt(live.value, live.cursorOffset, '\n'), 'other')
+        commitCursorEdit(
+          insertTextAt(live.value, live.cursorOffset, '\n'),
+          'other'
+        )
         return
       }
 
       // the completion menu owns arrows/tab/enter/escape while it's open
       if (menuLive)
       {
-        if (key.upArrow)
+        if (key.upArrow || key.downArrow)
         {
-          setSelectedIndex((i) => Math.max(0, i - 1))
-          return
-        }
-        if (key.downArrow)
-        {
-          setSelectedIndex((i) => Math.min(items.length - 1, i + 1))
+          const next = items[menuIndex + (key.upArrow ? -1 : 1)]
+          if (next) setPicked(next.value)
           return
         }
         if (key.tab)
@@ -1133,14 +1344,17 @@ export default function PromptInput({
         if (key.escape)
         {
           setDismissed(true)
-          setSelectedIndex(0)
+          setPicked(null)
           return
         }
       }
 
       if (engine && key.return)
       {
-        commitEdit(insertTextAt(live.value, live.cursorOffset, '\n'), 'other')
+        commitCursorEdit(
+          insertTextAt(live.value, live.cursorOffset, '\n'),
+          'other'
+        )
         return
       }
 
@@ -1158,30 +1372,26 @@ export default function PromptInput({
         )
         if (moved)
         {
+          // vertical moves end a typing run too, while keeping preferredColRef
+          memoryRef.current = { ...memoryRef.current, lastOpCharInsert: false }
           preferredColRef.current = moved.preferredCol
           applyDraft(live.value, moved.offset)
           return
         }
 
-        if (key.upArrow)
-        {
-          onHistoryUp()
-        }
-        else
-        {
-          onHistoryDown()
-        }
+        const recalled = key.upArrow ? onHistoryUp(live.value) : onHistoryDown()
+        if (typeof recalled === 'string') adoptValue(recalled)
         return
       }
 
       if (key.escape)
       {
-        onEscape()
+        onEscape(expandPastes(live.value))
         return
       }
-      if (key.ctrl && input === '_')
+      if (undoPressed || redoPressed)
       {
-        undoEdit()
+        stepHistory(undoPressed ? popUndo : popRedo)
         return
       }
       if (key.ctrl && input === 'v')
@@ -1222,12 +1432,7 @@ export default function PromptInput({
           return
         }
 
-        submitDraft(
-          expandPastePlaceholders(live.value, (id) =>
-            pasteRegistryRef.current.get(id)
-          ),
-          'standard'
-        )
+        submitDraft(live.value, 'standard')
         return
       }
       const nextState = applyPromptEdit({
@@ -1238,16 +1443,19 @@ export default function PromptInput({
       })
       if (!nextState) return
 
-      commitEdit(nextState, editOpKind(input, key))
+      commitCursorEdit(nextState, editOpKind(input, key))
     },
     [
       acceptCompletion,
+      adoptValue,
       applyDraft,
       chordOverrides,
+      commitCursorEdit,
       commitEdit,
       contentWidth,
       dismissedRef,
       editOpKind,
+      expandPastes,
       finishSearch,
       getHistoryEntries,
       handleSearchInput,
@@ -1277,13 +1485,13 @@ export default function PromptInput({
       query,
       resolvedCursor.cursorOffset,
       searchRef,
-      selectedIndexRef,
+      pickedRef,
       setDismissed,
       setPendingPasteConfirm,
       setSearch,
-      setSelectedIndex,
+      setPicked,
+      stepHistory,
       submitDraft,
-      undoEdit,
       value,
       viMode,
       yankPopCycle,
@@ -1297,6 +1505,17 @@ export default function PromptInput({
   {
     const held = heldKeysRef.current
     if (!held) return
+    const pending = pendingSubmitRef.current
+    if (
+      focus &&
+      pending &&
+      reset.epoch === pending.resetEpoch &&
+      !pending.ready
+    )
+    {
+      return
+    }
+    clearPendingSubmit()
     heldKeysRef.current = null
     if (!focus) return
     for (const item of held)
@@ -1304,27 +1523,42 @@ export default function PromptInput({
       if ('paste' in item) handlePaste(item.paste)
       else handleInput(item.input, item.key)
     }
-  }, [focus, handleInput, handlePaste, submitCount])
+  }, [
+    clearPendingSubmit,
+    focus,
+    handleInput,
+    handlePaste,
+    reset.epoch,
+    submitCount,
+  ])
 
   useCoralInput(handleInput, { isActive: focus })
 
+  const cursorVisible = focus && showCursor
+  const hintLine = fitPromptLine(hint ?? '', contentWidth)
+  const shownHint =
+    searchCursor && cursorVisible
+      ? searchPrefix + inverse("'") + hintLine.slice(searchPrefix.length + 1)
+      : hintLine
+  const rows = [
+    ...displayedDraft.map((row) =>
+      displayPlaceholder ? style('muted')(row) : row
+    ),
+    ...(visibleHintRows > 0 ? [style('muted')(shownHint)] : []),
+    ...completionRows.map(renderCompletionRow),
+  ]
+  while (rows.length < allocatedRows) rows.push('')
+
+  const column = searchCursor ? visibleWidth(searchPrefix) : draft.cursorCol
+  const row = searchCursor
+    ? displayedDraft.length
+    : draft.cursorRow - draftStart
   return (
-    <Box flexDirection="column" width={contentWidth} flexShrink={0}>
-      {displayedDraft.map((row, index) => (
-        <Box key={index} height={1} flexShrink={0}>
-          <Text wrap="truncate-end">
-            {displayPlaceholder ? style('muted')(row) : row || ' '}
-          </Text>
-        </Box>
-      ))}
-      {visibleHintRows > 0 && (
-        <Box height={1} flexShrink={0}>
-          <Text wrap="truncate-end">
-            {style('muted')(fitPromptLine(hint ?? '', contentWidth))}
-          </Text>
-        </Box>
+    <>
+      <LineList lines={rows.map(frameRow)} />
+      {cursorVisible && contentOrigin && (
+        <InputCursor x={contentOrigin.x + column} y={contentOrigin.y + row} />
       )}
-      <CompletionMenu rows={completionRows} width={contentWidth} />
-    </Box>
+    </>
   )
 }

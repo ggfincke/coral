@@ -11,6 +11,33 @@ import { isPlainObject } from '../utils/guards.js'
 // the model
 const MAX_VALIDATION_PROBLEMS = 8
 
+// names the tool would drop; tools w/ their own validator decide for themselves
+export function unknownParameters(
+  tool: Tool,
+  args: Record<string, unknown>
+): string[]
+{
+  if (tool.validateArgs) return []
+  const known = new Set([
+    ...paramEntries(tool.parameters).map((entry) => entry.name),
+    // some models describe every command; dropping that changes nothing
+    ...(tool.name === 'bash' ? ['description'] : []),
+  ])
+  return Object.keys(args).filter(
+    (name) => args[name] != null && !known.has(name)
+  )
+}
+
+export function unknownParametersError(tool: Tool, unknown: string[]): string
+{
+  const accepted = paramEntries(tool.parameters).map((entry) => entry.name)
+  const acceptedText =
+    accepted.length > 0
+      ? `It accepts: ${accepted.join(', ')}.`
+      : 'It accepts no parameters.'
+  return `${tool.name} was not run: unknown parameters: ${unknown.join(', ')}. ${acceptedText} Call it again without the unknown ones, or do that part another way.`
+}
+
 // check args against the schema and coerce unambiguous string values
 export function validateToolArgs(
   tool: Tool,
@@ -41,7 +68,7 @@ export function validateToolArgs(
   for (const [key, value] of Object.entries(coerced))
   {
     const schema = schemaByName.get(key)
-    // tolerate extra params because tools read named fields and ignore the rest
+    // tool-round reports extra params before or around execution
     if (!schema) continue
 
     if (typeof schema === 'boolean') continue
@@ -56,7 +83,9 @@ export function validateToolArgs(
     if (!result.ok)
     {
       problems.push(
-        `parameter '${key}' must be ${article(schema.type)} (got ${describe(value)})`
+        result.badItem
+          ? `each item of '${key}' must be ${article(result.badItem.type)} (got ${describe(result.badItem.value)})`
+          : `parameter '${key}' must be ${article(schema.type)} (got ${describe(value)})`
       )
       continue
     }
@@ -94,7 +123,10 @@ function summarizeProblems(problems: string[]): string
   return `${shown}; plus ${problems.length - MAX_VALIDATION_PROBLEMS} more`
 }
 
-type CoerceResult = { ok: true; value: unknown } | { ok: false }
+type CoerceResult =
+  | { ok: true; value: unknown }
+  // badItem: the list itself is fine, but this item is not of the item type
+  | { ok: false; badItem?: { value: unknown; type: string } }
 
 // coerce a value toward the schema type and reject ambiguous forms
 function coerceValue(
@@ -143,7 +175,10 @@ function coerceValue(
         for (const item of arr)
         {
           const result = coerceValue(item, itemType)
-          if (!result.ok) return { ok: false }
+          if (!result.ok)
+          {
+            return { ok: false, badItem: { value: item, type: itemType } }
+          }
           items.push(result.value)
         }
         return { ok: true, value: items }

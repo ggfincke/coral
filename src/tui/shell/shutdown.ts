@@ -24,6 +24,7 @@ interface StreamLike
 
 export interface SignalProcessLike
 {
+  on(event: ShutdownSignal, listener: () => void): unknown
   once(event: ShutdownSignal, listener: () => void): unknown
   off?(event: ShutdownSignal, listener: () => void): unknown
   stdout?: StreamLike
@@ -48,7 +49,10 @@ export function registerSignalHandlers(
   handler: () => void
 ): () => void
 {
-  for (const signal of SHUTDOWN_SIGNALS) proc.once(signal, handler)
+  proc.once('SIGINT', handler)
+  proc.once('SIGTERM', handler)
+  // a closing terminal sends SIGHUP twice, so it stays handled until the save
+  proc.on('SIGHUP', handler)
   const filters = [proc.stdout, proc.stdin]
     .filter((stream) => stream !== undefined)
     .map((stream) => [stream, closedTerminalFilter(stream)] as const)

@@ -2,41 +2,83 @@
 // format startup model selection for the TUI
 
 import chalk from 'chalk'
-import { resolveStartupModel } from '../../config/startup-model.js'
+import {
+  isOllamaCloudModel,
+  sortChatModels,
+} from '../../config/model-controls.js'
+import {
+  HOSTED_PROVIDERS,
+  parseModelRef,
+  type HostedProvider,
+} from '../../providers/model-ref.js'
+import type { ListedModelsByBackend } from '../../providers/router.js'
 import type { Model } from '../../types/inference.js'
 import { formatBytes } from '../../utils/bytes.js'
 import { clamp } from '../../utils/clamp.js'
-import { selectionStyle, style } from '../theme.js'
+import { toErrorMessage } from '../../utils/errors.js'
+import { style } from '../theme.js'
 import { sanitizeUntrustedLine } from '../../utils/untrusted-text.js'
 import { padEnd, truncateLine, visibleWidth } from '../wrap.js'
+import { pickedRow } from '../palette/palette.js'
 
-function parseModifiedAt(value: string | undefined): number
-{
-  const timestamp = Date.parse(value ?? '')
-  return Number.isNaN(timestamp) ? 0 : timestamp
-}
-
-// hosted models have no local weights to size
+// hosted & Ollama cloud models have no local weights to size
 function modelSizeLabel(model: Model): string
 {
-  return model.size === undefined ? 'cloud' : formatBytes(model.size)
+  return model.size === undefined || isOllamaCloudModel(model)
+    ? 'cloud'
+    : formatBytes(model.size)
 }
 
-export function sortModels(models: Model[]): Model[]
+export function sortModels(models: readonly Model[]): Model[]
 {
-  const startupModel = resolveStartupModel()
-  return [...models].sort((left, right) =>
-  {
-    // pin the startup model to the top, which also selects it
-    const leftDefault = left.name === startupModel
-    const rightDefault = right.name === startupModel
-    if (leftDefault !== rightDefault) return leftDefault ? -1 : 1
+  return sortChatModels(models)
+}
 
-    const dateDiff =
-      parseModifiedAt(right.modified_at) - parseModifiedAt(left.modified_at)
-    if (dateDiff !== 0) return dateDiff
-    return left.name.localeCompare(right.name)
-  })
+// why a hosted provider offers no chat models; undefined when it lists some
+export function hostedListingGap(
+  provider: HostedProvider,
+  listed: ListedModelsByBackend
+): string | undefined
+{
+  const error = listed.hostedErrors?.[provider]
+  if (error !== undefined) return toErrorMessage(error)
+  if (!listed.backends[provider])
+  {
+    return `No API key is set for ${provider}/ models; set ${provider.toUpperCase()}_API_KEY and restart Coral`
+  }
+  return sortModels(listed.models).some(
+    (model) => parseModelRef(model.name).provider === provider
+  )
+    ? undefined
+    : `The ${provider}/ listing has no chat models`
+}
+
+// one line per backend that should have listed models but did not. a provider
+// w/o a key counts only when the session's own model needs it
+export function modelListNotice(
+  listed: ListedModelsByBackend,
+  host: string,
+  sessionModel?: string
+): string
+{
+  const lines: string[] = []
+  if (!listed.backends.ollama)
+  {
+    lines.push(
+      listed.ollamaError === undefined
+        ? `Cannot reach Ollama at ${host}`
+        : toErrorMessage(listed.ollamaError)
+    )
+  }
+  const needed = sessionModel && parseModelRef(sessionModel).provider
+  for (const provider of HOSTED_PROVIDERS)
+  {
+    const keyFound =
+      listed.backends[provider] || listed.hostedErrors?.[provider] !== undefined
+    const gap = hostedListingGap(provider, listed)
+    if (gap && (keyFound || provider === needed)) lines.push(gap)
+  }
+  return lines.map(sanitizeUntrustedLine).join('\n')
 }
 
 export function buildModelPickerLines(
@@ -44,19 +86,26 @@ export function buildModelPickerLines(
   selectedIndex: number,
   width: number,
   height: number,
-  hasSession = false
+  hasSession = false,
+  notice = ''
 ): string[]
 {
   const columns = Math.max(Math.floor(width), 0)
   const rows = Math.max(Math.floor(height), 0)
   if (columns === 0 || rows === 0) return []
+  const reasons = notice ? notice.split('\n') : []
+  const noticeLine = (line: string) =>
+    style('warning')(sanitizeUntrustedLine(line))
 
   if (models.length === 0)
   {
     return [
       style('error').bold('No models found'),
-      chalk.dim(
-        'Pull an Ollama model, set ANTHROPIC_API_KEY or OPENAI_API_KEY, or pass --model.'
+      ...reasons.map(noticeLine),
+      style('muted')(
+        notice
+          ? 'Fix the problem above, pull an Ollama model, or pass --model.'
+          : 'Pull an Ollama model, set ANTHROPIC_API_KEY or OPENAI_API_KEY, or pass --model.'
       ),
     ]
       .slice(0, rows)
@@ -70,10 +119,19 @@ export function buildModelPickerLines(
   if (rows >= 3)
   {
     lines.push(
-      chalk.dim(
+      style('muted')(
         `enter selects · ↑↓ or j/k moves · esc/ctrl+c ${hasSession ? 'returns to chat' : 'quits'}`
       )
     )
+  }
+  if (reasons.length > 0 && rows >= 4)
+  {
+    // rows the title, keys, one model, its count & its details already claim;
+    // reasons that do not fit beside them share the last notice row
+    const claimed = rows >= 8 ? 8 : rows >= 6 ? 5 : 4
+    const last = Math.max(rows - claimed, 1) - 1
+    const shown = [...reasons.slice(0, last), reasons.slice(last).join(' · ')]
+    lines.push(...shown.filter(Boolean).map(noticeLine))
   }
   if (rows >= 8) lines.push('')
 
@@ -100,27 +158,35 @@ export function buildModelPickerLines(
       truncateLine(sanitizeUntrustedLine(model.name), nameWidth),
       nameWidth
     )
-    const row = truncateLine(
-      ` ${active ? '›' : ' '} ${active ? chalk.bold(name) : name}${size ? `  ${active ? size : chalk.dim(size)}` : ''}`,
-      columns
+    lines.push(
+      pickedRow(
+        `${active ? chalk.bold(name) : name}${size ? `  ${active ? size : style('muted')(size)}` : ''}`,
+        active,
+        columns
+      )
     )
-    lines.push(active ? selectionStyle()(padEnd(row, columns)) : row)
   }
 
   if (countRows)
   {
-    lines.push(chalk.dim(`Showing ${start + 1}-${end} of ${models.length}`))
+    lines.push(
+      style('muted')(`Showing ${start + 1}-${end} of ${models.length}`)
+    )
   }
   if (detailRows >= 3) lines.push('')
   if (detailRows >= 1)
-    lines.push(chalk.dim(`Selected: ${sanitizeUntrustedLine(selected.name)}`))
+    lines.push(
+      style('muted')(`Selected: ${sanitizeUntrustedLine(selected.name)}`)
+    )
   if (detailRows >= 3)
   {
     lines.push(
-      chalk.dim(
+      style('muted')(
         selected.size === undefined
           ? 'Hosted API · billed per token'
-          : `Size: ${formatBytes(selected.size)} · Modified: ${sanitizeUntrustedLine(selected.modified_at ?? '')}`
+          : isOllamaCloudModel(selected)
+            ? 'Ollama cloud · runs on remote servers'
+            : `Size: ${formatBytes(selected.size)} · Modified: ${sanitizeUntrustedLine(selected.modified_at ?? '')}`
       )
     )
   }

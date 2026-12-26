@@ -8,14 +8,15 @@ export class OllamaApiError extends Error
 {
   constructor(
     public readonly status: number,
-    public readonly body: string
+    public readonly body: string,
+    // what the user can do about it, shown after the server's text
+    hint?: string
   )
   {
-    super(
-      body
-        ? `Ollama API error: ${status} ${body}`
-        : `Ollama API error: ${status}`
-    )
+    const message = body
+      ? `Ollama API error: ${status} ${body}`
+      : `Ollama API error: ${status}`
+    super(hint ? `${message}. ${hint}` : message)
     this.name = 'OllamaApiError'
   }
 }

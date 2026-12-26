@@ -1,35 +1,42 @@
 // src/config/model-controls.ts
 // shared model setup helpers for context profiles, thinking options, and selection
 
-import { OllamaClient } from '../ollama/client.js'
-import { DEFAULT_OLLAMA_HOST, isLoopbackOllamaHost } from '../ollama/host.js'
+import {
+  effectiveProfiles,
+  effectiveWindow,
+  namePromptCap,
+  requestBudgetCapacity,
+  type RequestBudgetBreakdown,
+} from '../agent/request/budget.js'
 import type {
   OllamaShowMetadata,
   OllamaThinkingMetadata,
 } from '../ollama/metadata.js'
+import { modelLookupKey } from '../ollama/model-name.js'
 import {
-  modelLookupKey,
-  normalizedArtifactDigest,
-} from '../ollama/model-name.js'
-import { configuredHostedEffort, HOSTED_EFFORTS } from '../providers/config.js'
-import {
-  parseModelRef,
-  type InferenceProvider,
-} from '../providers/model-ref.js'
-import { createInferenceClient } from '../providers/router.js'
-import type { HostedEffort, Model, ModelInfo } from '../types/inference.js'
+  hostedEffortChoices,
+  type HostedEffortChoices,
+} from '../providers/config.js'
+import { parseModelRef } from '../providers/model-ref.js'
+import type { Model, ModelInfo } from '../types/inference.js'
 import { toErrorMessage } from '../utils/errors.js'
 import type { ContextProfile } from './calibration.js'
 import {
+  contextCapReason,
+  describeContextCap,
+  findModelManifest,
+  resolveContextProfile,
   resolvePinnedContextWindow,
+  type ContextCapSummary,
   type ContextProfileOption,
   type ContextWindowProvenance,
   type ResolvedContextWindow,
 } from './context.js'
-import { resolveMemoryBudget, type MemoryBudget } from './memory-budget.js'
+import type { MemoryBudget } from './memory-budget.js'
 import { resolveStartupModel } from './startup-model.js'
 
-export type { ContextProfile, ContextWindowProvenance }
+export type { ContextCapSummary, ContextProfile, ContextWindowProvenance }
+export { contextCapReason, describeContextCap }
 
 // match embedding-only models that cannot serve chat turns
 const EMBEDDING_ONLY_MODEL =
@@ -57,34 +64,61 @@ function modifiedAt(model: Model): number
   return Number.isNaN(timestamp) ? 0 : timestamp
 }
 
-// order local Ollama chat models w/ startup preference first, then newest
-export function sortLocalChatModels(models: readonly Model[]): Model[]
+// Ollama cloud models run on remote hardware instead of local memory
+export function isOllamaCloudModel(model: Pick<Model, 'remote_host'>): boolean
+{
+  return (
+    typeof model.remote_host === 'string' && model.remote_host.trim().length > 0
+  )
+}
+
+function matchedStartupModel(models: readonly Model[]): string | undefined
+{
+  const startupModel = resolveStartupModel()
+  const exact = models.find((model) => model.name === startupModel)?.name
+  if (exact) return exact
+  const startupKey = modelLookupKey(startupModel)
+  const keyMatches = models.filter(
+    (model) => modelLookupKey(model.name) === startupKey
+  )
+  return keyMatches.length === 1 ? keyMatches[0]!.name : undefined
+}
+
+function isRemoteChatModel(model: Model): boolean
+{
+  return (
+    parseModelRef(model.name).provider !== 'ollama' || isOllamaCloudModel(model)
+  )
+}
+
+// chat models w/ the startup preference first, local before cloud, then newest
+export function sortChatModels(
+  models: readonly Model[],
+  options: { localOnly?: boolean } = {}
+): Model[]
 {
   const byName = new Map<string, Model>()
   for (const model of models)
   {
     const name = model.name.trim()
     if (!name || byName.has(name)) continue
-    if (parseModelRef(name).provider !== 'ollama') continue
+    if (options.localOnly && parseModelRef(name).provider !== 'ollama') continue
     if (isEmbeddingOnlyModel(name)) continue
     byName.set(name, { ...model, name })
   }
 
-  const local = [...byName.values()]
-  const startupModel = resolveStartupModel()
-  const exactStartup = local.find((model) => model.name === startupModel)?.name
-  const startupKey = modelLookupKey(startupModel)
-  const keyMatches = exactStartup
-    ? []
-    : local.filter((model) => modelLookupKey(model.name) === startupKey)
-  const preferred =
-    exactStartup ?? (keyMatches.length === 1 ? keyMatches[0]!.name : undefined)
+  const chat = [...byName.values()]
+  const preferred = matchedStartupModel(chat)
 
-  return local.sort((left, right) =>
+  return chat.sort((left, right) =>
   {
     const leftPreferred = preferred !== undefined && left.name === preferred
     const rightPreferred = preferred !== undefined && right.name === preferred
     if (leftPreferred !== rightPreferred) return leftPreferred ? -1 : 1
+
+    const leftRemote = isRemoteChatModel(left)
+    const rightRemote = isRemoteChatModel(right)
+    if (leftRemote !== rightRemote) return leftRemote ? 1 : -1
 
     const dateDiff = modifiedAt(right) - modifiedAt(left)
     if (dateDiff !== 0) return dateDiff
@@ -92,271 +126,171 @@ export function sortLocalChatModels(models: readonly Model[]): Model[]
   })
 }
 
-// pick the preferred local Ollama chat model; never chooses a hosted model
+// order local Ollama chat models w/ startup preference first, then newest
+export function sortLocalChatModels(models: readonly Model[]): Model[]
+{
+  return sortChatModels(models, { localOnly: true })
+}
+
+// pick the preferred Ollama chat model: an explicit startup model wins,
+// otherwise only local models (never hosted or Ollama cloud models)
 export function resolvePreferredLocalModel(
   models: readonly Model[]
 ): string | undefined
 {
-  return sortLocalChatModels(models)[0]?.name
+  const sorted = sortLocalChatModels(models)
+  const preferred = matchedStartupModel(sorted)
+  if (preferred) return preferred
+  return sorted.find((model) => !isOllamaCloudModel(model))?.name
 }
 
-export interface HostedEffortSummary
-{
-  default: HostedEffort
-  levels: readonly HostedEffort[]
-}
+export type HostedEffortSummary = HostedEffortChoices
 
-export interface ModelControlsDependencies
+export interface LocalModelControlsDependencies
 {
   model: string
   cwd: string
-  host?: string
-  // optional per-session profile override
-  contextProfile?: ContextProfile
-  // optional pre-resolved memory budget (defaults to resolveMemoryBudget())
-  memory?: MemoryBudget | Promise<MemoryBudget>
-  // optional pre-fetched /api/tags list to avoid repeated list calls
-  models?: readonly Model[]
-  // optional pre-fetched /api/show metadata to avoid a second show call
-  ollamaMetadata?: OllamaShowMetadata
-  // optional listModels/showModel seams for shared clients or tests
-  listModels?: (signal?: AbortSignal) => Promise<Model[]>
-  showModel?: (model: string, signal?: AbortSignal) => Promise<ModelInfo>
+  host: string
+  memory: MemoryBudget | Promise<MemoryBudget>
+  models: readonly Model[]
+  ollamaMetadata: OllamaShowMetadata
 }
 
-export interface ResolvedModelControls
+export interface HostedModelControlsDependencies
 {
   model: string
-  provider: InferenceProvider
+  cwd: string
+  showModel: (model: string, signal?: AbortSignal) => Promise<ModelInfo>
+}
+
+export interface ControlOverflowAdviceOptions
+{
+  budget: Pick<
+    RequestBudgetBreakdown,
+    'promptTokens' | 'promptLimit' | 'fixedPromptTokens'
+  >
+  changingModel: boolean
+  // false when the client did not negotiate compaction
+  canCompact?: boolean
+  // false when history is too short to summarize (< 4 messages)
+  compactableHistory?: boolean
+  cap?: ContextCapSummary
+}
+
+export interface ResolvedLocalModelControls
+{
   context?: ResolvedContextWindow
+  effectiveWindow?: number
   provenance?: ContextWindowProvenance
   reason?: string
   // distinct effective profile choices from a usable local calibration
   contextProfiles: ContextProfileOption[]
-  // active profile matching one of contextProfiles when calibrated
-  activeContextProfile?: ContextProfile
-  // Ollama /api/show thinking metadata; undefined when hosted or unknown
+  // Ollama /api/show thinking metadata when reported
   thinking?: OllamaThinkingMetadata
-  // raw Ollama /api/show capabilities when reported
-  capabilities?: string[]
   // normalized 64-hex Ollama manifest digest when available
   digest?: string
-  // hosted effort defaults and levels for hosted models only
+}
+
+export interface ResolvedHostedModelControls
+{
+  context?: ResolvedContextWindow
+  effectiveWindow?: number
+  provenance?: ContextWindowProvenance
+  reason?: string
+  // hosted effort defaults and levels
   effort?: HostedEffortSummary
 }
 
-function findManifestDigest(
-  model: string,
-  models: readonly Model[] | undefined
-): string | undefined
-{
-  if (!models) return undefined
-  const exact = models.find((candidate) => candidate.name === model)
-  if (exact) return normalizedArtifactDigest(exact.digest) ?? undefined
-
-  const key = modelLookupKey(model)
-  const matches = models.filter((candidate) =>
-    [candidate.name, candidate.model].some(
-      (name) => typeof name === 'string' && modelLookupKey(name) === key
-    )
-  )
-  return matches.length === 1
-    ? (normalizedArtifactDigest(matches[0]!.digest) ?? undefined)
-    : undefined
-}
-
-function localContextReason(
+// compare an unsized session against the same metadata as its proposed settings
+export function unsizedPromptLimit(
   resolved: ResolvedContextWindow,
-  host: string
-): string | undefined
+  thinking: boolean,
+  scale: number,
+  profile = resolveContextProfile()
+): number
 {
-  if (resolved.provenance === 'stale')
-  {
-    return resolved.staleMeasurement ?? resolved.capSource
-  }
-  if (resolved.provenance === 'ignored')
-  {
-    return resolved.ignoredMeasurement ?? resolved.capSource
-  }
-  if (resolved.provenance === 'measured')
-  {
-    return resolved.capSource && !resolved.capSource.startsWith('measured, ')
-      ? resolved.capSource
-      : undefined
-  }
-  return (
-    resolved.capSource ??
-    (isLoopbackOllamaHost(host)
-      ? undefined
-      : 'memory estimate from this machine')
-  )
+  const profiles = effectiveProfiles(resolved, thinking)
+  const current =
+    profiles.find((option) => option.profile === profile) ??
+    profiles.find((option) => option.profile === 'default')
+  return requestBudgetCapacity(
+    current?.window ?? effectiveWindow(resolved, thinking),
+    resolved.hostedOutputTokens,
+    current ? current.maxPromptTokens : resolved.maxPromptTokens,
+    thinking,
+    scale
+  ).promptLimit
 }
 
-function hostedContextReason(
-  resolved: ResolvedContextWindow
-): string | undefined
+// build actionable overflow advice for model switches & control changes
+export function formatControlOverflowMessage(
+  options: ControlOverflowAdviceOptions
+): string
 {
-  if (
-    resolved.maxNumCtx !== undefined &&
-    resolved.contextWindow < resolved.nativeContext
-  )
+  const {
+    budget,
+    changingModel,
+    canCompact = true,
+    compactableHistory = true,
+    cap,
+  } = options
+  const prefix = `Current conversation needs ~${budget.promptTokens} tokens, but only ${budget.promptLimit} fit.`
+  let message: string
+  if (budget.fixedPromptTokens > budget.promptLimit)
   {
-    return 'CORAL_NUM_CTX'
+    message = `${prefix} This window is too small for Coral's prompt here.`
   }
-  if (
-    resolved.hostedNativeContext !== undefined &&
-    resolved.contextWindow < resolved.hostedNativeContext
-  )
+  else if (!canCompact || !compactableHistory)
   {
-    return 'provider maxContextTokens'
+    message = `${prefix} Start a new session, then retry.`
   }
-  return undefined
+  else if (changingModel)
+  {
+    message = `${prefix} Compact now on the current model (more than once if needed) or start a new session, then retry.`
+  }
+  else
+  {
+    message = `${prefix} Compact now (more than once if needed) or start a new session, then retry.`
+  }
+  return namePromptCap(message, cap)
 }
 
 // resolve sizing, calibrated profile choices, and thinking metadata for one
-// model without triggering inference
-export async function resolveModelControls(
-  deps: ModelControlsDependencies,
+// local Ollama model from pre-fetched metadata without triggering inference
+export async function resolveLocalModelControls(
+  deps: LocalModelControlsDependencies,
   signal?: AbortSignal
-): Promise<ResolvedModelControls>
+): Promise<ResolvedLocalModelControls>
 {
   const model = deps.model.trim()
-  const host = deps.host ?? DEFAULT_OLLAMA_HOST
-  const { provider } = parseModelRef(model)
-
-  if (provider !== 'ollama')
-  {
-    const effort: HostedEffortSummary = {
-      default: configuredHostedEffort(provider),
-      levels: HOSTED_EFFORTS,
-    }
-    const showModel =
-      deps.showModel ??
-      ((target: string, requestSignal?: AbortSignal) =>
-        createInferenceClient(host).showModel(target, requestSignal))
-    let info: ModelInfo
-    try
-    {
-      info = await showModel(model, signal)
-    }
-    catch (err)
-    {
-      if (signal?.aborted) throw err
-      return {
-        model,
-        provider,
-        effort,
-        provenance: 'unavailable',
-        reason: toErrorMessage(err),
-        contextProfiles: [],
-      }
-    }
-
-    const context = await resolvePinnedContextWindow(
-      {
-        model,
-        cwd: deps.cwd,
-        host,
-        memory: deps.memory ?? { kind: 'unified', totalBytes: 0 },
-        showModel: async () => info,
-        listModels: async () => [],
-      },
-      signal
-    )
-    if (!context)
-    {
-      return {
-        model,
-        provider,
-        effort,
-        provenance: 'unavailable',
-        reason: 'Model reported no context window',
-        contextProfiles: [],
-      }
-    }
-
-    const reason = hostedContextReason(context)
-    return {
-      model,
-      provider,
-      effort,
-      context,
-      ...(reason ? { reason } : {}),
-      contextProfiles: [],
-    }
-  }
-
-  const digest = findManifestDigest(model, deps.models)
-  if (isEmbeddingOnlyModel(model))
-  {
-    return {
-      model,
-      provider,
-      ...(digest ? { digest } : {}),
-      provenance: 'unavailable',
-      reason: 'Embedding models cannot be used for chat',
-      contextProfiles: [],
-    }
-  }
-
-  let metadata: OllamaShowMetadata
-  try
-  {
-    metadata =
-      deps.ollamaMetadata ??
-      (await new OllamaClient(host).showModelMetadata(model, signal))
-  }
-  catch (err)
-  {
-    if (signal?.aborted) throw err
-    return {
-      model,
-      provider,
-      ...(digest ? { digest } : {}),
-      provenance: 'unavailable',
-      reason: toErrorMessage(err),
-      contextProfiles: [],
-    }
-  }
+  const metadata = deps.ollamaMetadata
+  const digest = findModelManifest(model, deps.models).digest
 
   if (isEmbeddingOnlyCapabilities(metadata.capabilities))
   {
     return {
-      model,
-      provider,
       ...(digest ? { digest } : {}),
-      ...(metadata.capabilities ? { capabilities: metadata.capabilities } : {}),
       provenance: 'unavailable',
       reason: 'Embedding models cannot be used for chat',
       contextProfiles: [],
     }
   }
 
-  const listModels =
-    deps.listModels ??
-    (deps.models
-      ? async () => [...deps.models!]
-      : (requestSignal?: AbortSignal) =>
-          new OllamaClient(host).listModels(requestSignal))
   const context = await resolvePinnedContextWindow(
     {
       model,
       cwd: deps.cwd,
-      host,
-      contextProfile: deps.contextProfile,
-      memory: deps.memory ?? resolveMemoryBudget(),
+      host: deps.host,
+      memory: deps.memory,
       showModel: async () => metadata.info,
-      listModels,
+      listModels: async () => [...deps.models],
     },
     signal
   )
   if (!context)
   {
     return {
-      model,
-      provider,
       ...(digest ? { digest } : {}),
-      ...(metadata.capabilities ? { capabilities: metadata.capabilities } : {}),
       ...(metadata.thinking ? { thinking: metadata.thinking } : {}),
       provenance: 'unavailable',
       reason: 'Model reported no context window',
@@ -364,19 +298,74 @@ export async function resolveModelControls(
     }
   }
 
-  const reason = localContextReason(context, host)
+  const window = effectiveWindow(context)
+  const contextCap = describeContextCap(model, context, window)
+  const reason = contextCapReason(contextCap, context.provenance)
   return {
-    model,
-    provider,
     context,
+    effectiveWindow: window,
     ...(context.provenance ? { provenance: context.provenance } : {}),
     ...(reason ? { reason } : {}),
-    contextProfiles: context.profileOptions ?? [],
-    ...(context.activeProfile
-      ? { activeContextProfile: context.activeProfile }
-      : {}),
+    contextProfiles: effectiveProfiles(context),
     ...(metadata.thinking ? { thinking: metadata.thinking } : {}),
-    ...(metadata.capabilities ? { capabilities: metadata.capabilities } : {}),
     ...(digest ? { digest } : {}),
+  }
+}
+
+// resolve sizing and effort metadata for one hosted model without triggering
+// inference
+export async function resolveHostedModelControls(
+  deps: HostedModelControlsDependencies,
+  signal?: AbortSignal
+): Promise<ResolvedHostedModelControls>
+{
+  const model = deps.model.trim()
+  let effort = hostedEffortChoices(model)
+  let info: ModelInfo
+  try
+  {
+    info = await deps.showModel(model, signal)
+    if (info.hosted?.effortLevels)
+    {
+      effort = hostedEffortChoices(model, info.hosted.effortLevels)
+    }
+  }
+  catch (err)
+  {
+    if (signal?.aborted) throw err
+    return {
+      effort,
+      provenance: 'unavailable',
+      reason: toErrorMessage(err),
+    }
+  }
+
+  const context = await resolvePinnedContextWindow(
+    {
+      model,
+      cwd: deps.cwd,
+      memory: { kind: 'unified', totalBytes: 0 },
+      showModel: async () => info,
+      listModels: async () => [],
+    },
+    signal
+  )
+  if (!context)
+  {
+    return {
+      effort,
+      provenance: 'unavailable',
+      reason: 'Model reported no context window',
+    }
+  }
+
+  const window = effectiveWindow(context)
+  const contextCap = describeContextCap(model, context, window)
+  const reason = contextCapReason(contextCap)
+  return {
+    effort,
+    context,
+    effectiveWindow: window,
+    ...(reason ? { reason } : {}),
   }
 }

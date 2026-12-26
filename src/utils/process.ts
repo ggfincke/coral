@@ -2,6 +2,7 @@
 // shared child-process execution limits, env, & the process-group runner
 
 import { execFile, spawn, type ChildProcess } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import type { Readable } from 'node:stream'
 import { StringDecoder } from 'node:string_decoder'
 import { toErrorMessage } from './errors.js'
@@ -9,8 +10,9 @@ import { toErrorMessage } from './errors.js'
 // default stdout/stderr buffer cap for spawned processes (1 MB)
 export const DEFAULT_CHILD_PROCESS_MAX_BUFFER = 1024 * 1024
 
-// hosted provider credentials only coral's own clients use; model-directed
-// children never need them, so they are dropped from every child env
+// hosted provider credentials only coral's own clients use; childProcessEnv
+// drops them so other children don't inherit them by accident. a child running
+// as the same user can still read them from coral's own process
 const HOSTED_CREDENTIAL_ENV = [
   'ANTHROPIC_API_KEY',
   'ANTHROPIC_AUTH_TOKEN',
@@ -53,6 +55,7 @@ export interface ChildProcessFailure
   message: string
   code?: string | number
   signal?: NodeJS.Signals | string | null
+  killed?: boolean
 }
 
 export type ChildProcessResult = ChildProcessSuccess | ChildProcessFailure
@@ -87,6 +90,11 @@ export interface ProcessGroupResult
   stopped?: 'timeout' | 'abort'
   // set when the process could not start
   launchError?: string
+  // a background descendant still held the output pipes when the run ended
+  outputOpen?: boolean
+  // characters omitted from stdout/stderr by BoundedOutput when > 0
+  stdoutOmitted?: number
+  stderrOmitted?: number
 }
 
 // the current env minus hosted provider credentials, plus any overrides
@@ -154,6 +162,11 @@ export class BoundedOutput
     return () => this.append(decoder.end())
   }
 
+  get omittedChars(): number
+  {
+    return this.omitted
+  }
+
   toString(): string
   {
     if (!this.omitted) return this.head + this.tail
@@ -164,11 +177,9 @@ export class BoundedOutput
 
 // wait for the output pipes to close, but not for a background descendant
 // that keeps them open after the leader exited: its later output is read &
-// dropped (closing the pipes would SIGPIPE it) w/o keeping coral alive
-export async function drainChildOutput(
-  streams: Readable[],
-  drainMs = OUTPUT_DRAIN_MS
-): Promise<void>
+// dropped (closing the pipes would SIGPIPE it) w/o keeping coral alive. true
+// means such a descendant was left
+export async function drainChildOutput(streams: Readable[]): Promise<boolean>
 {
   let timer: ReturnType<typeof setTimeout> | undefined
   const closed = streams.map((stream) =>
@@ -180,19 +191,33 @@ export async function drainChildOutput(
     Promise.all(closed),
     new Promise<void>((resolve) =>
     {
-      timer = setTimeout(resolve, drainMs)
+      timer = setTimeout(resolve, OUTPUT_DRAIN_MS)
     }),
   ])
   clearTimeout(timer)
+  let open = false
   for (const stream of streams)
   {
     const pipe = stream as Readable & { unref?: () => void }
     if (pipe.closed) continue
+    open = true
     pipe.removeAllListeners('data')
     pipe.on('data', () =>
     {})
     pipe.unref?.()
   }
+  return open
+}
+
+// a launch in a folder that is gone fails w/ the same ENOENT, naming the
+// program, as a program that is not there
+function launchErrorMessage(err: unknown, file: string, cwd?: string): string
+{
+  const message = toErrorMessage(err)
+  if ((err as NodeJS.ErrnoException).code !== 'ENOENT') return message
+  return cwd !== undefined && !existsSync(cwd)
+    ? `workspace no longer exists: ${cwd}`
+    : `${file} is not installed or not on PATH (${message})`
 }
 
 // signal every member of a process group; false once the group is empty
@@ -228,8 +253,8 @@ function waitForExit(
 async function stopGroup(pgid: number): Promise<void>
 {
   if (!signalGroup(pgid, 'SIGTERM')) return
-  const until = Date.now() + STOP_GRACE_MS
-  while (Date.now() < until)
+  const until = performance.now() + STOP_GRACE_MS
+  while (performance.now() < until)
   {
     await new Promise((resolve) => setTimeout(resolve, 25))
     if (!signalGroup(pgid, 0)) return
@@ -249,10 +274,15 @@ export async function runProcessGroup(
   const stdout = new BoundedOutput(options.maxOutput)
   const stderr = new BoundedOutput(options.maxOutput)
   const result = (
-    fields: Omit<ProcessGroupResult, 'stdout' | 'stderr'>
+    fields: Omit<
+      ProcessGroupResult,
+      'stdout' | 'stderr' | 'stdoutOmitted' | 'stderrOmitted'
+    >
   ): ProcessGroupResult => ({
     stdout: stdout.toString(),
     stderr: stderr.toString(),
+    ...(stdout.omittedChars > 0 ? { stdoutOmitted: stdout.omittedChars } : {}),
+    ...(stderr.omittedChars > 0 ? { stderrOmitted: stderr.omittedChars } : {}),
     ...fields,
   })
   if (options.signal?.aborted)
@@ -277,7 +307,7 @@ export async function runProcessGroup(
     return result({
       exitCode: null,
       signal: null,
-      launchError: toErrorMessage(err),
+      launchError: launchErrorMessage(err, file, options.cwd),
     })
   }
   const flushes = [stdout.capture(child.stdout!), stderr.capture(child.stderr!)]
@@ -302,17 +332,22 @@ export async function runProcessGroup(
   clearTimeout(timer)
   options.signal?.removeEventListener('abort', onAbort)
   await stopping
-  await drainChildOutput([child.stdout!, child.stderr!])
+  const outputOpen = await drainChildOutput([child.stdout!, child.stderr!])
   for (const flush of flushes) flush()
   if ('error' in exit)
   {
     return result({
       exitCode: null,
       signal: null,
-      launchError: toErrorMessage(exit.error),
+      launchError: launchErrorMessage(exit.error, file, options.cwd),
     })
   }
-  return result({ exitCode: exit.code, signal: exit.signal, stopped })
+  return result({
+    exitCode: exit.code,
+    signal: exit.signal,
+    stopped,
+    outputOpen,
+  })
 }
 
 function outputToString(value: unknown): string
@@ -332,6 +367,7 @@ function processFailure(
     stdout?: unknown
     stderr?: unknown
     signal?: NodeJS.Signals | string | null
+    killed?: boolean
   }
 
   return {
@@ -341,6 +377,7 @@ function processFailure(
     message: toErrorMessage(err),
     code: processErr.code,
     signal: processErr.signal,
+    ...(processErr.killed ? { killed: true } : {}),
   }
 }
 
@@ -372,7 +409,10 @@ export function execFileCommand(
       {
         if (err)
         {
-          resolve(processFailure(err, stdout, stderr))
+          resolve({
+            ...processFailure(err, stdout, stderr),
+            message: launchErrorMessage(err, file, options.cwd),
+          })
           return
         }
 

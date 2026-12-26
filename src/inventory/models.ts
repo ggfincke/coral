@@ -1,10 +1,10 @@
 // src/inventory/models.ts
 // collect model inventory and bounded per-model sizing/capability details
 
-import { effectiveWindow, effectiveProfiles } from '../agent/request/budget.js'
 import {
   isEmbeddingOnlyModel,
-  resolveModelControls,
+  resolveHostedModelControls,
+  resolveLocalModelControls,
   resolvePreferredLocalModel,
   sortLocalChatModels,
   type ContextProfile,
@@ -24,7 +24,7 @@ import {
   type RunningModel,
 } from '../ollama/metadata.js'
 import { normalizedArtifactDigest } from '../ollama/model-name.js'
-import { configuredHostedEffort, HOSTED_EFFORTS } from '../providers/config.js'
+import { hostedEffortChoices } from '../providers/config.js'
 import { parseModelRef } from '../providers/model-ref.js'
 import {
   RoutingInferenceClient,
@@ -111,16 +111,6 @@ function attachRunningMetadata(
   if (match && match.gpuBytes > 0) entry.vramBytes = match.gpuBytes
 }
 
-function hostedEffortFor(name: string): HostedEffortSummary | undefined
-{
-  const { provider } = parseModelRef(name)
-  if (provider === 'ollama') return undefined
-  return {
-    default: configuredHostedEffort(provider),
-    levels: HOSTED_EFFORTS,
-  }
-}
-
 // run an async mapper across items with a fixed concurrency ceiling
 async function mapBounded<T, R>(
   items: readonly T[],
@@ -167,10 +157,7 @@ export async function collectModelInventory(
   const readRunning =
     options.readRunning ??
     ((abortSignal?: AbortSignal) =>
-      readOllamaRunningModels(host, abortSignal, {
-        timeoutMs: PS_TIMEOUT_MS,
-        ttlMs: 0,
-      }))
+      readOllamaRunningModels(host, abortSignal, PS_TIMEOUT_MS))
 
   const [listed, running] = await Promise.all([
     listByBackend(requestSignal),
@@ -182,7 +169,7 @@ export async function collectModelInventory(
   ])
 
   const localModels = sortLocalChatModels(listed.models)
-  const preferredModel = localModels[0]?.name
+  const preferredModel = resolvePreferredLocalModel(listed.models)
 
   const seen = new Set<string>(localModels.map((model) => model.name))
   const hostedModels: Model[] = []
@@ -208,7 +195,7 @@ export async function collectModelInventory(
 
   for (const model of hostedModels)
   {
-    const effort = hostedEffortFor(model.name)
+    const effort = hostedEffortChoices(model.name, model.effortLevels)
     entries.push(effort ? { name: model.name, effort } : { name: model.name })
   }
 
@@ -285,10 +272,7 @@ export async function collectModelDetails(
     const readRunning =
       options.readRunning ??
       ((abortSignal?: AbortSignal) =>
-        readOllamaRunningModels(host, abortSignal, {
-          timeoutMs: PS_TIMEOUT_MS,
-          ttlMs: 0,
-        }))
+        readOllamaRunningModels(host, abortSignal, PS_TIMEOUT_MS))
 
     const [tagsResult, psResult] = await Promise.all([
       listOllama(batchSignal).then(
@@ -352,12 +336,12 @@ export async function collectModelDetails(
             reason: 'Embedding models cannot be used for chat',
           }
         }
-        if (ollamaError !== undefined)
+        if (ollamaError !== undefined || !ollamaModels || !memoryPromise)
         {
           return {
             name,
             provenance: 'unavailable',
-            reason: ollamaError,
+            reason: ollamaError ?? 'Unable to inspect Ollama models',
           }
         }
 
@@ -384,7 +368,7 @@ export async function collectModelDetails(
           return entry
         }
 
-        const controls = await resolveModelControls(
+        const controls = await resolveLocalModelControls(
           {
             model: name,
             cwd: options.cwd,
@@ -393,26 +377,27 @@ export async function collectModelDetails(
             models: ollamaModels,
             ollamaMetadata,
           },
-          itemSignal
+          signal
         )
         const entry: ModelInventoryEntry = { name }
         if (controls.digest) entry.digest = controls.digest
         if (controls.context)
         {
-          entry.window = effectiveWindow(controls.context)
-          if (entry.window < controls.context.contextWindow)
-            entry.reason = 'context.maxPromptTokens'
+          entry.window =
+            controls.effectiveWindow ?? controls.context.contextWindow
           entry.native = controls.context.nativeContext
         }
         if (controls.provenance) entry.provenance = controls.provenance
-        if (controls.reason) entry.reason ??= controls.reason
+        if (controls.reason) entry.reason = controls.reason
         attachRunningMetadata(entry, running, controls.digest)
-        if (controls.context && controls.contextProfiles.length > 0)
+        if (controls.contextProfiles.length > 0)
         {
-          const profiles = effectiveProfiles(options.cwd, controls.context)
-          entry.profiles = profiles.map((opt) => opt.profile)
+          entry.profiles = controls.contextProfiles.map((opt) => opt.profile)
           entry.profileWindows = Object.fromEntries(
-            profiles.map(({ profile, window }) => [profile, window])
+            controls.contextProfiles.map(({ profile, window }) => [
+              profile,
+              window,
+            ])
           )
         }
         if (controls.thinking && controls.thinking.values.length > 0)
@@ -422,14 +407,14 @@ export async function collectModelDetails(
         return entry
       }
 
-      const controls = await resolveModelControls(
+      // only the caller's cancel ends the batch; a slow lookup marks its model
+      const controls = await resolveHostedModelControls(
         {
           model: name,
           cwd: options.cwd,
-          host,
-          showModel: showHosted,
+          showModel: (target) => showHosted(target, itemSignal),
         },
-        itemSignal
+        signal
       )
       if (controls.context) backends[provider] = true
 
@@ -437,7 +422,8 @@ export async function collectModelDetails(
       if (controls.effort) entry.effort = controls.effort
       if (controls.context)
       {
-        entry.window = controls.context.contextWindow
+        entry.window =
+          controls.effectiveWindow ?? controls.context.contextWindow
         entry.native =
           controls.context.hostedNativeContext ?? controls.context.nativeContext
       }

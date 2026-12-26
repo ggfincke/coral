@@ -2,6 +2,7 @@
 // renders an EvalReport as plain aligned text or pretty JSON
 
 import { median } from './harness.js'
+import { TASKS } from './tasks.js'
 import type {
   EvalReport,
   ModelReport,
@@ -19,10 +20,11 @@ function pct(rate: number): string
   return `${(rate * 100).toFixed(0)}%`
 }
 
-// a pass rate w/ its 95% range
-export function formatScore(score: PassScore | null): string
+// a pass rate w/ its 95% range; pinned reps are not independent, so drop the range
+export function formatScore(score: PassScore | null, pinned = false): string
 {
   if (score === null) return 'n/a'
+  if (pinned) return pct(score.rate)
   const range = `${(score.low * 100).toFixed(0)}-${pct(score.high)}`
   return `${pct(score.rate)} (${range})`
 }
@@ -158,7 +160,11 @@ function formatTaskLine(task: TaskResult, idWidth: number): string
 }
 
 // per-model block: summary line then one line per task
-function formatModelBlock(model: ModelReport, set: TaskSet): string
+function formatModelBlock(
+  model: ModelReport,
+  set: TaskSet,
+  pinned: boolean
+): string
 {
   const idWidth = model.results.reduce(
     (max, t) => Math.max(max, t.taskId.length),
@@ -167,7 +173,7 @@ function formatModelBlock(model: ModelReport, set: TaskSet): string
 
   const summary =
     `${model.model}  ` +
-    `${SCORE_LABELS[set]} ${formatScore(model.score)}  ` +
+    `${SCORE_LABELS[set]} ${formatScore(model.score, pinned)}  ` +
     `cleanliness ${pct(model.meanCleanliness)}  ` +
     `tok/s ${tps(model.meanTokensPerSecond)}  ` +
     `first-round ${model.firstRoundPromptTokens.toFixed(0)} tok  ` +
@@ -229,11 +235,22 @@ function rankingProblems({ models, metadata }: EvalReport): string[]
     ({ model, contextWindow }) => `${model} ${contextWindow ?? 'unknown'}`
   )
   return [
+    ...(metadata.sampling === 'pinned' ? ['sampling is pinned'] : []),
     ...models.flatMap((model) => missingRuns(model, metadata)),
     ...(windows.includes(null) || new Set(windows).size > 1
       ? [`context windows are not the same: ${listed.join(', ')}`]
       : []),
   ]
+}
+
+function rankingHeading({ set, tasks }: RunMetadata): string
+{
+  const full = TASKS.filter((task) => task.set === set).map((task) => task.id)
+  const wholeSet =
+    tasks.length === full.length && full.every((id) => tasks.includes(id))
+  return wholeSet
+    ? 'Ranking by pass rate'
+    : `Ranking by pass rate (${tasks.join(', ')})`
 }
 
 // order models by pass rate & say which neighbours the runs cannot separate
@@ -250,7 +267,7 @@ function formatRanking(report: EvalReport): string[]
   )
   return [
     '',
-    'Ranking by pass rate',
+    rankingHeading(report.metadata),
     ...ranked.map((model, index) =>
     {
       const above = ranked[index - 1]
@@ -278,12 +295,15 @@ function formatMetadata(metadata: RunMetadata): string
 // human-readable report: header, a block per model, then their order
 export function formatReport(report: EvalReport): string
 {
-  const { set } = report.metadata
+  const { set, sampling } = report.metadata
+  const pinned = sampling === 'pinned'
   return [
     formatMetadata(report.metadata),
     ...incompleteNote(report),
     '',
-    ...interleave(report.models.map((model) => formatModelBlock(model, set))),
+    ...interleave(
+      report.models.map((model) => formatModelBlock(model, set, pinned))
+    ),
     ...(set === 'hard' ? formatRanking(report) : []),
   ].join('\n')
 }

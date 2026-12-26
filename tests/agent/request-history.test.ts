@@ -93,8 +93,8 @@ test('the message-count guard trims once to a turn start and keeps surviving und
 {
   const dir = await tempDir('coral-count-trim-')
   await writeFiles(dir, 4)
-  // system + 99 small messages, far below any token threshold
-  const prior: OllamaMessage[] = Array.from({ length: 99 }, (_unused, i) => ({
+  // system + 299 small messages, far below any token threshold
+  const prior: OllamaMessage[] = Array.from({ length: 299 }, (_unused, i) => ({
     role: i % 2 === 0 ? 'user' : 'assistant',
     content: `prior ${i}`,
   }))
@@ -102,13 +102,13 @@ test('the message-count guard trims once to a turn start and keeps surviving und
     round <= 3 ? readCall(`file-${round}.txt`) : final
   )
   agent.restoreMessages([{ role: 'system', content: 'System' }, ...prior])
-  // the newest prior turn starts at 'prior 96' and runs to the history tip
+  // the newest prior turn starts at 'prior 296' and runs to the history tip
   agent.restoreUndoStack([
     {
-      startIndex: 97,
-      endIndex: 100,
-      userMessage: 'prior 96',
-      messages: prior.slice(96),
+      startIndex: 297,
+      endIndex: 300,
+      userMessage: 'prior 296',
+      messages: prior.slice(296),
       changes: [],
     },
   ])
@@ -139,7 +139,7 @@ test('the message-count guard trims once to a turn start and keeps surviving und
   assert.equal((await agent.undoLastTurn()).ok, true)
   const priorUndo = await agent.undoLastTurn()
   assert.equal(priorUndo.ok, true)
-  assert.equal(agent.getMessages().at(-1)?.content, 'prior 95')
+  assert.equal(agent.getMessages().at(-1)?.content, 'prior 295')
 })
 
 test('dropping the turn that held the newest Git snapshot moves it onto a kept turn', () =>

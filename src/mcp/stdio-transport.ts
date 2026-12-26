@@ -2,6 +2,7 @@
 // bounded stdio JSON-RPC transport
 
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import process from 'node:process'
 import { PassThrough, type Stream } from 'node:stream'
 import {
   deserializeMessage,
@@ -14,6 +15,15 @@ import { toError } from '../utils/errors.js'
 const MAX_MCP_MESSAGE_BYTES = 16 * 1024 * 1024
 const MAX_MCP_BUFFER_CHUNKS = 8_192
 
+// time a server gets to exit after stdin closes, & again after SIGTERM
+const CLOSE_GRACE_MS = 2_000
+const KILL_WAIT_MS = 500
+const EXIT_POLL_MS = 25
+
+// time output may keep arriving after the server exits while a helper still
+// holds its pipes
+const OUTPUT_DRAIN_MS = 200
+
 class McpTransportLimitError extends Error
 {}
 
@@ -23,6 +33,75 @@ interface CoralStdioServerParameters
   args: string[]
   env: Record<string, string>
   cwd: string
+}
+
+// every started server that is not known to be gone yet
+const liveServers = new Set<ChildProcessWithoutNullStreams>()
+
+// a server in its own group outlives Coral, so an exit that skips close()
+// still has to end it
+process.on('exit', () =>
+{
+  for (const child of liveServers) signalServer(child, 'SIGKILL')
+})
+
+function hasExited(child: ChildProcessWithoutNullStreams): boolean
+{
+  return child.exitCode !== null || child.signalCode !== null
+}
+
+// signal the server & every helper it started; false once none is left.
+// signal 0 only checks, and Windows has no group, so only the server counts
+function signalServer(
+  child: ChildProcessWithoutNullStreams,
+  signal: NodeJS.Signals | 0
+): boolean
+{
+  if (process.platform === 'win32' && hasExited(child)) return false
+  try
+  {
+    if (process.platform !== 'win32') process.kill(-child.pid!, signal)
+    else if (signal !== 0) child.kill(signal)
+    return true
+  }
+  catch (error)
+  {
+    return (error as NodeJS.ErrnoException).code !== 'ESRCH'
+  }
+}
+
+async function waitUntil(
+  done: () => boolean,
+  timeoutMs: number
+): Promise<boolean>
+{
+  const deadline = Date.now() + timeoutMs
+  while (!done())
+  {
+    if (Date.now() >= deadline) return false
+    await new Promise((resolve) => setTimeout(resolve, EXIT_POLL_MS))
+  }
+  return true
+}
+
+// close stdin, then SIGTERM & SIGKILL whatever is left of the group. a group id
+// is not reused while a member is alive, and nothing is signaled after that
+async function stopServer(
+  child: ChildProcessWithoutNullStreams
+): Promise<void>
+{
+  const isGone = () => !signalServer(child, 0)
+  child.stdin.end()
+  await waitUntil(() => hasExited(child), CLOSE_GRACE_MS)
+  if (
+    signalServer(child, 'SIGTERM') &&
+    !(await waitUntil(isGone, CLOSE_GRACE_MS))
+  )
+  {
+    signalServer(child, 'SIGKILL')
+    await waitUntil(isGone, KILL_WAIT_MS)
+  }
+  liveServers.delete(child)
 }
 
 // retain pipe chunks until a complete line is available, then copy once
@@ -108,6 +187,10 @@ export class CoralStdioClientTransport implements Transport
   private readonly stderrStream = new PassThrough()
   private child?: ChildProcessWithoutNullStreams
   private acceptingStdout = true
+  private shutdownPromise?: Promise<void>
+
+  // the protocol violation that made this transport stop its server
+  failure?: Error
 
   onclose?: () => void
   onerror?: (error: Error) => void
@@ -125,23 +208,29 @@ export class CoralStdioClientTransport implements Transport
 
   get pid(): number | null
   {
-    return this.child?.pid ?? null
+    return this.shutdownPromise ? null : (this.child?.pid ?? null)
   }
 
   async start(): Promise<void>
   {
-    if (this.child) throw new Error('MCP stdio transport already started')
+    if (this.child || this.shutdownPromise)
+    {
+      throw new Error('MCP stdio transport already started')
+    }
 
     await new Promise<void>((resolve, reject) =>
     {
       const child = spawn(this.params.command, this.params.args, {
         cwd: this.params.cwd,
         env: this.params.env,
+        // own group & session: signals reach its helpers, & it has no terminal
+        detached: process.platform !== 'win32',
         shell: false,
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true,
       })
       this.child = child
+      if (child.pid !== undefined) liveServers.add(child)
 
       child.once('error', (error) =>
       {
@@ -149,11 +238,18 @@ export class CoralStdioClientTransport implements Transport
         this.onerror?.(error)
       })
       child.once('spawn', resolve)
-      child.once('close', () =>
+      child.once('exit', () =>
       {
-        if (this.child === child) this.child = undefined
-        this.onclose?.()
+        // 'close' waits for helpers that inherited the pipes, so end those too
+        const drain = setTimeout(() =>
+        {
+          child.stdout.destroy()
+          child.stderr.destroy()
+        }, OUTPUT_DRAIN_MS)
+        child.once('close', () => clearTimeout(drain))
+        void this.shutdown()
       })
+      child.once('close', () => this.onclose?.())
       child.stdin.on('error', (error) => this.onerror?.(error))
       child.stdout.on('data', (chunk: Buffer) => this.handleStdout(chunk))
       child.stdout.on('error', (error) => this.onerror?.(error))
@@ -161,51 +257,12 @@ export class CoralStdioClientTransport implements Transport
     })
   }
 
-  async close(): Promise<void>
+  // every caller waits for the same shutdown, which ends w/ the whole group gone
+  close(): Promise<void>
   {
     this.acceptingStdout = false
     this.readBuffer.clear()
-    const child = this.child
-    this.child = undefined
-    if (child)
-    {
-      const closed = new Promise<void>((resolve) =>
-        child.once('close', resolve)
-      )
-      try
-      {
-        child.stdin.end()
-      }
-      catch
-      {
-        // ignore a close race when stdin is already closed
-      }
-
-      await Promise.race([closed, this.closeDelay()])
-      if (child.exitCode === null)
-      {
-        try
-        {
-          child.kill('SIGTERM')
-        }
-        catch
-        {
-          // ignore a close race between the check and signal
-        }
-        await Promise.race([closed, this.closeDelay()])
-      }
-      if (child.exitCode === null)
-      {
-        try
-        {
-          child.kill('SIGKILL')
-        }
-        catch
-        {
-          // ignore a close race between the check and signal
-        }
-      }
-    }
+    return this.shutdown()
   }
 
   send(message: JSONRPCMessage): Promise<void>
@@ -213,14 +270,30 @@ export class CoralStdioClientTransport implements Transport
     return new Promise((resolve, reject) =>
     {
       const stdin = this.child?.stdin
-      if (!stdin)
+      if (!stdin || this.shutdownPromise)
       {
         reject(new Error('MCP stdio transport is not connected'))
         return
       }
-      if (stdin.write(serializeMessage(message))) resolve()
-      else stdin.once('drain', resolve)
+      // unlike 'drain', the callback also runs when the pipe dies first
+      stdin.write(serializeMessage(message), (error) =>
+      {
+        if (error) reject(error)
+        else if (stdin.destroyed)
+        {
+          reject(new Error('MCP server closed its input'))
+        }
+        else resolve()
+      })
     })
+  }
+
+  // a server that exits by itself still leaves its helpers to stop
+  private shutdown(): Promise<void>
+  {
+    this.shutdownPromise ??=
+      this.child?.pid === undefined ? Promise.resolve() : stopServer(this.child)
+    return this.shutdownPromise
   }
 
   private handleStdout(chunk: Buffer): void
@@ -261,12 +334,8 @@ export class CoralStdioClientTransport implements Transport
   {
     this.acceptingStdout = false
     this.readBuffer.clear()
+    this.failure = error
     this.onerror?.(error)
     void this.close()
-  }
-
-  private closeDelay(): Promise<void>
-  {
-    return new Promise((resolve) => setTimeout(resolve, 2_000).unref())
   }
 }

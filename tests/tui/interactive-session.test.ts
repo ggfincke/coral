@@ -127,7 +127,7 @@ function makeRuntime(
   )
 }
 
-test('command history failures preserve the draft and release the joined operation', async () =>
+test('a history failure is reported while the command still runs and releases its operation', async () =>
 {
   const runtime = makeRuntime(new FakeAgent('command'), null)
   const operation = runtime.beginOperation('command')
@@ -151,27 +151,28 @@ test('command history failures preserve the draft and release the joined operati
         events.push('history')
         throw failure
       },
+      onHistoryError: (error) =>
+      {
+        assert.equal(error, failure)
+        events.push('reported')
+      },
       setRunning: (running) => events.push(`running:${running}`),
       finish: () =>
       {
         finishes++
         assert.equal(runtime.finishCommand(operation), true)
       },
-      onError: (error) =>
-      {
-        assert.equal(error, failure)
-        events.push('reported')
-        return { admitted: true, handled: true }
-      },
+      onError: (error) => assert.fail(String(error)),
     },
     () =>
     {
       draft = ''
-      assert.fail('history failure must not dispatch or clear the draft')
+      events.push('dispatched')
+      return { admitted: true, handled: true }
     }
   )
   assert.deepEqual(result, { admitted: true, handled: true })
-  assert.equal(draft, '/help')
+  assert.equal(draft, '')
   assert.equal(finishes, 1)
   assert.equal(runtime.hasActiveOperation(), false)
   assert.deepEqual(events, [
@@ -179,6 +180,7 @@ test('command history failures preserve the draft and release the joined operati
     'running:true',
     'history',
     'reported',
+    'dispatched',
     'running:false',
   ])
 
@@ -666,7 +668,7 @@ test('persistent workspace grants approve eligible built-ins and never MCP or pr
   assert.equal(await promoted, true)
   assert.deepEqual(trusted, [])
 
-  // persisting an eligible tool writes the store and seeds the session set
+  // persisting an eligible tool writes the store, which then answers alone
   const write = runtime.requestToolApproval(run, {
     toolName: 'write_file',
     args: { path: 'a.txt' },
@@ -696,10 +698,8 @@ test('persistent workspace grants approve eligible built-ins and never MCP or pr
   assert.equal(await mcp, true)
   assert.deepEqual(trusted, ['write_file'])
 
-  // forgetting a session grant makes the tool prompt again once the store
-  // no longer vouches for it
+  // the tool prompts again as soon as the store no longer vouches for it
   persisted.delete('write_file')
-  runtime.forgetSessionToolGrant('write_file')
   const again = runtime.requestToolApproval(run, {
     toolName: 'write_file',
     args: { path: 'c.txt' },

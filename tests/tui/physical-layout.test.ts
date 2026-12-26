@@ -2,7 +2,7 @@
 // real Ink frame bounds, composer cursor visibility, and transcript scrolling
 
 import { strict as assert } from 'node:assert'
-import { test } from 'node:test'
+import { test, type TestContext } from 'node:test'
 import { PassThrough } from 'node:stream'
 import { createElement, useState } from 'react'
 import { Box, render } from 'ink'
@@ -196,6 +196,20 @@ async function createFrameHarness(blocks: OutputBlock[], initial: FrameProps)
   }
 }
 
+// Ink holds a lone ESC for 20 ms in case it starts a sequence; the mock clock
+// fires that wait, so a slow machine cannot turn the next key into a chord
+async function escape(
+  t: TestContext,
+  harness: Awaited<ReturnType<typeof createFrameHarness>>
+): Promise<void>
+{
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  await harness.input('\x1b')
+  t.mock.timers.tick(20)
+  t.mock.timers.reset()
+  await harness.flush()
+}
+
 function assertFrames(frames: string[], columns: number, rows: number)
 {
   assert.ok(frames.length > 0, 'an actual Ink frame was emitted')
@@ -352,7 +366,7 @@ test('physical Ink frames retain transcript rows and bound recalled drafts throu
   }
 })
 
-test('composer preserves wrapped drafts, paste confirmation, and editor contents through real input routing', async () =>
+test('composer preserves wrapped drafts, paste confirmation, and editor contents through real input routing', async (t) =>
 {
   let editorDraft = ''
   let editorCancelled = false
@@ -431,10 +445,7 @@ test('composer preserves wrapped drafts, paste confirmation, and editor contents
     harness.controls.setDraft('')
     await harness.flush()
     await harness.input('\x1b[200~safe\npaste\x1b[201~')
-    await harness.input('\x1b')
-    // allow Ink to distinguish bare escape from an alt chord after its 20 ms delay
-    await new Promise((resolve) => setTimeout(resolve, 30))
-    await harness.flush()
+    await escape(t, harness)
     await harness.input(':')
     await harness.input('w')
     await harness.input('q')
@@ -453,7 +464,7 @@ test('composer preserves wrapped drafts, paste confirmation, and editor contents
   }
 })
 
-test('composer bounds paste lifetimes without losing undo or cross-prompt yanks', async () =>
+test('composer bounds paste lifetimes without losing undo or cross-prompt yanks', async (t) =>
 {
   let finishEditor: ((value: string) => void) | undefined
   const props: FrameProps = {
@@ -470,12 +481,6 @@ test('composer bounds paste lifetimes without losing undo or cross-prompt yanks'
   }
   const harness = await createFrameHarness([], props)
   const paste = (text: string) => harness.input(`\x1b[200~${text}\x1b[201~`)
-  const escape = async () =>
-  {
-    await harness.input('\x1b')
-    await new Promise((resolve) => setTimeout(resolve, 30))
-    await harness.flush()
-  }
   try
   {
     const payloads = Array.from({ length: 32 }, (_, index) =>
@@ -541,7 +546,7 @@ test('composer bounds paste lifetimes without losing undo or cross-prompt yanks'
     await paste(killedPayload)
     await harness.input('\x15')
     assert.equal(harness.controls.value, 'send\n')
-    await escape()
+    await escape(t, harness)
     const submissionsBeforeConfirmation = harness.controls.submissions.length
     for (const key of [':', 'w', 'q', '\r']) await harness.input(key)
     assert.equal(
@@ -563,7 +568,7 @@ test('composer bounds paste lifetimes without losing undo or cross-prompt yanks'
   }
 })
 
-test('composer Vim routing preserves complete graphemes through edits and submission', async () =>
+test('composer Vim routing preserves complete graphemes through edits and submission', async (t) =>
 {
   const harness = await createFrameHarness([], {
     columns: 80,
@@ -573,12 +578,6 @@ test('composer Vim routing preserves complete graphemes through edits and submis
     viMode: true,
     acceptSubmissions: true,
   })
-  const escape = async () =>
-  {
-    await harness.input('\x1b')
-    await new Promise((resolve) => setTimeout(resolve, 30))
-    await harness.flush()
-  }
   try
   {
     harness.controls.setDraft('😀e\u0301👩‍💻Z')
@@ -588,11 +587,11 @@ test('composer Vim routing preserves complete graphemes through edits and submis
     for (const key of ['h', 'x']) await harness.input(key)
     assert.equal(harness.controls.value, '👩‍💻Z')
     for (const key of ['l', 'h', 'a', 'e\u0301']) await harness.input(key)
-    await escape()
+    await escape(t, harness)
     await harness.input('x')
     assert.equal(harness.controls.value, '👩‍💻Z')
     for (const key of ['$', 'a', '!']) await harness.input(key)
-    await escape()
+    await escape(t, harness)
     for (const key of ['h', 'x']) await harness.input(key)
     assert.equal(harness.controls.value, '👩‍💻!')
     for (const key of [':', 'w', 'q', '\r']) await harness.input(key)

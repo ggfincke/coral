@@ -51,11 +51,15 @@ export interface CommandContext
   setVimMode: (enabled: boolean) => void
   // live modal-editing state for toggle commands
   isVimMode: () => boolean
+  // mount-time effective chord -> action overrides for hints & /keybindings
+  chordOverrides?: ReadonlyMap<string, string>
   manageQueue: (args: string) => Promise<void>
   // persistent per-workspace tool grants; revoke also drops the session grant
   toolGrants: {
     list: () => ToolGrantRecord[]
     revoke: (toolName: string) => boolean
+    // every saved grant of the workspace & every session-only one
+    revokeAll: () => { workspace: number; session: number }
   }
 }
 
@@ -65,6 +69,15 @@ export interface Command
   aliases?: string[]
   description: string
   execute: (args: string, ctx: CommandContext) => void | Promise<void>
+}
+
+// /help & palette headings, keyed by the first command of each group
+export const COMMAND_SECTIONS: Record<string, string> = {
+  help: 'Conversation',
+  status: 'Runtime',
+  undo: 'History and output',
+  index: 'Project and sessions',
+  telemetry: 'Diagnostics',
 }
 
 export interface ParsedCommand

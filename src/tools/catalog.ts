@@ -10,6 +10,7 @@ import {
   stringifyForDisplay,
 } from '../utils/untrusted-text.js'
 import { normalizeToolName } from '../utils/tool-name.js'
+import { validateToolArgs } from './validation.js'
 import {
   estimateOllamaToolTokens,
   toolToOllamaFormat,
@@ -25,6 +26,8 @@ export type DefaultToolPolicy =
 export interface WorkspacePathRule
 {
   argument: 'path' | 'paths'
+  // an argument holding a git revision, which can name a path of its own
+  revisionArgument?: 'ref'
 }
 
 export interface BuiltInToolRegistration
@@ -47,7 +50,9 @@ export interface ToolCapabilityProfile
 export const UNKNOWN_TOOL_DEFAULT_POLICY: DefaultToolPolicy = 'require_approval'
 const MAX_PRESENTATION_LABEL_CHARS = 256
 const MAX_PRESENTATION_SUMMARY_CHARS = 8_000
-const PRESENTATION_SUMMARY_TRUNCATION = '… [tool argument summary truncated]'
+// approvals look for this mark & show the whole argument instead
+export const PRESENTATION_SUMMARY_TRUNCATION =
+  '… [tool argument summary truncated]'
 
 // host-owned security metadata; dynamic tools never extend this registration
 const REGISTRATIONS: BuiltInToolRegistration[] = [
@@ -93,7 +98,7 @@ const REGISTRATIONS: BuiltInToolRegistration[] = [
   {
     name: 'git_diff',
     defaultPolicy: 'always_allow',
-    workspacePath: { argument: 'path' },
+    workspacePath: { argument: 'path', revisionArgument: 'ref' },
   },
   {
     name: 'git_log',
@@ -232,6 +237,8 @@ function snapshotTool(tool: Tool): Tool
   }
   if (tool.display) snapshot.display = Object.freeze({ ...tool.display })
   if (tool.validateArgs) snapshot.validateArgs = tool.validateArgs
+  if (tool.unavailableReason)
+    snapshot.unavailableReason = tool.unavailableReason
   return Object.freeze(snapshot)
 }
 
@@ -247,10 +254,32 @@ function fallbackSummary(args: Record<string, unknown>): string
   return ellipsize(revealUntrustedText(stringifyForDisplay(args)).trim(), 60)
 }
 
-function sanitizePresentationSummary(text: string): string
+// a space or line break at either end can be part of a file name, so such text
+// is quoted instead of trimmed
+function quoteOuterWhitespace(text: string): string
+{
+  const trimmed = text.trim()
+  if (trimmed === text) return text
+  const start = text.indexOf(trimmed)
+  const show = (edge: string): string =>
+    edge.replaceAll('\r', '\\r').replaceAll('\n', '\\n').replaceAll('\t', '\\t')
+  return `"${show(text.slice(0, start))}${trimmed}${show(text.slice(start + trimmed.length))}"`
+}
+
+// a shell skips line breaks around a command, & many commands end in one
+export function presentCommand(command: string): string
+{
+  return quoteOuterWhitespace(
+    revealUntrustedText(command).replace(/^\n+|\n+$/g, '')
+  )
+}
+
+function sanitizePresentationSummary(toolName: string, text: string): string
 {
   return ellipsize(
-    revealUntrustedText(text).trim(),
+    toolName === 'bash'
+      ? presentCommand(text)
+      : quoteOuterWhitespace(revealUntrustedText(text)),
     MAX_PRESENTATION_SUMMARY_CHARS,
     PRESENTATION_SUMMARY_TRUNCATION
   )
@@ -260,6 +289,7 @@ export class ToolCatalog
 {
   readonly tools: readonly Tool[]
   readonly names: readonly string[]
+  readonly deniedNames: readonly string[]
   readonly ollamaTools: readonly OllamaTool[]
   readonly definitionTokens: number
   readonly trustedDefinitionTokens: number
@@ -270,6 +300,8 @@ export class ToolCatalog
   constructor(options: {
     trustedTools: readonly Tool[]
     dynamicTools?: readonly Tool[]
+    // omit always_deny tools from schemas, prompts, skills & token counts
+    permissions?: Readonly<Record<string, DefaultToolPolicy>>
   })
   {
     const sourceDynamicTools = options.dynamicTools ?? []
@@ -283,11 +315,25 @@ export class ToolCatalog
       )
     }
 
-    const trustedTools = options.trustedTools.map(snapshotTool)
-    const dynamicTools = sourceDynamicTools.map(snapshotTool)
+    const allTrustedTools = options.trustedTools.map(snapshotTool)
+    const allDynamicTools = sourceDynamicTools.map(snapshotTool)
+    assertUniqueActiveNames([...allTrustedTools, ...allDynamicTools])
+
+    const permissions = options.permissions
+    const isDenied = (name: string): boolean =>
+      permissions !== undefined &&
+      Object.hasOwn(permissions, name) &&
+      permissions[name] === 'always_deny'
+    const deniedNames = permissions
+      ? Object.entries(permissions)
+          .filter(([, policy]) => policy === 'always_deny')
+          .map(([name]) => name)
+      : []
+
+    const trustedTools = allTrustedTools.filter((tool) => !isDenied(tool.name))
+    const dynamicTools = allDynamicTools.filter((tool) => !isDenied(tool.name))
 
     const tools = [...trustedTools, ...dynamicTools]
-    assertUniqueActiveNames(tools)
 
     const trustedNames = new Set(trustedTools.map((tool) => tool.name))
     const profiles = tools.map((tool): ToolCapabilityProfile =>
@@ -310,14 +356,14 @@ export class ToolCatalog
     const ollamaTools = tools.map((tool) =>
       cloneFrozenJson(toolToOllamaFormat(tool))
     )
-    const trustedOllamaTools = trustedTools.map((tool) =>
-      cloneFrozenJson(toolToOllamaFormat(tool))
-    )
     this.tools = Object.freeze(tools)
     this.names = Object.freeze(tools.map((tool) => tool.name))
+    this.deniedNames = Object.freeze(deniedNames)
     this.ollamaTools = Object.freeze(ollamaTools)
     this.definitionTokens = estimateOllamaToolTokens(ollamaTools)
-    this.trustedDefinitionTokens = estimateOllamaToolTokens(trustedOllamaTools)
+    this.trustedDefinitionTokens = estimateOllamaToolTokens(
+      ollamaTools.slice(0, trustedTools.length)
+    )
     this.subagentTools = Object.freeze(
       trustedTools.filter((tool) => tool.subagentSafe === true)
     )
@@ -354,9 +400,16 @@ export class ToolCatalog
     let customSummary: string | undefined
     try
     {
-      const summarizeArgs = cloneFrozenJson(args)
-      const value = tool.display?.summarize?.(summarizeArgs)
-      if (typeof value === 'string') customSummary = value
+      const summarize = tool.display?.summarize
+      if (summarize)
+      {
+        // describe the arguments the tool will run w/, not the ones it was sent
+        const checked = validateToolArgs(tool, args)
+        const value = summarize(
+          cloneFrozenJson(checked.ok ? checked.args : args)
+        )
+        if (typeof value === 'string') customSummary = value
+      }
     }
     catch
     {
@@ -376,7 +429,7 @@ export class ToolCatalog
       label: displayLabel || nameLabel || 'tool',
       summary:
         customSummary !== undefined
-          ? sanitizePresentationSummary(customSummary)
+          ? sanitizePresentationSummary(name, customSummary)
           : fallbackSummary(args),
       mcp: profile.source === 'dynamic',
     })

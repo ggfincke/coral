@@ -20,9 +20,14 @@ function isBinary(content: string): boolean
   return head.includes('\0') || head.includes('�')
 }
 
-// build a unified diff body (hunk headers + lines) or null when there is
-// nothing displayable: no changes, binary content, or exhausted size/time limits
-export function computeDiff(before: string, after: string): string | null
+// build a unified diff body, or null w/o changes, for binary content, or past
+// the size/time limits. full is for approvals: every changed line, & odd
+// characters are no reason to hide the text
+export function computeDiff(
+  before: string,
+  after: string,
+  options: { full?: boolean } = {}
+): string | null
 {
   if (before === after) return null
   if (
@@ -32,7 +37,7 @@ export function computeDiff(before: string, after: string): string | null
   {
     return null
   }
-  if (isBinary(before) || isBinary(after)) return null
+  if (!options.full && (isBinary(before) || isBinary(after))) return null
 
   const patch = structuredPatch('', '', before, after, '', '', {
     context: DIFF_CONTEXT,
@@ -40,6 +45,7 @@ export function computeDiff(before: string, after: string): string | null
   })
   if (!patch || patch.hunks.length === 0) return null
 
+  const maxLines = options.full ? Infinity : MAX_DIFF_LINES
   const lines: string[] = []
   let truncatedChanges = 0
 
@@ -48,7 +54,7 @@ export function computeDiff(before: string, after: string): string | null
     const header = `@@ -${hunk.oldStart},${hunk.oldLines} +${hunk.newStart},${hunk.newLines} @@`
     for (const line of [header, ...hunk.lines])
     {
-      if (lines.length >= MAX_DIFF_LINES)
+      if (lines.length >= maxLines)
       {
         if (line.startsWith('+') || line.startsWith('-')) truncatedChanges++
         continue

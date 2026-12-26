@@ -1,6 +1,6 @@
 # CLI reference
 
-`coral --help` lists interactive options, `exec`, `acp`, and `skills`. Use `coral help exec` or `coral exec --help` for headless help, and `coral help acp` or `coral acp --help` for protocol help. Help and version exit before loading Agent or Ink. Version comes from `package.json` and works on all entry paths. Root help ends with a pointer to `coral jobs --help`.
+`coral --help` lists interactive options, `exec`, `acp`, `models`, `calibrate`, and `skills`. Use `coral help exec` or `coral exec --help` for headless help, and `coral help acp` or `coral acp --help` for protocol help. Except for `coral jobs`, help and version exit before loading Agent or Ink. Version comes from `package.json`, and `--version` or `-V` works with every command. Root help ends with a pointer to `coral jobs --help`.
 
 ## Interactive: `coral [options] [prompt]`
 
@@ -12,27 +12,27 @@ coral --session abc1
 coral --sessions
 ```
 
-An initial positional prompt is submitted exactly once after model/session startup completes. A newer composer draft stays intact. `-C` sets the agent workspace without changing the shell's directory.
+An initial positional prompt is submitted exactly once after model/session startup completes. A newer composer draft stays intact. `-C` sets the agent workspace without changing the shell's directory. An option with an empty value is a syntax error (exit 1).
 
-| Option                | Behavior                                                                                               |
-| --------------------- | ------------------------------------------------------------------------------------------------------ |
-| `-m, --model <model>` | Select an Ollama tag; overrides a resumed session's model when supplied                                |
-| `--host <url>`        | Ollama host, default `http://localhost:11434`; HTTP(S), without userinfo, query, or fragment           |
-| `--no-think`          | Disable reasoning requests; default on                                                                 |
-| `-C, --cwd <path>`    | Existing workspace directory; filters `--resume` and `--sessions` when supplied                        |
-| `-V, --version`       | Print version and exit                                                                                 |
-| `--yolo`              | Auto-approve gated calls; denied tools stay blocked; MCP still requires exact pre-trusted tools        |
-| `--resume`            | Newest usable saved session, skipping unavailable directories                                          |
-| `--session <id>`      | Exact ID or unique prefix; never substitutes another session; conflicting explicit `--cwd` is an error |
-| `--sessions`          | List saved sessions and exit                                                                           |
-| `--theme <name>`      | Theme ID or label; overrides saved preferences                                                         |
-| `-h, --help`          | Show help and exit                                                                                     |
+| Option                | Behavior                                                                                                                                                      |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `-m, --model <model>` | Select an Ollama tag, `anthropic/<id>`, or `openai/<id>`; overrides a resumed session's model when supplied                                                   |
+| `--host <url>`        | Ollama host, default `http://localhost:11434`; HTTP(S), without userinfo, query, or fragment                                                                  |
+| `--no-think`          | Disable reasoning requests; default on                                                                                                                        |
+| `-C, --cwd <path>`    | Existing workspace directory; filters `--resume` and `--sessions` when supplied                                                                               |
+| `-V, --version`       | Print version and exit                                                                                                                                        |
+| `--yolo`              | Auto-approve gated calls; denied tools stay blocked; MCP still requires exact pre-trusted tools                                                               |
+| `--resume`            | Newest usable saved session, skipping unavailable directories, empty sessions, and sessions in use                                                            |
+| `--session <id>`      | Exact ID or unique prefix; never substitutes another session; an explicit `--cwd` moves the session when its folder is gone and is an error when it conflicts |
+| `--sessions`          | List saved sessions and exit                                                                                                                                  |
+| `--theme <name>`      | Theme ID or label; overrides saved preferences                                                                                                                |
+| `-h, --help`          | Show help and exit                                                                                                                                            |
 
-Interactive conversations require terminal stdin **and** stdout. Otherwise Coral writes an actionable message to stderr and exits 1. Help, version, and session listing work without a TTY. An explicitly requested unavailable or ambiguous session fails; it does not start a new conversation.
+Interactive conversations require terminal stdin **and** stdout, and a terminal other than `TERM=dumb`. Otherwise Coral writes an actionable message to stderr and exits 1. Help, version, and session listing work without a TTY. An explicitly requested unavailable or ambiguous session fails; it does not start a new conversation.
 
 ## Headless: `coral exec [options] [prompt]`
 
-Shared model, host, thinking, workspace, and version options work before or after `exec`. A nonempty model is required. Exec always runs one ephemeral turn without saving a conversation, prompt history, or interactive telemetry.
+Shared model, host, thinking, workspace, and version options work before or after `exec`. Options that only make sense in the TUI (`--yolo`, `--resume`, `--session`, `--sessions`, `--theme`) are syntax errors. A model is required, and an empty option value is a syntax error. Exec always runs one ephemeral turn without saving a conversation, prompt history, or interactive telemetry.
 
 ```bash
 coral exec -m gemma4:31b-mlx -C /path/to/worktree --no-think \
@@ -41,15 +41,15 @@ coral exec -m gemma4:31b-mlx -C /path/to/worktree --no-think \
 cat prompt.md | coral exec -m gemma4:31b-mlx --prompt-file - --output-format stream-json
 ```
 
-| Option                           | Behavior                                                                                                     |
-| -------------------------------- | ------------------------------------------------------------------------------------------------------------ |
-| `[prompt]`                       | Quoted prompt text, mutually exclusive with `--prompt-file`                                                  |
-| `--prompt-file <path>`           | UTF-8 file; `-` explicitly reads piped stdin; nonempty, at most 1 MiB, bounded while reading and cancellable |
-| `--permission-profile <profile>` | `none`, `read-only` (default), or `workspace-write`                                                          |
-| `--output-format <format>`       | `text` (default), `json`, or `stream-json` (NDJSON)                                                          |
-| `--result-file <path>`           | Atomically write the version-1 result, including parsed input failures                                       |
-| `--ephemeral`                    | Compatibility marker; exec is always ephemeral                                                               |
-| `--mcp`, `--no-mcp`              | Opt into pre-trusted, always-allowed MCP tools, or explicitly disable them (default)                         |
+| Option                           | Behavior                                                                                                                  |
+| -------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| `[prompt]`                       | Quoted prompt text, mutually exclusive with `--prompt-file`                                                               |
+| `--prompt-file <path>`           | Regular UTF-8 file, or `-` to read piped stdin; nonempty, at most 1 MiB, bounded while reading and cancellable            |
+| `--permission-profile <profile>` | `none`, `read-only` (default), or `workspace-write`                                                                       |
+| `--output-format <format>`       | `text` (default), `json`, or `stream-json` (NDJSON)                                                                       |
+| `--result-file <path>`           | Atomically write the version-1 result, including parsed input failures; an unusable path fails before the model is called |
+| `--ephemeral`                    | Compatibility marker; exec is always ephemeral                                                                            |
+| `--mcp`, `--no-mcp`              | Opt into pre-trusted, always-allowed MCP tools, or explicitly disable them (default)                                      |
 
 Relative prompt-file and result-file paths resolve from the invoking shell directory. Input is never implicitly read from stdin.
 
@@ -60,7 +60,9 @@ Relative prompt-file and result-file paths resolve from the invoking shell direc
 | Completed, help, version                                                                        | 0    |
 | Syntax errors (stderr), runtime errors, iteration limits, doom-loop stops, result-file failures | 1    |
 | Validly parsed input failures: model, cwd, host, prompt                                         | 2    |
+| SIGHUP cancellation, such as a closed terminal                                                  | 129  |
 | SIGINT cancellation, including stdin reads                                                      | 130  |
+| Reader of stdout closed early, after cleanup and the result file                                | 141  |
 | SIGTERM cancellation, including stdin reads                                                     | 143  |
 
 Parsed input failures produce the requested JSON/NDJSON result with empty response and zero usage, plus a stderr explanation. Syntax errors produce stderr only. The version-1 result shape below is unchanged.
@@ -72,9 +74,13 @@ Every listed tool is set to `always_allow` inside the profile unless user or pro
 **`none`:** no tools, no MCP startup, and no conversation writes. This profile
 overrides `--mcp`.
 
-**`read-only`** (same set as read-only subagents):
+**`read-only`:**
 
-`read_file`, `grep`, `glob`, `list_files`, `search_code`, `code_intel`, `git_status`, `git_diff`, `git_log`
+`read_file`, `grep`, `glob`, `list_files`, `search_code`, `code_intel`, `git_status`, `git_diff`, `git_log`, and `skill` when Coral discovers any [skills](skills.md)
+
+Coral hides `search_code` for local models when Ollama’s model list shows the embedding model is missing. If listing fails, the tool stays available.
+`code_intel` needs a `tsconfig.json`, `jsconfig.json`, or `package.json` in the
+project root.
 
 **`workspace-write`:** those plus `write_file`, `edit_file`, `bash`.
 
@@ -92,13 +98,13 @@ These profiles are catalogs, not a sandbox. `bash` still runs on the host.
 
 **`stream-json`:** NDJSON events, then `{ "type": "result", …result }`.
 
-Event `type` strings: `init`, `assistant_delta`, `thinking_delta`, `tool_call`, `tool_result`, `approval_rejected`, `mcp_launch_rejected`, `doom_loop_stopped`, `usage`, `done`, `error`, `result`.
+Event `type` strings: `init`, `assistant_delta`, `thinking_delta`, `tool_call`, `tool_result`, `approval_rejected`, `mcp_launch_rejected`, `mcp_warning`, `doom_loop_stopped`, `usage`, `done`, `error`, `result`. The other formats print MCP warnings on stderr.
 
 Result object:
 
 - `version`: `1`
 - `run_id`: UUID
-- `status`: `completed` \| `failed` \| `cancelled` \| `iteration_limited` \| `doom_loop_stopped` (the doom-loop guard ended the run; `error` names the repeated call)
+- `status`: `completed` \| `failed` \| `cancelled` \| `iteration_limited` (`error` names the round limit) \| `doom_loop_stopped` (the doom-loop guard ended the run; `error` names the repeated call)
 - `model`, `response`
 - `usage`: `prompt_tokens`, `completion_tokens`, `prompt_eval_duration_ns`, `eval_duration_ns`
 - optional `error`
@@ -109,12 +115,43 @@ Result-file write failures set `error` to `failed to write result file: …`, or
 
 ---
 
+## List models: `coral models`
+
+`coral models` prints one chat model per line: local Ollama models, then hosted
+ones for each provider with an API key. Embedding models are left out. It does
+not run a model.
+
+| Option                 | Behavior                                                          |
+| ---------------------- | ----------------------------------------------------------------- |
+| `--host <url>`         | Ollama host                                                       |
+| `--json`               | Print the preferred model, the backends that answered, and models |
+| `--details <names...>` | Print capabilities and context sizing for these models, as JSON   |
+
+With `--json`, a hosted model that takes effort levels has an `effort` object
+with its `levels` and, when there is one, its `default`. Other models have no
+`effort`.
+
+An empty list is not an error. Text output then prints nothing on stdout and
+`No chat models found.` on stderr, `--json` prints an empty `models` array, and
+the exit code is 0. When no backend answers, Coral prints
+`Cannot list Coral models: …` and exits 1.
+
+`--details` trims the names, drops duplicates, and inspects the first 32. A note
+on stderr says when it left some out. If a model cannot be sized, its entry has
+`"provenance": "unavailable"` and a `reason`. The command still exits 0.
+Hosted models can return built-in limits even when the provider rejects the key.
+Check `backends` in `coral models --json` for availability. `-C` selects the workspace whose context
+settings apply, and a folder that does not exist exits 1.
+
+---
+
 ## Measure windows: `coral calibrate [model]`
 
 `coral calibrate` finds the largest context windows a local model fits on this
 machine and saves them as a [calibration record](configuration.md#measured-windows).
 New sessions for that model then use the measured window instead of Coral's
-memory estimate. Without a model it measures the one Coral would start with.
+memory estimate. Without a model it measures the one Coral would start with. Name the
+model as the argument or with `-m`; two different names are an error.
 
 ```bash
 coral calibrate --dry-run
@@ -128,8 +165,9 @@ coral calibrate qwen3.8:27b
 | `--json`       | Print the plan, the saved record, or the failed trials as JSON |
 
 1. **Search.** Short requests at growing windows show where memory runs out.
-   Models on Ollama's MLX runner skip this, since their memory grows with the
-   prompt.
+   Models on Ollama's MLX runner get one small window here, since their memory
+   grows with the prompt. One longer request measures how many tokens the test
+   text takes.
 2. **Confirm.** For each profile, Coral loads the model fresh and sends one
    prompt at the input limit a session would have. A window that misses the
    profile's memory limit, or makes Ollama run out of memory, is dropped and a
@@ -137,11 +175,15 @@ coral calibrate qwen3.8:27b
 3. **Accuracy.** With the `aggressive` window full, the model answers 12
    questions about generated TypeScript modules, then the same 12 with a short
    prompt. If the full prompt loses at least 3, it asks 12 more of each. If the
-   gap is then 6 or more of 24, Coral checks the next smaller window, and no
-   profile goes above the first one that keeps its accuracy. If none does,
-   nothing is saved. A window that runs out of memory during its questions is
-   dropped too. Coral skips this step when Ollama does not reuse the cached
-   prompt, since every question would then read the whole prompt again.
+   gap is then 6 or more of 24, Coral goes down through the smaller windows it
+   already confirmed, and measures smaller ones only when none is left. No
+   profile goes above the first one that keeps its accuracy. Windows skipped on
+   the way down are not checked. If none keeps it, nothing is saved. A window that runs out of memory during its questions is
+   dropped too. So is one that no longer fits when it is loaded again. A reply
+   cut at the token limit counts as wrong, but Coral skips the check when cut
+   replies alone decide it. Coral skips this step when Ollama does not reuse the
+   cached prompt, since every question would then read the whole prompt again.
+   The result says when the answers were not checked, and why.
 4. **Save.** The record is written once at the end. A stopped or failed run
    leaves the old one in place.
 
@@ -151,12 +193,14 @@ server. On exit it unloads the model only if the server still holds what the run
 loaded. When it cannot tell whose model is loaded, it leaves it and says so.
 Ctrl+C stops the run and saves nothing.
 
-It refuses hosted models, a server on another machine, a server that already has
-a model loaded, a Mac on battery, and memory it cannot read. It needs an NVIDIA
-GPU with `nvidia-smi`, or a Mac. A trial that leaves a Mac less than 15% free
-memory is stopped and counts as a miss. A run also stops when free memory does
-not come back after a window is unloaded, so close large apps before you start
-and do not open more.
+It refuses hosted models, embedding models, a server on another machine, a server that already has
+a model loaded, a Mac on battery, a Mac whose chip name it cannot read, and
+memory it cannot read. It needs an NVIDIA GPU with `nvidia-smi`, or a Mac. With
+several GPUs, only the ones the model uses count. A trial that leaves a Mac less than 15% free
+memory is stopped and counts as a miss. On a Mac, a window is measured again
+when another app freed memory meanwhile, at most three times in a run. A run
+also stops when free memory does not come back after a window is unloaded, so
+close large apps before you start and do not open more.
 
 A run has no time limit. A small GPU takes minutes. On a Mac with a lot of
 memory, one full prompt can take more than 20 minutes. Coral prints a time for a
@@ -164,24 +208,28 @@ prompt only after it has measured another one.
 
 Progress goes to stderr and the result to stdout. The exit status is 0 when a
 record was saved or a dry run passed, 1 when the run was refused, failed, or
-found no window that fits, and 130 after Ctrl+C.
+found no window that fits, 129 after SIGHUP, 130 after Ctrl+C or
+SIGTERM, and 141 when the reader of its output closes.
 
 ---
 
 ## Skills: `coral skills`
 
-`coral skills` (or `coral skills list`) lists winning packages for the workspace and every rejected case-folded collision; `-C` selects the workspace. `coral skills path` prints `AGENTS_HOME/skills`.
+`coral skills` (or `coral skills list`) lists winning packages for the workspace, every rejected case-folded collision, and every skipped package with the reason; `-C` selects the workspace. `coral skills path` prints `AGENTS_HOME/skills`.
 
 ---
 
 ## ACP
 
 `coral acp [--host <url>] [-m, --model <model>]` runs an ACP agent over stdio.
-It does not open the TUI. See [ACP setup and recovery](acp.md).
+It does not open the TUI, and it refuses `-C` and options that only make sense
+there, because the client chooses the folder. SIGHUP, SIGINT, and SIGTERM save
+the session and stop running commands. An incoming message over 32 MiB ends it
+with an error on stderr and exit code 1. See [ACP setup and recovery](acp.md).
 
 ## Durable tasks: `coral jobs`
 
-`coral jobs <command>` prepares, runs, and reviews background coding tasks in dedicated Git worktrees on macOS and Linux. It is dispatched before the shared parser and has its own options: pass `--cwd` to `plan` instead of the global `-C`.
+`coral jobs <command>` prepares, runs, and reviews background coding tasks in dedicated Git worktrees on macOS and Linux. `jobs` must come first, because it has its own options: pass `--cwd` to `plan` instead of the global `-C`.
 
 | Command                     | Purpose                                                                                        |
 | --------------------------- | ---------------------------------------------------------------------------------------------- |

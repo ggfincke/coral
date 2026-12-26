@@ -27,7 +27,7 @@ export interface ToolCallBlock
   type: 'tool_call'
   toolName: string
   args: Record<string, unknown>
-  // correlate parallel results to their originating calls
+  // pairs a result w/ its call; starts over each tool round
   callId?: number
   status?: 'success' | 'error' | 'recorded'
   duration?: number
@@ -39,6 +39,8 @@ export interface ToolResultBlock
 {
   type: 'tool_result'
   toolName: string
+  // id of the call that produced this output
+  callId?: number
   content: string
   isError?: boolean
 }
@@ -46,6 +48,8 @@ export interface ToolResultBlock
 export interface DiffBlock
 {
   type: 'diff'
+  // unset when no call made the diff, such as /diff output
+  callId?: number
   unified: string
 }
 

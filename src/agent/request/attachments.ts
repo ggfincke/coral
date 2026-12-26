@@ -1,7 +1,7 @@
 // src/agent/request/attachments.ts
 // workspace attachment capture and request-budget rendering
 
-import { realpath } from 'node:fs/promises'
+import { realpath, stat } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { checkWorkspacePath } from '../../shared/workspace-path.js'
 import { isPathInsideProject } from '../../utils/path-containment.js'
@@ -44,7 +44,10 @@ export interface CapturedAttachment
   readonly status: 'captured'
   readonly path: string
   readonly resolvedPath: string
+  // the file's own text, w/o the notice, so change checks can compare it to disk
   readonly content: string
+  // rendered ahead of the content
+  readonly notice?: string
 }
 
 export interface SkippedAttachment
@@ -99,10 +102,12 @@ function frozen<T extends object>(value: T): Readonly<T>
   return Object.freeze(value)
 }
 
-function failureReason(result: Extract<TextFileReadResult, { ok: false }>): {
-  reason: AttachmentSkipReason
-  message: string
-}
+async function failureReason(
+  result: Extract<TextFileReadResult, { ok: false }>,
+  path: string,
+  resolvedPath: string,
+  signal?: AbortSignal
+): Promise<{ reason: AttachmentSkipReason; message: string }>
 {
   if (result.reason === 'missing')
   {
@@ -111,6 +116,15 @@ function failureReason(result: Extract<TextFileReadResult, { ok: false }>): {
   if (result.reason === 'oversized')
   {
     return { reason: 'too large', message: result.message }
+  }
+  const info = await stat(resolvedPath).catch(() => null)
+  signal?.throwIfAborted()
+  if (info?.isDirectory())
+  {
+    return {
+      reason: 'directory',
+      message: `${path} is a directory and cannot be attached`,
+    }
   }
   return { reason: 'unreadable', message: result.message }
 }
@@ -235,24 +249,15 @@ export async function captureAttachments(
     options.signal?.throwIfAborted()
     if (canonicalSeen.has(canonical.path)) continue
     canonicalSeen.add(canonical.path)
-    if (!allowed.ok)
+    // the second check catches a link swapped in after the first
+    if (!allowed.ok || !canonical.ok)
     {
       entries.push(
         skip(
           path,
           'outside workspace',
-          allowed.error ?? `Attachment is outside the workspace: ${path}`
-        )
-      )
-      continue
-    }
-    if (!canonical.ok)
-    {
-      entries.push(
-        skip(
-          path,
-          'outside workspace',
-          `Attachment is outside the workspace through a symlink: ${path}`
+          allowed.error ??
+            `Attachment is outside the workspace through a symlink: ${path}`
         )
       )
       continue
@@ -294,7 +299,12 @@ export async function captureAttachments(
 
     if (!result.ok)
     {
-      const failure = failureReason(result)
+      const failure = await failureReason(
+        result,
+        path,
+        canonical.path,
+        options.signal
+      )
       entries.push(skip(path, failure.reason, failure.message))
       continue
     }
@@ -323,10 +333,8 @@ export async function captureAttachments(
       continue
     }
     // the notice counts toward the shared budget but not the per-file limit
-    const content = result.lossy
-      ? formatNotUtf8Notice(path) + result.content
-      : result.content
-    const capturedBytes = Buffer.byteLength(content, 'utf-8')
+    const notice = result.lossy ? formatNotUtf8Notice(path) : ''
+    const capturedBytes = Buffer.byteLength(notice + result.content, 'utf-8')
     if (retainedBytes + capturedBytes > retainedByteLimit)
     {
       entries.push(
@@ -345,7 +353,8 @@ export async function captureAttachments(
         status: 'captured',
         path,
         resolvedPath: canonical.path,
-        content,
+        content: result.content,
+        ...(notice ? { notice } : {}),
       })
     )
   }
@@ -375,6 +384,11 @@ function overBudgetSkip(path: string): AttachmentSkip
   })
 }
 
+function renderedBody(entry: CapturedAttachment): string
+{
+  return (entry.notice ?? '') + entry.content
+}
+
 function blockPrefix(hasBlocks: boolean): string
 {
   return hasBlocks ? '\n\n' : `${ATTACHMENT_CONTEXT_HEADING}\n\n`
@@ -401,7 +415,8 @@ export function materializeAttachments(
     }
 
     const prefix = blockPrefix(blocks.length > 0)
-    const fullBlock = formatAttachedFileBlock(entry.path, entry.content)
+    const content = renderedBody(entry)
+    const fullBlock = formatAttachedFileBlock(entry.path, content)
     if (usedChars + prefix.length + fullBlock.length <= budget)
     {
       blocks.push(fullBlock)
@@ -421,7 +436,7 @@ export function materializeAttachments(
       continue
     }
 
-    const truncation = truncateToLineBoundary(entry.content, bodyBudget)
+    const truncation = truncateToLineBoundary(content, bodyBudget)
     if (
       !truncation.truncated ||
       truncation.head.length < MIN_TRUNCATED_ATTACHMENT_BODY_CHARS
@@ -521,7 +536,8 @@ export function materializeAttachmentsToFit(
       continue
     }
 
-    const fullBlock = formatAttachedFileBlock(entry.path, entry.content)
+    const content = renderedBody(entry)
+    const fullBlock = formatAttachedFileBlock(entry.path, content)
     const fullContext = renderAttachmentContext([...blocks, fullBlock])
     if (
       fullContext !== null &&
@@ -535,13 +551,13 @@ export function materializeAttachmentsToFit(
     }
 
     let low = MIN_TRUNCATED_ATTACHMENT_BODY_CHARS
-    let high = Math.min(entry.content.length - 1, budget)
+    let high = Math.min(content.length - 1, budget)
     let bestBlock: string | null = null
 
     while (low <= high)
     {
       const bodyAllowance = Math.floor((low + high) / 2)
-      const body = truncatedBody(entry.content, bodyAllowance)
+      const body = truncatedBody(content, bodyAllowance)
       if (body === null)
       {
         low = bodyAllowance + 1

@@ -12,6 +12,11 @@ import { bashTool } from '../../src/tools/bash.js'
 import { capErrorMessage } from '../../src/tools/tool-output.js'
 import { runGitCommand } from '../../src/utils/git.js'
 import { HAS_GIT, initTestRepo } from '../helpers/git.js'
+import {
+  assertBashCancellation,
+  controlledChild,
+} from '../helpers/controlled-child.js'
+import { withDeadline } from '../helpers/deadline.js'
 import { makeTempDirPool } from '../helpers/temp.js'
 
 const { tempDir } = makeTempDirPool()
@@ -49,19 +54,39 @@ test('bash timeout stops the whole command & says so', async () =>
   assert.equal(survivors(sleep), '')
 })
 
-test('bash abort stops a compound command & its children', async () =>
+test('bash abort stops a compound command & its children', async (t) =>
 {
-  const dir = await tempDir('coral-bash-abort-group-')
-  const sleep = uniqueSleep()
-  const controller = new AbortController()
-  setTimeout(() => controller.abort(), 100)
-  const result = await bashTool.execute(
-    { command: `sleep ${sleep}; echo done` },
-    toolContext(dir, controller.signal)
+  await assertBashCancellation(
+    t,
+    await tempDir('coral-bash-abort-group-'),
+    true
   )
+})
 
-  assert.match(result.error ?? '', /cancelled/)
-  assert.equal(survivors(sleep), '')
+test('bash returns while a background child stays alive past a late abort', async (t) =>
+{
+  const dir = await tempDir('coral-bash-bg-')
+  const child = controlledChild(t, dir)
+  const controller = new AbortController()
+  const result = await withDeadline(
+    bashTool.execute(
+      { command: child.command + ' &\necho started' },
+      toolContext(dir, controller.signal)
+    ),
+    'the shell leader to exit',
+    5000
+  )
+  assert.equal(result.error, undefined)
+  assert.equal(
+    result.output,
+    'started\n[a background process is still running; its later output is not captured]'
+  )
+  const waitForExit = await child.started()
+  controller.abort()
+  await writeFile(child.marker + '.release', 'go')
+  await waitForExit()
+  assert.equal(existsSync(child.marker + '.terminated'), false)
+  assert.equal(existsSync(child.marker + '.finished'), true)
 })
 
 test('bash reports exit codes & refuses bad timeouts', async () =>
@@ -91,7 +116,7 @@ test('bash gives children no stdin', async () =>
 
   assert.ok(Date.now() - startedAt < 2000)
   assert.equal(result.error, undefined)
-  assert.equal(result.output, '')
+  assert.equal(result.output, '(no output)')
 })
 
 test('bash keeps running past the output cap & keeps head & tail', async () =>

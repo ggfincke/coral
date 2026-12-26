@@ -330,31 +330,37 @@ test('slash invocation sends semantic content while preserving typed display tex
 test('pruning keeps every active-turn skill result and only the newest completed skill result', () =>
 {
   const state = new ConversationState('system')
+  const pad = ' '.repeat(200)
+  const oldSkill = `old skill result${pad}`
+  const latestSkill = `latest completed skill result${pad}`
+  const activeSkillOne = `active skill one${pad}`
+  const ordinaryActive = `ordinary active result${pad}`
+  const activeSkillTwo = `active skill two${pad}`
   state.appendMessages([
     { role: 'user', content: 'old turn' },
-    { role: 'tool', tool_name: 'skill', content: 'old skill result' },
+    { role: 'tool', tool_name: 'skill', content: oldSkill },
     { role: 'user', content: 'latest completed turn' },
     {
       role: 'tool',
       tool_name: 'skill',
-      content: 'latest completed skill result',
+      content: latestSkill,
     },
   ])
   const anchor = state.acceptUserMessage('active turn')
   state.appendMessages([
-    { role: 'tool', tool_name: 'skill', content: 'active skill one' },
-    { role: 'tool', tool_name: 'grep', content: 'ordinary active result' },
-    { role: 'tool', tool_name: 'skill', content: 'active skill two' },
+    { role: 'tool', tool_name: 'skill', content: activeSkillOne },
+    { role: 'tool', tool_name: 'grep', content: ordinaryActive },
+    { role: 'tool', tool_name: 'skill', content: activeSkillTwo },
   ])
 
   const activeTransition = state.pruneToolResults('2026-08-16T00:00:00.000Z', 0)
   const activeMessages = state.getMessages()
-  assert.equal(activeTransition?.prunedResults, 3)
+  assert.equal(activeTransition?.removedToolResults, 3)
   assert.match(activeMessages[2]!.content, /^\[tool result pruned/)
   assert.match(activeMessages[4]!.content, /^\[tool result pruned/)
-  assert.equal(activeMessages[6]!.content, 'active skill one')
+  assert.equal(activeMessages[6]!.content, activeSkillOne)
   assert.match(activeMessages[7]!.content, /^\[tool result pruned/)
-  assert.equal(activeMessages[8]!.content, 'active skill two')
+  assert.equal(activeMessages[8]!.content, activeSkillTwo)
 
   assert.equal(state.finalizeActiveTurn(anchor).recorded, true)
   const completedTransition = state.pruneToolResults(
@@ -362,8 +368,8 @@ test('pruning keeps every active-turn skill result and only the newest completed
     0
   )
   const completedMessages = state.getMessages()
-  assert.equal(completedTransition?.prunedResults, 1)
+  assert.equal(completedTransition?.removedToolResults, 1)
   assert.match(completedMessages[4]!.content, /^\[tool result pruned/)
   assert.match(completedMessages[6]!.content, /^\[tool result pruned/)
-  assert.equal(completedMessages[8]!.content, 'active skill two')
+  assert.equal(completedMessages[8]!.content, activeSkillTwo)
 })

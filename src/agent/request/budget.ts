@@ -5,10 +5,11 @@ import {
   MAX_REQUEST_PROMPT_TOKENS,
   NUM_CTX_GRANULARITY,
   MIN_NUM_CTX,
-  resolveContextConfig,
+  envMaxPromptTokens,
   type ContextProfileOption,
   type ResolvedContextWindow,
 } from '../../config/context.js'
+import { nonNegativeInteger } from '../../utils/guards.js'
 import { CHARS_PER_TOKEN, MAX_TOOL_OUTPUT_CHARS } from '../../utils/limits.js'
 
 export const MAX_RESPONSE_RESERVE_TOKENS = 16_384
@@ -32,6 +33,8 @@ export interface RequestBudgetCapacity
   promptLimit: number
   summaryResponseReserve: number
   summaryPromptLimit: number
+  // local prompt cap, set when it is what limits the prompt
+  promptCap?: number
 }
 
 export interface RequestBudgetCategories
@@ -74,6 +77,47 @@ const OVERFLOW_ACTIONS: Record<RequestBudgetOverflowCode, string> = {
     'the pending tool calls and minimum results cannot fit. No tools ran in this round. Shorten the request or raise the context limit.',
 }
 
+const PROMPT_CAP_SETTINGS = [
+  'CORAL_MAX_PROMPT_TOKENS',
+  'context.maxPromptTokens',
+]
+
+function addSentence(message: string, sentence: string): string
+{
+  return `${message}${message.endsWith('.') ? '' : '.'} ${sentence}`
+}
+
+// a window trimmed to its prompt cap grows only w/ that setting, so advice to
+// raise the window has to name it
+export function namePromptCap(
+  message: string,
+  cap?: { window: number; source: string }
+): string
+{
+  if (!cap || !PROMPT_CAP_SETTINGS.includes(cap.source)) return message
+  return addSentence(
+    message,
+    `The window is limited to ${cap.window} tokens by ${cap.source}.`
+  )
+}
+
+// name the setting behind a prompt cap, since a larger window does not lift it
+function addPromptCap(
+  message: string,
+  { promptCap }: RequestBudgetCapacity
+): string
+{
+  if (promptCap === undefined) return message
+  const setting =
+    envMaxPromptTokens() === promptCap
+      ? 'CORAL_MAX_PROMPT_TOKENS'
+      : 'context.maxPromptTokens'
+  return addSentence(
+    message,
+    `The prompt is capped at ${promptCap} tokens by ${setting}.`
+  )
+}
+
 // retain failed accounting so callers can report the exact rejected snapshot
 export class RequestBudgetError extends Error
 {
@@ -89,7 +133,12 @@ export class RequestBudgetError extends Error
   {
     const detail = `${breakdown.promptTokens}/${breakdown.promptLimit} prompt tokens`
     action ??= OVERFLOW_ACTIONS[code]
-    super(`Model request budget exceeded (${detail}): ${action}`)
+    super(
+      addPromptCap(
+        `Model request budget exceeded (${detail}): ${action}`,
+        breakdown
+      )
+    )
     this.name = 'RequestBudgetError'
     this.code = code
     this.breakdown = breakdown
@@ -109,15 +158,6 @@ const REQUEST_BUDGET_CATEGORIES: readonly RequestBudgetCategory[] = [
   'framing',
 ]
 
-export function nonNegativeInteger(value: number, label: string): number
-{
-  if (!Number.isFinite(value) || value < 0 || !Number.isInteger(value))
-  {
-    throw new RangeError(`${label} must be a non-negative integer`)
-  }
-  return value
-}
-
 function normalizedWindow(contextWindow: number): number
 {
   if (!Number.isFinite(contextWindow) || contextWindow <= 0) return 0
@@ -126,7 +166,7 @@ function normalizedWindow(contextWindow: number): number
 
 // hosted APIs bill per token instead of stalling on local prefill, so their
 // prompt is bounded by the pinned window alone and output by the model cap.
-// promptScale shrinks local prompt limits into estimated-token units
+// promptScale converts both prompt limits to estimated-token units
 export function requestBudgetCapacity(
   contextWindow: number,
   hostedOutputTokens?: number,
@@ -136,6 +176,8 @@ export function requestBudgetCapacity(
 ): RequestBudgetCapacity
 {
   const window = normalizedWindow(contextWindow)
+  const estimatedLimit = (tokens: number) =>
+    Math.max(0, Math.floor(tokens / Math.max(promptScale, 1)))
   if (hostedOutputTokens !== undefined)
   {
     const responseReserve = Math.max(
@@ -146,12 +188,12 @@ export function requestBudgetCapacity(
       hosted: true,
       contextWindow: window,
       responseReserve,
-      promptLimit: window,
+      promptLimit: estimatedLimit(window),
       summaryResponseReserve: Math.min(
         MAX_SUMMARY_RESPONSE_RESERVE_TOKENS,
         responseReserve
       ),
-      summaryPromptLimit: window,
+      summaryPromptLimit: estimatedLimit(window),
     }
   }
 
@@ -173,8 +215,6 @@ export function requestBudgetCapacity(
     Number.isFinite(maxPromptTokens) && maxPromptTokens >= 1
       ? Math.floor(maxPromptTokens)
       : MAX_REQUEST_PROMPT_TOKENS
-  const estimatedLimit = (tokens: number) =>
-    Math.max(0, Math.floor(tokens / Math.max(promptScale, 1)))
   const promptLimit = estimatedLimit(
     Math.min(localPromptCap, window - responseReserve)
   )
@@ -193,6 +233,9 @@ export function requestBudgetCapacity(
     promptLimit,
     summaryResponseReserve,
     summaryPromptLimit,
+    ...(localPromptCap <= window - responseReserve
+      ? { promptCap: localPromptCap }
+      : {}),
   }
 }
 
@@ -209,7 +252,6 @@ export function effectiveWindow(
 
 // apply each measured tier's own prompt ceiling before comparing the windows
 export function effectiveProfiles(
-  cwd: string,
   resolved: ResolvedContextWindow,
   thinking = true
 ): ContextProfileOption[]
@@ -220,8 +262,7 @@ export function effectiveProfiles(
       {
         ...resolved,
         contextWindow: option.window,
-        maxPromptTokens: resolveContextConfig(cwd, option.measuredWindow)
-          .maxPromptTokens,
+        maxPromptTokens: option.maxPromptTokens,
       },
       thinking
     )
@@ -312,18 +353,22 @@ export function createRequestBudgetBreakdown(
   }
 }
 
-// the share of estimated tokens the server counted; undefined w/o a count.
-// Ollama counts the whole prompt even when part of it was cached
+// the full input count already includes cached tokens. a hosted cost ceiling
+// can be smaller than the prompt the provider successfully evaluated
 export function observedPromptScale(
-  breakdown: RequestBudgetBreakdown,
+  breakdown: Pick<
+    RequestBudgetBreakdown,
+    'hosted' | 'contextWindow' | 'promptTokens'
+  >,
   observedPromptTokens: number
 ): number | undefined
 {
   if (breakdown.promptTokens <= 0) return undefined
   if (!Number.isFinite(observedPromptTokens)) return undefined
   if (observedPromptTokens <= 0) return undefined
-  // a count above the window is not a prompt the server could have evaluated
-  const observed = Math.min(observedPromptTokens, breakdown.contextWindow)
+  const observed = breakdown.hosted
+    ? observedPromptTokens
+    : Math.min(observedPromptTokens, breakdown.contextWindow)
   return Math.max(1, observed / breakdown.promptTokens)
 }
 

@@ -5,12 +5,15 @@ interface CommandOperation<T>
 {
   run: (work: () => Promise<T>) => Promise<T>
   recordHistory: () => void
+  // the entry was not saved; the command still runs
+  onHistoryError?: (error: unknown) => void
   setRunning: (running: boolean) => void
   finish: () => void
   onError: (error: unknown) => T
 }
 
-// register work before history can throw so shutdown always joins the command
+// register work before anything can throw so shutdown always joins the command.
+// history is a convenience: a full or read-only disk must not block /exit
 export function runAdmittedCommand<T>(
   operation: CommandOperation<T>,
   dispatch: () => T | Promise<T>
@@ -21,7 +24,14 @@ export function runAdmittedCommand<T>(
     try
     {
       operation.setRunning(true)
-      operation.recordHistory()
+      try
+      {
+        operation.recordHistory()
+      }
+      catch (error)
+      {
+        operation.onHistoryError?.(error)
+      }
       return await dispatch()
     }
     catch (error)

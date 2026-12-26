@@ -2,22 +2,29 @@
 // exclusive owner-token leases for provider session runtimes
 
 import { randomUUID } from 'node:crypto'
-import { chmodSync } from 'node:fs'
+import { chmodSync, existsSync } from 'node:fs'
 import { hostname } from 'node:os'
 import Database from 'better-sqlite3'
 import { coralHomePath } from '../utils/coral-home.js'
+import { toErrorMessage } from '../utils/errors.js'
 import { ensurePrivateDir } from '../utils/fs.js'
 import {
   isRecordedProcessGone,
+  lastBootTimeMs,
+  machineIdentity,
   ownProcessStartTime,
 } from '../utils/process-identity.js'
-import { SessionPersistenceError } from './errors.js'
+import { SessionPersistenceError, sessionWriteError } from './errors.js'
 import {
   isValidSessionId,
   type ProcessSessionRuntimeIdentity,
 } from './types.js'
 
 const LEASE_SCHEMA_VERSION = 1
+const ISO_TIMESTAMP =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/
+// margin absorbs minor NTP adjustments around boot without releasing live rows
+const BOOT_SKEW_MARGIN_MS = 60_000
 let processStartedAtValue: string | undefined
 
 interface LeaseRow
@@ -91,6 +98,19 @@ function isNonEmptyBoundedString(value: string): boolean
   return value.length > 0 && value.length <= 256
 }
 
+function currentHostIdentity(): string
+{
+  return machineIdentity() ?? hostname()
+}
+
+// leases written before machine ids hold the host's name, so accept either
+function isSameMachine(recorded: string): boolean
+{
+  const machine = machineIdentity()
+  if (machine !== undefined && recorded === machine) return true
+  return recorded === hostname()
+}
+
 function assertRuntimeIdentity(runtime: ProcessSessionRuntimeIdentity): void
 {
   if (
@@ -108,7 +128,7 @@ function assertRuntimeIdentity(runtime: ProcessSessionRuntimeIdentity): void
     )
   }
   if (
-    runtime.hostname !== hostname() ||
+    !isSameMachine(runtime.hostname) ||
     runtime.processId !== process.pid ||
     runtime.processStartedAt !== processStartedAt()
   )
@@ -120,14 +140,37 @@ function assertRuntimeIdentity(runtime: ProcessSessionRuntimeIdentity): void
   }
 }
 
+// pre-0.18 leases recorded an ISO timestamp instead of OS start ticks/lstart;
+// once the machine has rebooted since, that owner cannot still be running
+function isPreBootLegacyLease(row: LeaseRow): boolean
+{
+  if (
+    !ISO_TIMESTAMP.test(row.process_started_at) ||
+    !ISO_TIMESTAMP.test(row.acquired_at)
+  )
+    return false
+  const bootMs = lastBootTimeMs()
+  if (bootMs === undefined) return false
+  const cutoff = bootMs - BOOT_SKEW_MARGIN_MS
+  const startedMs = Date.parse(row.process_started_at)
+  const acquiredMs = Date.parse(row.acquired_at)
+  return (
+    Number.isFinite(startedMs) &&
+    Number.isFinite(acquiredMs) &&
+    startedMs < cutoff &&
+    acquiredMs < cutoff
+  )
+}
+
 // only a conclusively gone process on this host is recoverable: its pid is
-// absent, or now runs a process whose known start time differs from the record
+// absent, it predates boot (legacy ISO rows), or its known start time differs
 function isConservativelyStale(row: LeaseRow): boolean
 {
-  if (row.hostname !== hostname()) return false
+  if (!isSameMachine(row.hostname)) return false
   if (!Number.isSafeInteger(row.process_id) || row.process_id <= 0) return false
   if (!isNonEmptyBoundedString(row.runtime_id)) return false
   if (!isNonEmptyBoundedString(row.process_started_at)) return false
+  if (isPreBootLegacyLease(row)) return true
   return isRecordedProcessGone(row.process_id, row.process_started_at)
 }
 
@@ -158,7 +201,7 @@ function clearRecoverableLease(
   {
     throw new SessionPersistenceError(
       'session_in_use',
-      `Session ${sessionId} is already in use`,
+      `Session ${sessionId} is already in use by another Coral process`,
       { sessionId }
     )
   }
@@ -174,6 +217,30 @@ function clearRecoverableLease(
       `Session ${sessionId} lease changed during recovery`,
       { sessionId }
     )
+  }
+}
+
+// whether a live process holds this session. it never creates the lease file,
+// & an unusable one answers no: opening only reads, and the next save names it
+export function isSessionInUse(sessionId: string): boolean
+{
+  if (!isValidSessionId(sessionId) || !existsSync(leasesPath())) return false
+  try
+  {
+    const database = openLeaseDatabase()
+    try
+    {
+      const row = leaseRow(database, sessionId)
+      return row !== undefined && !isConservativelyStale(row)
+    }
+    finally
+    {
+      database.close()
+    }
+  }
+  catch
+  {
+    return false
   }
 }
 
@@ -201,7 +268,7 @@ function deleteOwnedLease(sessionId: string, ownerToken: string): boolean
     if (error instanceof SessionPersistenceError) throw error
     throw new SessionPersistenceError(
       'lease_failed',
-      `Could not release session ${sessionId} lease`,
+      `Could not release session ${sessionId} lease in ${leasesPath()}: ${toErrorMessage(error)}`,
       { sessionId, cause: error }
     )
   }
@@ -251,7 +318,7 @@ export function createSessionRuntimeIdentity(
   return {
     kind: 'process',
     runtimeId,
-    hostname: hostname(),
+    hostname: currentHostIdentity(),
     processId: process.pid,
     processStartedAt: processStartedAt(),
   }
@@ -311,7 +378,7 @@ export function acquireSessionLease(
     if (error instanceof SessionPersistenceError) throw error
     throw new SessionPersistenceError(
       'lease_failed',
-      `Could not acquire session ${sessionId} lease`,
+      `Could not acquire session ${sessionId} lease in ${leasesPath()}: ${toErrorMessage(error)}`,
       { sessionId, cause: error }
     )
   }
@@ -342,13 +409,15 @@ export function verifySessionLeaseOwnership(
   }
 }
 
-// serialize revision read/replace cycles with lease acquisition and release
+// serialize revision read/replace cycles with lease acquisition and release.
+// every save shares this one lock, so the action has to stay short
 export function withSessionWriteLock<T>(
-  ownership: SessionLeaseOwnership | undefined,
-  action: () => T,
-  refuseLeaseForSessionId?: string
+  target: SessionLeaseOwnership | string,
+  action: () => T
 ): T
 {
+  const sessionId = typeof target === 'string' ? target : target.sessionId
+  let acting = false
   try
   {
     const database = openLeaseDatabase()
@@ -356,26 +425,26 @@ export function withSessionWriteLock<T>(
     {
       const run = database.transaction(() =>
       {
-        if (ownership)
+        if (typeof target === 'string') clearRecoverableLease(database, target)
+        else
         {
-          const row = leaseRow(database, ownership.sessionId)
+          const row = leaseRow(database, sessionId)
           if (
-            row?.owner_token !== ownership.ownerToken ||
-            row.runtime_id !== ownership.runtimeId
+            row?.owner_token !== target.ownerToken ||
+            row.runtime_id !== target.runtimeId
           )
           {
             throw new SessionPersistenceError(
               'lease_not_owned',
-              `Provider does not own session ${ownership.sessionId}`,
-              { sessionId: ownership.sessionId }
+              `Provider does not own session ${sessionId}`,
+              { sessionId }
             )
           }
         }
-        else if (refuseLeaseForSessionId)
-        {
-          clearRecoverableLease(database, refuseLeaseForSessionId)
-        }
-        return action()
+        acting = true
+        const result = action()
+        acting = false
+        return result
       })
       return run.immediate()
     }
@@ -387,10 +456,11 @@ export function withSessionWriteLock<T>(
   catch (error)
   {
     if (error instanceof SessionPersistenceError) throw error
+    if (acting) throw sessionWriteError(error, sessionId)
     throw new SessionPersistenceError(
       'lease_failed',
-      'Could not lock session persistence',
-      { sessionId: ownership?.sessionId, cause: error }
+      `Could not lock ${leasesPath()}: ${toErrorMessage(error)}`,
+      { sessionId, cause: error }
     )
   }
 }

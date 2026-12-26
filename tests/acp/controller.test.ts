@@ -5,7 +5,8 @@ import { strict as assert } from 'node:assert'
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { test } from 'node:test'
@@ -15,6 +16,7 @@ import type {
   AgentEvents,
   AgentRunOutcome,
 } from '../../src/agent/contracts.js'
+import { Agent } from '../../src/agent/agent.js'
 import { createRequestBudgetBreakdown } from '../../src/agent/request/budget.js'
 import { CoralAcpController } from '../../src/acp/controller.js'
 import { OllamaClient } from '../../src/ollama/client.js'
@@ -31,6 +33,8 @@ import type {
   OllamaMessage,
   ReliabilityStats,
 } from '../../src/types/inference.js'
+import { withDeadline } from '../helpers/deadline.js'
+import { isolateFixtureEnv } from '../helpers/fixture-env.js'
 import { makeFakeAgent } from '../helpers/agent-harness.js'
 
 type FakeRunMode =
@@ -40,7 +44,6 @@ type FakeRunMode =
   | 'failed'
   | 'iteration_limited'
   | 'missing_anchor'
-  | 'permission'
   | 'wait_for_cancel'
   | 'wait_for_permission_cancel'
   | 'wait_for_tool_cancel'
@@ -216,39 +219,6 @@ class FakeAcpAgent
       return { status: 'failed', error }
     }
 
-    if (this.mode === 'permission')
-    {
-      const args = { path: 'result.txt', content: 'ok' }
-      events.onToolCall('write_file', args, 0)
-      const allowed = await events.onToolApproval(
-        'write_file',
-        args,
-        undefined,
-        0
-      )
-      events.onToolResult(
-        'write_file',
-        allowed ? 'wrote result.txt' : 'permission denied',
-        allowed ? undefined : 'permission denied',
-        0
-      )
-      this.messages.push({
-        role: 'assistant',
-        content: '',
-        tool_calls: [
-          {
-            type: 'function',
-            function: { index: 0, name: 'write_file', arguments: args },
-          },
-        ],
-      })
-      this.messages.push({
-        role: 'tool',
-        tool_name: 'write_file',
-        content: allowed ? 'wrote result.txt' : 'permission denied',
-      })
-    }
-
     const response = `reply-${this.turnCount}`
     events.onToken(response)
     events.onUsage?.({
@@ -373,7 +343,7 @@ async function withCoralHome<T>(run: (cwd: string) => Promise<T>): Promise<T>
 {
   const root = await mkdtemp(join(tmpdir(), 'coral-acp-test-'))
   const cwd = await mkdtemp(join(root, 'workspace-'))
-  const original = process.env.CORAL_HOME
+  const restore = isolateFixtureEnv(root)
   process.env.CORAL_HOME = join(root, 'home')
   try
   {
@@ -381,8 +351,7 @@ async function withCoralHome<T>(run: (cwd: string) => Promise<T>): Promise<T>
   }
   finally
   {
-    if (original === undefined) delete process.env.CORAL_HOME
-    else process.env.CORAL_HOME = original
+    restore()
     await rm(root, { recursive: true, force: true })
   }
 }
@@ -393,7 +362,6 @@ function controller(
     listModels?: (
       signal?: AbortSignal
     ) => Promise<import('../../src/types/inference.js').Model[]>
-    loadSession?: typeof loadSession
     saveTurn?: typeof saveProviderSession
     saveMetadata?: typeof saveProviderSessionMetadata
     retryTurn?: typeof retryProviderSessionSave
@@ -435,7 +403,7 @@ function controller(
 function client(
   updates: acp.SessionNotification[],
   permission: 'allow' | 'reject' | 'wait' = 'allow',
-  onPermission?: () => void
+  onPermission?: (request: acp.RequestPermissionRequest) => void
 ): acp.ClientApp
 {
   return acp
@@ -446,7 +414,7 @@ function client(
     })
     .onRequest(acp.methods.client.session.requestPermission, (context) =>
     {
-      onPermission?.()
+      onPermission?.(context.params)
       const kind = permission === 'allow' ? 'allow_once' : 'reject_once'
       if (permission === 'wait')
       {
@@ -880,77 +848,276 @@ test('ACP refuses client MCP and unsupported modes before running an Agent', asy
   })
 })
 
-test('permission uses once-only options and persists the completed tool round', async () =>
+// one real Agent turn that writes `path`, w/ the client answering its approval
+async function approvalTurn(
+  cwd: string,
+  path: string,
+  answer: 'allow' | 'reject'
+): Promise<{
+  permissions: acp.RequestPermissionRequest[]
+  updates: acp.SessionNotification[]
+  saved: SessionData
+}>
+{
+  const permissions: acp.RequestPermissionRequest[] = []
+  const updates: acp.SessionNotification[] = []
+  const instance = new CoralAcpController(
+    { host: 'http://ollama.test', model: 'model-a' },
+    {
+      listModels: async () => [{ name: 'model-a', size: 1, modified_at: '' }],
+      createAgent: (_model, agentCwd) =>
+        makeFakeAgent(
+          agentCwd,
+          async function* (request)
+          {
+            const settled = request.messages.at(-1)?.role === 'tool'
+            yield {
+              message: settled
+                ? { role: 'assistant', content: 'done' }
+                : {
+                    role: 'assistant',
+                    content: '',
+                    tool_calls: [
+                      {
+                        function: {
+                          name: 'write_file',
+                          arguments: { path, content: 'ok\n' },
+                        },
+                      },
+                    ],
+                  },
+              done: true,
+            }
+          },
+          { mcpMode: 'off', verifyEdits: false }
+        ).agent,
+    }
+  )
+  try
+  {
+    const sessionId = await client(updates, answer, (request) =>
+      permissions.push(request)
+    ).connectWith(instance.createApp(), async (cx) =>
+    {
+      await initialize(cx)
+      const created = await cx.request(acp.methods.agent.session.new, {
+        cwd,
+        mcpServers: [],
+      })
+      const result = await cx.request(acp.methods.agent.session.prompt, {
+        sessionId: created.sessionId,
+        prompt: [{ type: 'text', text: 'write the file' }],
+      })
+      assert.equal(result.stopReason, 'end_turn')
+      await cx.request(acp.methods.agent.session.close, {
+        sessionId: created.sessionId,
+      })
+      return created.sessionId
+    })
+    return { permissions, updates, saved: loadSessionForTest(sessionId) }
+  }
+  finally
+  {
+    await instance.shutdown()
+  }
+}
+
+test('permission options match the write scope and each call is saved with its result', async () =>
 {
   await withCoralHome(async (cwd) =>
   {
-    const updates: acp.SessionNotification[] = []
-    const run = controller('permission')
-    await client(updates).connectWith(
-      run.controller.createApp(),
-      async (cx) =>
+    const cases = [
       {
-        await initialize(cx)
-        const { sessionId } = await cx.request(acp.methods.agent.session.new, {
-          cwd,
-          mcpServers: [],
-        })
-        const result = await cx.request(acp.methods.agent.session.prompt, {
-          sessionId,
-          prompt: [{ type: 'text', text: 'write the file' }],
-        })
-        assert.equal(result.stopReason, 'end_turn')
-        assert.ok(
-          updates.some(
-            ({ update }) =>
-              update.sessionUpdate === 'tool_call' && update.kind === 'edit'
-          )
-        )
-        assert.ok(
-          updates.some(
-            ({ update }) =>
-              update.sessionUpdate === 'tool_call_update' &&
-              update.status === 'completed'
-          )
-        )
-        await cx.request(acp.methods.agent.session.close, { sessionId })
-      }
-    )
-    await run.controller.shutdown()
+        path: 'result.txt',
+        answer: 'allow',
+        kinds: ['allow_once', 'allow_always', 'reject_once'],
+        protectedPath: false,
+        status: 'completed',
+        result: /result\.txt/,
+      },
+      {
+        path: '.git/hooks/pre-commit',
+        answer: 'reject',
+        kinds: ['allow_once', 'reject_once'],
+        protectedPath: true,
+        status: 'failed',
+        result: /rejected by user/,
+      },
+    ] as const
+    for (const expected of cases)
+    {
+      const { path, answer } = expected
+      const run = await approvalTurn(cwd, path, answer)
+
+      assert.equal(run.permissions.length, 1, path)
+      const { options, toolCall } = run.permissions[0]!
+      assert.deepEqual(
+        options.map((option) => option.kind),
+        expected.kinds
+      )
+      assert.equal(
+        toolCall.title?.startsWith('Protected path: '),
+        expected.protectedPath
+      )
+      const target = join(cwd, path)
+      if (answer === 'allow')
+        assert.equal(await readFile(target, 'utf8'), 'ok\n')
+      else assert.equal(existsSync(target), false)
+
+      const call = run.updates.find(
+        ({ update }) => update.sessionUpdate === 'tool_call'
+      )?.update
+      assert.ok(call?.sessionUpdate === 'tool_call')
+      assert.equal(call.kind, 'edit')
+      const last = run.updates.findLast(
+        ({ update }) =>
+          update.sessionUpdate === 'tool_call_update' &&
+          update.toolCallId === call.toolCallId
+      )?.update
+      assert.ok(last?.sessionUpdate === 'tool_call_update')
+      assert.equal(last.status, expected.status)
+
+      const saved = run.saved.messages.filter(({ role }) => role !== 'system')
+      assert.deepEqual(
+        saved.map(({ role }) => role),
+        ['user', 'assistant', 'tool', 'assistant']
+      )
+      assert.deepEqual(
+        saved[1]!.tool_calls?.map((entry) => [
+          entry.function.name,
+          entry.function.arguments,
+        ]),
+        [['write_file', { path, content: 'ok\n' }]]
+      )
+      assert.equal(saved[2]!.tool_name, 'write_file')
+      assert.match(saved[2]!.content, expected.result)
+    }
   })
 })
 
-test('permission rejection fails closed and preserves the rejected tool round', async () =>
+test('a chosen effort reaches the next request mid-turn and survives model and provider switches', async () =>
 {
   await withCoralHome(async (cwd) =>
   {
-    const updates: acp.SessionNotification[] = []
-    const run = controller('permission')
-    await client(updates, 'reject').connectWith(
-      run.controller.createApp(),
-      async (cx) =>
+    const models = ['openai/test-a', 'openai/test-b', 'anthropic/test-c']
+    const listed = models.map((name) => ({ name, size: 0, modified_at: '' }))
+    const requests: Array<[string, string | undefined]> = []
+    const parked = Promise.withResolvers<void>()
+    const proceed = Promise.withResolvers<void>()
+    const instance = new CoralAcpController(
+      { host: 'http://ollama.test', model: models[0] },
       {
-        await initialize(cx)
+        listModels: async () => listed,
+        createAgent: (model, agentCwd) =>
+          new Agent(model, 'http://ollama.test', agentCwd, {
+            mcpMode: 'off',
+            inferenceClient: {
+              startKeepAlive()
+              {},
+              listModels: async () => listed,
+              showModel: async () => ({
+                contextLength: 100_000,
+                hosted: { maxOutputTokens: 16_384 },
+              }),
+              async *chatStream(request)
+              {
+                requests.push([request.model, request.effort])
+                if (requests.length > 1)
+                {
+                  yield {
+                    message: { role: 'assistant', content: 'done' },
+                    done: true,
+                  }
+                  return
+                }
+                // hold the first request open so effort changes inside its turn
+                parked.resolve()
+                await proceed.promise
+                yield {
+                  message: {
+                    role: 'assistant',
+                    content: '',
+                    tool_calls: [
+                      { function: { name: 'list_files', arguments: {} } },
+                    ],
+                  },
+                  done: true,
+                }
+              },
+            },
+          }),
+      }
+    )
+    try
+    {
+      await client([]).connectWith(instance.createApp(), async (cx) =>
+      {
+        await initialize(cx, { _meta: { 'coral.dev/session': 1 } })
         const { sessionId } = await cx.request(acp.methods.agent.session.new, {
           cwd,
           mcpServers: [],
         })
-        const result = await cx.request(acp.methods.agent.session.prompt, {
-          sessionId,
-          prompt: [{ type: 'text', text: 'do not write the file' }],
-        })
-        assert.equal(result.stopReason, 'end_turn')
-        assert.ok(
-          updates.some(
-            ({ update }) =>
-              update.sessionUpdate === 'tool_call_update' &&
-              update.status === 'failed'
+        const prompt = () =>
+          cx.request(acp.methods.agent.session.prompt, {
+            sessionId,
+            prompt: [{ type: 'text', text: 'continue' }],
+          })
+        // set one option & return the effort the client is then shown
+        const setOption = async (configId: string, value: string) =>
+        {
+          const { configOptions } = await cx.request(
+            acp.methods.agent.session.setConfigOption,
+            { sessionId, configId, value }
           )
+          return configOptions.find((option) => option.id === 'coral.effort')
+            ?.currentValue
+        }
+
+        assert.equal(await setOption('coral.effort', 'low'), 'low')
+        const active = prompt()
+        // a turn that ends early must fail the test, not hang it
+        await withDeadline(
+          Promise.race([parked.promise, active]),
+          'the first ACP request'
         )
+        try
+        {
+          assert.equal(
+            await withDeadline(
+              setOption('coral.effort', 'medium'),
+              'the in-turn effort change'
+            ),
+            'medium'
+          )
+        }
+        finally
+        {
+          proceed.resolve()
+        }
+        assert.equal(
+          (await withDeadline(active, 'the resumed ACP response')).stopReason,
+          'end_turn'
+        )
+
+        for (const model of models.slice(1))
+        {
+          assert.equal(await setOption('model', model), 'medium')
+          assert.equal((await prompt()).stopReason, 'end_turn')
+        }
+        assert.deepEqual(requests, [
+          ['openai/test-a', 'low'],
+          ['openai/test-a', 'medium'],
+          ['openai/test-b', 'medium'],
+          ['anthropic/test-c', 'medium'],
+        ])
         await cx.request(acp.methods.agent.session.close, { sessionId })
-      }
-    )
-    await run.controller.shutdown()
+      })
+    }
+    finally
+    {
+      proceed.resolve()
+      await instance.shutdown()
+    }
   })
 })
 
@@ -1564,7 +1731,7 @@ test('resume rejects missing, corrupt, mismatched, and actively leased sessions'
                 cwd,
                 mcpServers: [],
               }),
-              /not found or is corrupt/
+              /was not found/
             )
             await assert.rejects(
               contenderCx.request(acp.methods.agent.session.resume, {
@@ -1572,7 +1739,7 @@ test('resume rejects missing, corrupt, mismatched, and actively leased sessions'
                 cwd,
                 mcpServers: [],
               }),
-              /not found or is corrupt/
+              /exists but cannot be read/
             )
             await assert.rejects(
               contenderCx.request(acp.methods.agent.session.resume, {

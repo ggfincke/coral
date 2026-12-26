@@ -12,7 +12,9 @@ export interface SubagentResult
 
 export type SubagentRunner = (
   prompt: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  // false when the prompt already holds the changes the child should look at
+  gitContext?: boolean
 ) => Promise<SubagentResult>
 
 let activeRunner: SubagentRunner | null = null

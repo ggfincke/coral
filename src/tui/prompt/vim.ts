@@ -23,6 +23,12 @@ export interface VimKey
   return?: boolean
   backspace?: boolean
   delete?: boolean
+  leftArrow?: boolean
+  rightArrow?: boolean
+  upArrow?: boolean
+  downArrow?: boolean
+  home?: boolean
+  end?: boolean
 }
 
 export interface VimView
@@ -62,6 +68,19 @@ interface PendingChangeInsert
   start: number
 }
 
+// what Vim would read after a command: one key, a motion or text object, a
+// line up to Enter, or text up to Esc
+type SkipUntil = 'key' | 'motion' | 'enter' | 'escape'
+
+// a command Coral lacks, still taking the keys that belong to it
+interface SkippedCommand
+{
+  name: string
+  until: SkipUntil
+  // `c` starts typing once its motion is complete
+  thenText: boolean
+}
+
 interface VimState
 {
   mode: VimMode
@@ -72,6 +91,7 @@ interface VimState
   pendingOperator: Operator | null
   pendingObject: 'i' | 'a' | null
   pendingG: boolean
+  skipped: SkippedCommand | null
   cmdlineActive: boolean
   cmdlineText: string
   stickyHint: string | null
@@ -81,10 +101,24 @@ interface VimState
   // counts are unsupported; digits after a leading 1-9 are swallowed
   countPending: boolean
   changeInsert: PendingChangeInsert | null
+  // grapheme column `j` and `k` aim for; Infinity after `$`
+  wantedColumn: number | null
 }
+
+type CharKind = 'blank' | 'word' | 'punctuation'
 
 const OPERATORS: Operator[] = ['d', 'c', 'y']
 const MOTION_TARGETS = ['h', 'j', 'k', 'l', '0', '^', '$', 'w', 'b', 'e']
+// one-key forms of an operator w/ its motion
+const SHORT_CHANGES: Record<string, ChangeSpec> = {
+  C: { operator: 'c', target: '$' },
+  D: { operator: 'd', target: '$' },
+  s: { operator: 'c', target: 'l' },
+  S: { operator: 'c', target: '' },
+}
+// Vim's motions & text objects Coral lacks; after `c` they still start typing
+const MISSING_MOTIONS = "WBEGHLMnN(){}*#%;,|+-_fFtTg'`[]/? \n"
+const MISSING_OBJECTS = 'WspbBt<>`'
 const CLOSER_FOR: Record<string, string> = {
   '(': ')',
   '[': ']',
@@ -96,9 +130,18 @@ const OPENER_FOR: Record<string, string> = {
   '}': '{',
 }
 
-function isWordChar(ch: string): boolean
+// letters of any script are word characters; a punctuation run is its own word
+function charKind(value: string, offset: number): CharKind
 {
-  return /[A-Za-z0-9_]/.test(ch)
+  const ch = String.fromCodePoint(value.codePointAt(offset) ?? 0)
+  if (/\s/.test(ch)) return 'blank'
+  return /[\p{L}\p{N}\p{M}_]/u.test(ch) ? 'word' : 'punctuation'
+}
+
+// either bracket of a pair names the same text object
+function openerOf(bracket: string): string | undefined
+{
+  return CLOSER_FOR[bracket] ? bracket : OPENER_FOR[bracket]
 }
 
 function firstNonBlank(value: string, span: LineSpan): number
@@ -129,105 +172,73 @@ function clampNormal(value: string, offset: number): number
   )
 }
 
-function wordForward(value: string, pos: number): number
+// end of the run of same-kind characters that starts at or covers pos
+function runEnd(value: string, pos: number): number
 {
-  const n = value.length
+  const kind = charKind(value, pos)
   let i = pos
-  if (i < n && isWordChar(value.charAt(i)))
-  {
-    while (i < n && isWordChar(value.charAt(i)))
-    {
-      i = nextGraphemeOffset(value, i)
-    }
-  }
-  while (i < n && !isWordChar(value.charAt(i)))
+  while (i < value.length && charKind(value, i) === kind)
   {
     i = nextGraphemeOffset(value, i)
   }
   return i
+}
+
+function skipBlanks(value: string, pos: number): number
+{
+  let i = pos
+  while (i < value.length && charKind(value, i) === 'blank')
+  {
+    i = nextGraphemeOffset(value, i)
+  }
+  return i
+}
+
+function wordForward(value: string, pos: number): number
+{
+  const onBlank = pos >= value.length || charKind(value, pos) === 'blank'
+  return skipBlanks(value, onBlank ? pos : runEnd(value, pos))
 }
 
 function wordBackward(value: string, pos: number): number
 {
   let i = previousGraphemeOffset(value, pos)
-  while (i > 0 && !isWordChar(value.charAt(i)))
+  while (i > 0 && charKind(value, i) === 'blank')
   {
     i = previousGraphemeOffset(value, i)
   }
-  while (i > 0 && isWordChar(value.charAt(previousGraphemeOffset(value, i))))
+  const kind = charKind(value, i)
+  while (i > 0 && charKind(value, previousGraphemeOffset(value, i)) === kind)
   {
     i = previousGraphemeOffset(value, i)
-  }
-  return Math.max(i, 0)
-}
-
-function wordEnd(value: string, pos: number): number | null
-{
-  const n = value.length
-  let i = nextGraphemeOffset(value, pos)
-  while (i < n && !isWordChar(value.charAt(i)))
-  {
-    i = nextGraphemeOffset(value, i)
-  }
-  if (i >= n)
-  {
-    return null
-  }
-  while (
-    nextGraphemeOffset(value, i) < n &&
-    isWordChar(value.charAt(nextGraphemeOffset(value, i)))
-  )
-  {
-    i = nextGraphemeOffset(value, i)
   }
   return i
 }
 
-// exclusive-end inner run around the cursor; a non-word cursor selects its
-// separator run but never crosses a newline boundary
+function wordEnd(value: string, pos: number): number | null
+{
+  const start = skipBlanks(value, nextGraphemeOffset(value, pos))
+  return start < value.length
+    ? previousGraphemeOffset(value, runEnd(value, start))
+    : null
+}
+
+// exclusive-end run of same-kind characters around the cursor; it never
+// crosses a newline, so an empty line gives an empty range
 function wordRunAround(value: string, pos: number): [number, number]
 {
-  const n = value.length
-  const onWord = pos < n && isWordChar(value.charAt(pos))
-  const sep = (i: number): boolean =>
-  {
-    const ch = value.charAt(i)
-    return ch !== '\n' && !isWordChar(ch)
-  }
+  const span = lineSpanAt(value, pos)
+  if (pos >= span.end) return [pos, pos]
+  const kind = charKind(value, pos)
   let lo = pos
-  let hi = pos
-  if (onWord)
+  while (
+    lo > span.start &&
+    charKind(value, previousGraphemeOffset(value, lo)) === kind
+  )
   {
-    while (
-      lo > 0 &&
-      isWordChar(value.charAt(previousGraphemeOffset(value, lo)))
-    )
-    {
-      lo = previousGraphemeOffset(value, lo)
-    }
-    while (
-      nextGraphemeOffset(value, hi) < n &&
-      isWordChar(value.charAt(nextGraphemeOffset(value, hi)))
-    )
-    {
-      hi = nextGraphemeOffset(value, hi)
-    }
+    lo = previousGraphemeOffset(value, lo)
   }
-  else
-  {
-    while (lo > 0 && sep(previousGraphemeOffset(value, lo)))
-    {
-      lo = previousGraphemeOffset(value, lo)
-    }
-    while (
-      nextGraphemeOffset(value, hi) < n &&
-      sep(nextGraphemeOffset(value, hi))
-    )
-    {
-      hi = nextGraphemeOffset(value, hi)
-    }
-  }
-  return [lo, nextGraphemeOffset(value, hi)]
+  return [lo, Math.min(span.end, runEnd(value, pos))]
 }
 
 // aw extends the inner run by one adjacent space/tab, preferring the right side
@@ -248,8 +259,8 @@ function extendToAll(value: string, range: [number, number]): [number, number]
   return range
 }
 
-// nearest same-kind quote pair on the cursor's line containing the cursor;
-// walking pairs left-to-right also admits a cursor parked on either delimiter
+// same-kind quote pair on the cursor's line that contains the cursor (either
+// delimiter counts), else the first pair that opens after it
 function quoteRange(
   value: string,
   pos: number,
@@ -271,7 +282,7 @@ function quoteRange(
   {
     const open = idxs[k]
     const close = idxs[k + 1]
-    if (open <= pos && pos <= close)
+    if (pos <= close)
     {
       return inclusive
         ? [open, nextGraphemeOffset(value, close)]
@@ -353,9 +364,11 @@ function bracketRange(
 }
 
 // motion-based operator targets stay inside the cursor's own line so charwise
-// edits never swallow a newline; text objects resolve exactly wherever they live
+// edits never swallow a newline; text objects resolve exactly wherever they live.
+// null means no target at all; an empty range still lets `c` start typing
 function resolveCharRange(
   state: VimState,
+  operator: Operator,
   target: string
 ): [number, number] | null
 {
@@ -365,44 +378,44 @@ function resolveCharRange(
   switch (target)
   {
     case 'h':
-      return cursor > span.start
-        ? [Math.max(span.start, previousGraphemeOffset(value, cursor)), cursor]
-        : null
+      return [
+        Math.max(span.start, previousGraphemeOffset(value, cursor)),
+        cursor,
+      ]
     case 'l':
       return [cursor, Math.min(span.end, nextGraphemeOffset(value, cursor))]
     case '$':
-      return cursor < span.end ? [cursor, span.end] : null
+      return [cursor, span.end]
     case '0':
-      return cursor > span.start ? [span.start, cursor] : null
+      return [span.start, cursor]
     case '^':
     {
-      const fnb = firstNonBlank(value, span)
-      return fnb < cursor ? [fnb, cursor] : null
+      const fnb = clampNormal(value, firstNonBlank(value, span))
+      return [Math.min(fnb, cursor), Math.max(fnb, cursor)]
     }
     case 'w':
     {
-      const wf = wordForward(value, cursor)
-      const nl = value.indexOf('\n', cursor)
-      const hi = nl >= 0 && nl < wf ? nl : wf
-      return hi > cursor ? [cursor, hi] : null
+      // `cw` on a word keeps the blank after it, as `ce` does
+      const onWord = cursor < span.end && charKind(value, cursor) !== 'blank'
+      const hi =
+        operator === 'c' && onWord
+          ? runEnd(value, cursor)
+          : wordForward(value, cursor)
+      return [cursor, Math.min(span.end, hi)]
     }
     case 'e':
     {
+      // a word end past this line still takes the rest of the line
       const we = wordEnd(value, cursor)
-      if (we === null || we >= span.end || we < cursor)
-      {
-        return null
-      }
-      return [cursor, nextGraphemeOffset(value, we)]
+      return we === null || we >= span.end
+        ? [cursor, span.end]
+        : [cursor, nextGraphemeOffset(value, we)]
     }
     case 'b':
     {
       const wb = wordBackward(value, cursor)
-      if (wb < span.start || wb >= cursor)
-      {
-        return null
-      }
-      return [wb, cursor]
+      if (wb >= cursor) return null
+      return [wb < span.start ? cursor : wb, cursor]
     }
   }
 
@@ -414,17 +427,13 @@ function resolveCharRange(
     if (sel === 'w')
     {
       const range = wordRunAround(value, cursor)
-      if (range[1] <= range[0])
-      {
-        return null
-      }
       return inclusive ? extendToAll(value, range) : range
     }
     if (sel === '"' || sel === "'")
     {
       return quoteRange(value, cursor, sel, inclusive)
     }
-    const opener = CLOSER_FOR[sel] ?? OPENER_FOR[sel]
+    const opener = openerOf(sel)
     if (opener)
     {
       return bracketRange(value, cursor, opener, CLOSER_FOR[opener], inclusive)
@@ -498,6 +507,10 @@ function applyOperator(
     setRegister(state, linewiseText(value.slice(span.start, span.end)), true)
     if (operator === 'y')
     {
+      if (target === 'k')
+      {
+        moveToRow(state, span.row, cursorColumn(state))
+      }
       return true
     }
     state.value = value.slice(0, lo) + value.slice(hi)
@@ -511,7 +524,7 @@ function applyOperator(
     return true
   }
 
-  const range = resolveCharRange(state, target)
+  const range = resolveCharRange(state, operator, target)
   if (!range)
   {
     return false
@@ -519,11 +532,16 @@ function applyOperator(
   const [lo, hi] = range
   if (hi <= lo)
   {
-    return false
+    // nothing to delete, but `c` still starts typing here
+    if (operator !== 'c') return false
+    state.mode = 'insert'
+    state.cursor = lo
+    return true
   }
   setRegister(state, value.slice(lo, hi), false)
   if (operator === 'y')
   {
+    state.cursor = lo
     return true
   }
   state.value = value.slice(0, lo) + value.slice(hi)
@@ -575,30 +593,43 @@ function pasteRegister(state: VimState, after: boolean): void
     state.cursor = clampNormal(state.value, insertAt + (append ? 1 : 0))
     return
   }
+  insertCharwise(state, state.register, after)
+}
+
+// splices text before or after the cursor character, rests on its last one &
+// returns the offset where it ends
+function insertCharwise(state: VimState, text: string, after: boolean): number
+{
+  const span = lineSpanAt(state.value, state.cursor)
   const insertAt = after
     ? Math.min(nextGraphemeOffset(state.value, state.cursor), span.end)
     : state.cursor
   state.value =
-    state.value.slice(0, insertAt) +
-    state.register +
-    state.value.slice(insertAt)
+    state.value.slice(0, insertAt) + text + state.value.slice(insertAt)
   state.cursor = clampNormal(
     state.value,
     Math.max(
       insertAt,
-      previousGraphemeOffset(state.value, insertAt + state.register.length)
+      previousGraphemeOffset(state.value, insertAt + text.length)
     )
+  )
+  return insertAt + text.length
+}
+
+function cursorColumn(state: VimState): number
+{
+  const offsets = graphemeOffsets(state.value)
+  return (
+    offsets.indexOf(state.cursor) -
+    offsets.indexOf(lineSpanAt(state.value, state.cursor).start)
   )
 }
 
-// vertical moves preserve the grapheme column inside the target line's bounds
-function moveToRow(state: VimState, row: number): void
+// vertical moves land on the given grapheme column inside the target line
+function moveToRow(state: VimState, row: number, col: number): void
 {
   const starts = buildLineStarts(state.value)
   const offsets = graphemeOffsets(state.value)
-  const col =
-    offsets.indexOf(state.cursor) -
-    offsets.indexOf(lineSpanAt(state.value, state.cursor).start)
   const target = rowSpan(state.value, starts, row)
   const targetOffset =
     offsets[offsets.indexOf(target.start) + col] ?? target.end
@@ -609,6 +640,8 @@ function moveToRow(state: VimState, row: number): void
 // when the session was plain typing at the change point
 function recordChange(state: VimState, change: ChangeSpec): void
 {
+  // a yank changes nothing, so dot keeps the last real change
+  if (change.operator === 'y') return
   if (change.operator === 'c' && state.mode === 'insert')
   {
     state.changeInsert = { change, before: state.value, start: state.cursor }
@@ -755,42 +788,219 @@ function enterInsert(state: VimState, cursor: number): void
   state.cursor = cursor
 }
 
+function cancelPending(state: VimState): void
+{
+  state.pendingOperator = null
+  state.pendingObject = null
+  state.pendingG = false
+  state.countPending = false
+  state.skipped = null
+}
+
+// unmodified arrows & Home/End act as Vim motions in NORMAL mode
+function motionForKey(key: VimKey): string | null
+{
+  if (key.leftArrow) return 'h'
+  if (key.rightArrow) return 'l'
+  if (key.upArrow) return 'k'
+  if (key.downArrow) return 'j'
+  if (key.home) return '0'
+  if (key.end) return '$'
+  return null
+}
+
+// the key as Vim writes it, for hints
+function keyName(key: VimKey): string
+{
+  const ch = key.input ?? ''
+  if (key.return || ch === '\n') return '<CR>'
+  if (key.backspace) return '<BS>'
+  if (key.delete) return '<Del>'
+  if (key.leftArrow) return '<Left>'
+  if (key.rightArrow) return '<Right>'
+  if (key.upArrow) return '<Up>'
+  if (key.downArrow) return '<Down>'
+  if (key.home) return '<Home>'
+  if (key.end) return '<End>'
+  if (ch === ' ') return '<Space>'
+  return /\S/.test(ch) ? ch : '<key>'
+}
+
+// what else a motion takes; null when the key completes it
+function skipAfterMotion(ch: string): SkipUntil | null
+{
+  if (!ch) return null
+  if ("fFtTg'`[]".includes(ch)) return 'key'
+  return '/?'.includes(ch) ? 'enter' : null
+}
+
+function skipAfterCommand(ch: string): SkipUntil | null
+{
+  if ('rm"@qzZ'.includes(ch)) return 'key'
+  if ('<>='.includes(ch)) return 'motion'
+  if ('RvV'.includes(ch)) return 'escape'
+  return ch === '!' ? 'enter' : skipAfterMotion(ch)
+}
+
+function skipAfterG(ch: string): SkipUntil | null
+{
+  if (!ch) return null
+  if ("r'`".includes(ch)) return 'key'
+  if ('uU~qwc@'.includes(ch)) return 'motion'
+  return 'iIRvhH'.includes(ch) ? 'escape' : null
+}
+
+// a hint alone is not enough: the keys that belong to a command Coral lacks
+// must go w/ it, or they run as commands of their own
+function skipCommand(
+  state: VimState,
+  name: string,
+  until: SkipUntil | null,
+  thenText = false
+): void
+{
+  if (until) state.skipped = { name, until, thenText }
+  else if (thenText) state.skipped = { name, until: 'escape', thenText: false }
+  else state.stickyHint = `not supported: ${name}`
+}
+
+// counts are not supported; swallow them so the `0` in `10x` is not a motion
+function isCountKey(state: VimState, ch: string): boolean
+{
+  return /^[1-9]$/.test(ch) || (state.countPending && ch === '0')
+}
+
+function applySkippedInput(
+  state: VimState,
+  skipped: SkippedCommand,
+  key: VimKey
+): void
+{
+  const ch = key.input ?? ''
+  if (skipped.until === 'escape') return
+  if (skipped.until === 'enter' && !key.return && ch !== '\n') return
+  if (skipped.until === 'motion')
+  {
+    if (isCountKey(state, ch))
+    {
+      state.countPending = true
+      return
+    }
+    state.countPending = false
+    const until = ch === 'i' || ch === 'a' ? 'key' : skipAfterMotion(ch)
+    if (until)
+    {
+      state.skipped = { ...skipped, until }
+      return
+    }
+  }
+  state.skipped = null
+  skipCommand(state, skipped.name, null, skipped.thenText)
+}
+
+function changeText(state: VimState, change: ChangeSpec): void
+{
+  if (applyOperator(state, change.operator, change.target))
+  {
+    recordChange(state, change)
+  }
+}
+
+// the key after an operator, or after its `i` / `a`
+function applyOperatorInput(
+  state: VimState,
+  operator: Operator,
+  key: VimKey
+): void
+{
+  const rawCh = key.input ?? ''
+  const ch = rawCh || motionForKey(key) || ''
+  const scope = state.pendingObject
+  if (!scope && (rawCh === 'i' || rawCh === 'a'))
+  {
+    state.pendingObject = rawCh
+    return
+  }
+  state.pendingOperator = null
+  state.pendingObject = null
+  const name = `${operator}${scope ?? ''}${keyName(key)}`
+  if (scope)
+  {
+    const object =
+      rawCh === 'w' || rawCh === '"' || rawCh === "'" ? rawCh : openerOf(rawCh)
+    if (object) changeText(state, { operator, target: `${scope}${object}` })
+    else
+    {
+      const known = rawCh !== '' && MISSING_OBJECTS.includes(rawCh)
+      skipCommand(state, name, null, operator === 'c' && known)
+    }
+    return
+  }
+  if (rawCh === operator) changeText(state, { operator, target: '' })
+  else if (MOTION_TARGETS.includes(ch))
+  {
+    changeText(state, { operator, target: ch })
+  }
+  else
+  {
+    // a key w/o input (Enter, Backspace) is a motion too, but Delete only
+    // takes back a count
+    const known = !key.delete && MISSING_MOTIONS.includes(rawCh)
+    skipCommand(state, name, skipAfterMotion(rawCh), operator === 'c' && known)
+  }
+}
+
 function applyNormalInput(state: VimState, key: VimKey): void
 {
   if (key.escape)
   {
-    state.pendingOperator = null
-    state.pendingObject = null
-    state.pendingG = false
-    state.countPending = false
+    cancelPending(state)
     return
   }
-  const ch = key.input && key.input.length > 0 ? key.input : null
-  // counts are not supported; swallow them so the `0` in `10x` is not a motion
-  if (ch && (/^[1-9]$/.test(ch) || (state.countPending && ch === '0')))
+  if (state.skipped)
+  {
+    applySkippedInput(state, state.skipped, key)
+    return
+  }
+  if (state.pendingG && key.input !== 'g')
+  {
+    state.pendingG = false
+    skipCommand(state, `g${keyName(key)}`, skipAfterG(key.input ?? ''))
+    return
+  }
+  const rawCh = key.input && key.input.length > 0 ? key.input : null
+  if (rawCh && isCountKey(state, rawCh))
   {
     state.countPending = true
     return
   }
   state.countPending = false
+  // resolve navigation keys after count digits so Home is never eaten as '0'
+  const ch = rawCh ?? motionForKey(key)
   if (!ch)
   {
+    // a key w/o input must not leave an operator armed for the next one
+    if (state.pendingOperator)
+    {
+      applyOperatorInput(state, state.pendingOperator, key)
+    }
     return
   }
+  // only `$`, `j` and `k` hand a column on to the next vertical move
+  const wantedColumn = state.wantedColumn
+  state.wantedColumn = null
 
   if (state.pendingG)
   {
     state.pendingG = false
-    if (ch === 'g')
-    {
-      moveToRow(state, 0)
-      return
-    }
-    // fall through and process this key as a fresh command
+    moveToRow(state, 0, cursorColumn(state))
+    return
   }
 
   if (ch === ':')
   {
+    state.pendingOperator = null
+    state.pendingObject = null
     state.cmdlineActive = true
     state.cmdlineText = ''
     return
@@ -798,52 +1008,7 @@ function applyNormalInput(state: VimState, key: VimKey): void
 
   if (state.pendingOperator)
   {
-    const op = state.pendingOperator
-    if (!state.pendingObject && (ch === 'i' || ch === 'a'))
-    {
-      state.pendingObject = ch
-      return
-    }
-    if (state.pendingObject)
-    {
-      const scope = state.pendingObject
-      state.pendingOperator = null
-      state.pendingObject = null
-      let target: string | null = null
-      if (ch === 'w' || ch === '"' || ch === "'")
-      {
-        target = `${scope}${ch}`
-      }
-      else
-      {
-        const opener = OPENER_FOR[ch]
-        if (opener)
-        {
-          target = `${scope}${opener}`
-        }
-      }
-      if (target && applyOperator(state, op, target))
-      {
-        recordChange(state, { operator: op, target })
-      }
-      return
-    }
-    state.pendingOperator = null
-    if (ch === op)
-    {
-      if (applyOperator(state, op, ''))
-      {
-        recordChange(state, { operator: op, target: '' })
-      }
-    }
-    else if (MOTION_TARGETS.includes(ch))
-    {
-      if (applyOperator(state, op, ch))
-      {
-        recordChange(state, { operator: op, target: ch })
-      }
-    }
-    // any other key just cancels the pending operator
+    applyOperatorInput(state, state.pendingOperator, key)
     return
   }
 
@@ -865,6 +1030,13 @@ function applyNormalInput(state: VimState, key: VimKey): void
   {
     state.pendingOperator = ch as Operator
     state.pendingObject = null
+    return
+  }
+
+  const shortChange = SHORT_CHANGES[ch]
+  if (shortChange)
+  {
+    changeText(state, shortChange)
     return
   }
 
@@ -917,14 +1089,18 @@ function applyNormalInput(state: VimState, key: VimKey): void
       }
       return
     case 'G':
-      moveToRow(state, Number.MAX_SAFE_INTEGER)
+      moveToRow(state, Number.MAX_SAFE_INTEGER, cursorColumn(state))
       return
     case 'g':
       state.pendingG = true
       return
   }
 
-  if (MOTION_TARGETS.includes(ch))
+  if (!MOTION_TARGETS.includes(ch))
+  {
+    skipCommand(state, keyName(key), skipAfterCommand(ch))
+  }
+  else
   {
     const span = lineSpanAt(state.value, state.cursor)
     switch (ch)
@@ -942,10 +1118,9 @@ function applyNormalInput(state: VimState, key: VimKey): void
         )
         break
       case 'j':
-        moveToRow(state, span.row + 1)
-        break
       case 'k':
-        moveToRow(state, span.row - 1)
+        state.wantedColumn = wantedColumn ?? cursorColumn(state)
+        moveToRow(state, span.row + (ch === 'j' ? 1 : -1), state.wantedColumn)
         break
       case '0':
         state.cursor = span.start
@@ -954,6 +1129,7 @@ function applyNormalInput(state: VimState, key: VimKey): void
         state.cursor = firstNonBlank(state.value, span)
         break
       case '$':
+        state.wantedColumn = Infinity
         state.cursor =
           span.end > span.start
             ? previousGraphemeOffset(state.value, span.end)
@@ -995,6 +1171,7 @@ export function createVimEngine(value: string): VimEngine
     pendingOperator: null,
     pendingObject: null,
     pendingG: false,
+    skipped: null,
     cmdlineActive: false,
     cmdlineText: '',
     stickyHint: null,
@@ -1003,6 +1180,7 @@ export function createVimEngine(value: string): VimEngine
     lastChange: null,
     countPending: false,
     changeInsert: null,
+    wantedColumn: null,
   }
   return state as unknown as VimEngine
 }
@@ -1015,11 +1193,46 @@ export function syncVimDraft(
 ): void
 {
   const state = engine as unknown as VimState
+  state.wantedColumn = null
   state.value = value
   state.cursor =
     state.mode === 'normal'
       ? clampNormal(value, cursorOffset)
       : clampGraphemeOffset(value, cursorOffset, 'forward')
+}
+
+// terminal paste in NORMAL: the text goes after the cursor character & the
+// cursor rests on its last one, or on the new line after a trailing newline
+export function pasteInVim(engine: VimEngine, text: string): VimView
+{
+  const state = engine as unknown as VimState
+  // a half-typed command ends here
+  cancelPending(state)
+  const end = insertCharwise(state, text, true)
+  if (text.endsWith('\n')) state.cursor = clampNormal(state.value, end)
+  return vimView(engine)
+}
+
+// true while a command Coral lacks takes the text that follows it, like the
+// words after `/`; a paste is part of that text
+export function vimSkipsText(engine: VimEngine): boolean
+{
+  const { skipped } = engine as unknown as VimState
+  return skipped?.until === 'enter' || skipped?.until === 'escape'
+}
+
+// true while Esc still has something of the engine's own to end
+export function vimHasPending(engine: VimEngine): boolean
+{
+  const state = engine as unknown as VimState
+  return (
+    state.mode === 'insert' ||
+    state.cmdlineActive ||
+    state.pendingOperator !== null ||
+    state.pendingG ||
+    state.countPending ||
+    state.skipped !== null
+  )
 }
 
 export function vimRegister(engine: VimEngine): string
@@ -1058,6 +1271,12 @@ export function vimView(engine: VimEngine): VimView
   else if (state.pendingG)
   {
     statusHint = 'g'
+  }
+  else if (state.skipped)
+  {
+    const { name, until } = state.skipped
+    const end = { enter: 'Enter', escape: 'Esc', key: '', motion: '' }[until]
+    statusHint = `not supported: ${name}${end && ` · ${end} to continue`}`
   }
   else
   {

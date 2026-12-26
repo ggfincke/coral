@@ -3,7 +3,9 @@
 
 import { strict as assert } from 'node:assert'
 import { test } from 'node:test'
+import chalk from 'chalk'
 import { lexer } from 'marked'
+import stripAnsi from 'strip-ansi'
 import { buildCompactedMessages } from '../../src/agent/state/compaction.js'
 import { failedToolResultText } from '../../src/tui/run/use-agent-turn.js'
 import { lastAssistantText, lastCodeBlock } from '../../src/tui/shell/copy.js'
@@ -11,6 +13,7 @@ import { buildSessionMarkdown } from '../../src/tui/shell/export-markdown.js'
 import { formatBlockPlain } from '../../src/tui/transcript/plain.js'
 import { buildRestoredBlocks } from '../../src/tui/transcript/restored-blocks.js'
 import { buildTodoPanel } from '../../src/tui/transcript/todo-panel.js'
+import { buildTranscriptLines } from '../../src/tui/transcript/transcript.js'
 import type { OllamaMessage } from '../../src/types/inference.js'
 import type { UndoTurn } from '../../src/types/undo.js'
 
@@ -65,7 +68,7 @@ test('restored blocks hide internal prompts and show the handoff as a notice', (
   )
 })
 
-test('restored blocks recover error status from the stored tool text', () =>
+test('restored tool results retain their status and render under the owning call', () =>
 {
   const blocks = buildRestoredBlocks([
     {
@@ -90,6 +93,20 @@ test('restored blocks recover error status from the stored tool text', () =>
     ),
     ['error', 'recorded', true, false]
   )
+  const calls = blocks.filter((block) => block.type === 'tool_call')
+  const results = blocks.filter((block) => block.type === 'tool_result')
+  const ids = calls.map((call) => call.callId)
+  assert.ok(ids.every((id) => typeof id === 'number'))
+  assert.notEqual(ids[0], ids[1])
+  assert.deepEqual(
+    results.map((result) => result.callId),
+    ids
+  )
+  const lines = buildTranscriptLines({ blocks, streaming: '', width: 100 })
+  assert.deepEqual(
+    stripAnsi(lines.join('\n')).match(/npm test|stdout|a\.ts|file text/g),
+    ['npm test', 'stdout', 'a.ts', 'file text']
+  )
 })
 
 test('export shows typed prompts only and closes a dangling fence', () =>
@@ -113,7 +130,6 @@ test('export shows typed prompts only and closes a dangling fence', () =>
   assert.deepEqual(headings, [
     '# Coral session',
     '## User',
-    '## Assistant',
     '## Assistant',
     '## Assistant',
     '## User',
@@ -166,8 +182,15 @@ test('plain lines prefix every line of a multi-line prompt', () =>
   ])
 })
 
-test('todo panel rows drop terminal controls and newlines', () =>
+test('todo panel rows drop terminal controls and newlines', (t) =>
 {
+  // no styles, so any escape left in a row came from the task text
+  const level = chalk.level
+  chalk.level = 0
+  t.after(() =>
+  {
+    chalk.level = level
+  })
   const rows = buildTodoPanel(
     [
       { content: 'a\u001b]8;;x://y\u0007b\nc', status: 'pending' },

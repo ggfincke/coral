@@ -5,7 +5,8 @@ import chalk from 'chalk'
 import stripAnsi from 'strip-ansi'
 import type { CoralKey } from '../input/terminal-input.js'
 import { appendDraftInput, deleteDraftGrapheme } from '../prompt/grapheme.js'
-import { selectionStyle } from '../theme.js'
+import { rule } from '../paint.js'
+import { inverse, style } from '../theme.js'
 import { sanitizeUntrustedText } from './sanitize.js'
 import { truncateLine, visibleWidth } from '../wrap.js'
 
@@ -205,16 +206,34 @@ function reduceSearchInput(
   return { state: { ...state, draft: next } }
 }
 
-// less-style browsing keys; everything unhandled leaves the state untouched
-export function reducePagerInput(
+function hasPagerControlKey(key: PagerKey): boolean
+{
+  return (
+    key.ctrl ||
+    key.meta ||
+    key.tab ||
+    key.return ||
+    key.escape ||
+    key.backspace ||
+    key.delete ||
+    key.upArrow ||
+    key.downArrow ||
+    key.pageUp ||
+    key.pageDown ||
+    key.home ||
+    key.end ||
+    key.wheelUp ||
+    key.wheelDown
+  )
+}
+
+function reduceBrowseKey(
   state: PagerState,
   input: string,
   key: PagerKey,
   view: PagerView
 ): PagerStep
 {
-  if (state.draft !== null) return reduceSearchInput(state, input, key, view)
-
   const letter = input
   if (key.ctrl && letter.toLowerCase() === 'c')
     return { state, interrupt: true }
@@ -253,8 +272,56 @@ export function reducePagerInput(
   return { state }
 }
 
-// rebuild a matching row from its stripped text so highlighting stays
-// ansi-safe; the row keeps its width because escapes take no columns
+// less-style browsing keys; everything unhandled leaves the state untouched
+export function reducePagerInput(
+  state: PagerState,
+  input: string,
+  key: PagerKey,
+  view: PagerView
+): PagerStep
+{
+  if (state.draft !== null) return reduceSearchInput(state, input, key, view)
+
+  if (!hasPagerControlKey(key) && input.length > 1)
+  {
+    let current = state
+    let offset = 0
+    for (const char of input)
+    {
+      if (current.draft !== null)
+      {
+        return reduceSearchInput(current, input.slice(offset), key, view)
+      }
+      const step = reduceBrowseKey(current, char, key, view)
+      if (step.interrupt || step.close) return step
+      current = step.state
+      offset += char.length
+    }
+    return { state: current }
+  }
+
+  return reduceBrowseKey(state, input, key, view)
+}
+
+// style codes & links, the only escapes a transcript row holds
+// eslint-disable-next-line no-control-regex
+const ROW_ESCAPE = /(\x1b\[[0-9;]*m|\x1b\]8;.*?(?:\x07|\x1b\\))/
+
+function matchStarts(text: string, needle: string): number[]
+{
+  const starts: number[] = []
+  let at = text.indexOf(needle)
+  while (at >= 0)
+  {
+    starts.push(at)
+    at = text.indexOf(needle, at + needle.length)
+  }
+  return starts
+}
+
+// mark the matches inside a styled row, so fills & colors around them stay;
+// inverse reads on any fill & the current match adds its own color, or an
+// underline w/o any
 export function highlightRow(
   row: string,
   query: string,
@@ -265,27 +332,60 @@ export function highlightRow(
   const plain = stripAnsi(row)
   const lower = plain.toLowerCase()
   const needle = query.toLowerCase()
-  const mark = isCurrent ? selectionStyle() : chalk.inverse
-  if (!lower.includes(needle)) return row
+  const current =
+    chalk.level === 0 ? inverse.underline : style('primary').bold.inverse
+  const mark = isCurrent ? current : inverse
+  const starts = matchStarts(lower, needle)
+  if (starts.length === 0) return row
   // case folding changed the length, so offsets no longer line up
   if (lower.length !== plain.length) return mark(plain)
+
   let out = ''
-  let from = 0
-  let at = lower.indexOf(needle)
-  while (at >= 0)
+  // a mark closes the colors it set, so the row's own are opened again
+  let styles = ''
+  let offset = 0
+  for (const part of row.split(ROW_ESCAPE))
   {
-    out += plain.slice(from, at) + mark(plain.slice(at, at + needle.length))
-    from = at + needle.length
-    at = lower.indexOf(needle, from)
+    if (part.startsWith('\x1b'))
+    {
+      if (part.endsWith('m')) styles += part
+      out += part
+      continue
+    }
+    let from = 0
+    for (const start of starts)
+    {
+      const first = Math.max(start - offset, from)
+      const end = Math.min(start + needle.length - offset, part.length)
+      if (end <= first) continue
+      out += part.slice(from, first) + mark(part.slice(first, end)) + styles
+      from = end
+    }
+    out += part.slice(from)
+    offset += part.length
   }
-  return out + plain.slice(from)
+  return out
 }
 
 export function buildPagerTitle(width: number): string
 {
   const label = ' transcript '
-  const rule = '─'.repeat(Math.max(width - visibleWidth(label), 0))
-  return chalk.dim(truncateLine(`${label}${rule}`, width))
+  const line = rule(width - visibleWidth(label))
+  return truncateLine(style('muted')(label) + line, width)
+}
+
+export function searchPrefix(draft: string, width: number): string
+{
+  const chars = Array.from(sanitizeUntrustedText(draft))
+  let remaining = width - 2
+  let start = chars.length
+  while (start > 0)
+  {
+    remaining -= visibleWidth(chars[start - 1]!)
+    if (remaining < 0) break
+    start--
+  }
+  return '/' + chars.slice(start).join('')
 }
 
 // position, search status, how many rows wait below, and the key hints
@@ -299,7 +399,7 @@ export function buildPagerFooter(
   if (state.draft !== null)
   {
     return truncateLine(
-      `/${sanitizeUntrustedText(state.draft)}▌ ${chalk.dim('· enter finds · esc cancels')}`,
+      `${searchPrefix(state.draft, width)}▌ ${style('muted')('· enter finds · esc cancels')}`,
       width
     )
   }
@@ -320,6 +420,6 @@ export function buildPagerFooter(
   }
   const below = view.total - to
   if (below > 0) parts.push(`↓ ${below} more`)
-  const hints = chalk.dim('/ search · n/N · q closes')
-  return truncateLine(`${parts.join(' · ')} ${chalk.dim('·')} ${hints}`, width)
+  const hints = style('muted')('· / search · n/N · q closes')
+  return truncateLine(`${parts.join(' · ')} ${hints}`, width)
 }

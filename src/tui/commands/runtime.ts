@@ -3,11 +3,18 @@
 
 import chalk from 'chalk'
 import type { ContextCap } from '../../agent/contracts.js'
+import { isEmbeddingOnlyModel } from '../../config/model-controls.js'
 import { loadPrefs, savePrefs } from '../../config/prefs.js'
-import { createInferenceClient } from '../../providers/router.js'
+import {
+  createInferenceClient,
+  type ListedModelsByBackend,
+} from '../../providers/router.js'
+import { getBuiltInToolRegistration } from '../../tools/catalog.js'
 import { formatTelemetry, loadTelemetry } from '../../telemetry/store.js'
+import { coralHomePath } from '../../utils/coral-home.js'
 import { toErrorMessage } from '../../utils/errors.js'
-import { runGitCommand } from '../../utils/git.js'
+import { currentBranchLabel } from '../../utils/git.js'
+import { revealUntrustedText } from '../../utils/untrusted-text.js'
 import {
   computeTokensPerSecond,
   formatDurationNs,
@@ -17,9 +24,11 @@ import {
 } from '../shell/metrics.js'
 import { getTheme, setTheme, style } from '../theme.js'
 import { findTheme } from '../themes.js'
-import type { Command } from './contracts.js'
+import type { Command, CommandContext } from './contracts.js'
 import { committedSaveWarning, coralHeader, systemBlock } from './output.js'
 import {
+  chordLookupsEqual,
+  effectiveOverridesByAction,
   keybindingInfos,
   resolveKeybindingConfig,
 } from '../input/keybindings.js'
@@ -28,8 +37,11 @@ import { sessionCostStatusLines } from '../shell/session-cost.js'
 import {
   describePermissionMode,
   formatMcpStatus,
+  formatModelNotFound,
+  formatPermissionsExtraWords,
   formatPermissionsHelp,
   formatToolGrantRevoked,
+  formatToolGrantUnknown,
   formatToolGrantRevokeUsage,
   formatToolGrants,
   formatToolGrantsRevoked,
@@ -51,21 +63,21 @@ const statusCommand: Command = {
     const messages = ctx.agent.getMessageCount()
     const session = ctx.sessionLabelId ?? '(unsaved)'
     const permissions = describePermissionMode(ctx.yolo)
-    const gitBranch = await getGitBranch(cwd)
+    const gitBranch = await currentBranchLabel(cwd, { signal: ctx.signal })
     const usage = ctx.agent.getTokenUsage()
 
     const lines: string[] = [
       coralHeader('status'),
       '',
-      `  Model:        ${chalk.white(model)}`,
-      `  Permissions:  ${ctx.yolo ? style('warning')(permissions) : chalk.dim(permissions)}`,
-      `  Session:      ${chalk.dim(session)}`,
-      `  Messages:     ${chalk.dim(String(messages))}`,
-      `  Tokens (est): ${chalk.dim(`~${formatTokenCount(tokens)}`)}`,
+      `  Model:        ${style('output')(model)}`,
+      `  Permissions:  ${ctx.yolo ? style('warning')(permissions) : style('muted')(permissions)}`,
+      `  Session:      ${style('muted')(session)}`,
+      `  Messages:     ${style('muted')(String(messages))}`,
+      `  Tokens (est): ${style('muted')(`~${formatTokenCount(tokens)}`)}`,
     ]
     // a measured or capped window names what set it
     const cap = ctx.agent.getContextCap()
-    if (cap) lines.push(`  Context:      ${chalk.dim(describeCap(cap))}`)
+    if (cap) lines.push(`  Context:      ${style('muted')(describeCap(cap))}`)
     lines.push(...sessionCostStatusLines(ctx.agent.getSessionCost()))
 
     // tokens the backend reported for main agent turns; titles & other
@@ -73,32 +85,32 @@ const statusCommand: Command = {
     if (usage.promptTokens > 0 || usage.completionTokens > 0)
     {
       lines.push(
-        `  Prompt toks:  ${chalk.dim(`${formatTokenCount(usage.promptTokens)} (agent turns)`)}`,
-        `  Decode toks:  ${chalk.dim(`${formatTokenCount(usage.completionTokens)} (agent turns)`)}`
+        `  Prompt toks:  ${style('muted')(`${formatTokenCount(usage.promptTokens)} (agent turns)`)}`,
+        `  Decode toks:  ${style('muted')(`${formatTokenCount(usage.completionTokens)} (agent turns)`)}`
       )
     }
     // prompt caching is what keeps resent history cheap
     if (usage.cachedPromptTokens > 0)
     {
       lines.push(
-        `  Cached toks:  ${chalk.dim(formatTokenCount(usage.cachedPromptTokens))}`
+        `  Cached toks:  ${style('muted')(formatTokenCount(usage.cachedPromptTokens))}`
       )
     }
     // replayed reasoning the API discarded after Coral edited earlier turns
     if (usage.droppedThinkingBlocks > 0)
     {
       lines.push(
-        `  Dropped thinking: ${chalk.dim(String(usage.droppedThinkingBlocks))}`
+        `  Dropped thinking: ${style('muted')(String(usage.droppedThinkingBlocks))}`
       )
     }
 
-    // cumulative throughput — averaged over all turns in the session
+    // cumulative throughput over the replies that reported a duration
     const avgPrefillTps = computeTokensPerSecond(
-      usage.promptTokens,
+      usage.timedPromptTokens,
       usage.promptEvalDurationNs
     )
     const avgDecodeTps = computeTokensPerSecond(
-      usage.completionTokens,
+      usage.timedCompletionTokens,
       usage.evalDurationNs
     )
     const prefillStr = formatTokensPerSecond(avgPrefillTps)
@@ -106,24 +118,26 @@ const statusCommand: Command = {
 
     if (decodeStr)
     {
-      lines.push(`  Decode speed: ${chalk.dim(`${decodeStr} (avg)`)}`)
+      lines.push(`  Decode speed: ${style('muted')(`${decodeStr} (avg)`)}`)
     }
     if (prefillStr)
     {
-      lines.push(`  Prefill speed:${chalk.dim(` ${prefillStr} (avg)`)}`)
+      lines.push(`  Prefill speed:${style('muted')(` ${prefillStr} (avg)`)}`)
     }
 
     // cumulative time Ollama spent generating this session
     const totalModelNs = usage.promptEvalDurationNs + usage.evalDurationNs
     if (totalModelNs > 0)
     {
-      lines.push(`  Model time:   ${chalk.dim(formatDurationNs(totalModelNs))}`)
+      lines.push(
+        `  Model time:   ${style('muted')(formatDurationNs(totalModelNs))}`
+      )
     }
 
     const compactions = ctx.agent.getCompactionCount()
     if (compactions > 0)
     {
-      lines.push(`  Compactions:  ${chalk.dim(String(compactions))}`)
+      lines.push(`  Compactions:  ${style('muted')(String(compactions))}`)
     }
 
     // frozen-prefix coverage — only meaningful once compaction has frozen blocks
@@ -135,7 +149,7 @@ const statusCommand: Command = {
         frozen.contextWindow,
         frozen.summaryBlocks
       )
-      lines.push(`  Frozen prefix:${chalk.dim(` ${coverage}`)}`)
+      lines.push(`  Frozen prefix:${style('muted')(` ${coverage}`)}`)
     }
 
     // reliability-layer counters — only shown once something needed repair
@@ -177,25 +191,26 @@ const statusCommand: Command = {
       {
         parts.push(`${reliability.verifyReprompts} verify-fix`)
       }
-      lines.push(`  Repairs:      ${chalk.dim(parts.join(', '))}`)
+      lines.push(`  Repairs:      ${style('muted')(parts.join(', '))}`)
     }
 
     if (ctx.agent.getVerifyEdits())
     {
       lines.push(
-        `  Self-check:   ${chalk.dim('on (verifies edits, retries on fail)')}`
+        `  Self-check:   ${style('muted')('on (verifies edits, retries on fail)')}`
       )
     }
 
-    lines.push(`  CWD:          ${chalk.dim(cwd)}`)
+    lines.push(`  CWD:          ${style('muted')(cwd)}`)
     for (const notice of ctx.agent.getProjectContextNotices())
     {
       lines.push(`  Notice:       ${style('warning')(notice)}`)
     }
 
-    if (gitBranch)
+    // the label reads this outside a repo
+    if (gitBranch !== 'unknown')
     {
-      lines.push(`  Git branch:   ${chalk.dim(gitBranch)}`)
+      lines.push(`  Git branch:   ${style('muted')(gitBranch)}`)
     }
 
     ctx.pushOutput(systemBlock(lines.join('\n')))
@@ -212,6 +227,9 @@ function describeCap(cap: ContextCap): string
     cap.source,
     cap.stale && `stale: ${cap.stale}`,
     cap.ignored && `measurement ignored: ${cap.ignored}`,
+    cap.probeFailure &&
+      cap.probeFailure !== cap.ignored &&
+      `sized from system RAM: ${cap.probeFailure}`,
   ].filter(Boolean)
   return `${window}${cap.window < cap.native ? ' cap' : ''} (${reasons.join('; ')})`
 }
@@ -237,20 +255,6 @@ const skillsCommand: Command = {
   },
 }
 
-// get the current git branch, or null if not in a repo
-async function getGitBranch(cwd: string): Promise<string | null>
-{
-  const result = await runGitCommand(
-    ['rev-parse', '--abbrev-ref', 'HEAD'],
-    cwd,
-    {
-      timeout: 3000,
-    }
-  )
-
-  return result.error || !result.output ? null : result.output
-}
-
 // /model command
 
 const modelCommand: Command = {
@@ -270,19 +274,23 @@ const modelCommand: Command = {
     // validate the model against every reachable backend
     ctx.pushOutput(systemBlock(`Looking up model: ${requestedModel}...`))
 
+    const client = createInferenceClient(ctx.host)
+    let listed: ListedModelsByBackend
     let availableModels: string[]
+    let embeddingModels: string[]
     try
     {
-      const client = createInferenceClient(ctx.host)
-      const models = await client.listModels(ctx.signal)
+      listed = await client.listModelsByBackend(ctx.signal)
       if (ctx.signal?.aborted)
       {
         ctx.pushTerminalOutput(systemBlock('Model switch interrupted'))
         return
       }
-      availableModels = models.map((m) => m.name)
+      const names = listed.models.map((m) => m.name.trim()).filter(Boolean)
+      embeddingModels = names.filter((name) => isEmbeddingOnlyModel(name))
+      availableModels = names.filter((name) => !isEmbeddingOnlyModel(name))
     }
-    catch
+    catch (err)
     {
       if (ctx.signal?.aborted)
       {
@@ -290,9 +298,7 @@ const modelCommand: Command = {
         return
       }
       ctx.pushOutput(
-        systemBlock(
-          'Failed to fetch models; is Ollama running or an API key set?'
-        )
+        systemBlock(`Failed to fetch models: ${toErrorMessage(err)}`)
       )
       return
     }
@@ -320,14 +326,23 @@ const modelCommand: Command = {
           )
         )
       }
-      else
+      else if (
+        isEmbeddingOnlyModel(requestedModel) ||
+        embeddingModels.some(
+          (name) => name === requestedModel || name.startsWith(requestedModel)
+        )
+      )
       {
         ctx.pushOutput(
           systemBlock(
-            `Model "${requestedModel}" not found.\n` +
-              `Use ${style('user')('/model')} to open the picker, or pull it first.`
+            `Model "${requestedModel}" is an embedding model and cannot be used for chat.\n` +
+              `Use ${style('user')('/model')} to pick a chat model.`
           )
         )
+      }
+      else
+      {
+        ctx.pushOutput(systemBlock(formatModelNotFound(requestedModel, listed)))
       }
       return
     }
@@ -389,6 +404,19 @@ const modelCommand: Command = {
 
 // /permissions command
 
+// mcp tools are matched by config, so a server that is not running counts too
+function isKnownTool(name: string, ctx: CommandContext): boolean
+{
+  return (
+    getBuiltInToolRegistration(name) !== undefined ||
+    ctx.agent
+      .getMcpStatus()
+      .servers.some(({ alias, configuredTools }) =>
+        configuredTools.some((tool) => name === `mcp__${alias}__${tool}`)
+      )
+  )
+}
+
 const permissionsCommand: Command = {
   name: 'permissions',
   aliases: ['perm', 'perms'],
@@ -405,6 +433,12 @@ const permissionsCommand: Command = {
     const [verb = '', ...rest] = args.trim().split(/\s+/)
     const mode = verb.toLowerCase()
 
+    if (rest.length > 0 && ['ask', 'yolo', 'grants'].includes(mode))
+    {
+      ctx.pushOutput(systemBlock(formatPermissionsExtraWords(mode)))
+      return
+    }
+
     if (mode === 'grants')
     {
       ctx.pushOutput(
@@ -415,25 +449,26 @@ const permissionsCommand: Command = {
 
     if (mode === 'revoke')
     {
-      const target = rest.join(' ')
-      if (!target)
+      const [target] = rest
+      if (!target || rest.length > 1)
       {
         ctx.pushOutput(systemBlock(formatToolGrantRevokeUsage()))
         return
       }
       if (target.toLowerCase() === 'all')
       {
-        let revoked = 0
-        for (const record of ctx.toolGrants.list())
-        {
-          if (ctx.toolGrants.revoke(record.toolName)) revoked += 1
-        }
-        ctx.pushOutput(systemBlock(formatToolGrantsRevoked(revoked)))
+        ctx.pushOutput(
+          systemBlock(formatToolGrantsRevoked(ctx.toolGrants.revokeAll()))
+        )
         return
       }
+      // revoke first: a saved grant can outlive the tool it names
+      const revoked = ctx.toolGrants.revoke(target)
       ctx.pushOutput(
         systemBlock(
-          formatToolGrantRevoked(target, ctx.toolGrants.revoke(target))
+          revoked || isKnownTool(target, ctx)
+            ? formatToolGrantRevoked(target, revoked)
+            : formatToolGrantUnknown(target)
         )
       )
       return
@@ -520,15 +555,18 @@ const themeCommand: Command = {
       return
     }
 
-    if (theme === getTheme())
+    if (theme === getTheme() && loadPrefs().theme === theme.name)
     {
       ctx.pushOutput(systemBlock(`Already using ${theme.label}`))
       return
     }
 
     // notify right after applying so cached rows repaint even if the save fails
-    setTheme(theme)
-    ctx.notifyThemeChanged()
+    if (theme !== getTheme())
+    {
+      setTheme(theme)
+      ctx.notifyThemeChanged()
+    }
     try
     {
       savePrefs({ theme: theme.name })
@@ -548,9 +586,6 @@ const themeCommand: Command = {
 
 // /keybindings command
 
-const PREFS_HINT =
-  '~/.coral/prefs.json -> "keybindings": [{ "action", "chord" }]'
-
 const keybindingsCommand: Command = {
   name: 'keybindings',
   description: 'Show effective keybindings & chord overrides',
@@ -558,33 +593,37 @@ const keybindingsCommand: Command = {
   {
     const parsed = resolveKeybindingConfig(loadPrefs().keybindings)
     const { conflicts } = parsed
-    const overrideByAction = new Map<string, string>()
-    for (const { action, chord } of parsed.overrides)
-    {
-      overrideByAction.set(action, chord)
-    }
+    const overrideByAction = effectiveOverridesByAction(parsed.lookup)
+    const infos = keybindingInfos(parsed.lookup, { showDefaults: true })
+    const keyWidth = Math.max(30, ...infos.map((info) => info.keys.length + 2))
 
     const lines = [coralHeader('keybindings'), '']
-    for (const info of keybindingInfos())
+    for (const info of infos)
     {
-      const canonical = info.action
-        ? overrideByAction.get(info.action)
-        : undefined
-      const shown =
-        info.action && canonical ? `${canonical} (was ${info.keys})` : info.keys
-      lines.push(`  ${style('code')(padEnd(shown, 30))}${info.description}`)
+      lines.push(
+        `  ${style('code')(padEnd(info.keys, keyWidth))}${info.description}`
+      )
     }
 
-    lines.push('', style('muted')(`overrides — ${PREFS_HINT}`))
+    const prefsPath = revealUntrustedText(coralHomePath('prefs.json'))
+    lines.push(
+      '',
+      style('muted')(
+        `overrides in ${prefsPath} -> "keybindings": [{ "action", "chord" }]`
+      )
+    )
     if (overrideByAction.size === 0)
     {
       lines.push('  none')
     }
     else
     {
-      for (const [action, chord] of overrideByAction)
+      for (const [action, chords] of overrideByAction)
       {
-        lines.push(`  ${chord} -> ${action}`)
+        for (const chord of chords)
+        {
+          lines.push(`  ${chord} -> ${action}`)
+        }
       }
     }
     if (conflicts.length > 0)
@@ -597,9 +636,23 @@ const keybindingsCommand: Command = {
       lines.push('', style('warning')('parse errors:'))
       for (const error of parsed.errors) lines.push(`  ! ${error}`)
     }
+    if (
+      ctx.chordOverrides &&
+      !chordLookupsEqual(ctx.chordOverrides, parsed.lookup)
+    )
+    {
+      lines.push(
+        '',
+        style('warning')(
+          'prefs.json changed since startup — restart Coral to apply updated keybindings'
+        )
+      )
+    }
     lines.push(
       '',
-      style('muted')('defaults stay active unless a chord replaces them')
+      style('muted')(
+        'defaults stay active unless a chord replaces them; edits take effect after restart'
+      )
     )
     ctx.pushOutput(systemBlock(lines.join('\n')))
   },

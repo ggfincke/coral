@@ -13,15 +13,22 @@ import { isAbsolute, join } from 'node:path'
 import {
   decodeSessionData,
   decodeSessionPreview,
-  encodeSessionData,
+  encodeSessionSnapshot,
 } from '../session/codec.js'
 import type { SessionData } from '../session/types.js'
 import { coralHomePath } from '../utils/coral-home.js'
 import { ensurePrivateDir } from '../utils/fs.js'
 import { toErrorMessage } from '../utils/errors.js'
 import { isPlainObject } from '../utils/guards.js'
-import { writeJsonFile } from '../utils/json.js'
-import { sanitizeUntrustedText } from '../utils/untrusted-text.js'
+import {
+  removeStaleTemps,
+  writeJsonFile,
+  writeNewPrivateFile,
+} from '../utils/json.js'
+import {
+  isUnsafeTerminalControl,
+  sanitizeUntrustedText,
+} from '../utils/untrusted-text.js'
 import {
   JOB_PHASES,
   JOB_STATUSES,
@@ -41,10 +48,32 @@ const MAX_SNAPSHOT_BYTES = 64 * 1024 * 1024
 // records keep only this much of each command's output so they stay small
 // enough to rewrite on every heartbeat
 export const JOB_OUTPUT_TAIL_CHARS = 8_192
+// agent shell results stay until the turn ends, and a resumed task is shown
+// even less of them, so their tails are shorter
+export const JOB_SHELL_OUTPUT_TAIL_CHARS = 2_048
 // the longest delay setTimeout honors, less the supervisor's settle margin
 export const MAX_JOB_ACTIVE_MS = 2_147_482_000
+
+export type ParsedJobActiveMinutes =
+  | { ok: true; minutes: number; ms: number }
+  | { ok: false; reason: 'invalid' | 'too_large' }
+
+// parse a positive minute budget with whole-millisecond precision under the timer cap
+export function parseJobActiveMinutes(raw: string): ParsedJobActiveMinutes
+{
+  if (!raw.trim()) return { ok: false, reason: 'invalid' }
+  const minutes = Number(raw)
+  const ms = minutes * 60_000
+  if (!Number.isFinite(minutes) || minutes <= 0 || !Number.isSafeInteger(ms))
+    return { ok: false, reason: 'invalid' }
+  if (ms > MAX_JOB_ACTIVE_MS) return { ok: false, reason: 'too_large' }
+  return { ok: true, minutes, ms }
+}
 // the longest shell command a record can hold as setup, check, or agent intent
 export const MAX_JOB_COMMAND_CHARS = 16_384
+export const MAX_JOB_UNSETTLED_SHELLS = 1_000
+export const MAX_JOB_COMMAND_RESULTS = 10_000
+const MAX_JOB_ERROR_CHARS = 65_536
 const MAX_EVENTS_BYTES = 2 * 1024 * 1024
 const MAX_EVENTS = 2048
 const MAX_EVENT_TEXT = 16 * 1024
@@ -77,6 +106,12 @@ function timestamp(value: unknown): value is string
   return text(value, 40) && Number.isFinite(Date.parse(value))
 }
 
+// an error text the record can always hold, whatever the failure printed
+export function formatJobError(message: string): string
+{
+  return sanitizeUntrustedText(message).slice(0, MAX_JOB_ERROR_CHARS)
+}
+
 // a command the record can persist: nonblank, bounded, and free of NUL bytes
 export function isJobCommand(value: unknown): boolean
 {
@@ -89,6 +124,47 @@ export function isJobCommandList(value: unknown): value is string[]
     Array.isArray(value) &&
     value.length <= 100 &&
     value.every((command) => isJobCommand(command))
+  )
+}
+
+// a raw control character can hide part of a command from the person approving
+// it, so new commands are refused; stored records w/ one still load
+export function jobCommandControlError(command: string): string | undefined
+{
+  for (const char of command)
+  {
+    const code = char.codePointAt(0)!
+    if (!isUnsafeTerminalControl(code)) continue
+    const name = `U+${code.toString(16).toUpperCase().padStart(4, '0')}`
+    return code === 0x0d
+      ? `contains a carriage return (${name}); use LF-only line endings`
+      : `contains a raw control character (${name}); write it as an escape such as $'\\x1b' instead`
+  }
+  return undefined
+}
+
+export function assertVisibleJobCommands(
+  spec: Pick<JobSpec, 'setup' | 'checks'>
+): void
+{
+  for (const field of ['setup', 'checks'] as const)
+  {
+    for (const [index, command] of spec[field].entries())
+    {
+      const problem = jobCommandControlError(command)
+      if (problem)
+        throw new Error(`Task ${field} command ${index + 1} ${problem}.`)
+    }
+  }
+}
+
+// a path below the source checkout, never one that leaves it
+function isRepositoryFolder(value: unknown): boolean
+{
+  return (
+    nonempty(value, 4096) &&
+    !isAbsolute(value) &&
+    !value.split('/').includes('..')
   )
 }
 
@@ -115,6 +191,10 @@ function specProblem(value: unknown): string | undefined
       'repository.commit',
       typeof repository.commit === 'string' && SHA.test(repository.commit),
     ],
+    [
+      'repository.folder',
+      repository.folder === undefined || isRepositoryFolder(repository.folder),
+    ],
     ['setup', isJobCommandList(value.setup)],
     ['checks', isJobCommandList(value.checks)],
     [
@@ -140,7 +220,9 @@ export function parseJobSpec(value: unknown): JobSpec
     throw new Error(
       `Invalid task specification field ${problem}: it is missing, blank, too long, contains a NUL byte, or is out of range. Keep repository identity, objective, model, plan, command arrays, and positive execution limits intact.`
     )
-  return structuredClone(value as JobSpec)
+  const spec = structuredClone(value as JobSpec)
+  assertVisibleJobCommands(spec)
+  return spec
 }
 
 export function isValidJobRecord(value: unknown): value is JobRecord
@@ -158,7 +240,7 @@ export function isValidJobRecord(value: unknown): value is JobRecord
     !integer(value.consumedMs) ||
     !integer(value.repairs) ||
     !Array.isArray(value.commandResults) ||
-    value.commandResults.length > 10_000
+    value.commandResults.length > MAX_JOB_COMMAND_RESULTS
   )
   {
     return false
@@ -200,7 +282,7 @@ export function isValidJobRecord(value: unknown): value is JobRecord
   {
     if (
       !Array.isArray(value.unsettledShells) ||
-      value.unsettledShells.length > 1000
+      value.unsettledShells.length > MAX_JOB_UNSETTLED_SHELLS
     )
       return false
     for (const shell of value.unsettledShells)
@@ -367,6 +449,8 @@ export function jobSpecDigest(spec: JobSpec): string
           source: spec.repository.source,
           commonDir: spec.repository.commonDir,
           commit: spec.repository.commit,
+          // left out when absent, so approvals made before the field still match
+          folder: spec.repository.folder,
         },
         plan: spec.plan,
         setup: spec.setup,
@@ -378,6 +462,22 @@ export function jobSpecDigest(spec: JobSpec): string
     .digest('hex')
 }
 
+// Coral 0.17 named task branches codex/job-<id>. such a record is not
+// supported, but its edits are intact, so the refusal says how to convert it
+function oldBranchProblem(id: string, value: unknown): string | undefined
+{
+  if (!isPlainObject(value) || !isPlainObject(value.worktree)) return undefined
+  const branch = `codex/job-${id}`
+  const next = jobBranchName(id)
+  const converted = {
+    ...value,
+    worktree: { ...value.worktree, branch: next },
+  }
+  if (value.worktree.branch !== branch || !isValidJobRecord(converted))
+    return undefined
+  return `Task ${id} was made by Coral 0.17, which named its branch ${branch}. Its edits are still in ${String(value.worktree.path)}. To use it here, run git branch -m ${branch} ${next} in ${converted.spec.repository.source}, then change the same name in ${jobRecordPath(id)}.`
+}
+
 export function readJob(id: string): JobRecord
 {
   assertStateDirectories(id)
@@ -387,7 +487,8 @@ export function readJob(id: string): JobRecord
   if (!isValidJobRecord(value) || value.id !== id)
   {
     throw new Error(
-      `Invalid task record ${id}; preserve the file and correct the draft or restore its last valid record`
+      oldBranchProblem(id, value) ??
+        `Invalid task record ${id}; preserve the file and correct the draft or restore its last valid record`
     )
   }
   return value
@@ -413,7 +514,8 @@ export function writeJob(job: JobRecord): void
       )
     }
   }
-  if (Buffer.byteLength(JSON.stringify(job)) > MAX_RECORD_BYTES)
+  // measure the indented JSON that writeJsonFile writes, matching readJob
+  if (Buffer.byteLength(JSON.stringify(job, null, 2)) > MAX_RECORD_BYTES)
   {
     throw new Error(`Task ${job.id} exceeded its record storage limit`)
   }
@@ -428,28 +530,50 @@ export interface JobListing
   invalid: { id: string; error: string }[]
 }
 
-export function listJobRecords(): JobListing
+// records by path, reused while their files stay unchanged
+export type KnownJobRecords = Map<string, { revision: string; job: JobRecord }>
+
+// every write replaces the file, so a new one always has another revision
+function jobRecordRevision(path: string): string
+{
+  const info = lstatSync(path, { bigint: true })
+  return [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(':')
+}
+
+// a caller that lists often passes `known` and must not change the records
+export function listJobRecords(known?: KnownJobRecords): JobListing
 {
   assertStateDirectories()
   const listing: JobListing = { jobs: [], invalid: [] }
+  const seen = new Set<string>()
   if (!existsSync(jobsDirectory())) return listing
   for (const entry of readdirSync(jobsDirectory(), { withFileTypes: true }))
   {
-    if (
-      !entry.isDirectory() ||
-      !JOB_ID.test(entry.name) ||
-      !existsSync(jobRecordPath(entry.name))
-    )
+    const path = join(jobsDirectory(), entry.name, 'job.json')
+    if (!entry.isDirectory() || !JOB_ID.test(entry.name) || !existsSync(path))
       continue
     try
     {
-      listing.jobs.push(readJob(entry.name))
+      // taken before the read, so a write in between is read again next time
+      const revision = jobRecordRevision(path)
+      let record = known?.get(path)
+      if (record?.revision !== revision)
+      {
+        const directory = jobDirectory(entry.name)
+        removeStaleTemps(directory, readdirSync(directory))
+        record = { revision, job: readJob(entry.name) }
+        known?.set(path, record)
+      }
+      seen.add(path)
+      listing.jobs.push(record.job)
     }
     catch (error)
     {
       listing.invalid.push({ id: entry.name, error: toErrorMessage(error) })
     }
   }
+  for (const path of known?.keys() ?? [])
+    if (!seen.has(path)) known!.delete(path)
   listing.jobs.sort(
     (a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id)
   )
@@ -614,9 +738,13 @@ export function flushJobEvents(
   }
 }
 
-export function writeJobSnapshot(id: string, session: SessionData): string
+export function writeJobSnapshot(
+  id: string,
+  session: SessionData,
+  onNotice?: (notice: string) => void
+): string
 {
-  const encoded = encodeSessionData(session)
+  const { data: encoded, notices } = encodeSessionSnapshot(session)
   const valid = decodeSessionPreview(encoded)
   if (!valid || valid.meta.id !== id)
     throw new Error(`Invalid task checkpoint: ${id}`)
@@ -624,10 +752,9 @@ export function writeJobSnapshot(id: string, session: SessionData): string
   if (Buffer.byteLength(data) > MAX_SNAPSHOT_BYTES)
     throw new Error(`Task ${id} checkpoint is too large`)
   const name = `snapshot-${randomUUID()}.json`
-  writeFileSync(join(prepareDirectory(id), name), data, {
-    flag: 'wx',
-    mode: 0o600,
-  })
+  // the record will name this file, so its bytes have to reach the disk first
+  writeNewPrivateFile(join(prepareDirectory(id), name), data, true)
+  for (const notice of notices) onNotice?.(notice)
   return name
 }
 

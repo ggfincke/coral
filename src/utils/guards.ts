@@ -16,3 +16,12 @@ export function positiveInteger(value: unknown): number | undefined
   const floored = Math.floor(value)
   return floored >= 1 ? floored : undefined
 }
+
+export function nonNegativeInteger(value: number, label: string): number
+{
+  if (!Number.isFinite(value) || value < 0 || !Number.isInteger(value))
+  {
+    throw new RangeError(`${label} must be a non-negative integer`)
+  }
+  return value
+}

@@ -10,13 +10,18 @@ import {
 } from '../../src/agent/request/budget.js'
 import { subagentTools } from '../../src/tools/registry.js'
 import type { ChatRequest, ModelInfo } from '../../src/types/inference.js'
-import { makeAgentEvents, makeFakeAgent } from '../helpers/agent-harness.js'
+import {
+  makeAgentEvents,
+  makeFakeAgent,
+  useContextFloor,
+} from '../helpers/agent-harness.js'
 import { makeTempDirPool } from '../helpers/temp.js'
 
 const { tempDir } = makeTempDirPool()
 
-test('getIdleBudget stays undefined until sized, then applies local and hosted reserves', async () =>
+test('getIdleBudget stays undefined until sized, then applies local and hosted reserves', async (t) =>
 {
+  await useContextFloor(t, await tempDir(), 32_768)
   const dir = await tempDir('coral-idle-budget-')
   const { agent: localAgent } = makeFakeAgent(dir, [], {
     tools: subagentTools,
@@ -129,6 +134,33 @@ test('getIdleBudget stays undefined until sized, then applies local and hosted r
   }
 })
 
+test('configureModel switches the model sent on the next turn', async () =>
+{
+  const dir = await tempDir('coral-switch-model-')
+  const models: string[] = []
+  const { agent } = makeFakeAgent(
+    dir,
+    async function* (request)
+    {
+      models.push(request.model)
+      yield { message: { role: 'assistant', content: 'ok' }, done: true }
+    },
+    { tools: subagentTools }
+  )
+  try
+  {
+    assert.equal(agent.getModel(), 'fake-model')
+    await agent.configureModel('other-model', {}, new AbortController().signal)
+    await agent.run('one turn', makeAgentEvents())
+    assert.equal(agent.getModel(), 'other-model')
+    assert.deepEqual(models, ['other-model'])
+  }
+  finally
+  {
+    await agent.dispose()
+  }
+})
+
 test('configureModel applies thinkingValues, resets false to auto, and retains config on unsupported values', async () =>
 {
   const dir = await tempDir('coral-thinking-controls-')
@@ -210,8 +242,9 @@ test('configureModel applies thinkingValues, resets false to auto, and retains c
   }
 })
 
-test('configureModel rejects a smaller local window that cannot fit history and preserves state', async () =>
+test('configureModel rejects a smaller local window that cannot fit history and preserves state', async (t) =>
 {
+  await useContextFloor(t, await tempDir(), 65_536)
   const dir = await tempDir('coral-window-overflow-')
   const keepAliveCalls: string[] = []
   const models: Record<string, ModelInfo> = {
@@ -273,7 +306,7 @@ test('configureModel rejects a smaller local window that cannot fit history and 
 
     await assert.rejects(
       () => agent.configureModel('small-local', { thinking: 'low' }, signal),
-      /Compact now on the current model/
+      /Start a new session, then retry/
     )
 
     assert.equal(agent.getModel(), 'large-local')

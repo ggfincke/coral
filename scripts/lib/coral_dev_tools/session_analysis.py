@@ -19,6 +19,10 @@ JsonObject = dict[str, Any]
 # share the runtime divisor; selected text lengths remain a diagnostic heuristic
 CHARS_PER_TOKEN = 4
 SESSION_FILE_PATTERN = re.compile(r"^[0-9a-f]{8}\.json$")
+# what src/session/codec.ts requires of every session
+SESSION_ID_PATTERN = re.compile(r"[0-9a-f]{8}")
+REQUIRED_META_TEXT = ("id", "model", "cwd", "createdAt", "updatedAt", "title")
+MESSAGE_ROLES = {"system", "user", "assistant", "tool"}
 # keep this policy aligned with the runtime catalog via scripts/check-dev-tools.mjs
 DEFAULT_UNKNOWN_TOOL_POLICY = "require_approval"
 DEFAULT_ALWAYS_ALLOWED_TOOLS = {
@@ -148,7 +152,7 @@ class HistorySummary:
             if show_prompts:
                 items.append({"text": text, "count": count})
             else:
-                digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+                digest = prompt_digest(text)
                 items.append(
                     {
                         "digest": f"sha256:{digest}",
@@ -187,14 +191,49 @@ class AnalysisReport:
         }
 
 
+# a title or prompt cut inside an emoji can hold a lone surrogate
+def safe_utf8(text: str) -> str:
+    return text.encode("utf-8", errors="replace").decode("utf-8")
+
+
+# a prompt cut inside an emoji can hold half of a pair, which strict UTF-8 refuses
+def prompt_digest(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
+
+
 def read_json(path: Path) -> tuple[Any | None, str | None]:
     try:
-        with path.open("r", encoding="utf-8") as file:
+        with path.open("r", encoding="utf-8", errors="replace") as file:
             return json.load(file), None
     except OSError as err:
         return None, f"could not read {path}: {err}"
     except json.JSONDecodeError as err:
         return None, f"invalid JSON in {path}: {err}"
+
+
+# return why the runtime would refuse a session, or None
+def unloadable_reason(meta: JsonObject, messages: list[Any]) -> str | None:
+    for name in REQUIRED_META_TEXT:
+        if not isinstance(meta.get(name), str):
+            return f"meta.{name} is missing or not text"
+    if not SESSION_ID_PATTERN.fullmatch(meta["id"]):
+        return "meta.id is not a session id"
+    count = meta.get("messageCount")
+    # JavaScript has one number type, so 3.0 is a whole number there
+    whole = isinstance(count, int) or (
+        isinstance(count, float) and count.is_integer()
+    )
+    if not whole or isinstance(count, bool) or count < 0:
+        return "meta.messageCount is not a count"
+    for index, message in enumerate(messages):
+        if not isinstance(message, dict):
+            return f"message {index} is not an object"
+        role = message.get("role")
+        if not isinstance(role, str) or role not in MESSAGE_ROLES:
+            return f"message {index} has no known role"
+        if not isinstance(message.get("content"), str):
+            return f"message {index} has no text content"
+    return None
 
 
 def load_sessions(sessions_dir: Path) -> tuple[list[LoadedSession], list[Issue]]:
@@ -221,16 +260,14 @@ def load_sessions(sessions_dir: Path) -> tuple[list[LoadedSession], list[Issue]]
             issues.append(Issue("error", f"{path} is missing meta/messages"))
             continue
 
-        valid_messages = [msg for msg in messages if isinstance(msg, dict)]
-        invalid_messages = len(messages) - len(valid_messages)
-        if invalid_messages:
+        reason = unloadable_reason(meta, messages)
+        if reason:
             issues.append(
-                Issue(
-                    "warning",
-                    f"{path} has {invalid_messages} non-object message rows",
-                )
+                Issue("error", f"Coral cannot load this session: {path}, {reason}")
             )
 
+        # still counted, because the rest of the file can be worth a look
+        valid_messages = [msg for msg in messages if isinstance(msg, dict)]
         sessions.append(LoadedSession(path, meta, valid_messages))
 
     return sessions, issues
@@ -414,7 +451,7 @@ def analyze_history(path: Path) -> HistorySummary:
     prompts: Counter[str] = Counter()
 
     try:
-        with path.open("r", encoding="utf-8") as file:
+        with path.open("r", encoding="utf-8", errors="replace") as file:
             for line in file:
                 if not line.strip():
                     continue
@@ -458,7 +495,12 @@ def analyze_coral_home(
     sessions_dir: Path | None = None,
 ) -> AnalysisReport:
     home = home.expanduser().resolve()
-    sessions_dir = (sessions_dir or home / "sessions").expanduser().resolve()
+    explicit_sessions = (
+        sessions_dir.expanduser().resolve() if sessions_dir is not None else None
+    )
+    # a new home has no sessions folder yet, and a named sessions folder needs none
+    root = explicit_sessions or home
+    sessions_dir = explicit_sessions or (home / "sessions").resolve()
 
     sessions, session_issues = load_sessions(sessions_dir)
     history = analyze_history(home / "history.jsonl")
@@ -468,7 +510,7 @@ def analyze_coral_home(
     tool_counts: Counter[str] = Counter()
     role_counts: Counter[str] = Counter()
     metrics: list[SessionMetrics] = []
-    issues: list[Issue] = []
+    issues = [] if root.is_dir() else [Issue("error", f"{root} is not a folder")]
     issues.extend(session_issues)
 
     if history.corrupt_lines:
@@ -561,7 +603,7 @@ def render_repeated_prompts(
             preview = text if len(text) <= 120 else text[:117] + "..."
             lines.append(f"  {count}x  {preview}")
         else:
-            digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:10]
+            digest = prompt_digest(text)[:10]
             lines.append(
                 f"  {count}x  prompt:{digest} ({len(text)} chars; "
                 "pass --show-prompts)"
@@ -637,7 +679,7 @@ def render_text(
         "",
         *render_issues(report.issues, max(top, 1)),
     ]
-    return "\n".join(lines)
+    return safe_utf8("\n".join(lines))
 
 
 def markdown_table(rows: list[tuple[str, str]]) -> list[str]:
@@ -709,7 +751,7 @@ def render_markdown(
             if show_prompts:
                 prompt = text
             else:
-                digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:10]
+                digest = prompt_digest(text)[:10]
                 prompt = f"prompt:{digest} ({len(text)} chars; pass --show-prompts)"
             if len(prompt) > 160:
                 prompt = prompt[:157] + "..."
@@ -743,4 +785,4 @@ def render_markdown(
     else:
         lines.append("_OK._")
 
-    return "\n".join(lines)
+    return safe_utf8("\n".join(lines))

@@ -24,6 +24,10 @@ export type ActivePrompt =
       args: Record<string, unknown>
       diff?: string
       previewMessage?: string
+      // the message stands in for content the user cannot read here
+      previewOmitted?: boolean
+      // where a write or edit through a link really lands
+      resolvedPath?: string
       presentation?: ToolCallPresentation
       // the path leaves the workspace; grants for it stay per session & scope
       promoted?: boolean
@@ -84,6 +88,9 @@ interface SessionBinding
   meta: SessionMeta | null
 }
 
+// minimum gap between mid-turn checkpoints so tight tool loops don't hammer disk
+export const CHECKPOINT_INTERVAL_MS = 1_000
+
 interface ActiveOperation<A extends InteractiveLifetimeAgent>
 {
   handle: OperationHandle<A>
@@ -91,6 +98,9 @@ interface ActiveOperation<A extends InteractiveLifetimeAgent>
   binding: SessionBinding
   phase: 'running' | 'aborting'
   handedOff: boolean
+  lastCheckpointAt: number | null
+  // saves a round that finished inside the gap once the gap is over
+  lateCheckpoint?: NodeJS.Timeout
   task: Promise<void> | null
 }
 
@@ -107,7 +117,6 @@ interface PendingPrompt<A extends InteractiveLifetimeAgent>
   prompt: ActivePrompt
   // the Agent whose operation asked; its workspace owns persisted grants
   agent: A
-  settled: boolean
   resolve: (settlement: PromptSettlement) => void
 }
 
@@ -204,6 +213,11 @@ export interface InteractiveRuntimeDependencies<
 >
 {
   persist: (agent: A, target: SessionMeta | null) => SessionMeta | null
+  // optional mid-turn save hook; defaults to persist when omitted
+  persistCheckpoint?: (
+    agent: A,
+    target: SessionMeta | null
+  ) => SessionMeta | null
   recordTelemetry: (model: string, stats: ReliabilityStats) => void
   onPromptChange: (prompt: ActivePrompt | null) => void
   onSessionChange: (meta: SessionMeta | null) => void
@@ -324,6 +338,7 @@ export class InteractiveSessionRuntime<A extends InteractiveLifetimeAgent>
       binding: this.binding,
       phase: 'running',
       handedOff: false,
+      lastCheckpointAt: null,
       task: null,
     }
     return handle
@@ -512,16 +527,15 @@ export class InteractiveSessionRuntime<A extends InteractiveLifetimeAgent>
       this.prompt = {
         prompt,
         agent: handle.agent,
-        settled: false,
         resolve,
       }
       this.dependencies.onPromptChange(prompt)
     })
   }
 
-  // a session grant for the call's scope, or a persisted workspace grant on
-  // first use, approves w/o a prompt; protected calls skip every grant. an
-  // always-approve settlement records its grant for the rest of the binding
+  // a session grant for the call's scope or a saved workspace grant approves
+  // w/o a prompt; protected calls skip every grant. a saved grant is read on
+  // each call & never copied here, so a revoke in another process counts too
   async requestToolApproval(
     handle: OperationHandle<A>,
     request: ToolApprovalRequest
@@ -544,7 +558,6 @@ export class InteractiveSessionRuntime<A extends InteractiveLifetimeAgent>
           .isTrusted(request.toolName) === true
       )
       {
-        this.sessionToolGrants.add(fingerprint)
         return true
       }
     }
@@ -568,17 +581,21 @@ export class InteractiveSessionRuntime<A extends InteractiveLifetimeAgent>
     )
     {
       const prompt = this.prompt.prompt
-      this.sessionToolGrants.add(
-        sessionToolGrantFingerprint(
-          prompt.toolName,
-          prompt.presentation,
-          prompt.promoted === true
-        )
-      )
-      // a persist request on an ineligible prompt degrades to a session grant
-      if (settlement.persist === true && isPersistentGrantEligible(prompt))
+      const store =
+        settlement.persist === true && isPersistentGrantEligible(prompt)
+          ? this.dependencies.toolGrants?.(this.prompt.agent)
+          : undefined
+      store?.trust(prompt.toolName)
+      // an ineligible prompt or a failed save falls back to a session grant
+      if (store?.isTrusted(prompt.toolName) !== true)
       {
-        this.dependencies.toolGrants?.(this.prompt.agent).trust(prompt.toolName)
+        this.sessionToolGrants.add(
+          sessionToolGrantFingerprint(
+            prompt.toolName,
+            prompt.presentation,
+            prompt.promoted === true
+          )
+        )
       }
     }
     return this.settlePromptInternal(settlement)
@@ -594,14 +611,34 @@ export class InteractiveSessionRuntime<A extends InteractiveLifetimeAgent>
     )
   }
 
+  // drop every session grant in both scopes; returns how many there were
+  clearSessionToolGrants(): number
+  {
+    const count = this.sessionToolGrants.size
+    this.sessionToolGrants.clear()
+    return count
+  }
+
   abortActive(): boolean
   {
     const active = this.operation
-    if (!active || active.phase === 'aborting') return false
+    if (!active) return this.abortTransition()
+    if (active.phase === 'aborting') return false
 
     active.phase = 'aborting'
     active.controller.abort()
     this.settlePromptInternal(false)
+    return true
+  }
+
+  // a model switch from the picker runs w/o an operation; once committed there
+  // is nothing left to stop. one that is still stopping counts, so a second
+  // press does nothing more
+  private abortTransition(): boolean
+  {
+    const active = this.transition
+    if (active?.phase !== 'precommit') return false
+    active.controller.abort()
     return true
   }
 
@@ -612,6 +649,38 @@ export class InteractiveSessionRuntime<A extends InteractiveLifetimeAgent>
     this.settlePromptInternal(false)
     this.operation = null
     return true
+  }
+
+  // save a settled tool round mid-turn, rate limited so rapid tool loops don't
+  // thrash disk; never settles the operation or an open prompt. a round inside
+  // the gap is saved late, since the next one may be minutes away
+  checkpointTurn(
+    handle: OperationHandle<A>,
+    now = performance.now()
+  ): SessionMeta | null
+  {
+    const active = this.operation
+    if (!active || active.handle !== handle || !this.acceptsEvent(handle))
+    {
+      return null
+    }
+    const wait =
+      active.lastCheckpointAt === null
+        ? 0
+        : active.lastCheckpointAt + CHECKPOINT_INTERVAL_MS - now
+    if (wait > 0)
+    {
+      active.lateCheckpoint ??= setTimeout(() =>
+      {
+        active.lateCheckpoint = undefined
+        this.checkpointTurn(handle)
+      }, wait).unref()
+      return null
+    }
+    clearTimeout(active.lateCheckpoint)
+    active.lateCheckpoint = undefined
+    active.lastCheckpointAt = now
+    return this.persistToBinding(handle.agent, active.binding, true)
   }
 
   completeTurn(handle: OperationHandle<A>): OperationCompletion
@@ -656,9 +725,7 @@ export class InteractiveSessionRuntime<A extends InteractiveLifetimeAgent>
   saveOperation(handle: OperationHandle<A>): SessionMeta | null
   {
     const active = this.operation
-    if (!active || active.handle !== handle) return null
-    if (handle.kind !== 'command' || !this.acceptsCommandTerminal(handle))
-      return null
+    if (!active || !this.acceptsCommandTerminal(handle)) return null
     return this.persistToBinding(handle.agent, active.binding)
   }
 
@@ -755,13 +822,14 @@ export class InteractiveSessionRuntime<A extends InteractiveLifetimeAgent>
 
   private persistToBinding(
     agent: A,
-    binding: SessionBinding
+    binding: SessionBinding,
+    checkpoint = false
   ): SessionMeta | null
   {
-    const persisted = this.dependencies.persist(
-      agent,
-      cloneSessionMeta(binding.meta)
-    )
+    const writer = checkpoint
+      ? (this.dependencies.persistCheckpoint ?? this.dependencies.persist)
+      : this.dependencies.persist
+    const persisted = writer(agent, cloneSessionMeta(binding.meta))
     if (!persisted) return null
 
     binding.meta = cloneSessionMeta(persisted)
@@ -775,18 +843,12 @@ export class InteractiveSessionRuntime<A extends InteractiveLifetimeAgent>
   private settlePromptInternal(settlement: PromptSettlement): boolean
   {
     const pending = this.prompt
-    if (!pending || pending.settled) return false
+    if (!pending) return false
 
-    pending.settled = true
     this.prompt = null
     this.dependencies.onPromptChange(null)
     pending.resolve(settlement)
     return true
-  }
-
-  private clearSessionToolGrants(): void
-  {
-    this.sessionToolGrants.clear()
   }
 
   private retireOperation(preserveCommand: boolean): void

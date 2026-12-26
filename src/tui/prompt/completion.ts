@@ -6,6 +6,7 @@ import {
   encodeMentionPath,
   MENTION_BOUNDARY,
   QUOTED_BODY,
+  trimUnquotedMention,
   UNQUOTED_RUN,
 } from './mention-path.js'
 
@@ -19,7 +20,7 @@ export interface CompletionQuery
   token: string
   // index of the sigil; start of the replaceable span
   start: number
-  // end of the replaceable span (the cursor offset)
+  // end of the replaceable span: the cursor, or the end of an unquoted mention
   end: number
 }
 
@@ -87,24 +88,29 @@ export function detectCompletion(
   if (mention)
   {
     const token = mention[1] ?? ''
+    const start = cursorOffset - token.length - 1
+    // the rest of the path goes w/ it, but not the punctuation after the path
+    const run = new RegExp(`^${UNQUOTED_RUN}*`).exec(value.slice(start + 1))
+    const path = trimUnquotedMention(run?.[0] ?? '')
     return {
       kind: 'file',
       token,
-      start: cursorOffset - token.length - 1,
-      end: cursorOffset,
+      start,
+      end: Math.max(cursorOffset, start + 1 + path.length),
     }
   }
 
   return null
 }
 
-// rank slash commands by a query token; prefix matches first, then substring
+// rank slash commands by a query token; exact name/alias, prefix, then substring
 export function rankCommands(
   token: string,
   commands: CommandSummary[]
 ): CompletionItem[]
 {
   const query = token.toLowerCase()
+  const exact: CompletionItem[] = []
   const prefix: CompletionItem[] = []
   const substring: CompletionItem[] = []
 
@@ -117,7 +123,15 @@ export function rankCommands(
       detail: command.description,
     }
 
-    if (!query || name.startsWith(query))
+    if (
+      query &&
+      (name === query ||
+        command.aliases?.some((alias) => alias.toLowerCase() === query))
+    )
+    {
+      exact.push(item)
+    }
+    else if (!query || name.startsWith(query))
     {
       prefix.push(item)
     }
@@ -130,7 +144,7 @@ export function rankCommands(
     }
   }
 
-  return [...prefix, ...substring].slice(0, MAX_RESULTS)
+  return [...exact, ...prefix, ...substring].slice(0, MAX_RESULTS)
 }
 
 // score a path against a query: lower is better, -1 means no match

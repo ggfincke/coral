@@ -6,6 +6,7 @@ import type {
   McpConfigResolution,
   McpServerConfig,
 } from '../config/mcp.js'
+import { sanitizeUntrustedText } from '../utils/untrusted-text.js'
 import type { McpLaunchDescriptor } from './trust.js'
 
 export type McpMode = 'off' | 'ask' | 'yolo'
@@ -29,6 +30,7 @@ export interface McpServerStatus
   availableTools: string[]
   executable?: string
   launchCwd: string
+  env?: Record<string, string>
   passEnv: string[]
   message?: string
   stderr?: string
@@ -65,6 +67,9 @@ export function configuredServerStatus(
     yoloTools: [...server.yoloTools],
     availableTools: [],
     launchCwd: server.launchCwd,
+    ...(server.env && Object.keys(server.env).length > 0
+      ? { env: { ...server.env } }
+      : {}),
     passEnv: [...server.passEnv],
     message: unavailable,
   }
@@ -83,4 +88,39 @@ export function configuredMcpStatus(
       configuredServerStatus(server, mode)
     ),
   }
+}
+
+// concise warnings for config issues, inactive servers, or server advisories
+export function summarizeMcpNotices(status: McpStatus): string[]
+{
+  if (status.mode === 'off') return []
+  const notices: string[] = []
+  for (const issue of status.configIssues)
+  {
+    const prefix = issue.server
+      ? `${sanitizeUntrustedText(issue.server)}: `
+      : ''
+    notices.push(
+      `MCP config issue: ${prefix}${sanitizeUntrustedText(issue.message)}`
+    )
+  }
+  for (const server of status.servers)
+  {
+    if (server.state === 'ready' && server.message)
+    {
+      notices.push(`MCP server "${server.alias}": ${server.message}`)
+    }
+    else if (
+      server.state === 'failed' ||
+      server.state === 'blocked' ||
+      server.state === 'needs_trust' ||
+      server.state === 'rejected' ||
+      server.state === 'stopped'
+    )
+    {
+      const detail = server.message ? `: ${server.message}` : ''
+      notices.push(`MCP server "${server.alias}" is ${server.state}${detail}`)
+    }
+  }
+  return notices
 }

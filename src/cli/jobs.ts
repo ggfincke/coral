@@ -10,11 +10,13 @@ import {
   InvalidArgumentError,
   Option,
 } from 'commander'
+import { coralConfigIssues } from '../config/permissions.js'
 import { controlJob } from '../jobs/client.js'
 import { runJobService } from '../jobs/entry.js'
 import { getJobDiff } from '../jobs/git.js'
 import { createJobPlan } from '../jobs/plan.js'
 import { assertJobsPlatform } from '../jobs/process.js'
+import { isSupervisorProvenGone } from '../jobs/supervisor.js'
 import {
   jobCommandOutputPath,
   jobRecordPath,
@@ -24,15 +26,34 @@ import {
   readJobEvents,
   readJobSnapshot,
   MAX_JOB_ACTIVE_MS,
+  parseJobActiveMinutes,
 } from '../jobs/store.js'
-import type { JobRecord } from '../jobs/types.js'
+import {
+  DEFAULT_JOB_ACTIVE_MS,
+  DEFAULT_JOB_REPAIRS,
+  unsettledShellCommands,
+  type JobRecord,
+} from '../jobs/types.js'
 import { DEFAULT_OLLAMA_HOST } from '../ollama/host.js'
+import { nonBlank, version } from './args.js'
+import { onClosedOutput } from './closed-output.js'
+import { readPromptStream } from './exec.js'
 import { toErrorMessage } from '../utils/errors.js'
-import { sanitizeUntrustedText } from '../utils/untrusted-text.js'
+import {
+  revealUntrustedText,
+  sanitizeUntrustedText,
+} from '../utils/untrusted-text.js'
 
 function output(text: string): void
 {
   process.stdout.write(`${sanitizeUntrustedText(text)}\n`)
+}
+
+// for commands & specs, where dropping a hidden character would misreport what
+// runs, so it is shown escaped instead
+function reveal(text: string): void
+{
+  output(revealUntrustedText(text))
 }
 
 function json(value: unknown): void
@@ -50,30 +71,70 @@ function integer(value: string): number
 
 function minutes(value: string): number
 {
-  const parsed = Number(value)
-  if (
-    !Number.isFinite(parsed) ||
-    parsed <= 0 ||
-    !Number.isSafeInteger(parsed * 60_000) ||
-    parsed * 60_000 > MAX_JOB_ACTIVE_MS
-  )
+  const parsed = parseJobActiveMinutes(value)
+  if (!parsed.ok)
     throw new InvalidArgumentError(
       `Use positive minutes with millisecond precision, at most ${MAX_JOB_ACTIVE_MS} milliseconds total.`
     )
-  return parsed
+  return parsed.minutes
 }
 
-function describe(job: JobRecord, transcript = false): void
+const SUPERVISOR_CHECK_MS = 3_000
+
+function isActiveStatus(status: JobRecord['status']): boolean
 {
-  output(`Task ${job.id}: ${job.status}${job.phase ? ` (${job.phase})` : ''}`)
+  return status === 'queued' || status === 'running'
+}
+
+function orphanNote(id: string): string
+{
+  return `No live task supervisor owns task ${id}; run coral jobs resume ${id} or coral jobs cancel ${id} to reconcile it.`
+}
+
+function orphanListNote(): string
+{
+  return 'No live task supervisor owns queued/running tasks; run coral jobs resume <id> or coral jobs cancel <id> to reconcile.'
+}
+
+interface ResumeDecisions
+{
+  setupResolution?: 'retry' | 'skip'
+  shellResolution?: 'continue' | 'retry'
+}
+
+// the resume flags for decisions this task still waits for; one without time
+// left can't be resumed whatever the owner decides
+function missingDecisions(job: JobRecord, made: ResumeDecisions = {}): string
+{
+  if (job.consumedMs >= job.spec.activeTimeLimitMs) return ''
+  const flags: string[] = []
+  if (job.pendingCommand?.phase === 'setup' && !made.setupResolution)
+    flags.push('--setup-resolution retry|skip')
+  if (job.pendingCommand?.phase === 'checks')
+  {
+    if (made.shellResolution !== 'retry') flags.push('--shell-resolution retry')
+  }
+  else if (unsettledShellCommands(job).length && !made.shellResolution)
+    flags.push('--shell-resolution continue|retry')
+  return flags.join(' ')
+}
+
+function describe(job: JobRecord, transcript = false, orphan = false): void
+{
+  output(
+    `Task ${job.id}: ${job.status}${orphan ? ' (no live supervisor)' : ''}${job.phase ? ` (${job.phase})` : ''}`
+  )
+  if (orphan) output(`Attention: ${orphanNote(job.id)}`)
   output(
     `Active time recorded: ${(job.consumedMs / 60_000).toFixed(2)} / ${job.spec.activeTimeLimitMs / 60_000} minutes; repairs: ${job.repairs} / ${job.spec.maxRepairs}`
   )
   if (job.worktree)
     output(`Worktree: ${job.worktree.path}\nBranch: ${job.worktree.branch}`)
-  if (job.error) output(`Attention: ${job.error}`)
+  if (job.error) reveal(`Attention: ${job.error}`)
+  if (job.continuation)
+    output(`Pending continuation instructions:\n${job.continuation}`)
   if (job.summary) output(`Summary:\n${job.summary}`)
-  output(`Exact specification:\n${JSON.stringify(job.spec, null, 2)}`)
+  reveal(`Exact specification:\n${JSON.stringify(job.spec, null, 2)}`)
   output(`Specification digest: ${jobSpecDigest(job.spec)}`)
   if (job.status === 'draft')
   {
@@ -89,17 +150,22 @@ function describe(job: JobRecord, transcript = false): void
     )
   }
   if (job.pendingCommand)
-    output(`Unsettled command:\n${JSON.stringify(job.pendingCommand, null, 2)}`)
+    reveal(`Unsettled command:\n${JSON.stringify(job.pendingCommand, null, 2)}`)
   if (job.unsettledShells?.length)
-    output(
+    reveal(
       `Shell execution since the last settled task turn:\n${JSON.stringify(job.unsettledShells, null, 2)}`
+    )
+  const decisions = missingDecisions(job)
+  if (decisions && (orphan || !isActiveStatus(job.status)))
+    output(
+      `Decide about the unsettled commands: coral jobs resume ${job.id} ${decisions}`
     )
   if (job.commandResults.length)
   {
     output('Command results:')
     for (const result of job.commandResults)
       output(
-        `[${result.phase}, attempt ${result.attempt}, ${result.ok ? 'pass' : 'fail'}] ${result.command}\n${result.output}` +
+        `[${result.phase}, attempt ${result.attempt}, ${result.ok ? 'pass' : 'fail'}] ${revealUntrustedText(result.command)}\n${result.output}` +
           (result.outputFile
             ? `\nFull output: ${jobCommandOutputPath(job.id, result.outputFile)}`
             : '')
@@ -109,7 +175,7 @@ function describe(job: JobRecord, transcript = false): void
   {
     if (!job.snapshot)
       output(
-        'No settled conversation checkpoint yet. Use logs to inspect current progress.'
+        `No settled conversation checkpoint yet. Use coral jobs logs ${job.id} to inspect current progress.`
       )
     else
     {
@@ -129,15 +195,21 @@ function describe(job: JobRecord, transcript = false): void
 }
 
 async function objectiveFromInput(
-  value?: string,
-  path?: string
+  value: string | undefined,
+  path: string | undefined,
+  signal: AbortSignal
 ): Promise<string>
 {
   if (value !== undefined && path !== undefined)
     throw new Error('Provide an objective argument or --prompt-file, not both.')
   if (path !== undefined)
   {
-    const contents = await readFile(resolve(path))
+    if (path === '-' && process.stdin.isTTY)
+      throw new Error('--prompt-file - requires piped stdin')
+    const contents =
+      path === '-'
+        ? Buffer.from(await readPromptStream(process.stdin, signal))
+        : await readFile(resolve(path))
     if (contents.byteLength > 128 * 1024)
       throw new Error('Objective file exceeds 128 KiB.')
     value = contents.toString('utf8')
@@ -157,13 +229,9 @@ async function followLogs(
 {
   readJob(id)
   let cursor = options.after
-  do
+  let nextSupervisorCheck = 0
+  const emitEvents = () =>
   {
-    signal.throwIfAborted()
-    // settlement events are appended before the status, so reading the
-    // status first guarantees the final event is in this batch
-    const settled =
-      options.follow && !['queued', 'running'].includes(readJob(id).status)
     for (const event of readJobEvents(id, cursor))
     {
       if (options.json) process.stdout.write(`${JSON.stringify(event)}\n`)
@@ -171,10 +239,43 @@ async function followLogs(
         output(`[${event.at} #${event.sequence} ${event.type}] ${event.text}`)
       cursor = event.sequence
     }
+  }
+  do
+  {
+    signal.throwIfAborted()
+    // settlement events are appended before the status, so reading the
+    // status first guarantees the final event is in this batch
+    const settled = options.follow && !isActiveStatus(readJob(id).status)
+    emitEvents()
     if (!options.follow || settled) break
+    const now = performance.now()
+    if (now >= nextSupervisorCheck)
+    {
+      nextSupervisorCheck = now + SUPERVISOR_CHECK_MS
+      if (isSupervisorProvenGone())
+      {
+        // re-read once in case the supervisor settled the task and exited mid-poll
+        const fresh = readJob(id)
+        emitEvents()
+        if (isActiveStatus(fresh.status))
+        {
+          const note = orphanNote(id)
+          if (options.json) process.stderr.write(`${note}\n`)
+          else output(note)
+        }
+        break
+      }
+    }
     await delay(250, undefined, { signal })
   } while (!signal.aborted)
 }
+
+// what a shell reports for a command each signal ended
+const SIGNAL_EXIT_CODES = [
+  ['SIGHUP', 129],
+  ['SIGINT', 130],
+  ['SIGTERM', 143],
+] as const
 
 export async function runJobsCli(args: string[]): Promise<number>
 {
@@ -194,19 +295,27 @@ export async function runJobsCli(args: string[]): Promise<number>
   }
 
   const abort = new AbortController()
-  let interruptedBy: 'SIGINT' | 'SIGTERM' | undefined
-  const interrupt = () =>
+  let signalExitCode: number | undefined
+  const handlers = SIGNAL_EXIT_CODES.map(([signal, code]) =>
   {
-    interruptedBy = 'SIGINT'
-    abort.abort()
-  }
-  const terminate = () =>
+    const listener = () =>
+    {
+      signalExitCode = code
+      abort.abort()
+    }
+    return [signal, listener] as const
+  })
+  // set once the supervisor took a request, which a later Ctrl+C cannot undo
+  let accepted = false
+  const control = async (request: Parameters<typeof controlJob>[0]) =>
   {
-    interruptedBy = 'SIGTERM'
-    abort.abort()
+    const response = await controlJob(request, abort.signal)
+    accepted = true
+    return response
   }
   const command = new Command()
     .name('coral jobs')
+    .version(version)
     .description(
       'Prepare, run, and review persistent coding tasks in dedicated Git worktrees'
     )
@@ -223,26 +332,32 @@ export async function runJobsCli(args: string[]): Promise<number>
     )
     .requiredOption(
       '-m, --model <model>',
-      'Ollama model, or anthropic/<id> or openai/<id> for a hosted API'
+      'Ollama model, or anthropic/<id> or openai/<id> for a hosted API',
+      nonBlank
     )
-    .option('--prompt-file <path>', 'read the objective from a UTF-8 file')
-    .option('--cwd <path>', 'source Git checkout', process.cwd())
+    .option(
+      '--prompt-file <path>',
+      'read the objective from a UTF-8 file; - reads stdin',
+      nonBlank
+    )
+    .option('--cwd <path>', 'source Git checkout', nonBlank, process.cwd())
     .option(
       '--ref <commit>',
-      'committed starting point; explicitly use HEAD to exclude dirty changes'
+      'committed starting point; explicitly use HEAD to exclude dirty changes',
+      nonBlank
     )
-    .option('--host <url>', 'Ollama host URL', DEFAULT_OLLAMA_HOST)
+    .option('--host <url>', 'Ollama host URL', nonBlank, DEFAULT_OLLAMA_HOST)
     .option(
       '--time-limit <minutes>',
       'active execution budget in minutes',
       minutes,
-      120
+      DEFAULT_JOB_ACTIVE_MS / 60_000
     )
     .option(
       '--max-repairs <count>',
       'automatic repair attempt budget',
       integer,
-      3
+      DEFAULT_JOB_REPAIRS
     )
     .option(
       '--json',
@@ -267,10 +382,17 @@ export async function runJobsCli(args: string[]): Promise<number>
           process.stderr.write(
             'Inspecting the selected commit and preparing an editable task draft…\n'
           )
+        const cwd = resolve(options.cwd)
+        for (const issue of coralConfigIssues(cwd))
+          process.stderr.write(`${sanitizeUntrustedText(issue)}\n`)
         const job = await createJobPlan(
           {
-            objective: await objectiveFromInput(objective, options.promptFile),
-            cwd: resolve(options.cwd),
+            objective: await objectiveFromInput(
+              objective,
+              options.promptFile,
+              abort.signal
+            ),
+            cwd,
             ref: options.ref,
             model: options.model,
             host: options.host,
@@ -297,7 +419,8 @@ export async function runJobsCli(args: string[]): Promise<number>
     )
     .requiredOption(
       '--approve <digest>',
-      'specification digest printed by plan or show'
+      'specification digest printed by plan or show',
+      nonBlank
     )
     .option(
       '--allow-host-shell',
@@ -319,9 +442,9 @@ export async function runJobsCli(args: string[]): Promise<number>
           throw new Error('Only a draft task can be started.')
         if (options.approve !== jobSpecDigest(draft.spec))
           throw new Error(
-            'The draft differs from the approved digest. Run jobs show and review its current specification.'
+            `The draft differs from the approved digest. Run coral jobs show ${id} and review its current specification.`
           )
-        const response = await controlJob({
+        const response = await control({
           action: 'start',
           id,
           digest: options.approve,
@@ -342,15 +465,34 @@ export async function runJobsCli(args: string[]): Promise<number>
     .option('--json', 'print task records as JSON')
     .action((options: { json?: boolean }) =>
     {
-      const { jobs, invalid } = listJobRecords()
-      if (options.json) json(jobs)
+      let { jobs, invalid } = listJobRecords()
+      let supervisorGone = false
+      if (jobs.some((job) => isActiveStatus(job.status)))
+      {
+        supervisorGone = isSupervisorProvenGone()
+        // re-read once in case the supervisor settled a task and exited mid-read
+        if (supervisorGone) ({ jobs, invalid } = listJobRecords())
+      }
+      const hasOrphan =
+        supervisorGone && jobs.some((job) => isActiveStatus(job.status))
+      if (options.json)
+      {
+        json(jobs)
+        if (hasOrphan) process.stderr.write(`${orphanListNote()}\n`)
+      }
       else if (jobs.length === 0 && invalid.length === 0)
         output('No coding tasks yet. Create one with coral jobs plan.')
       else
+      {
         for (const job of jobs)
+        {
+          const orphan = supervisorGone && isActiveStatus(job.status)
           output(
-            `${job.id}  ${job.status.padEnd(16)}  ${job.spec.objective.replace(/\s+/g, ' ')}`
+            `${job.id}  ${job.status.padEnd(16)}  ${job.spec.objective.replace(/\s+/g, ' ')}${orphan ? ' (no live supervisor)' : ''}`
           )
+        }
+        if (hasOrphan) output(orphanListNote())
+      }
       for (const record of invalid)
         process.stderr.write(
           `${record.id}  unreadable        ${sanitizeUntrustedText(record.error)}\n`
@@ -366,8 +508,16 @@ export async function runJobsCli(args: string[]): Promise<number>
     .option('--json', 'print task details, digest, and draft path as JSON')
     .action((id: string, options: { transcript?: boolean; json?: boolean }) =>
     {
-      const job = readJob(id)
+      let job = readJob(id)
+      let orphan = false
+      if (isActiveStatus(job.status) && isSupervisorProvenGone())
+      {
+        // re-read once in case the supervisor settled the task and exited mid-read
+        job = readJob(id)
+        orphan = isActiveStatus(job.status)
+      }
       if (options.json)
+      {
         json({
           job,
           digest: jobSpecDigest(job.spec),
@@ -376,7 +526,9 @@ export async function runJobsCli(args: string[]): Promise<number>
             ? { transcript: readJobSnapshot(id, job.snapshot) }
             : {}),
         })
-      else describe(job, options.transcript)
+        if (orphan) process.stderr.write(`${orphanNote(id)}\n`)
+      }
+      else describe(job, options.transcript, orphan)
     })
 
   command
@@ -408,14 +560,14 @@ export async function runJobsCli(args: string[]): Promise<number>
     .option('--json', 'print the task and whether cancellation is pending')
     .action(async (id: string, options: { json?: boolean }) =>
     {
-      const response = await controlJob({ action: 'cancel', id })
+      const response = await control({ action: 'cancel', id })
       const job = response.job ?? readJob(id)
       const pending = job.status === 'running'
       if (options.json) json({ job, cancellationPending: pending })
       else
         output(
           pending
-            ? `Cancellation requested for ${id}; owned processes are stopping. Use jobs show to inspect settlement.`
+            ? `Cancellation requested for ${id}. Owned processes are stopping. Use coral jobs show ${id} to inspect settlement.`
             : `Task ${id}: ${job.status}.`
         )
     })
@@ -425,10 +577,15 @@ export async function runJobsCli(args: string[]): Promise<number>
     .description(
       'Explicitly reconcile and continue a settled or interrupted task with retained budgets'
     )
-    .option('--instructions <text>', 'additional continuation instructions')
+    .option(
+      '--instructions <text>',
+      'additional continuation instructions',
+      nonBlank
+    )
     .option(
       '--prompt-file <path>',
-      'read continuation instructions from a UTF-8 file'
+      'read continuation instructions from a UTF-8 file; - reads stdin',
+      nonBlank
     )
     .addOption(
       new Option(
@@ -447,11 +604,9 @@ export async function runJobsCli(args: string[]): Promise<number>
       async (
         id: string,
         instructions: string | undefined,
-        options: {
+        options: ResumeDecisions & {
           promptFile?: string
           instructions?: string
-          setupResolution?: 'retry' | 'skip'
-          shellResolution?: 'continue' | 'retry'
           json?: boolean
         }
       ) =>
@@ -461,11 +616,16 @@ export async function runJobsCli(args: string[]): Promise<number>
             'Provide positional instructions or --instructions, not both.'
           )
         const supplied = options.instructions ?? instructions
+        // empty text keeps instructions an earlier resume did not finish
         const text =
           supplied !== undefined || options.promptFile !== undefined
-            ? await objectiveFromInput(supplied, options.promptFile)
-            : 'Inspect current changes and reconcile uncertain effects before continuing the approved task.'
-        const response = await controlJob({
+            ? await objectiveFromInput(
+                supplied,
+                options.promptFile,
+                abort.signal
+              )
+            : ''
+        const response = await control({
           action: 'resume',
           id,
           instructions: text,
@@ -473,10 +633,18 @@ export async function runJobsCli(args: string[]): Promise<number>
           shellResolution: options.shellResolution,
         })
         const job = response.job ?? readJob(id)
-        if (options.json) json(job)
-        else
+        if (options.json)
+        {
+          json(job)
+          return
+        }
+        output(
+          `Task ${id}: ${job.status}. Consumed time and repair attempts are retained.\nFollow: coral jobs logs ${id} --follow`
+        )
+        const decisions = missingDecisions(job, options)
+        if (decisions)
           output(
-            `Task ${id}: ${job.status}. Consumed time and repair attempts are retained.\nFollow: coral jobs logs ${id} --follow`
+            `This run can only inspect; it then waits for a decision about the unsettled commands: coral jobs resume ${id} ${decisions}`
           )
       }
     )
@@ -493,26 +661,34 @@ export async function runJobsCli(args: string[]): Promise<number>
       if (!job.worktree) throw new Error('This task has no worktree yet.')
       const diff = await getJobDiff(job, abort.signal)
       if (options.json) json({ id, worktree: job.worktree, diff })
-      else output(diff || 'No worktree changes.')
+      else output(diff)
     })
 
-  process.once('SIGINT', interrupt)
-  process.once('SIGTERM', terminate)
+  // a reader that left ends a plan or a followed log; a command that already
+  // did its work keeps its own exit code
+  let outputClosed = false
+  onClosedOutput([process.stdout, process.stderr], () =>
+  {
+    outputClosed = true
+    abort.abort()
+  })
+  for (const [signal, listener] of handlers) process.once(signal, listener)
   try
   {
     await command.parseAsync(args.length ? args : ['--help'], { from: 'user' })
-    return interruptedBy === 'SIGTERM' ? 143 : interruptedBy ? 130 : 0
+    return accepted ? 0 : (signalExitCode ?? 0)
   }
   catch (error)
   {
-    if (interruptedBy) return interruptedBy === 'SIGTERM' ? 143 : 130
+    if (signalExitCode) return signalExitCode
+    if (error instanceof CommanderError && error.exitCode === 0) return 0
+    if (outputClosed) return 141
     if (error instanceof CommanderError) return error.exitCode
     process.stderr.write(`${sanitizeUntrustedText(toErrorMessage(error))}\n`)
     return 1
   }
   finally
   {
-    process.removeListener('SIGINT', interrupt)
-    process.removeListener('SIGTERM', terminate)
+    for (const [signal, listener] of handlers) process.off(signal, listener)
   }
 }

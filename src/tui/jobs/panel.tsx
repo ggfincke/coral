@@ -1,38 +1,54 @@
 // src/tui/jobs/panel.tsx
 // view and control durable coding tasks independently of the chat session
 
+import { isDeepStrictEqual } from 'node:util'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Box } from 'ink'
+import chalk from 'chalk'
+import { Box, type CursorPosition } from 'ink'
 import { controlJob } from '../../jobs/client.js'
 import { getJobDiff } from '../../jobs/git.js'
 import { createJobPlan } from '../../jobs/plan.js'
 import { assertJobsPlatform } from '../../jobs/process.js'
+import { isSupervisorProvenGone } from '../../jobs/supervisor.js'
 import {
   jobSpecDigest,
   listJobRecords,
+  MAX_JOB_ACTIVE_MS,
+  parseJobActiveMinutes,
   parseJobSpec,
   readJob,
   readJobEvents,
   readJobSnapshot,
+  type KnownJobRecords,
 } from '../../jobs/store.js'
 import {
   canCancelJob,
   canContinueJob,
+  DEFAULT_JOB_ACTIVE_MS,
+  DEFAULT_JOB_REPAIRS,
   unsettledShellCommands,
   type JobEvent,
   type JobRecord,
 } from '../../jobs/types.js'
 import type { SessionData } from '../../session/types.js'
 import { toErrorMessage } from '../../utils/errors.js'
-import { sanitizeUntrustedText } from '../../utils/untrusted-text.js'
+import { expandHome } from '../../utils/expand-home.js'
+import {
+  revealUntrustedText,
+  sanitizeUntrustedLine,
+  sanitizeUntrustedText,
+} from '../../utils/untrusted-text.js'
 import { LineList } from '../components/line-list.js'
 import { useCoralInput } from '../input/use-coral-input.js'
 import { useLiveState } from '../input/use-live-state.js'
 import { runInExternalEditor } from '../prompt/editor-handoff.js'
 import PromptInput from '../prompt/prompt-input.js'
-import { selectionStyle, style } from '../theme.js'
+import { style } from '../theme.js'
+import type { ToolCallPresenter } from '../transcript/restored-blocks.js'
+import { pickedRow } from '../palette/palette.js'
 import { physicalLines, truncateLine } from '../wrap.js'
 import {
+  hostedProviderLabel,
   JOB_TABS,
   jobDetailLines,
   orderJobs,
@@ -44,10 +60,12 @@ interface JobPanelProps
   active: boolean
   width: number
   height: number
+  origin?: CursorPosition
   cwd: string
   model: string
   host: string
   suspendTerminal: (callback: () => Promise<void>) => Promise<void>
+  presenter: ToolCallPresenter
   onClose: () => void
 }
 
@@ -94,6 +112,60 @@ function screenJobId(screen: PanelScreen): string | undefined
     : undefined
 }
 
+interface PanelNotice
+{
+  text: string
+  // drop the notice once the task leaves these statuses
+  validStatuses?: readonly JobRecord['status'][]
+}
+
+function sameJobEvents(
+  previous: readonly JobEvent[],
+  next: readonly JobEvent[]
+): boolean
+{
+  if (previous.length !== next.length) return false
+  for (let index = 0; index < next.length; index++)
+  {
+    const left = previous[index]!
+    const right = next[index]!
+    if (
+      left.sequence !== right.sequence ||
+      left.at !== right.at ||
+      left.type !== right.type ||
+      left.text !== right.text
+    )
+      return false
+  }
+  return true
+}
+
+// re-read the record on save failure so the next edit uses the latest digest
+function keepFailedEdit(
+  id: string,
+  expectedDigest: string,
+  text: string
+): { id: string; digest: string; text: string; conflict: boolean }
+{
+  let digest = expectedDigest
+  let conflict = false
+  try
+  {
+    const latest = readJob(id)
+    if (latest.status === 'draft')
+    {
+      digest = jobSpecDigest(latest.spec)
+      conflict = digest !== expectedDigest
+    }
+    else conflict = true
+  }
+  catch
+  {
+    // keep the last known digest if the record cannot be read now
+  }
+  return { id, digest, text, conflict }
+}
+
 const EMPTY_COMPLETIONS: [] = []
 const NO_ACTION = () =>
 {}
@@ -102,10 +174,12 @@ export default function JobPanel({
   active,
   width,
   height,
+  origin,
   cwd,
   model,
   host,
   suspendTerminal,
+  presenter,
   onClose,
 }: JobPanelProps)
 {
@@ -120,12 +194,18 @@ export default function JobPanel({
   >(undefined)
   const [events, setEvents] = useState<JobEvent[]>([])
   const [snapshot, setSnapshot] = useState<SessionData>()
-  const [diff, setDiff] = useState('')
-  const [notice, setNotice] = useState('')
-  const [error, setError] = useState('')
+  const [diff, setDiff] = useState<string | undefined>(undefined)
+  const [diffError, setDiffError] = useState('')
+  const [notice, setNotice] = useState<PanelNotice | undefined>(undefined)
+  const [actionError, setActionError] = useState('')
+  const [pollError, setPollError] = useState('')
   const [busy, setBusy] = useState('')
   const [unreadable, setUnreadable] = useState(0)
-  const [externalEditorOpen, setExternalEditorOpen] = useState(false)
+  const [supervisorGone, setSupervisorGone] = useState(false)
+  const [externalEditorOpen, externalEditorRef, setExternalEditorOpen] =
+    useLiveState(false)
+  // closing now would drop the edit if its save fails
+  const [savingEdit, savingEditRef, setSavingEdit] = useLiveState(false)
   const [refresh, setRefresh] = useState(0)
   const [offset, offsetRef, setOffset] = useLiveState(0)
   const [acknowledgedDigest, acknowledgedDigestRef, setAcknowledgedDigest] =
@@ -134,7 +214,11 @@ export default function JobPanel({
   const mounted = useRef(false)
   const actionActive = useRef(false)
   const actionAbort = useRef<AbortController | undefined>(undefined)
-  const pollGeneration = useRef(0)
+  const knownRecords = useRef<KnownJobRecords>(new Map())
+  // an edited spec that could not be saved, so `e` reopens it
+  const keptEdit = useRef<
+    { id: string; digest: string; text: string; conflict: boolean } | undefined
+  >(undefined)
 
   const detailId = screenJobId(screen)
   const tab = screen.kind === 'detail' ? screen.tab : 'overview'
@@ -147,8 +231,18 @@ export default function JobPanel({
   const acknowledged = digest !== undefined && acknowledgedDigest === digest
   const editing =
     (screen.kind === 'create' || screen.kind === 'resume') && screen.editing
+  const currentOrphaned =
+    Boolean(current) &&
+    supervisorGone &&
+    (current!.status === 'queued' || current!.status === 'running')
+  const cancelable = Boolean(current && canCancelJob(current))
   const overviewTime =
-    screen.kind === 'detail' && screen.tab === 'overview' ? now : 0
+    screen.kind === 'detail' &&
+    screen.tab === 'overview' &&
+    current?.activeSince &&
+    !currentOrphaned
+      ? now
+      : 0
 
   useEffect(() =>
   {
@@ -163,35 +257,89 @@ export default function JobPanel({
   // each mounted view has one joined poll, and stale diff reads cannot repaint it
   useEffect(() =>
   {
-    const generation = ++pollGeneration.current
     const controller = new AbortController()
     let timer: ReturnType<typeof setTimeout> | undefined
     let previousSnapshot: string | undefined
-    const accepts = () =>
-      !controller.signal.aborted && pollGeneration.current === generation
+    let nextSupervisorCheck = 0
+    let lastSupervisorGone = false
+    const accepts = () => !controller.signal.aborted
     async function poll()
     {
       try
       {
-        const listing = listJobRecords()
-        const records = orderJobs(listing.jobs)
+        let listing = listJobRecords(knownRecords.current)
+        let records = orderJobs(listing.jobs)
         if (!accepts()) return
+        const hasActive = (items: JobRecord[]) =>
+          items.some(
+            (record) =>
+              record.status === 'queued' || record.status === 'running'
+          )
+        let gone = false
+        if (hasActive(records))
+        {
+          const checkAt = performance.now()
+          if (checkAt >= nextSupervisorCheck)
+          {
+            nextSupervisorCheck = checkAt + 3_000
+            lastSupervisorGone = isSupervisorProvenGone()
+            if (lastSupervisorGone)
+            {
+              // re-read once in case the supervisor settled and exited mid-poll
+              listing = listJobRecords(knownRecords.current)
+              records = orderJobs(listing.jobs)
+              if (!accepts()) return
+            }
+          }
+          gone = lastSupervisorGone && hasActive(records)
+        }
+        else
+        {
+          nextSupervisorCheck = 0
+          lastSupervisorGone = false
+        }
+        setSupervisorGone(gone)
         setUnreadable(listing.invalid.length)
         setJobs((previous) =>
-          records.map((record) =>
+        {
+          const next = records.map((record) =>
           {
             const retained = previous.find((item) => item.id === record.id)
-            return retained?.updatedAt === record.updatedAt &&
-              retained.status === record.status &&
-              jobSpecDigest(retained.spec) === jobSpecDigest(record.spec)
-              ? retained
-              : record
+            return isDeepStrictEqual(retained, record) ? retained! : record
           })
-        )
-        setNow(Date.now())
+          return next.length === previous.length &&
+            next.every((item, index) => item === previous[index])
+            ? previous
+            : next
+        })
+        // pin the highlight to a task, so a poll reorder cannot move it
+        if (!records.some((record) => record.id === selectedIdRef.current))
+        {
+          const fallbackId = records[0]?.id
+          if (selectedIdRef.current !== fallbackId) setSelectedId(fallbackId)
+        }
         const job = records.find((record) => record.id === detailId)
+        if (job)
+          setNotice((previous) =>
+            previous?.validStatuses &&
+            !previous.validStatuses.includes(job.status)
+              ? undefined
+              : previous
+          )
+        if (
+          tab === 'overview' &&
+          job?.activeSince &&
+          !(gone && (job.status === 'queued' || job.status === 'running'))
+        )
+          setNow(Date.now())
         if (detailId && !job) throw new Error(`Task not found: ${detailId}`)
-        if (job && tab === 'events') setEvents(readJobEvents(job.id))
+        if (job && tab === 'events')
+        {
+          const nextEvents = readJobEvents(job.id)
+          setEvents((previous) =>
+            sameJobEvents(previous, nextEvents) ? previous : nextEvents
+          )
+        }
         if (job && tab === 'transcript' && job.snapshot !== previousSnapshot)
         {
           setSnapshot(
@@ -201,13 +349,24 @@ export default function JobPanel({
         }
         if (job && tab === 'diff')
         {
-          const text = await getJobDiff(job, controller.signal)
-          if (accepts()) setDiff(text)
+          try
+          {
+            const text = await getJobDiff(job, controller.signal)
+            if (!accepts()) return
+            setDiff(text)
+            setDiffError('')
+          }
+          catch (cause)
+          {
+            if (accepts()) setDiffError(toErrorMessage(cause))
+            throw cause
+          }
         }
+        if (accepts()) setPollError('')
       }
       catch (cause)
       {
-        if (accepts()) setError(toErrorMessage(cause))
+        if (accepts()) setPollError(toErrorMessage(cause))
       }
       finally
       {
@@ -220,22 +379,32 @@ export default function JobPanel({
       controller.abort()
       if (timer) clearTimeout(timer)
     }
-  }, [detailId, tab, refresh])
+  }, [detailId, tab, refresh, selectedIdRef, setSelectedId])
 
   const navigate = useCallback(
     (next: PanelScreen) =>
     {
       setScreen(next)
       setOffset(0)
-      setError('')
-      setNotice('')
+      setActionError('')
+      setPollError('')
+      setNotice(undefined)
       setAcknowledgedDigest(undefined)
       setEvents([])
       setSnapshot(undefined)
-      setDiff('')
+      setDiff(undefined)
+      setDiffError('')
     },
     [setAcknowledgedDigest, setOffset, setScreen]
   )
+
+  const replaceJob = (updated: JobRecord | undefined) =>
+  {
+    if (!updated) return
+    setJobs((previous) =>
+      orderJobs([...previous.filter((item) => item.id !== updated.id), updated])
+    )
+  }
 
   const close = useCallback(() =>
   {
@@ -247,7 +416,7 @@ export default function JobPanel({
   const back = () =>
   {
     const screen = screenRef.current
-    if (busy) close()
+    if (busy || actionActive.current) close()
     else if (
       (screen.kind === 'create' || screen.kind === 'resume') &&
       screen.editing
@@ -271,15 +440,15 @@ export default function JobPanel({
     actionAbort.current = controller
     setBusy(label)
     setExternalEditorOpen(externalEditor)
-    setError('')
-    setNotice('')
+    setActionError('')
+    setNotice(undefined)
     try
     {
       await work(controller.signal)
     }
     catch (cause)
     {
-      if (mounted.current) setError(toErrorMessage(cause))
+      if (mounted.current) setActionError(toErrorMessage(cause))
     }
     finally
     {
@@ -304,17 +473,16 @@ export default function JobPanel({
       async (signal) =>
       {
         assertJobsPlatform()
-        const minutes = Number(fields.minutes)
+        const activeTime = parseJobActiveMinutes(fields.minutes)
         const repairs = Number(fields.repairs)
-        if (
-          !fields.minutes.trim() ||
-          !Number.isFinite(minutes) ||
-          minutes <= 0 ||
-          !Number.isSafeInteger(minutes * 60_000)
-        )
+        if (!activeTime.ok)
+        {
           throw new Error(
-            'Active minutes must resolve to a positive whole number of milliseconds.'
+            activeTime.reason === 'too_large'
+              ? `Active minutes must be at most ${MAX_JOB_ACTIVE_MS} milliseconds total.`
+              : 'Active minutes must resolve to a positive whole number of milliseconds.'
           )
+        }
         if (
           !fields.repairs.trim() ||
           !Number.isSafeInteger(repairs) ||
@@ -323,26 +491,25 @@ export default function JobPanel({
           throw new Error('Repair attempts must be a nonnegative whole number.')
         const job = await createJobPlan(
           {
-            cwd: fields.cwd,
+            cwd: expandHome(fields.cwd.trim()),
             model: fields.model,
             host,
             objective: fields.objective,
             ...(fields.ref.trim() ? { ref: fields.ref.trim() } : {}),
-            activeTimeLimitMs: minutes * 60_000,
+            activeTimeLimitMs: activeTime.ms,
             maxRepairs: repairs,
           },
           {},
           signal
         )
         if (!mounted.current) return
-        setJobs((previous) =>
-          orderJobs([...previous.filter((item) => item.id !== job.id), job])
-        )
+        replaceJob(job)
         setSelectedId(job.id)
         navigate({ kind: 'detail', id: job.id, tab: 'overview' })
-        setNotice(
-          'Draft saved. Review every command and limit before starting.'
-        )
+        setNotice({
+          text: 'Draft saved. Review every command and limit before starting.',
+          validStatuses: ['draft'],
+        })
       }
     )
   }
@@ -360,24 +527,66 @@ export default function JobPanel({
         const before = readJob(id)
         if (before.status !== 'draft')
           throw new Error('Only a draft task can be edited.')
+        const kept = keptEdit.current?.id === id ? keptEdit.current : undefined
         const beforeDigest = jobSpecDigest(before.spec)
-        await suspendTerminal(async () =>
+        let outcome: Awaited<ReturnType<typeof runInExternalEditor>> | undefined
+        try
         {
-          const outcome = await runInExternalEditor(
-            JSON.stringify(before.spec, null, 2)
-          )
-          if (outcome.text === null || !mounted.current) return
-          const spec = parseJobSpec(JSON.parse(outcome.text) as unknown)
-          await controlJob({ action: 'edit', id, digest: beforeDigest, spec })
-          if (mounted.current)
+          await suspendTerminal(async () =>
           {
-            setAcknowledgedDigest(undefined)
-            setOffset(0)
-            setNotice(
-              'Draft updated. Review the changes and acknowledge host execution again.'
+            outcome = await runInExternalEditor(
+              kept?.text ?? JSON.stringify(before.spec, null, 2)
             )
-          }
-        })
+          })
+        }
+        finally
+        {
+          if (mounted.current) setExternalEditorOpen(false)
+        }
+        if (!outcome) return
+        if (outcome.empty) keptEdit.current = undefined
+        // an unchanged reopened edit retries after a typo/save error, never
+        // after a concurrent-edit conflict
+        const text =
+          outcome.text ??
+          (outcome.empty || kept?.conflict ? null : (kept?.text ?? null))
+        if (text === null || !mounted.current) return
+        const expectedDigest = kept?.digest ?? beforeDigest
+        let response: Awaited<ReturnType<typeof controlJob>>
+        setSavingEdit(true)
+        try
+        {
+          const spec = parseJobSpec(JSON.parse(text) as unknown)
+          response = await controlJob({
+            action: 'edit',
+            id,
+            digest: expectedDigest,
+            spec,
+          })
+        }
+        catch (cause)
+        {
+          keptEdit.current = keepFailedEdit(id, expectedDigest, text)
+          throw new Error(
+            `Not saved; e reopens your edit. ${toErrorMessage(cause)}`,
+            { cause }
+          )
+        }
+        finally
+        {
+          if (mounted.current) setSavingEdit(false)
+        }
+        keptEdit.current = undefined
+        if (mounted.current)
+        {
+          replaceJob(response.job)
+          setAcknowledgedDigest(undefined)
+          setOffset(0)
+          setNotice({
+            text: 'Draft updated. Review the changes and acknowledge host execution again.',
+            validStatuses: ['draft'],
+          })
+        }
       },
       true
     )
@@ -389,7 +598,7 @@ export default function JobPanel({
     if (!current || current.status !== 'draft' || !digest) return
     if (acknowledgedDigestRef.current !== digest)
     {
-      setError(
+      setActionError(
         'Press space to acknowledge that the reviewed commands run on this host, then s to start.'
       )
       return
@@ -399,13 +608,21 @@ export default function JobPanel({
       'Approving this exact draft and queueing the task…',
       async () =>
       {
-        await controlJob({ action: 'start', id, digest, hostShell: true })
+        const response = await controlJob({
+          action: 'start',
+          id,
+          digest,
+          hostShell: true,
+        })
         if (mounted.current)
         {
+          replaceJob(response.job)
           setAcknowledgedDigest(undefined)
-          setNotice(
-            'Task queued. You can close this viewer; execution continues in the background.'
-          )
+          if (!response.job || !canContinueJob(response.job))
+            setNotice({
+              text: 'Task queued. You can close this viewer; execution continues in the background.',
+              validStatuses: ['queued', 'running'],
+            })
         }
       }
     )
@@ -420,13 +637,33 @@ export default function JobPanel({
       'Cancelling the task and awaiting owned processes…',
       async () =>
       {
-        await controlJob({ action: 'cancel', id })
+        const before = readJob(id)
+        if (!canCancelJob(before))
+        {
+          if (mounted.current)
+          {
+            replaceJob(before)
+            navigate({ kind: 'detail', id, tab: 'overview' })
+            setNotice({
+              text: `Task is already ${before.status}; nothing was cancelled.`,
+            })
+          }
+          return
+        }
+        const response = await controlJob({ action: 'cancel', id })
         if (mounted.current)
         {
+          replaceJob(response.job)
           navigate({ kind: 'detail', id, tab: 'overview' })
-          setNotice(
-            'Cancellation requested. The task record shows the settled result.'
-          )
+          const settledOther =
+            response.job &&
+            response.job.status !== 'cancelled' &&
+            !canCancelJob(response.job)
+          setNotice({
+            text: settledOther
+              ? `Task is already ${response.job!.status}; nothing was cancelled.`
+              : 'Cancellation requested. The task record shows the settled result.',
+          })
         }
       }
     )
@@ -440,12 +677,12 @@ export default function JobPanel({
     const { id, instructions, setupResolution, shellResolution } = screen
     if (!instructions.trim())
     {
-      setError('Add continuation instructions before queueing the task.')
+      setActionError('Add continuation instructions before queueing the task.')
       return
     }
     if (current.pendingCommand?.phase === 'setup' && !setupResolution)
     {
-      setError(
+      setActionError(
         'Inspect the unsettled setup command, then choose r to retry it or k to skip it.'
       )
       return
@@ -455,21 +692,21 @@ export default function JobPanel({
       shellResolution !== 'retry'
     )
     {
-      setError(
+      setActionError(
         'Inspect the interrupted verification command, then choose t to authorize rerunning the complete check suite.'
       )
       return
     }
     if (unsettledShellCommands(current).length > 0 && !shellResolution)
     {
-      setError(
+      setActionError(
         'Inspect the unsettled Agent shell commands, then choose c to continue with their effects or t to permit retry.'
       )
       return
     }
     void perform('Queueing explicit continuation…', async () =>
     {
-      await controlJob({
+      const response = await controlJob({
         action: 'resume',
         id,
         instructions,
@@ -478,10 +715,13 @@ export default function JobPanel({
       })
       if (mounted.current)
       {
+        replaceJob(response.job)
         navigate({ kind: 'detail', id, tab: 'overview' })
-        setNotice(
-          'Continuation queued with the existing time and repair budgets.'
-        )
+        if (!response.job || !canContinueJob(response.job))
+          setNotice({
+            text: 'Continuation queued with the existing time and repair budgets.',
+            validStatuses: ['queued', 'running'],
+          })
       }
     })
   }
@@ -491,25 +731,30 @@ export default function JobPanel({
     if (screen.kind === 'list') return []
     if (screen.kind === 'create')
     {
+      const hostedProvider = hostedProviderLabel(screen.fields.model)
       return [
         ...CREATE_FIELDS.map((field, index) =>
         {
+          const selected = index === screen.field
           const value =
             screen.fields[field.key] ||
             (field.key === 'ref'
               ? '(current HEAD; requires a clean checkout)'
               : '(empty)')
-          const line = truncateLine(
-            `${index === screen.field ? '› ' : '  '}${field.label}: ${sanitizeUntrustedText(value).replaceAll('\n', ' ')}`,
+          const label = selected ? chalk.bold(field.label) : field.label
+          return pickedRow(
+            `${label}: ${sanitizeUntrustedLine(value)}`,
+            selected,
             width
           )
-          return index === screen.field ? selectionStyle()(line) : line
         }),
         '',
         ...physicalLines(
           [
             'Set ref to HEAD (or another committed ref) to explicitly use committed files when the source checkout is dirty.',
-            `Planning uses ${sanitizeUntrustedText(host)} and reads the selected commit. It does not execute setup or verification commands.`,
+            hostedProvider
+              ? `Planning sends committed files to the ${hostedProvider} API and reads the selected commit. It does not execute setup or verification commands.`
+              : `Planning uses ${sanitizeUntrustedLine(host)} and reads the selected commit. It does not execute setup or verification commands.`,
           ],
           width
         ),
@@ -518,19 +763,27 @@ export default function JobPanel({
     if (!current) return ['Loading task…']
     if (screen.kind === 'cancel')
       return physicalLines(
-        [
-          style('warning').bold(`Cancel task ${current.id}?`),
-          '',
-          'Cancellation stops this task and waits for its owned process group to terminate. Its worktree, files, and evidence are preserved.',
-          '',
-          'Press y to cancel the task. Escape returns to the viewer and leaves it running.',
-        ],
+        canCancelJob(current)
+          ? [
+              style('warning').bold(`Cancel task ${current.id}?`),
+              '',
+              'Cancellation stops this task and waits for its owned process group to terminate. Its worktree, files, and evidence are preserved.',
+              '',
+              'Press y to cancel the task. Escape returns to the viewer and leaves it running.',
+            ]
+          : [
+              style('muted').bold(
+                `Task ${current.id} is already ${current.status}.`
+              ),
+              '',
+              'It can no longer be cancelled. Press n or Escape to return to the viewer.',
+            ],
         width
       )
     if (screen.kind === 'resume')
       return physicalLines(
         [
-          style('accent').bold(`Continue task ${current.id}`),
+          style('primary').bold(`Continue task ${current.id}`),
           'Consumed time and repair attempts are retained. Review the worktree and command evidence before continuing.',
           '',
           'Additional instructions:',
@@ -539,7 +792,7 @@ export default function JobPanel({
           ...(current.pendingCommand?.phase === 'setup'
             ? [
                 style('warning')('This setup command has no settled result:'),
-                sanitizeUntrustedText(current.pendingCommand.command),
+                revealUntrustedText(current.pendingCommand.command),
                 'r = explicitly retry it; k = skip it after inspecting its effects.',
                 `Setup decision: ${screen.setupResolution ?? '(required)'}`,
               ]
@@ -550,7 +803,7 @@ export default function JobPanel({
                 style('warning')(
                   'These Agent shell commands have no settled result:'
                 ),
-                ...unsettledShellCommands(current).map(sanitizeUntrustedText),
+                ...unsettledShellCommands(current).map(revealUntrustedText),
                 'c = continue with existing effects; t = explicitly permit retry after reconciliation.',
                 `Shell decision: ${screen.shellResolution ?? '(required)'}`,
               ]
@@ -561,7 +814,7 @@ export default function JobPanel({
                 style('warning')(
                   'This verification command has no settled result:'
                 ),
-                sanitizeUntrustedText(current.pendingCommand.command),
+                revealUntrustedText(current.pendingCommand.command),
                 't = authorize rerunning the full check suite after inspecting its effects.',
                 `Check retry decision: ${screen.shellResolution === 'retry' ? 'authorized' : '(required)'}`,
               ]
@@ -576,9 +829,24 @@ export default function JobPanel({
       overviewTime,
       events,
       snapshot,
-      diff
+      diff,
+      presenter,
+      supervisorGone,
+      diffError
     )
-  }, [current, diff, events, host, overviewTime, screen, snapshot, width])
+  }, [
+    current,
+    diff,
+    diffError,
+    events,
+    host,
+    overviewTime,
+    presenter,
+    screen,
+    snapshot,
+    supervisorGone,
+    width,
+  ])
 
   const promptRows = editing ? Math.min(4, Math.max(1, height - 6)) : 0
   const chromeRows =
@@ -595,26 +863,35 @@ export default function JobPanel({
       ? jobs.length
         ? jobs.slice(listStart, listStart + bodyHeight).map((job) =>
           {
-            const line = truncateLine(
-              `${job.id === jobs[selectedIndex]?.id ? '›' : ' '} ${job.id} · ${job.status}${job.phase ? `/${job.phase}` : ''} · ${sanitizeUntrustedText(job.spec.objective).replaceAll('\n', ' ')}`,
+            const selected = job.id === jobs[selectedIndex]?.id
+            const id = selected ? chalk.bold(job.id) : job.id
+            const orphaned =
+              supervisorGone &&
+              (job.status === 'queued' || job.status === 'running')
+            const statusText = orphaned
+              ? `${job.status} (no live supervisor)`
+              : `${job.status}${job.phase ? `/${job.phase}` : ''}`
+            return pickedRow(
+              `${id} · ${statusText} · ${sanitizeUntrustedLine(job.spec.objective)}`,
+              selected,
               width
             )
-            return job.id === jobs[selectedIndex]?.id
-              ? selectionStyle()(line)
-              : line
           })
-        : ['No durable tasks yet. Press n to prepare one.']
+        : [truncateLine('No durable tasks yet. Press n to prepare one.', width)]
       : body.slice(shownOffset, shownOffset + bodyHeight)
 
   useCoralInput(
     (input, key) =>
     {
+      // an earlier key of this read closed the panel or opened the editor;
+      // closing under the editor would drop the edit
+      if (!mounted.current || externalEditorRef.current) return
       if (key.escape || (key.ctrl && input === 'c'))
       {
-        back()
+        if (!savingEditRef.current) back()
         return
       }
-      if (busy) return
+      if (busy || actionActive.current) return
       const screen = screenRef.current
       // an earlier key of this read opened a text field; it is not mounted yet
       if (
@@ -627,14 +904,16 @@ export default function JobPanel({
         0,
         jobs.findIndex((job) => job.id === selectedIdRef.current)
       )
+      const up = key.upArrow || key.pageUp || key.wheelUp
+      const down = key.downArrow || key.pageDown || key.wheelDown
+      const step = key.pageUp || key.pageDown ? bodyHeight : 1
+      const delta = up ? -step : down ? step : 0
       if (screen.kind === 'list')
       {
-        if (key.upArrow || key.downArrow || key.pageUp || key.pageDown)
+        if (delta)
         {
-          const direction = key.upArrow || key.pageUp ? -1 : 1
-          const step = key.pageUp || key.pageDown ? bodyHeight : 1
           const next = Math.min(
-            Math.max(selectedIndex + direction * step, 0),
+            Math.max(selectedIndex + delta, 0),
             jobs.length - 1
           )
           setSelectedId(jobs[next]?.id)
@@ -653,8 +932,8 @@ export default function JobPanel({
               model,
               objective: '',
               ref: '',
-              minutes: '120',
-              repairs: '3',
+              minutes: String(DEFAULT_JOB_ACTIVE_MS / 60_000),
+              repairs: String(DEFAULT_JOB_REPAIRS),
             },
             field: 0,
             editing: false,
@@ -663,11 +942,11 @@ export default function JobPanel({
       }
       if (screen.kind === 'create')
       {
-        if (key.upArrow || key.downArrow)
+        if (delta)
           setScreen({
             ...screen,
             field: Math.min(
-              Math.max(screen.field + (key.upArrow ? -1 : 1), 0),
+              Math.max(screen.field + delta, 0),
               CREATE_FIELDS.length - 1
             ),
           })
@@ -675,46 +954,59 @@ export default function JobPanel({
         else if (input === 'p') create()
         return
       }
-      if (
-        key.upArrow ||
-        key.downArrow ||
-        key.pageUp ||
-        key.pageDown ||
-        key.wheelUp ||
-        key.wheelDown
-      )
+      if (delta)
       {
-        const direction = key.upArrow || key.pageUp || key.wheelUp ? -1 : 1
-        const step = key.pageUp || key.pageDown ? bodyHeight : 1
         const from = Math.min(offsetRef.current, maxOffset)
-        setOffset(Math.min(Math.max(from + direction * step, 0), maxOffset))
+        setOffset(Math.min(Math.max(from + delta, 0), maxOffset))
         return
       }
       if (screen.kind === 'cancel')
       {
-        if (input === 'y') cancel()
+        if (input === 'y' && current && canCancelJob(current)) cancel()
         else if (input === 'n') back()
         return
       }
       if (screen.kind === 'resume')
       {
-        if (input === 'e') setScreen({ ...screen, editing: true })
-        else if (input === 'r' && current?.pendingCommand?.phase === 'setup')
+        if (input === 'e')
+        {
+          setActionError('')
+          setScreen({ ...screen, editing: true })
+        }
+        else if (
+          input === 'r' &&
+          current?.pendingCommand?.phase === 'setup'
+        )
+        {
+          setActionError('')
           setScreen({ ...screen, setupResolution: 'retry' })
-        else if (input === 'k' && current?.pendingCommand?.phase === 'setup')
+        }
+        else if (
+          input === 'k' &&
+          current?.pendingCommand?.phase === 'setup'
+        )
+        {
+          setActionError('')
           setScreen({ ...screen, setupResolution: 'skip' })
+        }
         else if (
           input === 'c' &&
           current &&
           unsettledShellCommands(current).length > 0
         )
+        {
+          setActionError('')
           setScreen({ ...screen, shellResolution: 'continue' })
+        }
         else if (
           input === 't' &&
           ((current && unsettledShellCommands(current).length > 0) ||
             current?.pendingCommand?.phase === 'checks')
         )
+        {
+          setActionError('')
           setScreen({ ...screen, shellResolution: 'retry' })
+        }
         else if (key.return) resume()
         return
       }
@@ -725,8 +1017,18 @@ export default function JobPanel({
           ? Number(input) - 1
           : (index + (key.leftArrow || key.shift ? -1 : 1) + JOB_TABS.length) %
             JOB_TABS.length
-        setScreen({ ...screen, tab: JOB_TABS[next] })
+        const nextTab = JOB_TABS[next]
         setOffset(0)
+        if (nextTab !== screen.tab)
+        {
+          setScreen({ ...screen, tab: nextTab })
+          setPollError('')
+          if (screen.tab === 'diff' || nextTab === 'diff')
+          {
+            setDiff(undefined)
+            setDiffError('')
+          }
+        }
       }
       else if (input === 'g') setOffset(0)
       else if (input === 'G') setOffset(maxOffset)
@@ -734,6 +1036,7 @@ export default function JobPanel({
       else if (input === ' ' && current?.status === 'draft')
       {
         const digest = jobSpecDigest(current.spec)
+        setActionError('')
         setAcknowledgedDigest((acknowledged) =>
           acknowledged === digest ? undefined : digest
         )
@@ -745,7 +1048,7 @@ export default function JobPanel({
         navigate({
           kind: 'resume',
           id: current.id,
-          instructions: '',
+          instructions: current.continuation ?? '',
           editing: true,
         })
     },
@@ -758,28 +1061,21 @@ export default function JobPanel({
       : screen.kind === 'resume'
         ? screen.instructions
         : ''
-  const changeInput = (value: string) =>
+  const changeInput = (value: string, editing = true) =>
   {
     const screen = screenRef.current
-    if (screen.kind === 'create')
+    if (screen.kind === 'create' && screen.editing)
       setScreen({
         ...screen,
         fields: { ...screen.fields, [CREATE_FIELDS[screen.field].key]: value },
+        editing,
       })
-    else if (screen.kind === 'resume')
-      setScreen({ ...screen, instructions: value })
+    else if (screen.kind === 'resume' && screen.editing)
+      setScreen({ ...screen, instructions: value, editing })
   }
   const submitInput = (value: string) =>
   {
-    const screen = screenRef.current
-    if (screen.kind === 'create')
-      setScreen({
-        ...screen,
-        fields: { ...screen.fields, [CREATE_FIELDS[screen.field].key]: value },
-        editing: false,
-      })
-    else if (screen.kind === 'resume')
-      setScreen({ ...screen, instructions: value, editing: false })
+    changeInput(value, false)
   }
   // PromptInput applies the returned text itself; null leaves the draft as-is
   const editInput = async (draft: string): Promise<string | null> =>
@@ -804,12 +1100,14 @@ export default function JobPanel({
       ? `Durable coding tasks · ${jobs.length}`
       : screen.kind === 'create'
         ? 'Prepare a durable coding task'
-        : `${detailId} · ${current?.status ?? 'loading'}${current?.phase ? ` · ${current.phase}` : ''}`
+        : `${detailId} · ${current?.status ?? 'loading'}${currentOrphaned ? ' (no live supervisor)' : current?.phase ? ` · ${current.phase}` : ''}`
+  // w/o color nothing else sets the selected tab apart
+  const selected = chalk.level === 0 ? '› ' : ''
   const tabs =
     screen.kind === 'detail'
       ? JOB_TABS.map((name, index) =>
           name === screen.tab
-            ? style('accent').bold(`${index + 1} ${name}`)
+            ? style('primary').bold(`${selected}${index + 1} ${name}`)
             : style('muted')(`${index + 1} ${name}`)
         ).join('  ')
       : style('muted')(
@@ -822,12 +1120,22 @@ export default function JobPanel({
       : screen.kind === 'create'
         ? '↑↓ field · enter edit · p propose plan · esc back'
         : screen.kind === 'cancel'
-          ? 'y cancel task · n / esc return'
+          ? cancelable
+            ? 'y cancel task · n / esc return'
+            : 'n / esc return'
           : screen.kind === 'resume'
             ? `e edit ·${current?.pendingCommand?.phase === 'setup' ? ' r retry setup / k skip ·' : ''}${current && unsettledShellCommands(current).length > 0 ? ' c accept effects / t permit retry ·' : ''}${current?.pendingCommand?.phase === 'checks' ? ' t retry checks ·' : ''} enter continue · ↑↓ scroll · esc back`
             : current?.status === 'draft'
               ? 'e edit JSON · space acknowledge · s start · c cancel · tab view · ↑↓ scroll · esc back'
               : `tab view · ↑↓ / pgup pgdn scroll · g/G top/end${current && canCancelJob(current) ? ' · c cancel' : ''}${current?.approval && canContinueJob(current) ? ' · r continue' : ''} · esc back`
+  const shownError = actionError || pollError
+  const shownNotice =
+    notice &&
+    (!notice.validStatuses ||
+      !current ||
+      notice.validStatuses.includes(current.status))
+      ? notice.text
+      : ''
   return (
     <Box flexDirection="column" height={height} overflowY="hidden">
       <LineList
@@ -852,11 +1160,14 @@ export default function JobPanel({
             maxHeight={promptRows}
             allocatedHeight={promptRows}
             focus={active && !busy}
+            contentOrigin={
+              origin && { x: origin.x, y: origin.y + 2 + bodyHeight }
+            }
             completionCommands={EMPTY_COMPLETIONS}
             onChange={changeInput}
             onSubmit={submitInput}
-            onEscape={back}
-            onInterrupt={close}
+            onEscape={submitInput}
+            onInterrupt={submitInput}
             onPageUp={NO_ACTION}
             onPageDown={NO_ACTION}
             onJumpTop={NO_ACTION}
@@ -890,11 +1201,11 @@ export default function JobPanel({
           truncateLine(
             busy
               ? style('accent')(busy)
-              : error
-                ? style('error')(sanitizeUntrustedText(error))
+              : shownError
+                ? style('error')(sanitizeUntrustedLine(shownError))
                 : style('muted')(
-                    sanitizeUntrustedText(
-                      notice ||
+                    sanitizeUntrustedLine(
+                      shownNotice ||
                         (screen.kind === 'detail'
                           ? `${shownOffset + 1}-${Math.min(shownOffset + bodyHeight, body.length)} / ${body.length} rows`
                           : unreadable > 0
@@ -907,9 +1218,11 @@ export default function JobPanel({
           style('muted')(truncateLine(hint, width)),
           style('muted')(
             truncateLine(
-              busy
-                ? 'esc closes the viewer; accepted background work keeps running'
-                : 'Task controls do not change the current chat session.',
+              savingEdit
+                ? 'saving your edit; esc works again once it is saved'
+                : busy
+                  ? 'esc closes the viewer; accepted background work keeps running'
+                  : 'Task controls do not change the current chat session.',
               width
             )
           ),

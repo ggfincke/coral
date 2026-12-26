@@ -5,6 +5,7 @@ export const ATTACHMENT_SKIP_REASONS = [
   'not found',
   'too large',
   'binary',
+  'directory',
   'unreadable',
   'outside workspace',
   'over budget',

@@ -1,9 +1,12 @@
 // src/tui/session/agent-session.ts
 // construct primary Agents, bridge persisted sessions, & generate titles
 
+import { createHash } from 'node:crypto'
+import { SessionPersistenceError } from '../../session/errors.js'
 import { isSessionDirectory } from '../../session/resume.js'
 import { Agent } from '../../agent/agent.js'
 import type { AgentInferenceClient } from '../../agent/inference-client.js'
+import { isPruneMarker } from '../../agent/state/compaction.js'
 import { AgentTodoState } from '../../agent/state/todos.js'
 import { SessionCostTracker } from '../../agent/session-cost.js'
 import type { McpConfigResolution } from '../../config/mcp.js'
@@ -11,6 +14,7 @@ import type { McpMode } from '../../mcp/types.js'
 import {
   createSession,
   derivedSessionTitle,
+  findSessionFile,
   loadSession,
   saveSession,
 } from '../../session/store.js'
@@ -18,9 +22,11 @@ import {
   isValidSessionId,
   type SessionData,
   type SessionMeta,
+  type SessionMetaHint,
 } from '../../session/types.js'
 import { discoverSkills, loadUserInstructions } from '../../skills/discover.js'
 import type { OllamaMessage } from '../../types/inference.js'
+import { syntheticKindOf } from '../../types/synthetic-messages.js'
 import { findUserTurnStarts, type UndoTurn } from '../../types/undo.js'
 import { toErrorMessage } from '../../utils/errors.js'
 import { ellipsize } from '../../utils/ellipsize.js'
@@ -91,57 +97,117 @@ export function buildPrimaryAgent(options: PrimaryAgentOptions): Agent
       lastCompactedAt: options.restored.meta.lastCompactedAt,
     })
     agent.restoreUndoStack(options.restored.undo, options.restored.redo)
+    savedStates.set(agent, {
+      id: options.restored.meta.id,
+      print: statePrint(captureSessionState(agent)),
+      settled: true,
+    })
   }
   return agent
 }
 
+type AgentSessionState = ReturnType<typeof captureSessionState>
+
+function captureSessionState(agent: Agent)
+{
+  return {
+    model: agent.getModel(),
+    cwd: agent.getCwd(),
+    messages: agent.getMessages(),
+    todos: agent.getTodos(),
+    ...agent.exportUndoStateForPersistence(),
+    sessionCost: agent.getSessionCost(),
+    compactionCount: agent.getCompactionCount(),
+    lastCompactedAt: agent.getLastCompactedAt() ?? undefined,
+  }
+}
+
+// what each Agent last loaded or saved, so an idle one never rewrites its file;
+// settled is false for mid-turn checkpoints so turn completion still runs once
+const savedStates = new WeakMap<
+  Agent,
+  { id: string; print: string; settled: boolean }
+>()
+
+// the system message follows project files, so a change there is no new work
+function statePrint(state: AgentSessionState): string
+{
+  const messages = state.messages.filter(({ role }) => role !== 'system')
+  return createHash('sha256')
+    .update(JSON.stringify({ ...state, messages }))
+    .digest('hex')
+}
+
+export interface PersistAgentSessionOptions
+{
+  checkpoint?: boolean
+  isGeneratedTitle?: (sessionId: string, title: string) => boolean
+  onTitleReset?: (sessionId: string) => void
+}
+
+// drop an auto-assigned title when undoing back to an empty session so the
+// next prompt can name it; explicit /rename & (fork) titles stay put
+function shouldDropEmptyTitle(
+  state: AgentSessionState,
+  target: SessionMeta,
+  isGeneratedTitle?: (sessionId: string, title: string) => boolean
+): boolean
+{
+  if (state.messages.some((message) => message.role === 'user')) return false
+  if (state.redo.length === 0) return false
+  if (target.title === derivedSessionTitle([])) return false
+  if (isGeneratedTitle?.(target.id, target.title)) return true
+  const undoneFirst = state.redo.at(-1)
+  return (
+    undoneFirst !== undefined &&
+    target.title === derivedSessionTitle(undoneFirst.messages)
+  )
+}
+
+// save the conversation unless it is the one already on disk. returns the
+// session it is bound to now, which is a new one if the file was changed
+// elsewhere, or null after reporting a failure
 export function persistAgentSession(
   agent: Agent,
   target: SessionMeta | null,
-  onError?: (error: unknown) => void
+  onError?: (error: unknown) => void,
+  onNotice?: (notice: string) => void,
+  options?: PersistAgentSessionOptions
 ): SessionMeta | null
 {
   try
   {
-    const messages = agent.getMessages()
-    const model = agent.getModel()
-    const cwd = agent.getCwd()
-    const todos = agent.getTodos()
-    const { undo, redo } = agent.exportUndoStateForPersistence()
-    const metaHint = {
-      compactionCount: agent.getCompactionCount(),
-      lastCompactedAt: agent.getLastCompactedAt() ?? undefined,
-      ...(target
-        ? {
-            createdAt: target.createdAt,
-            title: target.title,
-          }
-        : {}),
+    const checkpoint = options?.checkpoint === true
+    const state = captureSessionState(agent)
+    const print = statePrint(state)
+    const known = savedStates.get(agent)
+    if (
+      target &&
+      known?.id === target.id &&
+      known.print === print &&
+      (checkpoint || known.settled) &&
+      findSessionFile(target.id)
+    )
+      return target
+    const resetTitle =
+      !checkpoint &&
+      target !== null &&
+      shouldDropEmptyTitle(state, target, options?.isGeneratedTitle)
+    const saveTarget =
+      target && resetTitle
+        ? { ...target, title: derivedSessionTitle([]) }
+        : target
+    const noticeCallback = checkpoint ? undefined : onNotice
+    const saved = saveTarget
+      ? saveOrCopySession(state, saveTarget, noticeCallback)
+      : createFromState(state, undefined, noticeCallback)
+    savedStates.set(agent, { id: saved.id, print, settled: !checkpoint })
+    if (resetTitle && target)
+    {
+      options?.onTitleReset?.(target.id)
+      if (saved.id !== target.id) options?.onTitleReset?.(saved.id)
     }
-
-    return target
-      ? saveSession(
-          target.id,
-          model,
-          cwd,
-          messages,
-          metaHint,
-          todos,
-          undo,
-          redo,
-          agent.getSessionCost()
-        )
-      : createSession(
-          model,
-          cwd,
-          messages,
-          todos,
-          undo,
-          redo,
-          undefined,
-          metaHint,
-          agent.getSessionCost()
-        )
+    return saved
   }
   catch (error)
   {
@@ -151,9 +217,100 @@ export function persistAgentSession(
   }
 }
 
+// both sides keep their turns when another process saved this session since:
+// the file stays as it is & this conversation goes on under a new id
+function saveOrCopySession(
+  state: AgentSessionState,
+  target: SessionMeta,
+  onNotice?: (notice: string) => void
+): SessionMeta
+{
+  try
+  {
+    return saveSession(
+      target.id,
+      state.model,
+      state.cwd,
+      state.messages,
+      {
+        createdAt: target.createdAt,
+        title: target.title,
+        compactionCount: state.compactionCount,
+        lastCompactedAt: state.lastCompactedAt,
+      },
+      state.todos,
+      state.undo,
+      state.redo,
+      state.sessionCost,
+      target.updatedAt,
+      onNotice
+    )
+  }
+  catch (error)
+  {
+    if (
+      error instanceof SessionPersistenceError &&
+      error.code === 'session_changed'
+    )
+      return createFromState(state, target.title, onNotice)
+    throw error
+  }
+}
+
+function createFromState(
+  state: AgentSessionState,
+  title?: string,
+  onNotice?: (notice: string) => void
+): SessionMeta
+{
+  return createSession(
+    state.model,
+    state.cwd,
+    state.messages,
+    state.todos,
+    state.undo,
+    state.redo,
+    title,
+    state,
+    state.sessionCost,
+    onNotice
+  )
+}
+
 export type ForkSessionResult =
   | { status: 'forked'; parentId: string; childId: string }
   | { status: 'error'; message: string; childId?: string }
+
+// carry compaction metrics onto a fork only when the kept prefix still holds a
+// frozen handoff, an in-turn summary, or pruned content from the parent
+function forkCompactionMetrics(
+  agent: Agent,
+  prefix: readonly OllamaMessage[]
+): Pick<SessionMetaHint, 'compactionCount' | 'lastCompactedAt'>
+{
+  const count = agent.getCompactionCount()
+  if (count === 0 || prefix.length <= 1)
+  {
+    return { compactionCount: 0, lastCompactedAt: undefined }
+  }
+  const hasCompactedPrefix =
+    agent.getFrozenPrefix().summaryBlocks > 0 ||
+    prefix.some(
+      (message) =>
+        (message.role === 'tool' && isPruneMarker(message.content)) ||
+        (message.role === 'assistant' &&
+          message.content === '[reasoning pruned]') ||
+        syntheticKindOf(message) === 'summary'
+    )
+  if (!hasCompactedPrefix)
+  {
+    return { compactionCount: 0, lastCompactedAt: undefined }
+  }
+  return {
+    compactionCount: count,
+    lastCompactedAt: agent.getLastCompactedAt() ?? undefined,
+  }
+}
 
 // persist the whole parent before creating a separate conversation-only child
 export function forkAgentSession(
@@ -201,11 +358,7 @@ export function forkAgentSession(
       [],
       [],
       `${parent.title} (fork)`,
-      // the prefix keeps the parent's handoffs, so it keeps their metrics too
-      {
-        compactionCount: agent.getCompactionCount(),
-        lastCompactedAt: agent.getLastCompactedAt() ?? undefined,
-      },
+      forkCompactionMetrics(agent, prefix),
       sessionCost
     )
     childId = meta.id
@@ -316,9 +469,8 @@ export async function requestSessionTitle(
             content: `User: ${exchange.user}\n\nAssistant: ${exchange.assistant}`,
           },
         ],
-        // a title is a few words; bound decode regardless of model verbosity
-        num_predict: 32,
-        // local thinking would spend that whole budget before any visible title
+        // a title is a few words, but a model that thinks anyway needs the room
+        num_predict: 512,
         think: false,
         // reuse the session pin & shift mode so this request does not reload the runner
         num_ctx: numCtx,
@@ -329,6 +481,12 @@ export async function requestSessionTitle(
     {
       if (signal?.aborted) return null
       text += chunk.message.content ?? ''
+      // a cut title is worse than the first prompt it would replace
+      if (
+        chunk.done_reason === 'length' ||
+        chunk.done_reason === 'context_length'
+      )
+        return null
     }
   }
   catch
@@ -353,6 +511,7 @@ export interface SessionTitleGeneratorDependencies
 export class SessionTitleGenerator
 {
   private readonly attempted = new Set<string>()
+  private readonly generated = new Map<string, string>()
   private readonly pending = new Map<AbortController, Promise<void>>()
 
   constructor(
@@ -363,6 +522,24 @@ export class SessionTitleGenerator
   hasAttempted(sessionId: string): boolean
   {
     return this.attempted.has(sessionId)
+  }
+
+  isGeneratedTitle(sessionId: string, title: string): boolean
+  {
+    return this.generated.get(sessionId) === title
+  }
+
+  // drop recorded title state when an undone first turn clears the title
+  reset(sessionId: string): void
+  {
+    this.attempted.delete(sessionId)
+    this.generated.delete(sessionId)
+  }
+
+  // explicit /rename supersedes any generated title for this session
+  markRenamed(sessionId: string): void
+  {
+    this.generated.delete(sessionId)
   }
 
   // foreground work and shutdown retire the optional background inference
@@ -376,7 +553,6 @@ export class SessionTitleGenerator
   offer(
     meta: SessionMeta,
     model: string,
-    signal?: AbortSignal,
     numCtx?: number,
     client = this.dependencies.client
   ): void
@@ -401,24 +577,22 @@ export class SessionTitleGenerator
     const sampledTitle = stored.meta.title
     void this.cancel()
     const controller = new AbortController()
-    const titleSignal = signal
-      ? AbortSignal.any([signal, controller.signal])
-      : controller.signal
     const task = requestSessionTitle(
       client,
       model,
       exchange,
-      titleSignal,
+      controller.signal,
       numCtx
     )
       .then((title) =>
       {
-        if (!title || titleSignal.aborted) return
+        if (!title || controller.signal.aborted) return
         // re-check right before applying: renames mid-flight always win
         const current = loadSession(meta.id)
         if (!current || current.meta.title !== sampledTitle) return
         if (!this.dependencies.isActiveSession(meta.id)) return
         this.dependencies.applyTitle(meta.id, title)
+        this.generated.set(meta.id, title)
       })
       .catch(() =>
       {

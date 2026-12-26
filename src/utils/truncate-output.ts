@@ -1,6 +1,12 @@
 // src/utils/truncate-output.ts
 // shared output truncation: item-count caps and char-budget line-boundary cuts
 
+import { truncationGuidance } from '../types/tool-result.js'
+import {
+  trimLeadingLowSurrogate,
+  trimTrailingHighSurrogate,
+} from './ellipsize.js'
+
 /**
  * Keeps the first `maxItems` non-empty lines of streamed text and counts the
  * rest, so a huge stream costs only the page it shows. Once a line would push
@@ -36,7 +42,7 @@ export class ItemPage
     }
   }
 
-  // the page as `truncateOutput` formats it, with a Showing-N-of-M note
+  // format retained lines, with a Showing-N-of-M note when any were omitted
   finish(): string
   {
     this.endLine()
@@ -79,23 +85,15 @@ export class ItemPage
   }
 }
 
-// truncate newline-delimited output to a max number of non-empty lines/items
-export function truncateOutput(
-  raw: string,
-  maxItems: number,
-  label: string
+// shared marker after a head-truncated tool or MCP result
+export function truncationFooter(
+  omitted: number,
+  total: number,
+  guidance: string | null = truncationGuidance()
 ): string
 {
-  return new ItemPage(maxItems, label).append(raw).finish()
-}
-
-// shared marker after a head-truncated tool or MCP result
-export function truncationFooter(omitted: number, total: number): string
-{
-  return (
-    `[output truncated: ${omitted} of ${total} chars omitted` +
-    ` — narrow the scope (e.g. diff a specific path) to see the rest]`
-  )
+  const base = `[output truncated: ${omitted} of ${total} chars omitted`
+  return guidance ? `${base} — ${guidance}]` : `${base}]`
 }
 
 interface LineBoundaryTruncation
@@ -105,8 +103,11 @@ interface LineBoundaryTruncation
   truncated: boolean
 }
 
-// head-truncate to a char budget, backing off to the last line boundary so a
-// half-line is never emitted
+// a line break earlier than this share of the budget is too far back to cut at
+const MIN_LINE_CUT_SHARE = 0.75
+
+// head-truncate to a char budget, backing off to the last line boundary unless
+// one very long line would cost more than a quarter of the budget
 export function truncateToLineBoundary(
   text: string,
   maxChars: number
@@ -119,13 +120,16 @@ export function truncateToLineBoundary(
 
   const slice = text.slice(0, maxChars)
   const lastNewline = slice.lastIndexOf('\n')
-  const head = lastNewline > 0 ? slice.slice(0, lastNewline) : slice
+  const head =
+    lastNewline > 0 && lastNewline >= maxChars * MIN_LINE_CUT_SHARE
+      ? slice.slice(0, lastNewline)
+      : trimTrailingHighSurrogate(slice)
   return { head, omitted: text.length - head.length, truncated: true }
 }
 
 // keep a bounded head+tail of oversized output for in-memory display; the
 // middle is genuinely gone (mirrors the session persistence ceiling's spirit)
-export interface BoundedOutput
+interface BoundedOutput
 {
   text: string
   omittedChars: number
@@ -147,12 +151,14 @@ export function capStoredOutput(
 
   const headChars = Math.floor(maxChars * 0.6)
   const tailChars = maxChars - headChars
-  const omittedChars = text.length - maxChars
+  const head = trimTrailingHighSurrogate(text.slice(0, headChars))
+  const tail =
+    tailChars > 0
+      ? trimLeadingLowSurrogate(text.slice(text.length - tailChars))
+      : ''
+  const omittedChars = text.length - head.length - tail.length
   return {
-    text:
-      text.slice(0, headChars) +
-      `\n…[${omittedChars} chars not retained]…\n` +
-      text.slice(text.length - tailChars),
+    text: `${head}\n…[${omittedChars} chars not retained]…\n${tail}`,
     omittedChars,
   }
 }

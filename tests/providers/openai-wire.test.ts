@@ -7,6 +7,7 @@ import type { Response } from 'openai/resources/responses/responses'
 import {
   finalChunkFrom,
   toOpenAIInput,
+  toOpenAIRequest,
 } from '../../src/providers/openai/wire.js'
 import {
   MALFORMED_TOOL_ARGUMENTS_KEY,
@@ -46,6 +47,17 @@ function history(stateModel: string): ModelRequestMessage[]
     { role: 'system', content: '## Git Context' },
   ]
 }
+
+test('OpenAI requests encrypted reasoning without storage at the selected effort', () =>
+{
+  const request = toOpenAIRequest(
+    { model: MODEL, messages: history(MODEL), effort: 'medium' },
+    'high'
+  )
+  assert.equal(request.store, false)
+  assert.deepEqual(request.include, ['reasoning.encrypted_content'])
+  assert.equal(request.reasoning?.effort, 'medium')
+})
 
 test('reasoning replays before its call and outputs pair by call_id', () =>
 {

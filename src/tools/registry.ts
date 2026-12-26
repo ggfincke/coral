@@ -50,7 +50,7 @@ export const allTools: readonly Tool[] = Object.freeze([
 
 assertBuiltInToolsRegistered(allTools)
 
-const builtInCatalog = new ToolCatalog({ trustedTools: allTools })
+export const builtInCatalog = new ToolCatalog({ trustedTools: allTools })
 
 // expose a read-only subset to research subagents so they cannot mutate state or
 // recurse

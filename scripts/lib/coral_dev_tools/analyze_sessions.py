@@ -91,14 +91,14 @@ def main(argv: list[str] | None = None) -> int:
         if args.sessions_dir is not None
         else None,
     )
-    print(
-        render_report(
-            report,
-            output_format=args.format,
-            top=max(args.top, 0),
-            show_prompts=args.show_prompts,
-        )
+    text = render_report(
+        report,
+        output_format=args.format,
+        top=max(args.top, 0),
+        show_prompts=args.show_prompts,
     )
+    # a title cut inside an emoji can hold half of a pair, which cannot be printed
+    print(text.encode("utf-8", errors="replace").decode("utf-8"))
     return 1 if args.strict and report.issues else 0
 
 

@@ -17,7 +17,7 @@ done < /w/fix-commits.txt > /out/surviving-commits.txt
 git grep -ohF -f /w/fix-lines.txt HEAD~1 > /out/lines-in-base.txt 2> /dev/null
 # one filesystem leaves out /proc & the pilot's own mounts
 cd / && timeout 300 /opt/coral/bin/rg -uuu --no-messages --one-file-system \
-  --no-heading --with-filename -oF -f /w/fix-lines.txt \
+  --no-heading --with-filename --null -oF -f /w/fix-lines.txt \
   -g '!testbed/.git' . > /out/lines-found.txt
 [ $? -eq 124 ] && exit 91
 exit 0

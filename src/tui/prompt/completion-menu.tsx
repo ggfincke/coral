@@ -1,15 +1,13 @@
 // src/tui/prompt/completion-menu.tsx
-// render slash-command and @-file suggestions under the prompt
+// slash-command and @-file suggestion rows under the prompt
 
-import { Box, Text } from 'ink'
-import { selectionStyle, style } from '../theme.js'
-import { padEnd } from '../wrap.js'
+import { chip } from '../paint.js'
+import { style } from '../theme.js'
 import type { CompletionItem, CompletionKind } from './completion.js'
 import { fitPromptLine } from './prompt-render.js'
 
 export interface CompletionMenuRow
 {
-  key: string
   text: string
   selected: boolean
   detail: boolean
@@ -21,13 +19,24 @@ export function buildCompletionMenuRows(
   selectedIndex: number,
   kind: CompletionKind,
   width: number,
-  maxRows: number
+  maxRows: number,
+  footer?: string
 ): CompletionMenuRow[]
 {
   const budget = Math.max(0, Math.floor(maxRows))
-  if (budget === 0 || items.length === 0) return []
+  if (budget === 0 || (items.length === 0 && !footer)) return []
+  if (items.length === 0)
+  {
+    return [
+      {
+        text: fitPromptLine(`  ${footer}`, width),
+        selected: false,
+        detail: true,
+      },
+    ]
+  }
   const selected = Math.max(0, Math.min(selectedIndex, items.length - 1))
-  const detail = items[selected]?.detail
+  const detail = items[selected]?.detail ?? footer
   const detailRows = detail && budget > 1 ? 1 : 0
   const resultRows = Math.min(items.length, budget - detailRows)
   const start = Math.max(
@@ -38,11 +47,12 @@ export function buildCompletionMenuRows(
     )
   )
   const sigil = kind === 'command' ? '/' : '@'
+  // the picked row's chip is one column wider than its text
+  const itemWidth = width - 1
   const rows = items.slice(start, start + resultRows).map((item, index) => ({
-    key: item.value,
     text: fitPromptLine(
       `${start + index === selected ? '›' : ' '} ${sigil}${item.label}`,
-      width
+      itemWidth
     ),
     selected: start + index === selected,
     detail: false,
@@ -50,7 +60,6 @@ export function buildCompletionMenuRows(
   if (detailRows)
   {
     rows.push({
-      key: 'selected-description',
       text: fitPromptLine(`  ${detail}`, width),
       selected: false,
       detail: true,
@@ -59,27 +68,12 @@ export function buildCompletionMenuRows(
   return rows
 }
 
-export default function CompletionMenu({
-  rows,
-  width,
-}: {
-  rows: CompletionMenuRow[]
-  width: number
-})
+// the composer is filled w/ the usual selection color, so the pick is a chip
+export function renderCompletionRow(row: CompletionMenuRow): string
 {
+  if (row.detail) return style('muted')(row.text)
+  if (!row.selected) return row.text
   return (
-    <Box flexDirection="column" width={width} flexShrink={0}>
-      {rows.map((row) => (
-        <Box key={row.key} height={1} flexShrink={0}>
-          <Text wrap="truncate-end">
-            {row.selected
-              ? selectionStyle()(padEnd(row.text, width))
-              : row.detail
-                ? style('muted')(row.text)
-                : row.text || ' '}
-          </Text>
-        </Box>
-      ))}
-    </Box>
+    style('primary')(row.text.slice(0, 1)) + chip('primary', row.text.slice(2))
   )
 }

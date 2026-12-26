@@ -11,7 +11,10 @@ import {
 import type { RequestBudgetBreakdown } from '../../../src/agent/request/budget.js'
 import type { CompactionConfig } from '../../../src/agent/state/compaction.js'
 import { ConversationState } from '../../../src/agent/state/conversation.js'
-import type { OllamaMessage } from '../../../src/types/inference.js'
+import type {
+  ChatRequest,
+  OllamaMessage,
+} from '../../../src/types/inference.js'
 
 const RUNTIME = {
   model: 'test-model',
@@ -25,8 +28,10 @@ const SMALL: CompactionConfig = {
   minMessagesForCompaction: 4,
 }
 
+type SummaryReply = string | { content: string; done_reason?: string }
+
 // what each summary request does, in order; the last one repeats
-type SummaryStep = (run: Run) => string
+type SummaryStep = (run: Run) => SummaryReply
 
 interface Run
 {
@@ -34,6 +39,7 @@ interface Run
   coordinator: CompactionCoordinator
   controller: AbortController
   log: string[]
+  requests: ChatRequest[]
   callbacks: CompactionCallbacks
 }
 
@@ -47,6 +53,10 @@ const abort: SummaryStep = ({ controller }) =>
   controller.abort()
   return 'partial'
 }
+const cutAtLimit: SummaryStep = () => ({
+  content: 'partial summary',
+  done_reason: 'length',
+})
 
 // hosted clients end the stream w/o an error once cancelled
 const abortAfterText: SummaryStep = () => 'partial'
@@ -55,14 +65,21 @@ function setUp(steps: SummaryStep[], config?: CompactionConfig): Run
 {
   const state = new ConversationState('system')
   const log: string[] = []
-  let requests = 0
+  const requests: ChatRequest[] = []
   const client = {
-    async *chatStream()
+    async *chatStream(request: ChatRequest)
     {
-      const step = steps[Math.min(requests, steps.length - 1)]!
-      requests++
-      const content = step(run)
-      yield { message: { role: 'assistant', content }, done: true }
+      const step = steps[Math.min(requests.length, steps.length - 1)]!
+      requests.push(request)
+      const reply = step(run)
+      const content = typeof reply === 'string' ? reply : reply.content
+      const done_reason =
+        typeof reply === 'string' ? undefined : reply.done_reason
+      yield {
+        message: { role: 'assistant', content },
+        done: true,
+        ...(done_reason !== undefined ? { done_reason } : {}),
+      }
       if (step === abortAfterText) run.controller.abort()
     },
   } as unknown as AgentInferenceClient
@@ -71,6 +88,7 @@ function setUp(steps: SummaryStep[], config?: CompactionConfig): Run
     coordinator: new CompactionCoordinator(state, client, config),
     controller: new AbortController(),
     log,
+    requests,
     callbacks: {
       onStart: () => log.push('start'),
       onResult: (result) => log.push(result.type),
@@ -135,33 +153,73 @@ async function hardFit(steps: SummaryStep[]): Promise<Run>
 
 describe('compaction lifecycle', () =>
 {
-  const automatic: Array<[string, SummaryStep, string[]]> = [
-    ['success', summarize, ['start', 'summarized', 'completed']],
-    ['failure', fail, ['start', 'failed: The summary request failed']],
-    ['abort', abort, ['start', 'cancelled']],
-    ['abort after partial text', abortAfterText, ['start', 'cancelled']],
-    [
-      'history changed meanwhile',
-      ({ state }) =>
+  const automatic: Array<{
+    name: string
+    step: SummaryStep
+    expected: string[]
+    keepHistory?: boolean
+  }> = [
+    {
+      name: 'success',
+      step: summarize,
+      expected: ['start', 'summarized', 'completed'],
+    },
+    {
+      name: 'failure',
+      step: fail,
+      expected: ['start', 'failed: The summary request failed'],
+      keepHistory: true,
+    },
+    {
+      name: 'abort',
+      step: abort,
+      expected: ['start', 'cancelled'],
+      keepHistory: true,
+    },
+    {
+      name: 'abort after partial text',
+      step: abortAfterText,
+      expected: ['start', 'cancelled'],
+      keepHistory: true,
+    },
+    {
+      name: 'cut at the output limit',
+      step: cutAtLimit,
+      expected: [
+        'start',
+        'failed: The summary response reached its output token limit and was truncated',
+      ],
+      keepHistory: true,
+    },
+    {
+      name: 'history changed meanwhile',
+      step: ({ state }) =>
       {
         state.appendMessage({ role: 'user', content: 'late message' })
         return 'summary'
       },
-      ['start', 'failed: The conversation changed during compaction'],
-    ],
+      expected: ['start', 'failed: The conversation changed during compaction'],
+    },
   ]
-  for (const [name, step, expected] of automatic)
+  for (const { name, step, expected, keepHistory } of automatic)
   {
     test(`automatic: ${name}`, async () =>
     {
       const run = setUp([step], SMALL)
       run.state.restoreMessages(turns(4, 1_000))
+      const before = structuredClone(run.state.getMessages())
       await run.coordinator.compactIfNeeded({
         runtime: RUNTIME,
         signal: run.controller.signal,
         callbacks: run.callbacks,
       })
       assert.deepEqual(run.log, expected)
+      assert.ok(run.requests.length > 0)
+      for (const request of run.requests)
+      {
+        assert.equal(request.strictContext, true)
+      }
+      if (keepHistory) assert.deepEqual(run.state.getMessages(), before)
     })
   }
 
@@ -201,7 +259,13 @@ describe('compaction lifecycle', () =>
   {
     test(`hard fit: ${name}`, async () =>
     {
-      assert.deepEqual((await hardFit(steps)).log, expected)
+      const run = await hardFit(steps)
+      assert.deepEqual(run.log, expected)
+      assert.ok(run.requests.length > 0)
+      for (const request of run.requests)
+      {
+        assert.equal(request.strictContext, true)
+      }
     })
   }
 })

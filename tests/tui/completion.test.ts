@@ -104,8 +104,9 @@ test('project file suggestions use picker policy instead of retrieval caps', asy
   await writeFile(join(dir, 'assets', 'logo.png'), 'not suggested', 'utf-8')
   await writeFile(join(dir, 'src', 'large.ts'), 'x'.repeat(600 * 1024), 'utf-8')
 
-  const files = await collectProjectFileSuggestions(dir)
+  const { files, truncated } = await collectProjectFileSuggestions(dir)
 
+  assert.equal(truncated, false)
   assert.ok(files.includes('src/large.ts'))
   assert.ok(!files.includes('assets/logo.png'))
 })

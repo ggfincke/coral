@@ -1,47 +1,41 @@
 // src/tui/transcript/restored-blocks.ts
 // rebuild transcript blocks from saved messages
 
-import { FROZEN_SUMMARY_MARKER } from '../../agent/state/compaction.js'
+import type { ToolCallPresentation } from '../../tools/tool.js'
 import type { OllamaMessage } from '../../types/inference.js'
+import {
+  findSyntheticMessages,
+  TURN_SUMMARY_DISPLAY,
+} from '../../types/synthetic-messages.js'
 import { parseStoredToolResult } from '../../types/tool-result.js'
 import { findUserTurnStarts, type UndoTurn } from '../../types/undo.js'
 import { capStoredOutput } from '../../utils/truncate-output.js'
 import type { OutputBlock, ToolCallBlock } from './types.js'
 import { formatMentionNotice } from '../prompt/mentions.js'
 
+// the active Agent, which labels a saved call the way it labels a live one
+export interface ToolCallPresenter
+{
+  presentToolCall: (
+    name: string,
+    args: Record<string, unknown>
+  ) => ToolCallPresentation | undefined
+}
+
 // the live transcript shows a compaction as a notice, never the handoff text
 const COMPACTED_CONTEXT_NOTICE = 'Earlier context compacted into a summary'
 
-// compaction handoffs live only in the leading frozen prefix, so a typed
-// prompt that happens to start w/ the marker later on stays a prompt
-export function findCompactionHandoffs(
-  messages: readonly OllamaMessage[]
-): Set<number>
-{
-  const handoffs = new Set<number>()
-  for (const [index, message] of messages.entries())
-  {
-    if (message.role === 'system') continue
-    if (
-      message.role !== 'user' ||
-      !message.content.startsWith(FROZEN_SUMMARY_MARKER)
-    )
-      break
-    handoffs.add(index)
-  }
-  return handoffs
-}
-
-// undo provenance hides internal corrective prompts the live view never
-// showed; turns older than the undo window keep the role-based view
+// summaries show as the notice the live view gave them, corrective prompts not
+// at all; findUserTurnStarts says which user messages were typed
 export function buildRestoredBlocks(
   messages: readonly OllamaMessage[],
-  undo: readonly UndoTurn[] = []
+  undo: readonly UndoTurn[] = [],
+  presenter?: ToolCallPresenter
 ): OutputBlock[]
 {
   const restoredBlocks: OutputBlock[] = []
   const turnStarts = new Set(findUserTurnStarts(messages, undo))
-  const handoffs = findCompactionHandoffs(messages)
+  const synthetic = findSyntheticMessages(messages)
   // tool results pair w/ the preceding assistant's calls by position
   let pendingCalls: ToolCallBlock[] = []
 
@@ -51,15 +45,21 @@ export function buildRestoredBlocks(
 
     if (msg.role === 'user')
     {
-      if (handoffs.has(index))
+      if (!turnStarts.has(index))
       {
-        restoredBlocks.push({
-          type: 'system',
-          content: COMPACTED_CONTEXT_NOTICE,
-        })
+        const kind = synthetic.get(index)
+        if (kind === 'handoff' || kind === 'summary')
+        {
+          restoredBlocks.push({
+            type: 'system',
+            content:
+              kind === 'handoff'
+                ? COMPACTED_CONTEXT_NOTICE
+                : TURN_SUMMARY_DISPLAY,
+          })
+        }
         continue
       }
-      if (!turnStarts.has(index)) continue
 
       restoredBlocks.push({
         type: 'user',
@@ -91,11 +91,15 @@ export function buildRestoredBlocks(
       pendingCalls = []
       for (const call of msg.tool_calls ?? [])
       {
+        const args = call.function.arguments ?? {}
+        const display = presenter?.presentToolCall(call.function.name, args)
         const block: ToolCallBlock = {
           type: 'tool_call',
           toolName: call.function.name,
-          args: call.function.arguments,
+          args,
+          callId: restoredBlocks.length,
           status: 'recorded',
+          ...(display ? { display } : {}),
         }
         restoredBlocks.push(block)
         pendingCalls.push(block)
@@ -111,6 +115,7 @@ export function buildRestoredBlocks(
       restoredBlocks.push({
         type: 'tool_result',
         toolName: msg.tool_name ?? 'tool',
+        ...(call ? { callId: call.callId } : {}),
         // restored blocks keep the persisted (bounded) text; collapse is a
         // render-time decision so ctrl+o reaches everything that survived
         content: capStoredOutput(stored.text).text,

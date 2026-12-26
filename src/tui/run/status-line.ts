@@ -1,10 +1,11 @@
 // src/tui/run/status-line.ts
-// status label and separator formatting
+// run stage labels & two-sided status rows
 
 import wrapAnsi from 'wrap-ansi'
+import type { TokenUsage } from '../../agent/contracts.js'
 import type { RunStage } from './run-stage.js'
 import { sanitizeUntrustedText } from '../transcript/sanitize.js'
-import { padEnd, visibleWidth } from '../wrap.js'
+import { visibleWidth } from '../wrap.js'
 
 // truncate an ANSI-styled string to a visible column budget, preserving codes
 function truncateToWidth(text: string, width: number): string
@@ -26,7 +27,7 @@ const STAGE_LABELS: Partial<Record<RunStage, string>> = {
   compacting: 'compacting context',
 }
 
-function describeRunStage(stage: RunStage): string
+export function describeRunStage(stage: RunStage): string
 {
   const label = STAGE_LABELS[stage]
   if (label) return label
@@ -37,51 +38,41 @@ function describeRunStage(stage: RunStage): string
   return 'ready'
 }
 
-export function describeRunStageWithElapsed(
-  stage: RunStage,
-  elapsed?: string | null,
-  options?: { prefix?: string; elapsedFallback?: string }
-): string
+export interface ContextGauge
 {
-  const parts: string[] = []
-  if (options?.prefix) parts.push(options.prefix)
-  parts.push(describeRunStage(stage))
-  if (elapsed)
-  {
-    parts.push(elapsed)
-  }
-  else if (options?.elapsedFallback)
-  {
-    parts.push(options.elapsedFallback)
-  }
-  return parts.join(' · ')
+  context: number
+  // drawn as ~: Coral's own count instead of the server's
+  contextEstimated: boolean
 }
 
-interface BoxFrame
+// what one request filled, from the server's count when it sent a usable one
+export function requestContext(usage: TokenUsage): ContextGauge
 {
-  innerWidth: number
-  top: string
-  bottom: string
-  row: (content: string) => string
+  const measured = !usage.missingPromptTokens && usage.promptTokens > 0
+  return {
+    context: measured ? usage.promptTokens : usage.contextTokens,
+    contextEstimated: !measured,
+  }
 }
 
-export function boxFrame(
-  width: number,
-  label: string,
-  tint?: (text: string) => string
-): BoxFrame
+// what the next request starts from. only an accepted answer w/ both counts
+// covers the history; pass none after a cancel, failure or config change
+export function idleContext(
+  estimatedTokens: number,
+  answer?: TokenUsage
+): ContextGauge
 {
-  const tintFn = tint ?? ((text: string) => text)
-  const innerWidth = Math.max(width - 4, 1)
-  const top = tintFn(`╭─${buildLabeledSeparator(innerWidth, label)}─╮`)
-  const bottom = tintFn(`╰${buildRule(innerWidth + 2)}╯`)
-  const row = (content: string): string =>
-  {
-    const fill = padEnd(truncateToWidth(content, innerWidth), innerWidth)
-    return `${tintFn('│')} ${fill} ${tintFn('│')}`
+  const measured =
+    answer !== undefined &&
+    !requestContext(answer).contextEstimated &&
+    !answer.missingCompletionTokens &&
+    answer.completionTokens > 0
+  return {
+    context: measured
+      ? answer.promptTokens + answer.completionTokens
+      : estimatedTokens,
+    contextEstimated: !measured,
   }
-
-  return { innerWidth, top, bottom, row }
 }
 
 export function buildStatusLine(
@@ -90,6 +81,8 @@ export function buildStatusLine(
   width: number
 ): string
 {
+  // nothing to keep clear of, so the left may use every column
+  if (!right) return truncateToWidth(left, width)
   const rightVisible = visibleWidth(right)
 
   // reserve room for the right segment + a single-space gap, then fit the left
@@ -102,20 +95,4 @@ export function buildStatusLine(
 
   // final guard for very narrow widths where the right segment alone overflows
   return truncateToWidth(line, width)
-}
-
-export function buildRule(width: number): string
-{
-  return '─'.repeat(Math.max(width, 1))
-}
-
-function buildLabeledSeparator(width: number, label: string): string
-{
-  const labelBudget = Math.max(width - 2, 0)
-  const fittedLabel = truncateToWidth(label, labelBudget)
-  const labelStr = fittedLabel ? ` ${fittedLabel} ` : ''
-  const remaining = Math.max(width - visibleWidth(labelStr), 0)
-  const left = Math.floor(remaining / 2)
-  const right = remaining - left
-  return `${'─'.repeat(left)}${labelStr}${'─'.repeat(right)}`
 }

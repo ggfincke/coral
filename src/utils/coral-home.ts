@@ -1,18 +1,36 @@
 // src/utils/coral-home.ts
-// resolve Coral's local state directory
+// resolve the user's home, the overrides under it & Coral's state directory
 
 import { homedir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { isAbsolute, join, resolve } from 'node:path'
 
-// a relative override resolves against the home dir, never the launch dir,
-// so a cloned repo cannot supply trusted state
-function getCoralHome(): string
+// * Node returns HOME as it is, & an empty or relative one would make the
+// launch dir, so a cloned repo, the source of trusted settings
+export function userHome(): string
 {
-  const override = process.env.CORAL_HOME
-  return override ? resolve(homedir(), override) : join(homedir(), '.coral')
+  const home = homedir()
+  if (isAbsolute(home)) return home
+  throw new Error(
+    `HOME must be an absolute path, not ${JSON.stringify(home)}. Set HOME, then retry.`
+  )
+}
+
+// a relative override resolves against the home dir, never the launch dir. no
+// shell expands ~ in a service file or JSON env block; a blank value is unset
+export function resolveHomeOverride(
+  override: string | undefined,
+  fallback: string
+): string
+{
+  if (!override?.trim()) return join(userHome(), fallback)
+  if (isAbsolute(override)) return resolve(override)
+  return resolve(userHome(), override.replace(/^~(?=\/|$)/, '.'))
 }
 
 export function coralHomePath(...segments: string[]): string
 {
-  return join(getCoralHome(), ...segments)
+  return join(
+    resolveHomeOverride(process.env.CORAL_HOME, '.coral'),
+    ...segments
+  )
 }

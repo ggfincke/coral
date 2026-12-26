@@ -2,12 +2,21 @@
 // per-tool permission policy resolution
 
 import { isPlainObject } from '../utils/guards.js'
+import { ollamaConfigIssues } from './context.js'
 import {
   builtInToolRegistrations,
   UNKNOWN_TOOL_DEFAULT_POLICY,
   type DefaultToolPolicy,
 } from '../tools/catalog.js'
-import { loadProjectConfig, loadUserConfig } from './project-config.js'
+import { normalizeToolName } from '../utils/tool-name.js'
+import {
+  assertCoralConfigReadable,
+  isSameCoralConfigFile,
+  loadProjectConfig,
+  loadUserConfig,
+  scalarConfigIssues,
+} from './project-config.js'
+import { toolsConfigIssues } from './tools.js'
 
 export type PermissionPolicy = DefaultToolPolicy
 
@@ -117,6 +126,7 @@ function applyProjectPermissions(
 // combine built-in, user, and project policies while keeping project policy stricter
 export function resolvePermissions(cwd: string): ToolPermissions
 {
+  assertCoralConfigReadable(cwd)
   const userConfig = loadUserConfig()
   const projectConfig = loadProjectConfig(cwd)
 
@@ -127,6 +137,55 @@ export function resolvePermissions(cwd: string): ToolPermissions
     mergePermissions(defaultToolPermissions(), userPerms),
     projectPerms
   )
+}
+
+// rules that have no effect: an unknown policy word, or a built-in tool name
+// spelled another way; names nobody knows can belong to an MCP server
+export function permissionIssues(cwd: string): string[]
+{
+  const builtIns = new Map(
+    builtInToolRegistrations.map(({ name }) => [normalizeToolName(name), name])
+  )
+  const sources: Array<readonly [string, unknown]> = [
+    ['~/.coral.json', loadUserConfig().permissions],
+    ...(isSameCoralConfigFile(cwd)
+      ? []
+      : [['.coral.json', loadProjectConfig(cwd).permissions] as const]),
+  ]
+  return sources.flatMap(([file, raw]) =>
+  {
+    if (raw === undefined) return []
+    if (!isPlainObject(raw)) return [`${file}: permissions must be an object`]
+    return Object.entries(raw).flatMap(([name, value]) =>
+    {
+      const known = builtIns.get(normalizeToolName(name))
+      const valid = isValidPolicy(value)
+      if (known && known !== name)
+      {
+        return valid
+          ? [`${file}: permissions.${name} is ignored, use ${known}`]
+          : [
+              `${file}: permissions.${name} is ignored, use ${known} with always_allow, require_approval or always_deny`,
+            ]
+      }
+      return valid
+        ? []
+        : [
+            `${file}: permissions.${name} is ignored, use always_allow, require_approval or always_deny`,
+          ]
+    })
+  })
+}
+
+// report non-fatal config mistakes across permissions, tools, and scalar fields
+export function coralConfigIssues(cwd: string): string[]
+{
+  return [
+    ...permissionIssues(cwd),
+    ...toolsConfigIssues(cwd),
+    ...scalarConfigIssues(cwd),
+    ...ollamaConfigIssues(),
+  ]
 }
 
 // resolve one tool policy and fail closed for unknown tools

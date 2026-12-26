@@ -2,8 +2,11 @@
 // esc-esc backtrack turns, previews, and selector line rendering
 
 import chalk from 'chalk'
-import { selectionStyle, style } from '../theme.js'
-import { padEnd, truncateLine } from '../wrap.js'
+import { style } from '../theme.js'
+import { truncateLine } from '../wrap.js'
+import type { CoralKey } from '../input/terminal-input.js'
+import { pickedRow } from '../palette/palette.js'
+import { ellipsize } from '../../utils/ellipsize.js'
 import { sanitizeUntrustedLine } from '../../utils/untrusted-text.js'
 import type { OllamaMessage } from '../../types/inference.js'
 import { findUserTurnStarts, type UndoTurn } from '../../types/undo.js'
@@ -32,13 +35,9 @@ export interface BacktrackInputState
   selectedIndex: number
 }
 
-export interface BacktrackInputKey
-{
-  upArrow?: boolean
-  downArrow?: boolean
-  pageUp?: boolean
-  pageDown?: boolean
-}
+export type BacktrackInputKey = Partial<
+  Pick<CoralKey, 'upArrow' | 'downArrow' | 'pageUp' | 'pageDown'>
+>
 
 export interface BacktrackInputResult
 {
@@ -68,10 +67,7 @@ export function buildBacktrackTurns(
 // collapse a stored prompt into one bounded selector row
 export function previewBacktrackTurn(content: string): string
 {
-  const flat = sanitizeUntrustedLine(content)
-  return flat.length > PREVIEW_MAX_CHARS
-    ? `${flat.slice(0, PREVIEW_MAX_CHARS - 1)}…`
-    : flat
+  return ellipsize(sanitizeUntrustedLine(content), PREVIEW_MAX_CHARS)
 }
 
 export function moveBacktrackSelection(
@@ -116,29 +112,26 @@ function formatTurnRow(
   width: number
 ): string[]
 {
-  const marker = selected ? style('accent')('›') : chalk.dim(' ')
   const preview = previewBacktrackTurn(turn.content)
-  const text = selected ? chalk.bold(preview) : preview
-  const row = truncateLine(` ${marker} ${text}`, width)
-  return [selected ? selectionStyle()(padEnd(row, width)) : row]
+  return [pickedRow(selected ? chalk.bold(preview) : preview, selected, width)]
 }
 
 export function buildBacktrackLines(opts: BacktrackLinesOptions): string[]
 {
-  const width = Math.max(opts.width, 1)
-  const height = Math.max(opts.height, 0)
-  if (height === 0) return []
+  const width = Math.max(Math.floor(opts.width), 0)
+  const height = Math.max(Math.floor(opts.height), 0)
+  if (width === 0 || height === 0) return []
   const lines: string[] = [
-    `${style('primary').bold('backtrack')} ${chalk.dim('fork from this prompt')}`,
-    chalk.dim('enter forks · esc cancels'),
-    chalk.dim('Original saved; files and todo board stay current.'),
+    `${style('primary').bold('backtrack')} ${style('muted')('fork from this prompt')}`,
+    style('muted')('enter forks · esc cancels'),
+    style('muted')('Original saved; files and todo board stay current.'),
   ]
     .slice(0, Math.max(height - 1, 0))
     .map((line) => truncateLine(line, width))
 
   if (opts.turns.length === 0)
   {
-    lines.push(chalk.dim('  no earlier prompts'))
+    lines.push(truncateLine(style('muted')('  no earlier prompts'), width))
     return lines.slice(0, height)
   }
 

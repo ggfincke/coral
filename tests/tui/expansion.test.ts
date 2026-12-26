@@ -5,7 +5,6 @@ import { strict as assert } from 'node:assert'
 import { test } from 'node:test'
 import {
   isExpandableBlock,
-  isNewestToolResultExpanded,
   resolveToolResultView,
   toggleNewestToolResult,
   toolResultBudgetLines,
@@ -58,12 +57,13 @@ test('expandability matches a full line split at the budget edges', () =>
   assert.equal(isExpandableBlock(resultBlock('bash', 30)), false)
   assert.equal(isExpandableBlock(resultBlock('bash', 31)), true)
   assert.equal(isExpandableBlock(resultBlock('bash', 10_000)), true)
-  // a trailing newline adds an empty last line, same as split('\n')
+  // a single trailing newline ends the last line instead of adding one
   assert.equal(isExpandableBlock(content(`${'x\n'.repeat(29)}x`)), false)
-  assert.equal(isExpandableBlock(content(`${'x\n'.repeat(30)}`)), true)
+  assert.equal(isExpandableBlock(content(`${'x\n'.repeat(30)}`)), false)
+  assert.equal(isExpandableBlock(content(`${'x\n'.repeat(31)}`)), true)
 })
 
-test('toggle flips only the newest tool result & reports its state', () =>
+test('toggle flips only the newest tool result', () =>
 {
   const older = resultBlock('bash', 40)
   const newer = resultBlock('grep', 40)
@@ -73,11 +73,10 @@ test('toggle flips only the newest tool result & reports its state', () =>
     newer,
   ]
 
-  assert.equal(isNewestToolResultExpanded(blocks), false)
+  assert.equal(resolveToolResultView(newer).expanded, false)
 
   const toggled = toggleNewestToolResult(blocks)
   assert.equal(toggled, newer)
-  assert.equal(isNewestToolResultExpanded(blocks), true)
   // the older result is untouched
   assert.equal(resolveToolResultView(older).expanded, false)
 
@@ -88,7 +87,7 @@ test('toggle flips only the newest tool result & reports its state', () =>
 
   // second toggle collapses again
   toggleNewestToolResult(blocks)
-  assert.equal(isNewestToolResultExpanded(blocks), false)
+  assert.equal(resolveToolResultView(newer).expanded, false)
 })
 
 test('toggling w/o any tool results returns null', () =>

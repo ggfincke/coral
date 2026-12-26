@@ -10,6 +10,10 @@ import sharp from 'sharp'
 const MAX_BYTES = 10 * 1024 * 1024
 const MAX_RESPONSE_BYTES = 128 * 1024
 const MAX_OUTPUT_CHARS = 8_000
+// refuse leaked thinking preambles or embedded base64 images, not quoted text
+const LEADING_THINK_RE = /^\s*<think>/i
+const EMBEDDED_DATA_IMAGE_RE =
+  /data:image\/[^,;\s]{1,32}(?:;[^,;\s]{1,32}){0,3};base64,[a-z0-9+/=]{64}/i
 
 function inside(root, path)
 {
@@ -278,7 +282,8 @@ export async function inspectImage(
       result?.model !== config.model ||
       typeof answer !== 'string' ||
       !answer.trim() ||
-      /<think>|<\/think>|data:image\//i.test(answer) ||
+      LEADING_THINK_RE.test(answer) ||
+      EMBEDDED_DATA_IMAGE_RE.test(answer) ||
       result.message.tool_calls?.length
     )
     {

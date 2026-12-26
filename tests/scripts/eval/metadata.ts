@@ -8,10 +8,17 @@ import { cpus, homedir, hostname, tmpdir, totalmem, userInfo } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { resolveContextConfig } from '../../../src/config/context.js'
-import { resolveToolsConfig } from '../../../src/config/tools.js'
+import {
+  resolveToolsConfig,
+  type ToolsConfig,
+} from '../../../src/config/tools.js'
 import { OllamaClient } from '../../../src/ollama/client.js'
 import { modelLookupKey } from '../../../src/ollama/model-name.js'
 import { parseModelRef } from '../../../src/providers/model-ref.js'
+import { resolveRetrievalConfig } from '../../../src/retrieval/config.js'
+import { allTools } from '../../../src/tools/registry.js'
+import type { Tool } from '../../../src/tools/tool.js'
+import type { Model } from '../../../src/types/inference.js'
 import { execFileCommand } from '../../../src/utils/process.js'
 import { escapeRegExp } from './grade.js'
 import type {
@@ -25,7 +32,7 @@ import type {
 const REPO_ROOT = fileURLToPath(new URL('../../../', import.meta.url))
 
 // a change to any of these can change a verdict
-const SHARED_SOURCES = ['grade.ts', 'check-runner.ts']
+const SHARED_SOURCES = ['grade.ts', 'check-runner.ts', 'harness.ts']
 const TASK_SET_SOURCES: Record<TaskSet, string[]> = {
   smoke: [...SHARED_SOURCES, 'tasks.ts', 'long-context-fixture.ts'],
   hard: [
@@ -37,6 +44,13 @@ const TASK_SET_SOURCES: Record<TaskSet, string[]> = {
 }
 
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]'])
+
+const LOCAL_GIT_WRITE_TOOLS = new Set([
+  'git_add',
+  'git_commit',
+  'git_switch',
+  'git_push',
+])
 
 function isLocalServer(host: string): boolean
 {
@@ -128,10 +142,47 @@ async function readOllamaVersion(host: string): Promise<string>
   return version
 }
 
-// a tag can be re-pulled between runs, so the digest is the model's identity
-async function readDigests(models: string[], host: string): Promise<string[]>
+function embeddingModelListed(models: readonly Model[], cwd: string): boolean
 {
-  const installed = await new OllamaClient(host).listModels()
+  const key = modelLookupKey(resolveRetrievalConfig(cwd).embeddingModel)
+  return models.some((candidate) =>
+    [candidate.name, candidate.model].some(
+      (name) => typeof name === 'string' && modelLookupKey(name) === key
+    )
+  )
+}
+
+// mirror the Agent's per-run tool filtering so compare catches search_code or
+// config drift; code_intel also depends on each task's workspace
+function offeredToolNames(
+  baseTools: readonly Tool[],
+  models: string[],
+  installed: readonly Model[],
+  toolsConfig: ToolsConfig,
+  cwd: string
+): string[]
+{
+  const local = models.some(
+    (model) => parseModelRef(model).provider === 'ollama'
+  )
+  const hasEmbedder = embeddingModelListed(installed, cwd)
+  return baseTools
+    .filter((tool) => !toolsConfig.disabled.includes(tool.name))
+    .filter((tool) => tool.name !== 'skill')
+    .filter((tool) =>
+    {
+      if (!local) return true
+      if (tool.name === 'task') return toolsConfig.localTask
+      if (LOCAL_GIT_WRITE_TOOLS.has(tool.name)) return toolsConfig.localGitWrite
+      if (tool.name === 'search_code') return hasEmbedder
+      return true
+    })
+    .map((tool) => tool.name)
+}
+
+// a tag can be re-pulled between runs, so the digest is the model's identity
+function readDigests(models: string[], installed: readonly Model[]): string[]
+{
   return models.map((model) =>
   {
     if (parseModelRef(model).provider !== 'ollama') return 'hosted'
@@ -146,29 +197,40 @@ async function readDigests(models: string[], host: string): Promise<string[]>
 export async function collectMetadata(
   models: string[],
   tasks: EvalTask[],
-  settings: EvalSettings
+  settings: EvalSettings,
+  baseTools: readonly Tool[] = allTools
 ): Promise<{ metadata: RunMetadata; digests: string[] }>
 {
   const { host, ...rest } = settings
   const local = isLocalServer(host)
   const { set } = tasks[0]!
+  const installed = await new OllamaClient(host).listModels()
   // eval workspaces hold no project config, so any empty dir resolves the same
   const { maxPromptTokens = null } = resolveContextConfig(tmpdir())
+  const toolsConfig = resolveToolsConfig(tmpdir())
   return {
-    digests: await readDigests(models, host),
+    digests: readDigests(models, installed),
     metadata: {
       coral: {
         revision: git('rev-parse', 'HEAD').toString().trim(),
         diff: workingDiff(),
       },
       ollamaVersion: await readOllamaVersion(host),
+      nodeVersion: process.version,
       server: local ? 'local' : 'remote',
       hardware: local ? await readHardware() : null,
       set,
       taskSet: taskSetHash(set),
       tasks: tasks.map((task) => task.id),
+      tools: offeredToolNames(
+        baseTools,
+        models,
+        installed,
+        toolsConfig,
+        tmpdir()
+      ),
       ...rest,
-      userConfig: { maxPromptTokens, tools: resolveToolsConfig(tmpdir()) },
+      userConfig: { maxPromptTokens, tools: toolsConfig },
     },
   }
 }

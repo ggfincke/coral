@@ -83,23 +83,26 @@ function throwingClient(): AgentInferenceClient
   }
 }
 
-const settle = () => new Promise<void>((resolve) => setImmediate(resolve))
-
+// settled resolves w/ the session id once offered title work has fully ended;
+// an offer that is refused up front starts no work & never settles
 function makeGenerator(
   client: AgentInferenceClient,
-  applied?: string[][],
+  applied: string[][],
   active = true
-): SessionTitleGenerator
+): { generator: SessionTitleGenerator; settled: Promise<string> }
 {
-  return new SessionTitleGenerator({
+  const { promise: settled, resolve } = Promise.withResolvers<string>()
+  const generator = new SessionTitleGenerator({
     client,
     isActiveSession: () => active,
     applyTitle: (id, title) =>
     {
-      applied?.push([id, title])
+      applied.push([id, title])
       renameSession(id, title)
     },
+    onSettled: resolve,
   })
+  return { generator, settled }
 }
 
 test('sanitizeSessionTitle strips controls, collapses whitespace, & caps', () =>
@@ -190,11 +193,10 @@ test('first exchange generates once and applies via the write-back path', async 
   ])
   const applied: string[][] = []
   const { client, calls } = fakeClient()
-  const generator = makeGenerator(client, applied)
+  const { generator, settled } = makeGenerator(client, applied)
 
   generator.offer(meta, 'test-model')
-  await settle()
-  await settle()
+  assert.equal(await settled, meta.id)
 
   assert.equal(calls(), 1)
   assert.deepEqual(applied, [[meta.id, 'Fix auth flow']])
@@ -202,7 +204,6 @@ test('first exchange generates once and applies via the write-back path', async 
 
   // a second settled turn never regenerates for the same session
   generator.offer(meta, 'test-model')
-  await settle()
   assert.equal(calls(), 1)
   assert.equal(generator.hasAttempted(meta.id), true)
 })
@@ -217,10 +218,11 @@ test('explicit renames block generation before & mid-flight', async () =>
 
   const preApplied: string[][] = []
   const preClient = fakeClient()
-  makeGenerator(preClient.client, preApplied).offer(preRenamed, 'test-model')
-  await settle()
-  await settle()
+  const pre = makeGenerator(preClient.client, preApplied)
+  pre.generator.offer(preRenamed, 'test-model')
 
+  // refused inside offer itself, so no background work is left to wait for
+  assert.equal(pre.generator.hasAttempted(preRenamed.id), false)
   assert.equal(preClient.calls(), 0)
   assert.deepEqual(preApplied, [])
   assert.equal(loadSession(preRenamed.id)?.meta.title, 'Custom name')
@@ -237,15 +239,14 @@ test('explicit renames block generation before & mid-flight', async () =>
   ])
   const raceApplied: string[][] = []
   const raceClient = fakeClient('Late title', gate)
-  makeGenerator(raceClient.client, raceApplied).offer(racing, 'test-model')
-  await settle()
+  const race = makeGenerator(raceClient.client, raceApplied)
+  race.generator.offer(racing, 'test-model')
+  assert.equal(raceClient.calls(), 1, 'the model is generating already')
 
   renameSession(racing.id, 'User Renamed')
   releaseGate()
-  await settle()
-  await settle()
+  assert.equal(await race.settled, racing.id)
 
-  assert.equal(raceClient.calls(), 1)
   assert.deepEqual(raceApplied, [])
   assert.equal(loadSession(racing.id)?.meta.title, 'User Renamed')
 })
@@ -257,9 +258,9 @@ test('failures stay silent and inactive sessions skip the write-back', async () 
     { role: 'assistant', content: 'ok' },
   ])
   const failApplied: string[][] = []
-  makeGenerator(throwingClient(), failApplied).offer(failing, 'test-model')
-  await settle()
-  await settle()
+  const failed = makeGenerator(throwingClient(), failApplied)
+  failed.generator.offer(failing, 'test-model')
+  assert.equal(await failed.settled, failing.id)
 
   assert.deepEqual(failApplied, [])
   assert.equal(loadSession(failing.id)?.meta.title, 'boom case')
@@ -270,12 +271,9 @@ test('failures stay silent and inactive sessions skip the write-back', async () 
   ])
   const inactiveApplied: string[][] = []
   const inactiveCalls = fakeClient()
-  makeGenerator(inactiveCalls.client, inactiveApplied, false).offer(
-    inactive,
-    'test-model'
-  )
-  await settle()
-  await settle()
+  const away = makeGenerator(inactiveCalls.client, inactiveApplied, false)
+  away.generator.offer(inactive, 'test-model')
+  assert.equal(await away.settled, inactive.id)
 
   assert.equal(inactiveCalls.calls(), 1)
   assert.deepEqual(inactiveApplied, [])

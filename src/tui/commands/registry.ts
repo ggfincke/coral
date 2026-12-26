@@ -14,16 +14,18 @@ import {
 } from '../../utils/untrusted-text.js'
 import {
   keybindingInfos as sharedKeybindingInfos,
+  type KeybindingDisplayOptions,
   type KeybindingSummary,
 } from '../input/keybindings.js'
 import type { CommandSummary } from '../prompt/completion.js'
 import { style } from '../theme.js'
 import { conversationCommands } from './conversation.js'
-import type {
-  Command,
-  CommandContext,
-  CommandInfo,
-  ParsedCommand,
+import {
+  COMMAND_SECTIONS,
+  type Command,
+  type CommandContext,
+  type CommandInfo,
+  type ParsedCommand,
 } from './contracts.js'
 import { coralHeader, systemBlock } from './output.js'
 import { runtimeCommands } from './runtime.js'
@@ -42,8 +44,9 @@ export interface SlashSkillResolution
   prompt: string
 }
 
-// parse one slash command from terminal input
-function parseCommand(input: string): ParsedCommand | null
+// parse one slash command from terminal input; paths & code comments (//, /*)
+// return null so App sends them as ordinary messages
+export function parseCommand(input: string): ParsedCommand | null
 {
   const trimmed = input.trim()
   if (!trimmed.startsWith('/')) return null
@@ -51,15 +54,13 @@ function parseCommand(input: string): ParsedCommand | null
   const withoutSlash = trimmed.slice(1)
   if (!withoutSlash) return null
 
-  const spaceIndex = withoutSlash.indexOf(' ')
-  if (spaceIndex === -1)
-  {
-    return { name: withoutSlash, args: '' }
-  }
+  const nameEnd = withoutSlash.search(/\s/)
+  const name = nameEnd === -1 ? withoutSlash : withoutSlash.slice(0, nameEnd)
+  if (!name || /^(?:\*|\S*\/)/.test(name)) return null
 
   return {
-    name: withoutSlash.slice(0, spaceIndex),
-    args: withoutSlash.slice(spaceIndex + 1).trim(),
+    name,
+    args: nameEnd === -1 ? '' : withoutSlash.slice(nameEnd).trim(),
   }
 }
 
@@ -77,15 +78,6 @@ function findCommand(
   )
 }
 
-// headings follow contiguous command groups without changing registry order
-const helpSections: Record<string, string> = {
-  help: 'Conversation',
-  status: 'Runtime',
-  undo: 'History and output',
-  index: 'Project and sessions',
-  telemetry: 'Diagnostics',
-}
-
 // /help reflects this module's canonical order
 const helpCommand: Command = {
   name: 'help',
@@ -96,45 +88,57 @@ const helpCommand: Command = {
 
     for (const command of commands)
     {
-      const section = helpSections[command.name]
+      const section = COMMAND_SECTIONS[command.name]
       if (section)
       {
         if (command !== commands[0]) lines.push('')
         lines.push(`  ${chalk.bold(section)}`)
       }
       const aliases = command.aliases?.length
-        ? chalk.dim(
+        ? style('muted')(
             ` (${command.aliases.map((alias) => `/${alias}`).join(', ')})`
           )
         : ''
       lines.push(
-        `  ${style('user')(`/${command.name}`)}${aliases}  ${chalk.dim(command.description)}`
+        `  ${style('user')(`/${command.name}`)}${aliases}  ${style('muted')(command.description)}`
       )
     }
 
-    const skillInfos = skillCommandInfos(ctx.agent.getSkills?.()?.records ?? [])
+    const agent = ctx.agent as {
+      hasTool?: (name: string) => boolean
+      getSkills?: () => SkillIndex
+    }
+    const skillInfos =
+      agent.hasTool?.('skill') === false
+        ? []
+        : skillCommandInfos(agent.getSkills?.()?.records ?? [])
     if (skillInfos.length > 0)
     {
       lines.push('', `${style('muted')('- skills')}`, '')
       for (const skill of skillInfos)
       {
         lines.push(
-          `  ${style('user')(`/${skill.name}`)}  ${chalk.dim(skill.description)}`
+          `  ${style('user')(`/${skill.name}`)}  ${style('muted')(skill.description)}`
         )
       }
     }
 
     lines.push('', `${style('muted')('— keybindings')}`, '')
-    for (const binding of sharedKeybindingInfos())
+    const bindings = sharedKeybindingInfos(ctx.chordOverrides)
+    const keyWidth = Math.max(
+      8,
+      ...bindings.map((binding) => binding.keys.length)
+    )
+    for (const binding of bindings)
     {
       lines.push(
-        `  ${style('user')(binding.keys.padEnd(8))} ${chalk.dim(binding.description)}`
+        `  ${style('user')(binding.keys.padEnd(keyWidth))} ${style('muted')(binding.description)}`
       )
     }
 
     lines.push(
       '',
-      chalk.dim(
+      style('muted')(
         'Type /command to run. Skill names start a chat turn; other commands are not sent to the model.'
       )
     )
@@ -201,16 +205,22 @@ function skillCommandInfos(skills: readonly SkillRecord[]): CommandInfo[]
     }))
 }
 
-export function commandCompletions(skills?: SkillIndex): CommandSummary[]
+export function commandCompletions(
+  skills?: SkillIndex,
+  skillToolAvailable = true
+): CommandSummary[]
 {
-  return commandInfos(skills).map((command) => ({
+  return commandInfos(skills, skillToolAvailable).map((command) => ({
     name: command.name,
     description: command.description,
     aliases: command.aliases,
   }))
 }
 
-export function commandInfos(skills?: SkillIndex): CommandInfo[]
+export function commandInfos(
+  skills?: SkillIndex,
+  skillToolAvailable = true
+): CommandInfo[]
 {
   return [
     ...commands.map((command) => ({
@@ -218,7 +228,7 @@ export function commandInfos(skills?: SkillIndex): CommandInfo[]
       aliases: command.aliases ?? [],
       description: command.description,
     })),
-    ...skillCommandInfos(skills?.records ?? []),
+    ...(skillToolAvailable ? skillCommandInfos(skills?.records ?? []) : []),
   ]
 }
 
@@ -236,9 +246,11 @@ export function formatSkillInvokePrompt(
 // short or mistyped command can never start a model turn by prefix
 export function resolveSlashSkill(
   input: string,
-  skills: SkillIndex
+  skills: SkillIndex,
+  skillToolAvailable = true
 ): SlashSkillResolution | null
 {
+  if (!skillToolAvailable) return null
   const parsed = parseCommand(input)
   if (!parsed || !parsed.name) return null
   const query = canonicalSkillName(parsed.name)
@@ -254,9 +266,12 @@ export function resolveSlashSkill(
   }
 }
 
-export function keybindingInfos(): KeybindingSummary[]
+export function keybindingInfos(
+  overrides?: ReadonlyMap<string, string>,
+  options?: KeybindingDisplayOptions
+): KeybindingSummary[]
 {
-  return sharedKeybindingInfos()
+  return sharedKeybindingInfos(overrides, options)
 }
 
 // dispatch slash input and report whether it was consumed

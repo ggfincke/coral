@@ -4,8 +4,10 @@
 import { strict as assert } from 'node:assert'
 import { execFileSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import fsPromises, { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { syncBuiltinESMExports } from 'node:module'
+import { homedir, hostname, userInfo } from 'node:os'
+import { basename, dirname, join } from 'node:path'
 import { describe, it } from 'node:test'
 import {
   formatReport,
@@ -13,15 +15,19 @@ import {
   taskFollowUpPrefillMs,
   taskPromptEvalMs,
 } from './eval/report.js'
-import { proveSandbox } from './eval/check-runner.js'
+import { proveSandbox, SandboxError } from './eval/check-runner.js'
 import { comparisonProblems } from './eval/compare.js'
 import { treeContains, treeFreeOf } from './eval/grade.js'
+import { gradeModule, type ModuleCheck } from './eval/hard-checks.js'
+import { HARD_TASKS } from './eval/hard-tasks.js'
 import {
   aggregateModel,
   aggregateTask,
   passScore,
   runRep,
 } from './eval/harness.js'
+import { redact } from './eval/metadata.js'
+import { runPreflight } from './eval/preflight.js'
 import { taskById } from './eval/tasks.js'
 import { makeReliabilityStats } from '../../src/types/inference.js'
 import type {
@@ -107,11 +113,13 @@ function evalReport(
     metadata: {
       coral: { revision: 'a'.repeat(40), diff: null },
       ollamaVersion: '0.40.25',
+      nodeVersion: process.version,
       server: 'local',
       hardware: { cpu: 'cpu', gpus: [], memoryGiB: 64 },
       set: 'hard',
       taskSet: 'tasks',
       tasks: ['t'],
+      tools: ['read_file'],
       reps: 1,
       think: true,
       sampling: 'pinned',
@@ -564,7 +572,7 @@ describe('ungraded runs', () =>
       {},
       async grade()
       {
-        throw new Error('no sandbox')
+        throw new Error('fixtureGradingFailure')
       },
     }
     const ungraded = await runRep(
@@ -583,7 +591,7 @@ describe('ungraded runs', () =>
       }
     )
     assert.equal(ungraded.outcome, 'ungraded')
-    assert.match(ungraded.detail, /no sandbox/)
+    assert.match(ungraded.detail, /fixtureGradingFailure/)
 
     const mixed = aggregateTask('mixed', [
       outcome(),
@@ -748,5 +756,384 @@ describe('per-round diagnostics', () =>
     assert.match(text, /rep 2 round 2: prompt 150/)
     assert.match(text, /prompt time unavailable/)
     assert.match(text, /reason unavailable/)
+  })
+})
+
+describe('hard-set preflight & gradeModule integrity', () =>
+{
+  const linesCheck: ModuleCheck = {
+    module: 'lines.mjs',
+    driver: 'lines',
+    cases: () => [
+      { name: 'single chunk', input: ['a\n', null], expected: [['a'], []] },
+    ],
+  }
+
+  // run one synthetic candidate source through gradeModule in a fresh dir
+  async function gradeCandidate(source: string)
+  {
+    const dir = await tempDir()
+    await writeFile(join(dir, linesCheck.module), source, 'utf-8')
+    return gradeModule(dir, linesCheck)
+  }
+
+  it(
+    'preflights every hard task against its unsolved fixture and reference',
+    { skip: NO_SANDBOX },
+    async () =>
+    {
+      const results = await runPreflight(HARD_TASKS)
+
+      assert.equal(results.length, 5)
+      assert.deepEqual(
+        results.map((entry) => entry.taskId),
+        HARD_TASKS.map((task) => task.id)
+      )
+      for (const entry of results)
+      {
+        assert.equal(entry.status, 'ok', `${entry.taskId}: ${entry.detail}`)
+        assert.match(entry.detail, /unsolved fails \(.+\), reference passes/)
+      }
+    }
+  )
+
+  it('rejects a missing candidate module before launching the sandbox', async () =>
+  {
+    const result = await gradeModule(await tempDir(), linesCheck)
+
+    assert.equal(result.passed, false)
+    assert.equal(result.detail, 'lines.mjs is missing')
+  })
+
+  it(
+    'rejects tampered, limited, broken, & unready runs through gradeModule',
+    { skip: NO_SANDBOX },
+    async () =>
+    {
+      const cleanSource = [
+        'export class Lines',
+        '{',
+        "  push() { return ['a'] }",
+        '  finish() { return [] }',
+        '}',
+      ].join('\n')
+
+      const clean = await gradeCandidate(cleanSource)
+      assert.equal(clean.passed, true)
+      assert.equal(clean.detail, '1 hidden cases passed')
+
+      const syntax = await gradeCandidate('export class Lines {\n')
+      assert.equal(syntax.passed, false)
+      assert.match(syntax.detail, /lines\.mjs did not load:.*SyntaxError/)
+
+      const exitAfterMatch = await gradeCandidate(
+        [
+          "import { writeSync } from 'node:fs'",
+          'export class Lines',
+          '{',
+          "  push() { return ['a'] }",
+          '  finish()',
+          '  {',
+          '    writeSync(3, \'{"output":[["a"],[]]}\\n\')',
+          '    process.exit(1)',
+          '  }',
+          '}',
+        ].join('\n')
+      )
+      assert.equal(exitAfterMatch.passed, false)
+      assert.match(
+        exitAfterMatch.detail,
+        /gave every expected output, but the check exited 1/
+      )
+
+      // flood fd 3 itself so FIFO order guarantees the expected line arrives
+      // before the runner hits the 1 MiB output limit
+      const limitAfterMatch = await gradeCandidate(
+        [
+          "import { writeSync } from 'node:fs'",
+          'export class Lines',
+          '{',
+          "  push() { return ['a'] }",
+          '  finish()',
+          '  {',
+          '    writeSync(3, \'{"output":[["a"],[]]}\\n\')',
+          "    const pad = 'x'.repeat(65536)",
+          '    for (let i = 0; i < 32; i++) writeSync(3, pad)',
+          '    return []',
+          '  }',
+          '}',
+        ].join('\n')
+      )
+      assert.equal(limitAfterMatch.passed, false)
+      assert.match(
+        limitAfterMatch.detail,
+        /gave every expected output, but the check hit the output limit/
+      )
+
+      const extraAfterMatch = await gradeCandidate(
+        [
+          "import { writeSync } from 'node:fs'",
+          'export class Lines',
+          '{',
+          "  push() { return ['a'] }",
+          '  finish()',
+          '  {',
+          '    writeSync(3, \'{"output":[["a"],[]]}\\n\')',
+          "    return ['extra']",
+          '  }',
+          '}',
+        ].join('\n')
+      )
+      assert.equal(extraAfterMatch.passed, false)
+      assert.match(
+        extraAfterMatch.detail,
+        /gave every expected output, but the report goes on:/
+      )
+
+      // corrupt only the staged input.json so check-child fails before printing
+      // "ready" on fd 3, proving missing readiness throws SandboxError
+      const dir = await tempDir()
+      await writeFile(join(dir, linesCheck.module), cleanSource, 'utf-8')
+      const realWriteFile = fsPromises.writeFile
+      const restore = () =>
+      {
+        fsPromises.writeFile = realWriteFile
+        syncBuiltinESMExports()
+      }
+      let intercepted = false
+      fsPromises.writeFile = ((file, data, options) =>
+      {
+        if (
+          typeof file === 'string' &&
+          basename(file) === 'input.json' &&
+          basename(dirname(file)).startsWith('coral-staging-')
+        )
+        {
+          intercepted = true
+          restore()
+          return realWriteFile(file, '{invalid-json', options)
+        }
+        return realWriteFile(file, data, options)
+      }) as typeof fsPromises.writeFile
+      syncBuiltinESMExports()
+      try
+      {
+        await assert.rejects(
+          () => gradeModule(dir, linesCheck),
+          (err: unknown) =>
+            err instanceof SandboxError &&
+            /the check driver exited 1:.*SyntaxError/s.test(err.message)
+        )
+      }
+      finally
+      {
+        restore()
+      }
+      assert.equal(intercepted, true)
+    }
+  )
+})
+
+describe('ranking gate, coverage, & report redaction', () =>
+{
+  // build a model report w/ explicit scored counts & context window
+  function hardModel(
+    model: string,
+    passes: number,
+    scored: number,
+    contextWindow: number | null = 65536,
+    taskId = 't',
+    reps = 10
+  ): ModelReport
+  {
+    const task = taskResult({
+      taskId,
+      reps,
+      score: passScore(passes, scored),
+      passed: passes * 2 > scored,
+    })
+    return { ...aggregateModel(model, 'digest', [task]), contextWindow }
+  }
+
+  it('ranks valid model-sampled hard runs & refuses pinned, mismatched, null-window, or incomplete runs', () =>
+  {
+    const modelMeta: Partial<RunMetadata> = {
+      set: 'hard',
+      sampling: 'model',
+      reps: 10,
+      tasks: ['t'],
+    }
+
+    // non-overlapping Wilson intervals order descending w/o a tie label
+    const separated = formatReport(
+      evalReport(
+        [hardModel('weak', 1, 10), hardModel('strong', 10, 10)],
+        modelMeta
+      )
+    )
+    assert.doesNotMatch(separated, /No ranking/)
+    const separatedRanking = separated.split('Ranking by pass rate (t)\n')[1]
+    assert.ok(separatedRanking)
+    const separatedLines = separatedRanking.split('\n')
+    assert.match(separatedLines[0]!, /^\s+strong\s+100% \(/)
+    assert.match(separatedLines[1]!, /^\s+weak\s+10% \(/)
+    assert.doesNotMatch(separatedRanking, /tie with/)
+
+    // overlapping Wilson intervals label the lower neighbour as a tie
+    const tied = formatReport(
+      evalReport(
+        [hardModel('lower', 5, 10), hardModel('higher', 6, 10)],
+        modelMeta
+      )
+    )
+    const tiedRanking = tied.split('Ranking by pass rate (t)\n')[1]
+    assert.ok(tiedRanking)
+    const tiedLines = tiedRanking.split('\n')
+    assert.match(tiedLines[0]!, /^\s+higher\s+60% \(/)
+    assert.doesNotMatch(tiedLines[0]!, /tie with/)
+    assert.match(tiedLines[1]!, /^\s+lower\s+50% \(.*tie with higher/)
+
+    // smoke runs never emit a ranking section, even w/ model sampling
+    const smoke = formatReport(
+      evalReport([hardModel('a', 10, 10), hardModel('b', 1, 10)], {
+        ...modelMeta,
+        set: 'smoke',
+      })
+    )
+    assert.doesNotMatch(smoke, /Ranking by pass rate/)
+    assert.doesNotMatch(smoke, /No ranking/)
+
+    // pinned sampling refuses to rank
+    const pinned = formatReport(
+      evalReport([hardModel('a', 10, 10), hardModel('b', 1, 10)], {
+        ...modelMeta,
+        sampling: 'pinned',
+      })
+    )
+    assert.match(pinned, /No ranking\n {2}sampling is pinned/)
+    assert.doesNotMatch(pinned, /Ranking by pass rate/)
+
+    // differing context windows refuse to rank
+    const diffWindows = formatReport(
+      evalReport(
+        [hardModel('a', 10, 10, 32768), hardModel('b', 1, 10, 65536)],
+        modelMeta
+      )
+    )
+    assert.match(
+      diffWindows,
+      /No ranking\n {2}context windows are not the same: a 32768, b 65536/
+    )
+    assert.doesNotMatch(diffWindows, /Ranking by pass rate/)
+
+    // two null windows have Set size 1, so only the explicit null guard catches them
+    const bothNull = formatReport(
+      evalReport(
+        [hardModel('a', 10, 10, null), hardModel('b', 1, 10, null)],
+        modelMeta
+      )
+    )
+    assert.match(
+      bothNull,
+      /No ranking\n {2}context windows are not the same: a unknown, b unknown/
+    )
+    assert.doesNotMatch(bothNull, /Ranking by pass rate/)
+
+    // incomplete scored reps refuse to rank
+    const incomplete = formatReport(
+      evalReport([hardModel('a', 10, 10), hardModel('b', 9, 9)], modelMeta)
+    )
+    assert.match(incomplete, /No ranking\n {2}b has 9 of 10 t runs scored/)
+    assert.doesNotMatch(incomplete, /Ranking by pass rate/)
+  })
+
+  it('rejects incomplete reports in comparisonProblems via coverage checks', () =>
+  {
+    const meta: Partial<RunMetadata> = {
+      set: 'hard',
+      sampling: 'model',
+      reps: 10,
+      tasks: ['t', 'u'],
+    }
+    const buildReport = (results: TaskResult[]) =>
+      evalReport(
+        [{ ...aggregateModel('a', 'digest', results), contextWindow: 65536 }],
+        meta
+      )
+    const complete = buildReport([
+      taskResult({ taskId: 't', reps: 10, score: passScore(10, 10) }),
+      taskResult({ taskId: 'u', reps: 10, score: passScore(10, 10) }),
+    ])
+    const shortRep = buildReport([
+      taskResult({ taskId: 't', reps: 10, score: passScore(9, 9) }),
+      taskResult({ taskId: 'u', reps: 10, score: passScore(10, 10) }),
+    ])
+    const missingTask = buildReport([
+      taskResult({ taskId: 't', reps: 10, score: passScore(10, 10) }),
+    ])
+    const builds = { acrossModels: false }
+
+    assert.deepEqual(comparisonProblems(complete, complete, builds), [])
+    assert.match(
+      comparisonProblems(complete, shortRep, builds).join('\n'),
+      /the second report is incomplete: a has 9 of 10 t runs scored/
+    )
+    assert.match(
+      comparisonProblems(shortRep, complete, builds).join('\n'),
+      /the first report is incomplete: a has 9 of 10 t runs scored/
+    )
+    assert.match(
+      comparisonProblems(complete, missingTask, builds).join('\n'),
+      /the second report is incomplete: a has 0 of 10 u runs scored/
+    )
+  })
+
+  it('redacts home, hostnames, username, & remote server without mangling longer words', () =>
+  {
+    const home = homedir()
+    const machine = hostname()
+    const shortHost = machine.split('.')[0]!
+    const user = userInfo().username
+    const expectedUser =
+      user.toLowerCase() === machine.toLowerCase() ||
+      user.toLowerCase() === shortHost.toLowerCase()
+        ? '<hostname>'
+        : '<user>'
+
+    const remoteDetail = [
+      `homePath=${home}/work/file.ts`,
+      `fullHost=${machine.toUpperCase()}`,
+      `shortHost=${shortHost}`,
+      `acctName=${user.toUpperCase()}`,
+      `keepWord=pre${user}post`,
+      'remoteAddr=gpu-box.internal:11434',
+      'remoteCaps=GPU-BOX.INTERNAL',
+      'keepAddr=mygpu-box.internalx',
+    ].join(' ')
+
+    const redacted = redact(remoteDetail, 'http://gpu-box.internal:11434')
+    assert.equal(
+      redacted,
+      [
+        'homePath=~/work/file.ts',
+        'fullHost=<hostname>',
+        'shortHost=<hostname>',
+        `acctName=${expectedUser}`,
+        `keepWord=pre${user}post`,
+        'remoteAddr=<server>:11434',
+        'remoteCaps=<server>',
+        'keepAddr=mygpu-box.internalx',
+      ].join(' ')
+    )
+
+    // loopback servers are not redacted as <server>
+    assert.equal(
+      redact('loopAddr=127.0.0.1:11434', 'http://127.0.0.1:11434'),
+      'loopAddr=127.0.0.1:11434'
+    )
+    assert.equal(
+      redact('loopName=localhost:11434', 'http://localhost:11434'),
+      redact('loopName=localhost:11434', 'http://127.0.0.1:11434')
+    )
   })
 })

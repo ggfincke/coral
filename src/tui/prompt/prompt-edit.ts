@@ -74,6 +74,16 @@ function nextWordOffset(value: string, offset: number): number
   return value.length
 }
 
+// end of the word under or after the cursor; kills stop here, so the line break
+// after a line's last word stays
+function wordEndOffset(value: string, offset: number): number
+{
+  const word = getWordBoundaries(value).find(
+    ({ isWordLike, end }) => isWordLike && end > offset
+  )
+  return word?.end ?? value.length
+}
+
 function previousWordOffset(value: string, offset: number): number
 {
   if (offset <= 0) return 0
@@ -206,7 +216,7 @@ function deleteWordAfter(
   cursorOffset: number
 ): PromptEditResult
 {
-  const targetOffset = nextWordOffset(value, cursorOffset)
+  const targetOffset = wordEndOffset(value, cursorOffset)
   return {
     ...updateCursor(
       value.slice(0, cursorOffset) + value.slice(targetOffset),
@@ -270,12 +280,14 @@ export function applyPromptEdit({
   cursor,
 }: PromptEditInput): PromptEditResult | null
 {
+  // ctrl+alt+letter is a chord of its own & must not edit
+  const ctrl = key.ctrl && !key.meta
   // line ends are logical-line aware, like the kill commands
-  if ((key.ctrl && input === 'a') || key.home)
+  if ((ctrl && input === 'a') || key.home)
   {
     return updateCursor(value, lineSpanAt(value, cursor.cursorOffset).start)
   }
-  if ((key.ctrl && input === 'e') || key.end)
+  if ((ctrl && input === 'e') || key.end)
   {
     return updateCursor(value, lineSpanAt(value, cursor.cursorOffset).end)
   }
@@ -289,14 +301,14 @@ export function applyPromptEdit({
       cursor.cursorOffset + 1
     )
   }
-  if (key.ctrl && input === 'b')
+  if (ctrl && input === 'b')
   {
     return updateCursor(
       value,
       previousGraphemeOffset(value, cursor.cursorOffset)
     )
   }
-  if (key.ctrl && input === 'f')
+  if (ctrl && input === 'f')
   {
     return updateCursor(value, nextGraphemeOffset(value, cursor.cursorOffset))
   }
@@ -319,19 +331,19 @@ export function applyPromptEdit({
   {
     return updateCursor(value, nextGraphemeOffset(value, cursor.cursorOffset))
   }
-  if (key.ctrl && input === 'u')
+  if (ctrl && input === 'u')
   {
     return deleteToLineStart(value, cursor.cursorOffset)
   }
-  if (key.ctrl && input === 'k')
+  if (ctrl && input === 'k')
   {
     return deleteToLineEnd(value, cursor.cursorOffset)
   }
-  if (key.ctrl && input === 'w')
+  if (ctrl && input === 'w')
   {
     return deleteWordBefore(value, cursor.cursorOffset)
   }
-  if (key.ctrl && input === 'd')
+  if (ctrl && input === 'd')
   {
     return deleteForward(value, cursor.cursorOffset)
   }
@@ -343,7 +355,7 @@ export function applyPromptEdit({
   {
     return deleteWordBefore(value, cursor.cursorOffset)
   }
-  if (key.meta && input === 'd')
+  if (key.meta && !key.ctrl && input === 'd')
   {
     return deleteWordAfter(value, cursor.cursorOffset)
   }
@@ -355,7 +367,7 @@ export function applyPromptEdit({
   {
     return deleteToLineEnd(value, cursor.cursorOffset)
   }
-  if (key.backspace || (key.ctrl && input === 'h'))
+  if (key.backspace || (ctrl && input === 'h'))
   {
     return deleteBackward(value, cursor.cursorOffset)
   }
