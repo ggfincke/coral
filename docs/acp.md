@@ -33,8 +33,9 @@ load that TUI.
 - Pick a runtime mode with the `coral.runtime-mode` session config option, even
   mid-turn; the next approval uses the new mode.
 - Pick reasoning effort for a hosted model with the `coral.effort` session
-  config option (`low`, `medium`, `high`, `xhigh`, `max`), even mid-turn; the
-  next model request uses it. Local models do not get the option. It starts at
+  config option, even mid-turn. The next model request uses it. The list follows
+  reported model capabilities. Local models and known models without reasoning
+  controls omit the option. It starts at
   the provider's `~/.coral.json` value and Coral does not save the choice.
   Changing the model keeps it, and a change during a model switch or a
   compaction is refused.

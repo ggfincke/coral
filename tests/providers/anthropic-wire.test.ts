@@ -189,7 +189,13 @@ test('token-limit stops report length so the Agent fails the turn', () =>
       stoppedMessage(stopReason, [...content]),
       MODEL
     )
-    assert.equal(chunk.done_reason, 'length', stopReason)
+    assert.equal(
+      chunk.done_reason,
+      stopReason === 'model_context_window_exceeded'
+        ? 'context_length'
+        : 'length',
+      stopReason
+    )
     assert.equal(chunk.message.tool_calls, undefined, stopReason)
   }
 

@@ -436,7 +436,8 @@ const CHANGED = {
 function codeLines(
   row: DiffRow,
   cells: CellSegment[] | undefined,
-  width: number
+  width: number,
+  plainCode: boolean
 ): string[]
 {
   const body = cells ?? [{ text: row.text.slice(1), emph: false }]
@@ -448,7 +449,7 @@ function codeLines(
   }
 
   const look = CHANGED[row.kind]
-  const ink = style(look.text)
+  const ink = plainCode ? chalk : style(look.text)
   const word = fillStyle(look.word) ?? ((text: string) => text)
   const sign = style(look.sign).bold(row.text.slice(0, 1))
   // w/o a fill only the sign tells which side a wrapped row belongs to
@@ -466,6 +467,8 @@ interface RowGeometry
 {
   // code columns of a row, or of one pane
   width: number
+  // changed code keeps the terminal's own foreground; signs stay colored
+  plainCode: boolean
   // styled line numbers & separator, blank on wrapped rows
   gutter: (oldNum?: number, newNum?: number) => string
 }
@@ -474,10 +477,10 @@ interface RowGeometry
 function renderUnifiedRow(
   row: DiffRow,
   cells: CellSegment[] | undefined,
-  { width, gutter }: RowGeometry
+  { width, plainCode, gutter }: RowGeometry
 ): string[]
 {
-  return codeLines(row, cells, width).map(
+  return codeLines(row, cells, width, plainCode).map(
     (line, i) => (i > 0 ? gutter() : gutter(row.oldNum, row.newNum)) + line
   )
 }
@@ -489,12 +492,12 @@ const markerLines = (row: DiffRow | null, width: number): string[] =>
 // color; the shorter side ends in blanks
 function renderSideBySideGroup(
   group: PairGroup,
-  { width, gutter }: RowGeometry
+  { width, plainCode, gutter }: RowGeometry
 ): string[]
 {
   const { left, right, leftCells, rightCells } = paneSides(group)
-  const leftLines = left ? codeLines(left, leftCells, width) : []
-  const rightLines = right ? codeLines(right, rightCells, width) : []
+  const leftLines = left ? codeLines(left, leftCells, width, plainCode) : []
+  const rightLines = right ? codeLines(right, rightCells, width, plainCode) : []
   // each marker stays in the pane of the side it is about
   leftLines.push(...markerLines(left, width))
   rightLines.push(...markerLines(right, width))
@@ -506,10 +509,14 @@ function renderSideBySideGroup(
 }
 
 // hunk headers, file headers & other git output outside a hunk
-function renderLiteral(raw: string): string
+function renderLiteral(raw: string, plainCode: boolean): string
 {
   const hunk = HUNK_HEADER.exec(raw)?.[0]
-  if (hunk) return style('muted')(hunk) + style('code')(raw.slice(hunk.length))
+  if (hunk)
+  {
+    const ink = plainCode ? chalk : style('code')
+    return style('muted')(hunk) + ink(raw.slice(hunk.length))
+  }
   return isFileHeader(raw) ? chalk.bold(raw) : style('muted')(raw)
 }
 
@@ -527,7 +534,11 @@ function lineEndingNote(groups: PairGroup[]): string | undefined
   return undefined
 }
 
-function rowGeometry(rawLines: string[], width: number): RowGeometry
+function rowGeometry(
+  rawLines: string[],
+  width: number,
+  plainCode: boolean
+): RowGeometry
 {
   const numWidth = gutterWidth(rawLines)
   // two numbers & the space after each
@@ -538,6 +549,7 @@ function rowGeometry(rawLines: string[], width: number): RowGeometry
   return {
     // panes share the gutter & are one space apart
     width: width > SIDE_BY_SIDE_MIN_WIDTH ? Math.floor((room - 1) / 2) : room,
+    plainCode,
     gutter: (oldNum, newNum) =>
       shown ? style('muted')(`${num(oldNum)} ${num(newNum)} `) : '',
   }
@@ -546,7 +558,11 @@ function rowGeometry(rawLines: string[], width: number): RowGeometry
 // render unified diff text (single-file tool diffs or full git output) into
 // styled rows of at most width columns: line numbers, filled +/- rows w/ the
 // changed words picked out, and two panes when the viewport is wide enough
-export function renderUnifiedDiff(unified: string, width: number): string[]
+export function renderUnifiedDiff(
+  unified: string,
+  width: number,
+  plainCode = false
+): string[]
 {
   const wordDiffDeadline = performance.now() + WORD_DIFF_BUDGET_MS
   // controls show escaped so an OSC run can never hide whole diff lines
@@ -558,12 +574,12 @@ export function renderUnifiedDiff(unified: string, width: number): string[]
   {
     if (line.endsWith('\r')) crlfLines.add(index)
   })
-  const geometry = rowGeometry(rawLines, width)
+  const geometry = rowGeometry(rawLines, width, plainCode)
 
   return parseItems(rawLines, crlfLines).flatMap((item) =>
   {
     if (item.type === 'literal')
-      return physicalLines([renderLiteral(item.raw)], width)
+      return physicalLines([renderLiteral(item.raw, plainCode)], width)
 
     const groups = groupRows(item.rows, wordDiffDeadline)
     const note = lineEndingNote(groups)

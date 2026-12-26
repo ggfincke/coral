@@ -51,7 +51,7 @@ export GITHUB_PERSONAL_ACCESS_TOKEN="$(gh auth token)"
 npm run dev
 ```
 
-Model-facing name: `mcp__<alias>__<tool>` (here `mcp__github__get_me`). TUI label: `MCP · alias · rawName`.
+Model-facing name: `mcp__<alias>__<tool>` (here `mcp__github__get_me`). TUI label: `MCP · alias · rawName`. For Anthropic models, Coral skips tools whose full name exceeds the [128-character client tool limit](https://platform.claude.com/docs/en/agents-and-tools/tool-use/define-tools). Other enabled tools on the same server remain eligible.
 
 `always_allow` on a namespaced tool only skips the **ask-mode** per-call prompt. It is independent of `yoloTools`. `yoloTools` is the yolo opt-in.
 

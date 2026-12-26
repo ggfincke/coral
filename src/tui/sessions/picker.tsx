@@ -7,26 +7,25 @@ import wrapAnsi from 'wrap-ansi'
 import { sameWorkspace } from '../../session/resume.js'
 import { listSessions, loadSessionPreview } from '../../session/store.js'
 import type { OllamaMessage } from '../../types/inference.js'
+import { findSyntheticMessages } from '../../types/synthetic-messages.js'
 import { findUserTurnStarts, type UndoTurn } from '../../types/undo.js'
 import type { SessionMeta } from '../../session/types.js'
 import { toErrorMessage } from '../../utils/errors.js'
 import {
   filterPaletteEntries,
   formatPickerQuery,
-  movePaletteSelection,
   reducePaletteInput,
   type PaletteEntry,
+  type PaletteInputKey,
 } from '../palette/palette.js'
 import { formatBlocksPlain } from '../transcript/plain.js'
 import { sanitizeUntrustedText } from '../transcript/sanitize.js'
 import { sanitizeUntrustedLine } from '../../utils/untrusted-text.js'
-import {
-  buildRestoredBlocks,
-  findCompactionHandoffs,
-} from '../transcript/restored-blocks.js'
+import { buildRestoredBlocks } from '../transcript/restored-blocks.js'
 import { useCoralInput } from '../input/use-coral-input.js'
 import { useLiveState } from '../input/use-live-state.js'
 import { appendDraftInput } from '../prompt/grapheme.js'
+import { InputCursor, type CursorPosition } from '../prompt/prompt-input.js'
 import { getThemeGeneration, selectionStyle, style } from '../theme.js'
 import { padEnd, truncateLine, visibleWidth } from '../wrap.js'
 import { LineList } from '../components/line-list.js'
@@ -35,8 +34,6 @@ import { LineList } from '../components/line-list.js'
 // not mounting this overlay
 export type SessionPickerState = 'hidden' | 'loading' | 'ready' | 'error'
 
-// rows jumped by pageUp/pageDown
-const PAGE_ROWS = 10
 // minimum list rows kept for navigation before preview space is carved out
 const MIN_LIST_ROWS = 3
 const MAX_LIST_ROWS = 12
@@ -60,17 +57,7 @@ export interface SessionPickerInputState
   selectedIndex: number
 }
 
-export interface SessionPickerInputKey
-{
-  upArrow?: boolean
-  downArrow?: boolean
-  pageUp?: boolean
-  pageDown?: boolean
-  backspace?: boolean
-  delete?: boolean
-  ctrl?: boolean
-  meta?: boolean
-}
+export type SessionPickerInputKey = PaletteInputKey
 
 export interface SessionPickerInputResult
 {
@@ -144,7 +131,7 @@ export function buildSessionPreviewTail(
 {
   const budget = Math.max(0, Math.floor(maxRows))
   const turnStarts = new Set(findUserTurnStarts(messages, undo))
-  const handoffs = findCompactionHandoffs(messages)
+  const synthetic = findSyntheticMessages(messages)
   // results wait for the message that made the calls, which shows a failure
   let results: OllamaMessage[] = []
   const groups: string[][] = []
@@ -164,11 +151,11 @@ export function buildSessionPreviewTail(
       group = [message, ...results]
       results = []
     }
-    else if (message.role === 'user' && !handoffs.has(index))
+    else if (message.role === 'user')
     {
-      if (!turnStarts.has(index)) continue
-      // a message in front keeps a typed prompt from reading as a handoff
-      group = [{ role: 'assistant', content: '' }, message]
+      if (turnStarts.has(index))
+        group = [{ role: 'assistant', content: '' }, message]
+      else if ((synthetic.get(index) ?? 'retry') === 'retry') continue
     }
     const lines = formatBlocksPlain(
       buildRestoredBlocks(group).filter(
@@ -360,7 +347,7 @@ export function buildSessionPickerLines(
     lines.push(
       formatPickerQuery(
         opts.query,
-        width,
+        opts.query ? width - 1 : width,
         'type to filter · enter resumes · esc cancels'
       )
     )
@@ -420,7 +407,7 @@ export function buildSessionPickerLines(
   return lines.slice(0, height).map((line) => truncateLine(line, width))
 }
 
-// typing filters via the palette matcher; pages jump whole screens
+// typing and navigation follow the command palette
 export function reduceSessionPickerInput(
   state: SessionPickerInputState,
   input: string,
@@ -428,20 +415,6 @@ export function reduceSessionPickerInput(
   matchCount: number
 ): SessionPickerInputResult
 {
-  if (key.pageUp || key.pageDown)
-  {
-    return {
-      handled: true,
-      state: {
-        ...state,
-        selectedIndex: movePaletteSelection(
-          state.selectedIndex,
-          key.pageUp ? -PAGE_ROWS : PAGE_ROWS,
-          matchCount
-        ),
-      },
-    }
-  }
   return reducePaletteInput(state, input, key, matchCount)
 }
 
@@ -449,6 +422,7 @@ export interface SessionPickerProps
 {
   width: number
   height: number
+  origin?: CursorPosition
   cwd?: string
   active?: boolean
   onResume: (sessionId: string) => void
@@ -458,6 +432,7 @@ export interface SessionPickerProps
 export default function SessionPicker({
   width,
   height,
+  origin,
   active = true,
   cwd = process.cwd(),
   onResume,
@@ -586,7 +561,10 @@ export default function SessionPicker({
         : state === 'loading'
           ? [style('muted')('Loading saved sessions…')]
           : [
-              style('error').bold('Failed to load saved sessions'),
+              ...(height > 1
+                ? [style('error').bold('Failed to load saved sessions')]
+                : []),
+              style('muted')('r retries · esc closes'),
               style('muted')(sanitizeUntrustedLine(error)),
             ],
     [
@@ -680,10 +658,18 @@ export default function SessionPicker({
   )
 
   return (
-    <LineList
-      lines={lines
-        .slice(0, Math.max(height, 0))
-        .map((line) => truncateLine(line, Math.max(width, 0)))}
-    />
+    <>
+      <LineList
+        lines={lines
+          .slice(0, Math.max(height, 0))
+          .map((line) => truncateLine(line, Math.max(width, 0)))}
+      />
+      {origin && active && state === 'ready' && height >= 3 && width > 0 && (
+        <InputCursor
+          x={origin.x + (query ? visibleWidth(lines[1]!) : 0)}
+          y={origin.y + 1}
+        />
+      )}
+    </>
   )
 }

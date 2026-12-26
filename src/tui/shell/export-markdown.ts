@@ -3,10 +3,13 @@
 
 import { lexer } from 'marked'
 import type { OllamaMessage } from '../../types/inference.js'
+import {
+  findSyntheticMessages,
+  TURN_SUMMARY_DISPLAY,
+} from '../../types/synthetic-messages.js'
 import { findUserTurnStarts, type UndoTurn } from '../../types/undo.js'
 import { revealUntrustedText } from '../../utils/untrusted-text.js'
 import { formatMentionNotice } from '../prompt/mentions.js'
-import { findCompactionHandoffs } from '../transcript/restored-blocks.js'
 
 export interface ExportSource
 {
@@ -147,25 +150,30 @@ export function buildSessionMarkdown(
   lines.push('', '---', '')
 
   const turnStarts = new Set(findUserTurnStarts(source.messages, source.undo))
-  const handoffs = findCompactionHandoffs(source.messages)
+  const synthetic = findSyntheticMessages(source.messages)
   for (const [index, message] of source.messages.entries())
   {
     if (message.role === 'system') continue
 
     if (message.role === 'user')
     {
-      if (handoffs.has(index))
+      // internal corrective prompts were never typed by the user
+      if (!turnStarts.has(index))
       {
-        lines.push(
-          '## Earlier conversation (summary)',
-          '',
-          closeOpenBlock(handoffSummary(message.content)),
-          ''
-        )
+        const kind = synthetic.get(index)
+        if (kind === 'handoff')
+        {
+          lines.push(
+            '## Earlier conversation (summary)',
+            '',
+            closeOpenBlock(handoffSummary(message.content)),
+            ''
+          )
+        }
+        else if (kind === 'summary')
+          lines.push(`_${TURN_SUMMARY_DISPLAY}_`, '')
         continue
       }
-      // internal corrective prompts were never typed by the user
-      if (!turnStarts.has(index)) continue
 
       lines.push(
         '## User',

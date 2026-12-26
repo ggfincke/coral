@@ -22,6 +22,7 @@ import {
   normalizedArtifactDigest,
 } from '../ollama/model-name.js'
 import { readOllamaVersion } from '../ollama/server-version.js'
+import { parseModelRef } from '../providers/model-ref.js'
 import type { Model, ModelInfo } from '../types/inference.js'
 import { raceAbort } from '../utils/abort.js'
 import { isPlainObject, positiveInteger } from '../utils/guards.js'
@@ -102,12 +103,43 @@ export interface ContextProfileOption
   window: number
   // raw calibrated window before ceilings and minimums
   measuredWindow: number
+  maxPromptTokens?: number
   // true when an explicit ceiling, minimum, or native limit changed the window
   capped: boolean
 }
 
 export type ContextWindowProvenance =
   'measured' | 'estimated' | 'stale' | 'ignored' | 'unavailable'
+
+// the pinned window & what decided it, shared across /status, ACP, & inventory
+export interface ContextCapSummary
+{
+  window: number
+  // the model's own limit, equal to window when nothing narrowed it
+  native: number
+  // setting, measurement, or estimate that set the window
+  source: string
+  // why the measurement that set the window may be out of date
+  stale?: string
+  // why a measurement for this model was not used
+  ignored?: string
+  // why the window rests on system RAM instead of VRAM
+  probeFailure?: string
+}
+
+export interface ListedModelManifest
+{
+  // unique matching entry from /api/tags; unset when missing or ambiguous
+  match?: Model
+  // all matching entries (length 1 on exact match or unique lookup key)
+  matches: Model[]
+  // conservative max weight across matching entries, 0 when unknown
+  bytes: number
+  // normalized 64-hex digest from a unique match
+  digest?: string
+  // true when every matching entry runs on Ollama cloud hardware
+  remote: boolean
+}
 
 export interface ContextWindowResolverDependencies
 {
@@ -181,30 +213,40 @@ export function resolveContextConfig(
   measuredWindow = 0
 ): ContextConfig
 {
+  return contextConfigResolver(cwd)(measuredWindow)
+}
+
+function contextConfigResolver(cwd: string)
+{
   const user = contextSection(loadUserConfig().context)
   const project = contextSection(loadProjectConfig(cwd).context)
-  const config: ContextConfig = {}
-  const userMax = positiveInteger(user.maxNumCtx)
-  const projectMax = positiveInteger(project.maxNumCtx)
-  const maxNumCtx =
-    envNumCtx() ??
-    (userMax !== undefined && projectMax !== undefined
-      ? Math.min(userMax, projectMax)
-      : (userMax ?? projectMax))
-  if (maxNumCtx !== undefined) config.maxNumCtx = maxNumCtx
-  // a measured window replaces the generic cap; the request budget still takes
-  // the response reserve out of it
-  const userPrompt =
-    positiveInteger(user.maxPromptTokens) ??
-    (measuredWindow > MAX_REQUEST_PROMPT_TOKENS ? measuredWindow : undefined)
-  const projectPrompt = positiveInteger(project.maxPromptTokens)
-  const maxPromptTokens =
-    envMaxPromptTokens() ??
-    (projectPrompt !== undefined
-      ? Math.min(projectPrompt, userPrompt ?? MAX_REQUEST_PROMPT_TOKENS)
-      : userPrompt)
-  if (maxPromptTokens !== undefined) config.maxPromptTokens = maxPromptTokens
-  return config
+  const promptOverride = envMaxPromptTokens()
+  const windowOverride = envNumCtx()
+  return (measuredWindow = 0) =>
+  {
+    const config: ContextConfig = {}
+    const userMax = positiveInteger(user.maxNumCtx)
+    const projectMax = positiveInteger(project.maxNumCtx)
+    const maxNumCtx =
+      windowOverride ??
+      (userMax !== undefined && projectMax !== undefined
+        ? Math.min(userMax, projectMax)
+        : (userMax ?? projectMax))
+    if (maxNumCtx !== undefined) config.maxNumCtx = maxNumCtx
+    // a measured window replaces the generic cap; the request budget still takes
+    // the response reserve out of it
+    const userPrompt =
+      positiveInteger(user.maxPromptTokens) ??
+      (measuredWindow > MAX_REQUEST_PROMPT_TOKENS ? measuredWindow : undefined)
+    const projectPrompt = positiveInteger(project.maxPromptTokens)
+    const maxPromptTokens =
+      promptOverride ??
+      (projectPrompt !== undefined
+        ? Math.min(projectPrompt, userPrompt ?? MAX_REQUEST_PROMPT_TOKENS)
+        : userPrompt)
+    if (maxPromptTokens !== undefined) config.maxPromptTokens = maxPromptTokens
+    return config
+  }
 }
 
 function contextSection(raw: unknown): Record<string, unknown>
@@ -574,7 +616,8 @@ async function resolveLocalWindow(
     contextProfile,
     signal
   )
-  const config = resolveContextConfig(cwd, measured?.window)
+  const configFor = contextConfigResolver(cwd)
+  const config = configFor(measured?.window)
   const weightBytes = pooledWeightBytes(
     memory,
     manifest.bytes,
@@ -603,14 +646,30 @@ async function resolveLocalWindow(
     Math.min(nativeContext, Math.max(MIN_NUM_CTX, cap))
   const raised = raise(memoryCap)
   const budget = clamp(raised)
+  const pinnedMemory = pin(memoryCap)
+  const pinnedRaised = pin(raised)
   const contextWindow = pin(budget)
+  const narrowedByCeiling = contextWindow < pinnedRaised
+  const raisedByMin = !narrowedByCeiling && pinnedRaised > pinnedMemory
   // a measurement that something else overrode has nothing to explain
-  const used = measured?.window === budget ? measured : undefined
+  const used =
+    measured &&
+    !narrowedByCeiling &&
+    !raisedByMin &&
+    contextWindow === measured.window
+      ? measured
+      : undefined
   const profileOptions = measured?.windows
     ? filterContextProfileOptions(measured.windows, {
         nativeContext,
         maxNumCtx: config.maxNumCtx,
         minNumCtx,
+      }).map((option) =>
+        {
+        const { maxPromptTokens } = configFor(option.measuredWindow)
+        return maxPromptTokens === undefined
+          ? option
+          : { ...option, maxPromptTokens }
       })
     : undefined
   const activeProfile =
@@ -634,9 +693,10 @@ async function resolveLocalWindow(
     weightBytes,
     ...config,
     capSource: used
-      ? `measured, ${used.profile} profile`
-      : contextWindow < nativeContext || (!sizeKnown && budget === memoryCap)
-        ? localCapSource(budget, raised, memoryCap, host, sizeKnown)
+      ? `measured, ${activeProfile ?? used.profile} profile`
+      : contextWindow < nativeContext ||
+          (!sizeKnown && !narrowedByCeiling && !raisedByMin)
+        ? localCapSource(narrowedByCeiling, raisedByMin, host, sizeKnown)
         : undefined,
     // a ceiling can sit between the estimate & the measurement, so the pin
     // still rests on the measurement when the estimate alone would differ
@@ -657,20 +717,97 @@ async function resolveLocalWindow(
 
 // name the setting or estimate that holds an unmeasured window down
 function localCapSource(
-  budget: number,
-  raised: number,
-  memoryCap: number,
+  narrowedByCeiling: boolean,
+  raisedByMin: boolean,
   host: string,
   sizeKnown: boolean
 ): LocalContextCapSource
 {
-  if (budget < raised)
+  if (narrowedByCeiling)
     return envNumCtx() !== undefined ? 'CORAL_NUM_CTX' : 'context.maxNumCtx'
-  if (raised > memoryCap) return 'ollama.minNumCtx'
+  if (raisedByMin) return 'ollama.minNumCtx'
   const base = isLoopbackOllamaHost(host)
     ? 'memory estimate'
     : 'memory estimate from this machine'
   return sizeKnown ? base : `${base}, model size unknown`
+}
+
+// name what set the effective pinned window across /status, ACP, & inventory
+export function describeContextCap(
+  model: string,
+  resolved: ResolvedContextWindow,
+  contextWindow: number
+): ContextCapSummary | undefined
+{
+  if (resolved.hostedOutputTokens !== undefined)
+  {
+    const native = resolved.hostedNativeContext ?? resolved.nativeContext
+    if (contextWindow < resolved.nativeContext)
+    {
+      return { window: contextWindow, native, source: 'CORAL_NUM_CTX' }
+    }
+    if (
+      resolved.hostedNativeContext !== undefined &&
+      contextWindow < resolved.hostedNativeContext
+    )
+    {
+      const { provider } = parseModelRef(model)
+      return {
+        window: contextWindow,
+        native: resolved.hostedNativeContext,
+        source: `providers.${provider}.maxContextTokens`,
+      }
+    }
+    return undefined
+  }
+  const {
+    capSource,
+    staleMeasurement,
+    ignoredMeasurement,
+    memoryProbeFailure: probeFailure,
+  } = resolved
+  const trimmedByPromptCap = contextWindow < resolved.contextWindow
+  if (
+    !trimmedByPromptCap &&
+    contextWindow >= resolved.nativeContext &&
+    !capSource &&
+    !ignoredMeasurement &&
+    !probeFailure
+  )
+  {
+    return undefined
+  }
+  const native = resolved.nativeContext
+  const source = trimmedByPromptCap
+    ? envMaxPromptTokens() !== undefined
+      ? 'CORAL_MAX_PROMPT_TOKENS'
+      : 'context.maxPromptTokens'
+    : (capSource ?? 'memory estimate')
+  return {
+    window: contextWindow,
+    native,
+    source,
+    ...(staleMeasurement ? { stale: staleMeasurement } : {}),
+    ...(ignoredMeasurement ? { ignored: ignoredMeasurement } : {}),
+    ...(probeFailure ? { probeFailure } : {}),
+  }
+}
+
+// single-line reason for inventory & model-control summaries, keeping stale
+// and ignored explanations ahead of cap settings w/o repeating fresh profiles
+export function contextCapReason(
+  cap: ContextCapSummary | undefined,
+  provenance?: ContextWindowProvenance
+): string | undefined
+{
+  if (!cap) return undefined
+  if (cap.stale) return cap.stale
+  if (cap.ignored) return cap.ignored
+  if (provenance === 'measured' && cap.source.startsWith('measured, '))
+  {
+    return undefined
+  }
+  return cap.source
 }
 
 // round down to the context granularity without rounding small values to zero
@@ -703,15 +840,13 @@ async function listModelsWithRetry(
   return undefined
 }
 
-// look up the active model's weight size, manifest digest, and whether Ollama
-// runs it in the cloud, treating an unknown size as zero
-async function resolveModelManifest(
+// resolve a model name against listed /api/tags entries: exact name first,
+// then canonical lookup key across name and model fields
+export function findModelManifest(
   model: string,
-  listModels: (signal?: AbortSignal) => Promise<Model[]>,
-  signal?: AbortSignal
-): Promise<{ bytes: number; digest?: string; remote: boolean }>
+  models: readonly Model[]
+): ListedModelManifest
 {
-  const models = (await listModelsWithRetry(listModels, signal)) ?? []
   const exact = models.find((candidate) => candidate.name === model)
   const key = modelLookupKey(model)
   const matches = exact
@@ -727,13 +862,27 @@ async function resolveModelManifest(
   {
     if (Number.isFinite(size)) bytes = Math.max(bytes, size)
   }
+  const match = matches.length === 1 ? matches[0] : undefined
   return {
+    ...(match ? { match } : {}),
+    matches,
     bytes,
-    digest:
-      (matches.length === 1 && normalizedArtifactDigest(matches[0]!.digest)) ||
-      undefined,
+    digest: (match && normalizedArtifactDigest(match.digest)) || undefined,
     remote:
       matches.length > 0 &&
       matches.every((candidate) => Boolean(candidate.remote_host)),
   }
+}
+
+// look up the active model's weight size, manifest digest, and whether Ollama
+// runs it in the cloud, treating an unknown size as zero
+async function resolveModelManifest(
+  model: string,
+  listModels: (signal?: AbortSignal) => Promise<Model[]>,
+  signal?: AbortSignal
+): Promise<{ bytes: number; digest?: string; remote: boolean }>
+{
+  const models = (await listModelsWithRetry(listModels, signal)) ?? []
+  const { bytes, digest, remote } = findModelManifest(model, models)
+  return { bytes, digest, remote }
 }

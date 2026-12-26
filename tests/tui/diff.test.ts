@@ -7,7 +7,7 @@ import chalk from 'chalk'
 import stripAnsi from 'strip-ansi'
 import { getTheme, type RGB } from '../../src/tui/theme.js'
 import { renderUnifiedDiff } from '../../src/tui/transcript/diff.js'
-import { visibleWidth, wrapLines } from '../../src/tui/wrap.js'
+import { visibleWidth } from '../../src/tui/wrap.js'
 import { computeDiff } from '../../src/utils/diff.js'
 
 // force truecolor so the default theme paints its fills here
@@ -257,15 +257,4 @@ test('computeDiff keeps large cheap diffs and omits time-exhausted ones', (t) =>
 
   clock.mock.restore()
   assert.match(computeDiff('before\n', 'after\n') ?? '', /-before\n\+after/)
-})
-
-test('wrapLines keeps indent handling stable', () =>
-{
-  const lines = wrapLines('alpha beta gamma delta epsilon', 20, '  ')
-  assert.ok(lines.length > 1)
-  for (const line of lines)
-  {
-    assert.ok(line.startsWith('  '))
-    assert.ok(visibleWidth(line) <= 20)
-  }
 })

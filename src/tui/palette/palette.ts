@@ -2,7 +2,7 @@
 // command palette entries, ranking, and terminal-line rendering
 
 import chalk from 'chalk'
-import { getThemeGeneration, inverse, style } from '../theme.js'
+import { activeFills, getThemeGeneration, inverse, style } from '../theme.js'
 import {
   band,
   chip,
@@ -62,6 +62,10 @@ export interface PaletteInputKey
 {
   upArrow?: boolean
   downArrow?: boolean
+  pageUp?: boolean
+  pageDown?: boolean
+  wheelUp?: boolean
+  wheelDown?: boolean
   backspace?: boolean
   delete?: boolean
   ctrl?: boolean
@@ -162,6 +166,8 @@ export function movePaletteSelection(
   return Math.min(Math.max(current + delta, 0), count - 1)
 }
 
+const PAGE_ROWS = 10
+
 export function reducePaletteInput(
   state: PaletteInputState,
   input: string,
@@ -169,28 +175,19 @@ export function reducePaletteInput(
   matchCount: number
 ): PaletteInputResult
 {
-  if (key.upArrow)
+  const up = key.upArrow || key.pageUp || key.wheelUp
+  if (up || key.downArrow || key.pageDown || key.wheelDown)
   {
+    const step = key.pageUp || key.pageDown ? PAGE_ROWS : 1
     return {
       handled: true,
       state: {
         ...state,
         selectedIndex: movePaletteSelection(
           state.selectedIndex,
-          -1,
+          up ? -step : step,
           matchCount
         ),
-      },
-    }
-  }
-
-  if (key.downArrow)
-  {
-    return {
-      handled: true,
-      state: {
-        ...state,
-        selectedIndex: movePaletteSelection(state.selectedIndex, 1, matchCount),
       },
     }
   }
@@ -255,21 +252,39 @@ function filterTail(text: string, width: number): string
   return truncateLine(`…${text.slice(start)}`, width)
 }
 
-function formatFilterContent(query: string, budget: number): string
+function filterText(query: string, budget: number): string
 {
   const clean = filterRowText(query)
+  const textBudget = Math.max(budget - 3, 0)
+  if (textBudget === 0) return ''
+  return visibleWidth(clean) <= textBudget
+    ? clean
+    : filterTail(clean, textBudget)
+}
+
+function formatFilterContent(query: string, budget: number): string
+{
   const prompt = `${style('user')('›')} `
   const fieldBudget = Math.max(budget - 2, 1)
-  if (!clean)
+  if (!query)
   {
     const shown = truncateLine('type to filter', fieldBudget)
     return `${prompt}${inverse(shown[0] ?? ' ')}${style('muted')(shown.slice(1))}`
   }
-  const textBudget = Math.max(fieldBudget - 1, 0)
-  if (textBudget === 0) return `${prompt}${inverse(' ')}`
-  if (visibleWidth(clean) <= textBudget)
-    return `${prompt}${clean}${inverse(' ')}`
-  return `${prompt}${filterTail(clean, textBudget)}${inverse(' ')}`
+  return `${prompt}${filterText(query, budget)}${inverse(' ')}`
+}
+
+export function paletteFilterCursor(
+  query: string,
+  width: number,
+  height: number
+)
+{
+  if (height < 2 || width < 3) return undefined
+  const boxed = height >= 4 && width >= 8
+  const inset = boxed ? (activeFills() ? 1 : 2) : 0
+  const text = filterText(query, boxed ? panelInnerWidth(width) : width)
+  return { x: inset + 2 + visibleWidth(text), y: height - (boxed ? 2 : 1) }
 }
 
 function buildFilterBox(

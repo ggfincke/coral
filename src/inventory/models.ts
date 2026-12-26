@@ -1,7 +1,6 @@
 // src/inventory/models.ts
 // collect model inventory and bounded per-model sizing/capability details
 
-import { effectiveWindow, effectiveProfiles } from '../agent/request/budget.js'
 import {
   isEmbeddingOnlyModel,
   resolveModelControls,
@@ -11,10 +10,6 @@ import {
   type ContextWindowProvenance,
   type HostedEffortSummary,
 } from '../config/model-controls.js'
-import {
-  envMaxPromptTokens,
-  type ResolvedContextWindow,
-} from '../config/context.js'
 import {
   resolveMemoryBudget,
   type MemoryBudget,
@@ -28,7 +23,7 @@ import {
   type RunningModel,
 } from '../ollama/metadata.js'
 import { normalizedArtifactDigest } from '../ollama/model-name.js'
-import { configuredHostedEffort, HOSTED_EFFORTS } from '../providers/config.js'
+import { hostedEffortChoices } from '../providers/config.js'
 import { parseModelRef } from '../providers/model-ref.js'
 import {
   RoutingInferenceClient,
@@ -113,32 +108,6 @@ function attachRunningMetadata(
   entry.loaded = match !== undefined
   if (match && match.contextLength > 0) entry.loadedWindow = match.contextLength
   if (match && match.gpuBytes > 0) entry.vramBytes = match.gpuBytes
-}
-
-function hostedEffortFor(name: string): HostedEffortSummary | undefined
-{
-  const { provider } = parseModelRef(name)
-  if (provider === 'ollama') return undefined
-  return {
-    default: configuredHostedEffort(provider),
-    levels: HOSTED_EFFORTS,
-  }
-}
-
-// what to say about a local window. why its measurement is out of date or unused
-// comes first, then the prompt cap when that trimmed the window
-function localReason(
-  context: ResolvedContextWindow,
-  window: number,
-  sizingReason: string | undefined
-): string | undefined
-{
-  const measurement = context.staleMeasurement ?? context.ignoredMeasurement
-  if (measurement || window >= context.contextWindow)
-    return measurement ?? sizingReason
-  return envMaxPromptTokens() !== undefined
-    ? 'CORAL_MAX_PROMPT_TOKENS'
-    : 'context.maxPromptTokens'
 }
 
 // run an async mapper across items with a fixed concurrency ceiling
@@ -228,7 +197,7 @@ export async function collectModelInventory(
 
   for (const model of hostedModels)
   {
-    const effort = hostedEffortFor(model.name)
+    const effort = hostedEffortChoices(model.name, model.effortLevels)
     entries.push(effort ? { name: model.name, effort } : { name: model.name })
   }
 
@@ -419,22 +388,21 @@ export async function collectModelDetails(
         if (controls.digest) entry.digest = controls.digest
         if (controls.context)
         {
-          entry.window = effectiveWindow(controls.context)
+          entry.window =
+            controls.effectiveWindow ?? controls.context.contextWindow
           entry.native = controls.context.nativeContext
         }
         if (controls.provenance) entry.provenance = controls.provenance
-        const reason =
-          controls.context && entry.window !== undefined
-            ? localReason(controls.context, entry.window, controls.reason)
-            : controls.reason
-        if (reason) entry.reason = reason
+        if (controls.reason) entry.reason = controls.reason
         attachRunningMetadata(entry, running, controls.digest)
-        if (controls.context && controls.contextProfiles.length > 0)
+        if (controls.contextProfiles.length > 0)
         {
-          const profiles = effectiveProfiles(options.cwd, controls.context)
-          entry.profiles = profiles.map((opt) => opt.profile)
+          entry.profiles = controls.contextProfiles.map((opt) => opt.profile)
           entry.profileWindows = Object.fromEntries(
-            profiles.map(({ profile, window }) => [profile, window])
+            controls.contextProfiles.map(({ profile, window }) => [
+              profile,
+              window,
+            ])
           )
         }
         if (controls.thinking && controls.thinking.values.length > 0)
@@ -460,7 +428,8 @@ export async function collectModelDetails(
       if (controls.effort) entry.effort = controls.effort
       if (controls.context)
       {
-        entry.window = controls.context.contextWindow
+        entry.window =
+          controls.effectiveWindow ?? controls.context.contextWindow
         entry.native =
           controls.context.hostedNativeContext ?? controls.context.nativeContext
       }

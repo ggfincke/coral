@@ -112,22 +112,6 @@ export function toggleNewestToolResult(
   return null
 }
 
-export function isNewestToolResultExpanded(
-  blocks: readonly OutputBlock[]
-): boolean
-{
-  for (let i = blocks.length - 1; i >= 0; i--)
-  {
-    const block = blocks[i]
-    if (block && isExpandableBlock(block))
-    {
-      return EXPANDED_RESULTS.has(block)
-    }
-  }
-
-  return false
-}
-
 // internal read used by the formatter; 0 = collapsed/non-tool blocks so the
 // line cache key only varies when expansion actually changes rendering
 export function toolResultExpansionKey(block: OutputBlock): 0 | 1

@@ -5,6 +5,7 @@ import { spawn } from 'node:child_process'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { childProcessEnv } from '../../utils/process.js'
 
 export interface HandoffEnv
 {
@@ -99,7 +100,7 @@ async function runEditorOnce(filePath: string, command: string): Promise<void>
       const child = spawn(
         splitEditorCommand(command)[0]!,
         buildEditorArgs(command, filePath),
-        { stdio: 'inherit' }
+        { env: childProcessEnv(), stdio: 'inherit' }
       )
       child.once('error', reject)
       child.once('exit', (status, signal) =>

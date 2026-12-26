@@ -273,7 +273,7 @@ test('configureModel rejects a smaller local window that cannot fit history and 
 
     await assert.rejects(
       () => agent.configureModel('small-local', { thinking: 'low' }, signal),
-      /Compact now on the current model/
+      /Start a new session, then retry/
     )
 
     assert.equal(agent.getModel(), 'large-local')

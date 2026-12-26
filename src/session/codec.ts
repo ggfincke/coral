@@ -7,8 +7,9 @@ import {
   MAX_ATTACHMENT_REPORT_ITEMS,
   MAX_ATTACHMENT_REPORT_PATH_CHARS,
 } from '../types/attachments.js'
-import type { OllamaMessage } from '../types/inference.js'
+import { validReplyPhases, type OllamaMessage } from '../types/inference.js'
 import type { SessionCostSnapshot } from '../types/session-cost.js'
+import type { SyntheticKind } from '../types/synthetic-messages.js'
 import { isTodoStatus, type TodoItem } from '../types/todo.js'
 import { isPlainObject } from '../utils/guards.js'
 import {
@@ -25,6 +26,11 @@ import {
 
 const SESSION_FORMAT_VERSION = 1
 const MESSAGE_ROLES = new Set(['system', 'user', 'assistant', 'tool'])
+const SYNTHETIC_KINDS: ReadonlySet<unknown> = new Set<SyntheticKind>([
+  'handoff',
+  'summary',
+  'retry',
+])
 
 interface SessionFileData
 {
@@ -98,6 +104,26 @@ function isAttachmentReport(value: unknown): boolean
       Number(value.omittedOverBudget) >= 0 &&
       Number(value.omittedOverBudget) <= MAX_ATTACHMENT_OMITTED_OVER_BUDGET)
   )
+}
+
+// drop optional metadata this build cannot read instead of the whole session
+function withReadableMetadata(message: OllamaMessage): OllamaMessage
+{
+  const { syntheticKind, providerState } = message
+  const phases: unknown = providerState?.phases
+  const kindOk =
+    syntheticKind === undefined || SYNTHETIC_KINDS.has(syntheticKind)
+  const phasesOk = phases === undefined || validReplyPhases(message)
+  if (kindOk && phasesOk) return message
+
+  const cleaned = { ...message }
+  if (!kindOk) delete cleaned.syntheticKind
+  if (!phasesOk && providerState)
+  {
+    cleaned.providerState = { ...providerState }
+    delete cleaned.providerState.phases
+  }
+  return cleaned
 }
 
 // replay items stay opaque; only the routing envelope is validated
@@ -277,8 +303,18 @@ function isSessionCost(value: unknown): boolean
         return false
     }
     if (
-      Number(entry.unpricedRequests) + Number(entry.missingUsageRequests) >
+      Number(entry.unpricedRequests) +
+        Number(entry.missingUsageRequests) +
+        Number(entry.partialRequests ?? 0) >
       Number(entry.requests)
+    )
+      return false
+    // absent in sessions saved before partial replies were counted
+    if (
+      entry.partialRequests !== undefined &&
+      (!Number.isSafeInteger(entry.partialRequests) ||
+        Number(entry.partialRequests) < 0 ||
+        Number(entry.partialRequests) > Number(entry.requests))
     )
       return false
     for (const field of [
@@ -344,18 +380,34 @@ function isSessionFileData(value: unknown): value is SessionFileData
   return true
 }
 
-export function decodeSessionData(value: unknown): SessionData | undefined
+function readSessionFile(value: unknown): SessionFileData | undefined
 {
   if (!isSessionFileData(value)) return undefined
-
-  const undoState = hydrateUndoState(value.messages, value.undo, value.redo)
+  const readTurn = (turn: PersistedUndoTurn): PersistedUndoTurn =>
+    turn.messages
+      ? { ...turn, messages: turn.messages.map(withReadableMetadata) }
+      : turn
   return {
-    meta: value.meta,
-    messages: value.messages,
-    sessionCost: value.sessionCost,
-    todos: value.todos,
-    undo: value.undo === undefined ? undefined : undoState.undo,
-    redo: value.redo === undefined ? undefined : undoState.redo,
+    ...value,
+    messages: value.messages.map(withReadableMetadata),
+    undo: value.undo?.map(readTurn),
+    redo: value.redo?.map(readTurn),
+  }
+}
+
+export function decodeSessionData(value: unknown): SessionData | undefined
+{
+  const file = readSessionFile(value)
+  if (!file) return undefined
+
+  const undoState = hydrateUndoState(file.messages, file.undo, file.redo)
+  return {
+    meta: file.meta,
+    messages: file.messages,
+    sessionCost: file.sessionCost,
+    todos: file.todos,
+    undo: file.undo === undefined ? undefined : undoState.undo,
+    redo: file.redo === undefined ? undefined : undoState.redo,
   }
 }
 
@@ -364,8 +416,8 @@ export function decodeSessionPreview(
   value: unknown
 ): Pick<SessionData, 'meta' | 'messages'> | undefined
 {
-  if (!isSessionFileData(value)) return undefined
-  return { meta: value.meta, messages: value.messages }
+  const file = readSessionFile(value)
+  return file && { meta: file.meta, messages: file.messages }
 }
 
 // picker previews also need undo intervals to hide internal corrective
@@ -374,12 +426,13 @@ export function decodeSessionPreviewWithUndo(
   value: unknown
 ): Pick<SessionData, 'meta' | 'messages' | 'undo'> | undefined
 {
-  if (!isSessionFileData(value)) return undefined
-  const messages = value.messages
+  const file = readSessionFile(value)
+  if (!file) return undefined
+  const messages = file.messages
   return {
-    meta: value.meta,
+    meta: file.meta,
     messages,
-    undo: value.undo?.map((turn) => ({
+    undo: file.undo?.map((turn) => ({
       ...turn,
       messages: turn.messages ?? messages.slice(turn.startIndex, turn.endIndex),
     })),

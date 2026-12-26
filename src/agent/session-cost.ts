@@ -12,7 +12,11 @@ import type {
   SessionCostEntry,
   SessionCostSnapshot,
 } from '../types/session-cost.js'
-import { estimateRequestCost } from '../providers/pricing.js'
+import {
+  estimateRequestCost,
+  priceBillingUsage,
+  type PricedAttempt,
+} from '../providers/pricing.js'
 import { parseModelRef } from '../providers/model-ref.js'
 
 function emptyTokens(): BillingTokens
@@ -24,6 +28,15 @@ function emptyTokens(): BillingTokens
     cacheWriteLongTokens: 0,
     outputTokens: 0,
   }
+}
+
+function addTokens(target: BillingTokens, source: BillingTokens): void
+{
+  target.inputTokens += source.inputTokens
+  target.cacheReadTokens += source.cacheReadTokens
+  target.cacheWriteShortTokens += source.cacheWriteShortTokens
+  target.cacheWriteLongTokens += source.cacheWriteLongTokens
+  target.outputTokens += source.outputTokens
 }
 
 export class SessionCostTracker
@@ -66,28 +79,42 @@ export class SessionCostTracker
 
   record(usage: BillingUsage): void
   {
-    const counts = [
-      usage.inputTokens,
-      usage.cacheReadTokens,
-      usage.cacheWriteShortTokens,
-      usage.cacheWriteLongTokens,
-      usage.outputTokens,
-    ]
-    if (counts.some((value) => !Number.isSafeInteger(value) || value < 0))
+    const { serving, additional, incomplete } = priceBillingUsage(usage)
+    const anyPriced =
+      serving.costUsd !== undefined ||
+      additional.some((item) => item.costUsd !== undefined)
+    if (!serving.validTokens && !anyPriced)
     {
+      this.recordAdditional(additional)
       this.recordMissing(usage.model)
       return
     }
-    const entry = this.entry(usage.model, usage.serviceTier)
+    const entry = this.entry(
+      usage.model,
+      serving.validTokens ? usage.serviceTier : 'unknown'
+    )
     entry.requests++
-    const cost = estimateRequestCost(usage)
-    if (cost === undefined) entry.unpricedRequests++
-    else entry.usd += cost
-    for (const key of Object.keys(entry.tokens) as (keyof BillingTokens)[])
+    if (serving.validTokens) addTokens(entry.tokens, usage)
+    if (serving.costUsd !== undefined) entry.usd += serving.costUsd
+    this.recordAdditional(additional)
+    if (incomplete)
     {
-      entry.tokens[key] += usage[key]
+      if (anyPriced) entry.partialRequests = (entry.partialRequests ?? 0) + 1
+      else entry.unpricedRequests++
     }
     this.publish()
+  }
+
+  private recordAdditional(additional: readonly PricedAttempt[]): void
+  {
+    for (const item of additional)
+    {
+      if (!item.validTokens) continue
+      if (parseModelRef(item.attempt.model).provider === 'ollama') continue
+      const entry = this.entry(item.attempt.model, item.attempt.serviceTier)
+      if (item.costUsd !== undefined) entry.usd += item.costUsd
+      addTokens(entry.tokens, item.attempt)
+    }
   }
 
   recordMissing(model: string): void

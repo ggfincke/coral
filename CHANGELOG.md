@@ -22,6 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Coral hides `always_deny` tools from model requests and removes hosted keys from clipboard helpers and external editors. Linked file approvals show the requested and resolved paths.
+
 - **New terminal look:** tool calls branch off the reply that made them, with
   each result under its own call, and your messages, failures, diffs, and
   approvals are filled bands. The welcome screen has a new coral logo, stats
@@ -106,6 +108,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   starts or ends in whitespace.
 
 ### Fixed
+
+- Coral checks effective prompt capacity before changing model settings and keeps generated summaries and retry instructions out of user turns. Ollama retries transient connections only before response data arrives.
+- Hosted requests respect model effort and output limits. Replay keeps message phases and signed reasoning with the right calls. Usage includes helper runs, summaries and billable fallback attempts.
+- Truncated job plans stop before tools run. Interrupted calls, retry boundaries, context gauges and tool timings now reflect what ran.
+- Focused terminal inputs track the real cursor. Queued sends preserve recalled drafts, and scrolling and streaming reuse unchanged transcript rows.
 
 - **`/resume`:** opening the picker with no saved sessions no longer crashes.
 - **Lost conversations:** two Coral processes on the same session no longer

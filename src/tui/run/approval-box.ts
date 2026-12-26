@@ -10,6 +10,7 @@ import {
   PRESENTATION_SUMMARY_TRUNCATION,
 } from '../../tools/catalog.js'
 import type { ToolCallPresentation } from '../../tools/tool.js'
+import { formatWritePath } from '../../shared/workspace-path.js'
 import { ellipsize, trimTrailingHighSurrogate } from '../../utils/ellipsize.js'
 import { renderUnifiedDiff } from '../transcript/diff.js'
 import { summarizeToolArgs } from '../transcript/transcript.js'
@@ -23,7 +24,7 @@ import {
   trunk,
   type Panel,
 } from '../paint.js'
-import { getThemeGeneration, style } from '../theme.js'
+import { getTheme, getThemeGeneration, style, type Role } from '../theme.js'
 import { sanitizeUntrustedText } from '../transcript/sanitize.js'
 import {
   closeDiffLine,
@@ -43,6 +44,14 @@ const MAX_APPROVAL_TOOL_NAME_CHARS = 256
 const GRANT_COLUMN_MIN_WIDTH = 50
 // the list form must leave this much of a longer body on screen
 const LIST_BODY_ROWS = 4
+
+// ansi colors can vanish on some terminal palettes, so what a user approves
+// keeps the terminal's own foreground; borders & diff signs stay colored
+const usesAnsiPalette = (): boolean =>
+  chalk.level === 1 || 'ansi' in getTheme().roles.code
+
+const approvalInk = (role: Role): ChalkInstance =>
+  usesAnsiPalette() ? chalk : style(role)
 
 export type ApprovalKeyAction =
   'approve' | 'always' | 'persist' | 'reason' | 'reject' | 'abort' | 'locked'
@@ -65,6 +74,24 @@ export function resolveApprovalKey(
   if (letter === 'a' && kind === 'tool') return 'always'
   if (letter === 'p' && kind === 'tool') return 'persist'
   return undefined
+}
+
+const CONTROL_CHARACTER = /\p{Cc}/u
+
+// last-row hint for a typed character this prompt does not take, such as one
+// from another keyboard layout; it only names the choices & answers nothing
+export function unmatchedKeyHint(
+  { choices, hint }: PromptBoxContent,
+  input: string,
+  key: Pick<CoralKey, 'ctrl' | 'meta' | 'escape'>
+): string | undefined
+{
+  if (key.ctrl || key.meta || key.escape) return undefined
+  if (!input || CONTROL_CHARACTER.test(input)) return undefined
+  const keys = choices.map((choice) => choice.key)
+  if (keys.includes(input.toLowerCase())) return undefined
+  // the keys come first, so a narrow row cuts the rest
+  return `use Latin ${keys.join('/')} · ${hint}`
 }
 
 export type RejectReasonStep =
@@ -201,7 +228,7 @@ function containsHiddenControls(value: unknown): boolean
 // the row above the choices when some of the text is shown escaped
 function hiddenTextWarning(subject: string): string
 {
-  return style('warning')(
+  return approvalInk('warning')(
     `Warning: ${subject} contains control or invisible characters, shown escaped as \\xNN or \\u{...}.`
   )
 }
@@ -217,6 +244,8 @@ export interface ApprovalScope
   protectedPath?: boolean
   // the preview message names content that is not shown, so it stays pinned
   previewOmitted?: boolean
+  // where a write or edit through a link really lands
+  resolvedPath?: string
 }
 
 // each (a) covers only its own scope, so the text says which one is granted;
@@ -314,31 +343,40 @@ export function buildApprovalContent(
     MAX_APPROVAL_TOOL_NAME_CHARS
   )
   const question = `Allow ${cleanToolName}?`
+  const { resolvedPath } = scope
+  const shown = resolvedPath
+    ? {
+        label: toolName,
+        mcp: false,
+        ...presentation,
+        summary: formatWritePath(String(args.path), resolvedPath),
+      }
+    : presentation
   const summary = titleSummary(
     toolName,
     args,
-    presentation,
+    shown,
     innerWidth - visibleWidth(question) - 2
   )
   const titleLines = [
-    chalk.bold(question) + (summary ? `  ${style('code')(summary)}` : ''),
+    chalk.bold(question) + (summary ? `  ${approvalInk('code')(summary)}` : ''),
   ]
   if (
     hasHiddenControls(toolName) ||
-    containsHiddenControls(args) ||
+    containsHiddenControls([args, resolvedPath]) ||
     (diff !== undefined && hasHiddenControls(closeDiffLine(diff)))
   )
   {
     titleLines.push(hiddenTextWarning('this call'))
   }
   if (scope.previewOmitted && previewMessage)
-    titleLines.push(style('warning')(flattenUntrustedText(previewMessage)))
+    titleLines.push(
+      approvalInk('warning')(flattenUntrustedText(previewMessage))
+    )
 
-  const details = summary
-    ? ''
-    : formatApprovalArgs(toolName, args, presentation)
+  const details = summary ? '' : formatApprovalArgs(toolName, args, shown)
   const extra = diff
-    ? renderUnifiedDiff(diff, innerWidth)
+    ? renderUnifiedDiff(diff, innerWidth, usesAnsiPalette())
     : previewMessage && !scope.previewOmitted
       ? revealUntrustedText(previewMessage)
           .split('\n')
@@ -368,7 +406,7 @@ export function buildMcpApprovalContent(
   request: McpLaunchApprovalRequest
 ): PromptBoxContent
 {
-  const warn = style('warning')
+  const warn = approvalInk('warning')
   const body = [
     '',
     `Configured command: ${revealUntrustedText(request.command)}`,
@@ -443,14 +481,14 @@ const wrapRows = (text: string, width: number): string[] =>
   wrapAnsi(text, width, { hard: true }).split('\n')
 
 const choiceKey = ({ key, warn }: PromptChoice): string =>
-  chip(warn === 'choice' ? 'warning' : 'text', key)
+  chip(warn === 'choice' && !usesAnsiPalette() ? 'warning' : 'text', key)
 
 const choiceText = ({ label, warn }: PromptChoice): string =>
-  (warn === 'choice' ? style('warning') : chalk).bold(label)
+  (warn === 'choice' ? approvalInk('warning') : chalk).bold(label)
 
 // styled per row, since a style does not carry over a line break
 const grantStyle = ({ warn }: PromptChoice): ChalkInstance =>
-  warn === 'grant' ? style('warning') : chalk
+  warn === 'grant' ? approvalInk('warning') : chalk
 
 // choices hung on branches; grants share a column when it is wide enough,
 // otherwise a grant that does not fit beside its action wraps below it
