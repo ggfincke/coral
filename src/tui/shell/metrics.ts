@@ -3,8 +3,7 @@
 
 import { pluralize } from '../../utils/pluralize.js'
 import chalk from 'chalk'
-import wrapAnsi from 'wrap-ansi'
-import { padEnd, visibleWidth } from '../wrap.js'
+import { foldExact, padEnd, visibleWidth } from '../wrap.js'
 import { style } from '../theme.js'
 import type { SessionCostSnapshot } from '../../types/session-cost.js'
 import { formatSessionCost } from './session-cost.js'
@@ -173,16 +172,7 @@ function packStats(stats: readonly Stat[], width: number): string[]
     if (row) lines.push(row)
     row = ''
     if (visibleWidth(group) <= budget) row = group
-    else
-    {
-      lines.push(
-        ...wrapAnsi(group, budget, {
-          hard: true,
-          trim: false,
-          wordWrap: true,
-        }).split('\n')
-      )
-    }
+    else lines.push(...foldExact(group, budget))
   }
   if (row) lines.push(row)
   return lines

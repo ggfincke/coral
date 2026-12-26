@@ -34,6 +34,7 @@ import {
   stringifyForDisplay,
 } from '../../utils/untrusted-text.js'
 import { padEnd, physicalLines, truncateLine, visibleWidth } from '../wrap.js'
+import { tailThatFits } from '../palette/palette.js'
 import type { CoralKey } from '../input/terminal-input.js'
 import { appendDraftInput, deleteDraftGrapheme } from '../prompt/grapheme.js'
 import { REJECTION_REASON_MAX_CHARS } from '../../utils/limits.js'
@@ -145,17 +146,7 @@ export function formatRejectReasonRow(draft: string, width: number): string
       )
     )}`
   }
-  let tail = draft
-  if (visibleWidth(tail) > room)
-  {
-    const chars = Array.from(draft)
-    while (chars.length > 0 && visibleWidth(`…${chars.join('')}`) > room)
-    {
-      chars.shift()
-    }
-    tail = `…${chars.join('')}`
-  }
-  return `${label} ${tail}▌`
+  return `${label} ${tailThatFits(draft, room)}▌`
 }
 
 // one key the prompt accepts, what it does & how far that reaches

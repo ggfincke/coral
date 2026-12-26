@@ -2,7 +2,13 @@
 // command palette entries, ranking, and terminal-line rendering
 
 import chalk from 'chalk'
-import { activeFills, getThemeGeneration, inverse, style } from '../theme.js'
+import {
+  activeFills,
+  getThemeGeneration,
+  inverse,
+  selectionStyle,
+  style,
+} from '../theme.js'
 import {
   band,
   chip,
@@ -27,6 +33,7 @@ import type {
   KeybindingAction,
   KeybindingSummary,
 } from '../input/keybindings.js'
+import type { CoralKey } from '../input/terminal-input.js'
 
 export type PaletteEntryKind = 'command' | 'keybinding'
 
@@ -58,20 +65,22 @@ export interface PaletteInputState
   selectedIndex: number
 }
 
-export interface PaletteInputKey
-{
-  upArrow?: boolean
-  downArrow?: boolean
-  pageUp?: boolean
-  pageDown?: boolean
-  wheelUp?: boolean
-  wheelDown?: boolean
-  backspace?: boolean
-  delete?: boolean
-  ctrl?: boolean
-  meta?: boolean
-  tab?: boolean
-}
+export type PaletteInputKey = Partial<
+  Pick<
+    CoralKey,
+    | 'upArrow'
+    | 'downArrow'
+    | 'pageUp'
+    | 'pageDown'
+    | 'wheelUp'
+    | 'wheelDown'
+    | 'backspace'
+    | 'delete'
+    | 'ctrl'
+    | 'meta'
+    | 'tab'
+  >
+>
 
 export interface PaletteInputResult
 {
@@ -239,27 +248,39 @@ function filterRowText(query: string): string
   return sanitizeUntrustedText(query).replace(/[\r\n\t]+/g, ' ')
 }
 
-// the newest text that fits after a leading …, cut between graphemes
-function filterTail(text: string, width: number): string
+// the newest graphemes that fit in width, with a leading … when text overflows
+export function tailThatFits(text: string, width: number): string
 {
+  if (width <= 0) return ''
+  if (visibleWidth(text) <= width) return text
   const offsets = graphemeOffsets(text)
+  let used = visibleWidth('…')
   let start = text.length
   for (let index = offsets.length - 2; index >= 0; index--)
   {
-    if (visibleWidth(`…${text.slice(offsets[index])}`) > width) break
+    const nextUsed =
+      used + visibleWidth(text.slice(offsets[index]!, offsets[index + 1]!))
+    if (nextUsed > width) break
+    used = nextUsed
     start = offsets[index]!
   }
   return truncateLine(`…${text.slice(start)}`, width)
 }
 
+// one selectable list row with a leading marker and full-width highlight
+export function pickedRow(
+  text: string,
+  selected: boolean,
+  width: number
+): string
+{
+  const row = truncateLine(` ${selected ? '›' : ' '} ${text}`, width)
+  return selected ? selectionStyle()(padEnd(row, width)) : row
+}
+
 function filterText(query: string, budget: number): string
 {
-  const clean = filterRowText(query)
-  const textBudget = Math.max(budget - 3, 0)
-  if (textBudget === 0) return ''
-  return visibleWidth(clean) <= textBudget
-    ? clean
-    : filterTail(clean, textBudget)
+  return tailThatFits(filterRowText(query), Math.max(budget - 3, 0))
 }
 
 function formatFilterContent(query: string, budget: number): string
@@ -339,7 +360,7 @@ export function formatPickerQuery(
   const label = 'query: '
   const full = label + clean
   if (visibleWidth(full) <= width) return style('muted')(full)
-  const tail = filterTail(clean, Math.max(width - label.length, 1))
+  const tail = tailThatFits(clean, Math.max(width - label.length, 1))
   return style('muted')(truncateLine(label + tail, width))
 }
 

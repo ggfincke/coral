@@ -2,8 +2,10 @@
 // esc-esc backtrack turns, previews, and selector line rendering
 
 import chalk from 'chalk'
-import { selectionStyle, style } from '../theme.js'
-import { padEnd, truncateLine } from '../wrap.js'
+import { style } from '../theme.js'
+import { truncateLine } from '../wrap.js'
+import type { CoralKey } from '../input/terminal-input.js'
+import { pickedRow } from '../palette/palette.js'
 import { ellipsize } from '../../utils/ellipsize.js'
 import { sanitizeUntrustedLine } from '../../utils/untrusted-text.js'
 import type { OllamaMessage } from '../../types/inference.js'
@@ -33,13 +35,9 @@ export interface BacktrackInputState
   selectedIndex: number
 }
 
-export interface BacktrackInputKey
-{
-  upArrow?: boolean
-  downArrow?: boolean
-  pageUp?: boolean
-  pageDown?: boolean
-}
+export type BacktrackInputKey = Partial<
+  Pick<CoralKey, 'upArrow' | 'downArrow' | 'pageUp' | 'pageDown'>
+>
 
 export interface BacktrackInputResult
 {
@@ -114,11 +112,8 @@ function formatTurnRow(
   width: number
 ): string[]
 {
-  const marker = selected ? '›' : ' '
   const preview = previewBacktrackTurn(turn.content)
-  const text = selected ? chalk.bold(preview) : preview
-  const row = truncateLine(` ${marker} ${text}`, width)
-  return [selected ? selectionStyle()(padEnd(row, width)) : row]
+  return [pickedRow(selected ? chalk.bold(preview) : preview, selected, width)]
 }
 
 export function buildBacktrackLines(opts: BacktrackLinesOptions): string[]

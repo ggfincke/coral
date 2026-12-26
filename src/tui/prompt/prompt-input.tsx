@@ -263,7 +263,6 @@ export default function PromptInput({
   const [files, filesRef, setFiles] = useLiveState<string[]>([])
   const [filesTruncated, setFilesTruncated] = useState(false)
   const filesCacheKeyRef = useRef(filesCacheKey)
-  const fileRequestIdRef = useRef(0)
   const mountedRef = useRef(true)
   // paste tokens map to their stored full text for send-time expansion; ids
   // stay monotonic so a hand-typed lookalike can never resolve to a token
@@ -437,7 +436,6 @@ export default function PromptInput({
   {
     if (filesCacheKeyRef.current === filesCacheKey) return
     filesCacheKeyRef.current = filesCacheKey
-    fileRequestIdRef.current += 1
 
     setFiles([])
     setFilesTruncated(false)
@@ -457,43 +455,30 @@ export default function PromptInput({
   // refresh whenever a fresh @-mention query opens
   useEffect(() =>
   {
-    if (!needFiles || !refreshFiles)
-    {
-      fileRequestIdRef.current += 1
-      return
-    }
+    if (!needFiles || !refreshFiles) return
 
-    const requestId = ++fileRequestIdRef.current
-    const requestCacheKey = filesCacheKey
+    let stale = false
     void refreshFiles()
       .then((loaded) =>
       {
-        if (
-          mountedRef.current &&
-          fileRequestIdRef.current === requestId &&
-          filesCacheKeyRef.current === requestCacheKey
-        )
+        if (stale) return
+        // the new ranking may move the highlighted path: pin it by name
+        const { value: live, cursorOffset } = draftRef.current
+        const open = detectCompletion(live, cursorOffset)
+        if (open?.kind === 'file')
         {
-          // the new ranking may move the highlighted path: pin it by name
-          const { value: live, cursorOffset } = draftRef.current
-          const open = detectCompletion(live, cursorOffset)
-          if (open?.kind === 'file')
-          {
-            const shown = rankFiles(open.token, filesRef.current)
-            setPicked(
-              shown[pickedIndex(shown, pickedRef.current)]?.value ?? null
-            )
-          }
-          const nextFiles = 'files' in loaded ? [...loaded.files] : [...loaded]
-          setFiles(nextFiles)
-          setFilesTruncated('files' in loaded ? loaded.truncated : false)
+          const shown = rankFiles(open.token, filesRef.current)
+          setPicked(shown[pickedIndex(shown, pickedRef.current)]?.value ?? null)
         }
+        const nextFiles = 'files' in loaded ? [...loaded.files] : [...loaded]
+        setFiles(nextFiles)
+        setFilesTruncated('files' in loaded ? loaded.truncated : false)
       })
       .catch(() => undefined)
 
     return () =>
     {
-      if (fileRequestIdRef.current === requestId) fileRequestIdRef.current += 1
+      stale = true
     }
   }, [
     filesCacheKey,
