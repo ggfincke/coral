@@ -4,7 +4,9 @@
 import type {
   BetaContentBlock,
   BetaContentBlockParam,
+  BetaFallbackMessageIterationUsage,
   BetaMessage,
+  BetaMessageIterationUsage,
   BetaMessageParam,
   BetaMessageStreamParams,
   BetaRawContentBlockDelta,
@@ -13,6 +15,7 @@ import type {
   BetaTool,
   BetaToolResultBlockParam,
 } from '@anthropic-ai/sdk/resources/beta/messages/messages'
+import type { ModelCapabilities } from '@anthropic-ai/sdk/resources/models'
 import type {
   ChatRequest,
   ChatResponse,
@@ -25,8 +28,10 @@ import type { BillingUsage } from '../../types/session-cost.js'
 import { parseStoredToolResult } from '../../types/tool-result.js'
 import { isPlainObject } from '../../utils/guards.js'
 import { tryParseJson } from '../../utils/json.js'
+import { HOSTED_EFFORTS } from '../config.js'
 import {
   hostedOutputBudget,
+  hostedRequestEffort,
   INTERRUPTED_TOOL_RESULT,
   malformedArguments,
   orphanToolResultText,
@@ -42,12 +47,6 @@ export const ANTHROPIC_BETAS = [
   'thinking-binding-controls-2026-08-01',
 ]
 
-// these stops cut generation at a token limit, so the turn is truncated
-const TRUNCATED_STOP_REASONS = new Set<BetaMessage['stop_reason']>([
-  'max_tokens',
-  'model_context_window_exceeded',
-])
-
 // only these stops leave every tool_use block whole
 const COMPLETE_STOP_REASONS = new Set<BetaMessage['stop_reason']>([
   'end_turn',
@@ -57,16 +56,67 @@ const COMPLETE_STOP_REASONS = new Set<BetaMessage['stop_reason']>([
 
 type UserBlock = BetaContentBlockParam
 
-function effortFor(
-  think: ChatRequest['think'],
-  configured: HostedEffort,
-  shortRequest: boolean
-): HostedEffort
+export function anthropicEffortLevels(
+  capabilities: ModelCapabilities
+): HostedEffort[]
 {
-  // thinking cannot be disabled on current Claude models, so off means low
-  if (think === false || shortRequest) return 'low'
-  if (think === 'low' || think === 'medium' || think === 'high') return think
-  return configured
+  const { effort } = capabilities
+  return effort?.supported
+    ? HOSTED_EFFORTS.filter((level) => effort[level]?.supported)
+    : []
+}
+
+function reasoningOptions(
+  request: ChatRequest,
+  configured: HostedEffort,
+  capabilities?: ModelCapabilities
+): Pick<BetaMessageStreamParams, 'thinking' | 'output_config'>
+{
+  const thinking = capabilities?.thinking
+  const options: Pick<BetaMessageStreamParams, 'thinking' | 'output_config'> =
+    {}
+  if (request.think === false && thinking?.types?.disabled?.supported)
+    options.thinking = { type: 'disabled' }
+  else if (
+    !capabilities ||
+    (thinking?.supported && thinking.types?.adaptive?.supported)
+  )
+  {
+    options.thinking = {
+      type: 'adaptive',
+      display: 'summarized',
+      block_binding: { prefix_mismatch_behavior: 'drop_block' },
+    }
+  }
+  const effort = hostedRequestEffort(
+    request,
+    configured,
+    capabilities ? anthropicEffortLevels(capabilities) : HOSTED_EFFORTS
+  )
+  if (effort) options.output_config = { effort }
+  return options
+}
+
+// older sessions can contain blank text or non-object inputs. keep each call
+// in place so its result still pairs by position, without changing signed blocks
+function replayBlocks(items: readonly unknown[]): BetaContentBlockParam[]
+{
+  const blocks: BetaContentBlockParam[] = []
+  for (const block of items as BetaContentBlockParam[])
+  {
+    if (!isPlainObject(block)) continue
+    if (
+      block.type === 'text' &&
+      (typeof block.text !== 'string' || !block.text.trim())
+    )
+      continue
+    blocks.push(
+      block.type === 'tool_use' && !isPlainObject(block.input)
+        ? { ...block, input: {} }
+        : block
+    )
+  }
+  return blocks
 }
 
 // replay signed blocks only into the conversation and model that made them
@@ -85,7 +135,7 @@ function replayableItems(
   {
     return undefined
   }
-  const items = state.items as BetaContentBlockParam[]
+  const items = replayBlocks(state.items)
   // a turn of reasoning alone is not a valid assistant message to replay
   const visible = items.some(
     (item) => item.type === 'text' || item.type === 'tool_use'
@@ -269,7 +319,8 @@ function toAnthropicTools(tools: ChatRequest['tools']): BetaTool[]
 
 export function toAnthropicRequest(
   request: ChatRequest,
-  effort: HostedEffort
+  effort: HostedEffort,
+  capabilities?: ModelCapabilities
 ): BetaMessageStreamParams
 {
   const tools = toAnthropicTools(request.tools)
@@ -278,7 +329,7 @@ export function toAnthropicRequest(
     request.model,
     tools.length > 0
   )
-  const { maxOutputTokens, shortRequest } = hostedOutputBudget(request)
+  const { maxOutputTokens } = hostedOutputBudget(request)
   const hasSystem = system.trim().length > 0
   // pin tools & system so prunes past the 20-block lookback keep them cached
   const cachedTools =
@@ -305,15 +356,7 @@ export function toAnthropicRequest(
       : {}),
     messages,
     ...(cachedTools.length > 0 ? { tools: cachedTools } : {}),
-    // summarized display keeps the model's reasoning visible in the TUI
-    thinking: {
-      type: 'adaptive',
-      display: 'summarized',
-      block_binding: { prefix_mismatch_behavior: 'drop_block' },
-    },
-    output_config: {
-      effort: effortFor(request.think, request.effort ?? effort, shortRequest),
-    },
+    ...reasoningOptions(request, effort, capabilities),
     cache_control: { type: 'ephemeral' },
     fallbacks: 'default',
     betas: ANTHROPIC_BETAS,
@@ -347,6 +390,7 @@ function applyMessageDelta(
   message.input_transformations =
     event.input_transformations ?? message.input_transformations
   const { usage } = message
+  usage.iterations = event.usage.iterations ?? usage.iterations
   usage.output_tokens = event.usage.output_tokens
   usage.input_tokens = event.usage.input_tokens ?? usage.input_tokens
   usage.cache_creation_input_tokens =
@@ -388,7 +432,12 @@ export class AnthropicMessageCollector
         if (!this.message) break
         const block = structuredClone(event.content_block)
         this.blocks.set(event.index, block)
-        if (block.type === 'fallback') this.message.model = block.to.model
+        if (block.type === 'fallback')
+        {
+          this.message.model = block.to.model
+          // message_delta updates cache totals but never the first hop's TTLs
+          this.message.usage.cache_creation = null
+        }
         if (block.type === 'tool_use') this.toolJson.set(event.index, [])
         break
       }
@@ -478,33 +527,105 @@ function providerStateFrom(
     (block) => block.type === 'thinking' || block.type === 'redacted_thinking'
   )
   if (!signed) return undefined
-  // malformed calls carry non-object input that Anthropic rejects on replay
-  const items = structuredClone(content).map((block) =>
-    block.type === 'tool_use' && !isPlainObject(block.input)
-      ? { ...block, input: {} }
-      : block
-  )
   return {
     provider: ANTHROPIC_PROVIDER,
     model,
-    items,
+    items: structuredClone(replayBlocks(content)),
+  }
+}
+
+type AttemptUsage =
+  | BetaMessage['usage']
+  | BetaMessageIterationUsage
+  | BetaFallbackMessageIterationUsage
+
+// before output, only these categories are billed. missing metadata leaves
+// the subtotal open, while an explicit null means no named category
+function billedRefusal(output: number, category: string | null | undefined)
+{
+  if (output > 0) return true
+  if (output !== 0 || category === undefined) return undefined
+  return (
+    category === 'bio' ||
+    category === 'frontier_llm' ||
+    category === 'reasoning_extraction'
+  )
+}
+
+function attemptUsage(
+  model: string,
+  serviceTier: string,
+  usage: AttemptUsage
+): BillingUsage
+{
+  const long = usage.cache_creation?.ephemeral_1h_input_tokens ?? 0
+  return {
+    model: `anthropic/${model}`,
+    serviceTier,
+    inputTokens: usage.input_tokens,
+    cacheReadTokens: usage.cache_read_input_tokens ?? 0,
+    cacheWriteShortTokens:
+      usage.cache_creation?.ephemeral_5m_input_tokens ??
+      (usage.cache_creation_input_tokens ?? 0) - long,
+    cacheWriteLongTokens: long,
+    outputTokens: usage.output_tokens,
   }
 }
 
 export function billingUsageFrom(message: BetaMessage): BillingUsage
 {
-  const usage = message.usage
-  const long = usage.cache_creation?.ephemeral_1h_input_tokens ?? 0
-  return {
-    model: `anthropic/${message.model}`,
-    serviceTier:
-      usage.speed === 'fast' ? 'fast' : (usage.service_tier ?? 'standard'),
-    inputTokens: usage.input_tokens,
-    cacheReadTokens: usage.cache_read_input_tokens ?? 0,
-    cacheWriteShortTokens: (usage.cache_creation_input_tokens ?? 0) - long,
-    cacheWriteLongTokens: long,
-    outputTokens: usage.output_tokens,
+  const { usage } = message
+  const tier =
+    usage.speed === 'fast' ? 'fast' : (usage.service_tier ?? 'standard')
+  const iterations = usage.iterations ?? []
+  const hops = message.content.filter((block) => block.type === 'fallback')
+  // the terminal iteration identifies a fallback even without a boundary
+  // block. top-level totals describe the same attempt, never an extra one
+  const serving = iterations.findLast(
+    (item) => item.type === 'fallback_message'
+  )
+  const servingModel = serving?.model ?? hops.at(-1)?.to.model ?? message.model
+  const result = attemptUsage(servingModel, tier, serving ?? usage)
+  if (message.stop_reason === 'refusal')
+  {
+    const billed = billedRefusal(
+      result.outputTokens,
+      message.stop_details?.category
+    )
+    if (billed === undefined) result.incomplete = true
+    if (!billed)
+    {
+      result.inputTokens = 0
+      result.cacheReadTokens = 0
+      result.cacheWriteShortTokens = 0
+      result.cacheWriteLongTokens = 0
+    }
   }
+  if (!serving && !hops.length) return result
+
+  // Coral sends no server tools, so each declined hop has one message entry
+  const attempts = iterations.filter((item) => item.type === 'message')
+  const aligned = attempts.length === hops.length
+  if (!serving?.model || !aligned) result.incomplete = true
+  for (const [index, attempt] of attempts.entries())
+  {
+    // a missing entry must not shift the next refusal's category onto this one
+    const hop = aligned
+      ? hops[index]
+      : hops.find((block) => block.from.model === attempt.model)
+    if (!serving && (!hop || attempt.model === servingModel)) continue
+    const billed = billedRefusal(attempt.output_tokens, hop?.trigger?.category)
+    if (billed === false) continue
+    const model = attempt.model ?? hop?.from.model
+    if (!model || billed === undefined)
+    {
+      result.incomplete = true
+      continue
+    }
+    result.additionalAttempts ??= []
+    result.additionalAttempts.push(attemptUsage(model, tier, attempt))
+  }
+  return result
 }
 
 // translate a finished message into Coral's single terminal stream chunk
@@ -520,9 +641,9 @@ export function finalChunkFrom(
       `Claude declined this request${category ? ` (${category})` : ''}`
     )
   }
-  // a token-limit cut reports `length` and carries no calls; other unfinished
-  // stops fail outright
-  const truncated = TRUNCATED_STOP_REASONS.has(message.stop_reason)
+  // neither limit leaves calls safe to execute
+  const contextCut = message.stop_reason === 'model_context_window_exceeded'
+  const truncated = contextCut || message.stop_reason === 'max_tokens'
   const toolCalls = truncated ? [] : toolCallsFrom(acceptedContent(message))
   if (!truncated && !COMPLETE_STOP_REASONS.has(message.stop_reason))
   {
@@ -550,7 +671,9 @@ export function finalChunkFrom(
       ...(providerState ? { providerState } : {}),
     },
     done: true,
-    ...(truncated ? { done_reason: 'length' } : {}),
+    ...(truncated
+      ? { done_reason: contextCut ? 'context_length' : 'length' }
+      : {}),
     prompt_eval_count: usage.input_tokens + cacheRead + cacheWrite,
     eval_count: usage.output_tokens,
     cached_prompt_count: cacheRead,

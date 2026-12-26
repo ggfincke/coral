@@ -15,16 +15,34 @@ export function formatSessionCost(
 {
   if (snapshot.entries.length === 0) return undefined
   let usd = 0
-  let priced = 0
+  let completePriced = 0
   let partial = snapshot.historicalUsageUnknown
   for (const entry of snapshot.entries)
   {
+    const partialRequests = entry.partialRequests ?? 0
     usd += entry.usd
-    priced +=
-      entry.requests - entry.unpricedRequests - entry.missingUsageRequests
-    partial ||= entry.unpricedRequests > 0 || entry.missingUsageRequests > 0
+    completePriced += Math.max(
+      0,
+      entry.requests -
+        entry.unpricedRequests -
+        entry.missingUsageRequests -
+        partialRequests
+    )
+    partial ||=
+      entry.unpricedRequests > 0 ||
+      entry.missingUsageRequests > 0 ||
+      partialRequests > 0
   }
-  if (priced === 0) return 'cost unknown'
+  if (
+    completePriced === 0 &&
+    usd === 0 &&
+    snapshot.entries.some(
+      (entry) =>
+        entry.requests > 0 ||
+        Object.values(entry.tokens).some((count) => count > 0)
+    )
+  )
+    return 'cost unknown'
   return `${formatCostAmount(usd)}${partial ? '+' : ''}`
 }
 
@@ -55,11 +73,18 @@ export function sessionCostStatusLines(
         entries: [entry],
       })
       const tokens = entry.tokens
-      const requests = `${entry.requests} request${entry.requests === 1 ? '' : 's'}`
+      const requests =
+        entry.requests > 0
+          ? `${entry.requests} request${entry.requests === 1 ? '' : 's'}`
+          : 'declined attempts'
       lines.push(
         `      ${sanitizeUntrustedText(entry.model)} (${sanitizeUntrustedText(entry.serviceTier)}): ${amount} · ${requests}`,
         `        input ${tokens.inputTokens}, output ${tokens.outputTokens}, cache read ${tokens.cacheReadTokens}, short write ${tokens.cacheWriteShortTokens}, long write ${tokens.cacheWriteLongTokens}`
       )
+      if ((entry.partialRequests ?? 0) > 0)
+        lines.push(
+          `        ${entry.partialRequests} request(s) with partial pricing or incomplete usage`
+        )
       if (entry.unpricedRequests > 0)
         lines.push(
           `        ${entry.unpricedRequests} request(s) with unavailable model/tier pricing`

@@ -27,8 +27,8 @@ import {
   finalChunkFrom,
   isOpenAIChatModel,
   openAIModelLimits,
-  outputTextFrom,
   ResponseCollector,
+  StreamTextTracker,
   toOpenAIModel,
   toOpenAIRequest,
 } from './wire.js'
@@ -53,34 +53,53 @@ function thinkingChunk(thinking: string): ChatResponse | undefined
 // map one streaming Responses event to a text or thinking chunk across blocks
 function streamChunkFrom(
   event: OpenAI.Responses.ResponseStreamEvent,
-  textChannel: StreamTextChannel,
+  textTracker: StreamTextTracker,
   thinkingChannel: StreamTextChannel
 ): ChatResponse | undefined
 {
+  if (
+    event.type === 'response.output_item.added' ||
+    event.type === 'response.output_item.done'
+  )
+  {
+    textTracker.noteItem(event.output_index, event.item)
+    return undefined
+  }
   if (
     event.type === 'response.content_part.added' &&
     event.part.type === 'output_text'
   )
   {
-    const key = `${event.output_index}:${event.content_index}`
-    textChannel.startBlock(key)
-    return contentChunk(textChannel.push(key, event.part.text))
+    return contentChunk(
+      textTracker.startPart(
+        event.output_index,
+        event.content_index,
+        event.part.text,
+        event.item_id
+      )
+    )
   }
   if (event.type === 'response.output_text.delta')
   {
     return contentChunk(
-      textChannel.push(
-        `${event.output_index}:${event.content_index}`,
-        event.delta
+      textTracker.pushDelta(
+        event.output_index,
+        event.content_index,
+        event.delta,
+        event.item_id
       )
     )
   }
   if (event.type === 'response.output_text.done')
   {
-    const key = `${event.output_index}:${event.content_index}`
-    return textChannel.hasEmitted(key)
-      ? undefined
-      : contentChunk(textChannel.push(key, event.text))
+    return contentChunk(
+      textTracker.pushDone(
+        event.output_index,
+        event.content_index,
+        event.text,
+        event.item_id
+      )
+    )
   }
   if (event.type === 'response.reasoning_summary_part.added')
   {
@@ -243,13 +262,13 @@ export class OpenAIClient implements AgentInferenceClient
         { signal }
       )
       const collector = new ResponseCollector()
-      const textChannel = new StreamTextChannel()
+      const textTracker = new StreamTextTracker()
       const thinkingChannel = new StreamTextChannel()
       for await (const event of stream)
       {
         if (signal?.aborted) return
         collector.add(event)
-        const chunk = streamChunkFrom(event, textChannel, thinkingChannel)
+        const chunk = streamChunkFrom(event, textTracker, thinkingChannel)
         if (chunk) yield chunk
       }
       const final = collector.finish()
@@ -263,18 +282,14 @@ export class OpenAIClient implements AgentInferenceClient
         }
       }
       if (signal?.aborted) return
-      const terminal = finalChunkFrom(final, request.model)
-      if (!textChannel.emitted)
-      {
-        const fallback = outputTextFrom(final)
-        if (fallback)
-        {
-          yield {
-            message: { role: 'assistant', content: fallback },
-            done: false,
-          }
-        }
-      }
+      const missing = textTracker.recoverMissing(final)
+      const terminal = finalChunkFrom(
+        final,
+        request.model,
+        textTracker.finish(final)
+      )
+      if (missing)
+        yield { message: { role: 'assistant', content: missing }, done: false }
       yield terminal
     }
     catch (err)

@@ -3057,6 +3057,11 @@ export class Agent
 
         refusals = 0
         answerOnlyRound = false
+        if (doneReason === 'context_length')
+        {
+          savePartial(piece)
+          return fail(cutReply.error('context_length'), 'length_limit')
+        }
         if (doneReason === 'length')
         {
           // the count just calibrated the scale, so a replan leaves room to

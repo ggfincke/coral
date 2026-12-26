@@ -2,6 +2,7 @@
 // stream Claude models through the Anthropic Messages API
 
 import Anthropic from '@anthropic-ai/sdk'
+import type { ModelCapabilities } from '@anthropic-ai/sdk/resources/models'
 import type { AgentInferenceClient } from '../../agent/inference-client.js'
 import {
   InferenceConnectionError,
@@ -23,6 +24,7 @@ import {
   StreamTextChannel,
 } from '../hosted-wire.js'
 import {
+  anthropicEffortLevels,
   AnthropicMessageCollector,
   billingUsageFrom,
   finalChunkFrom,
@@ -188,6 +190,7 @@ export class AnthropicClient implements AgentInferenceClient
 {
   private readonly sdk: Anthropic
   private readonly settings: HostedProviderSettings
+  private static readonly capabilities = new Map<string, ModelCapabilities>()
 
   constructor(settings: HostedProviderSettings)
   {
@@ -221,14 +224,27 @@ export class AnthropicClient implements AgentInferenceClient
       )
       nativeInput = info.max_input_tokens ?? nativeInput
       maxOutputTokens = info.max_tokens ?? maxOutputTokens
+      // a lookup by alias returns the canonical id
+      if (info.capabilities)
+      {
+        AnthropicClient.capabilities.set(model, info.capabilities)
+        AnthropicClient.capabilities.set(info.id, info.capabilities)
+      }
     }
     catch (err)
     {
       if (signal?.aborted) throw err
     }
+    const capabilities = AnthropicClient.capabilities.get(model)
     return {
       contextLength: Math.min(nativeInput, this.settings.maxContextTokens),
-      hosted: { maxOutputTokens, nativeContextTokens: nativeInput },
+      hosted: {
+        ...(capabilities && {
+          effortLevels: anthropicEffortLevels(capabilities),
+        }),
+        maxOutputTokens,
+        nativeContextTokens: nativeInput,
+      },
     }
   }
 
@@ -243,7 +259,15 @@ export class AnthropicClient implements AgentInferenceClient
         {
           continue
         }
-        models.push({ name: info.id, model: info.id })
+        if (info.capabilities)
+          AnthropicClient.capabilities.set(info.id, info.capabilities)
+        models.push({
+          name: info.id,
+          model: info.id,
+          ...(info.capabilities && {
+            effortLevels: anthropicEffortLevels(info.capabilities),
+          }),
+        })
       }
       return models
     }
@@ -264,7 +288,14 @@ export class AnthropicClient implements AgentInferenceClient
       // read raw events so broken tool JSON becomes a per-call error instead
       // of aborting the stream before usage and stop_reason arrive
       const stream = await this.sdk.beta.messages.create(
-        { ...toAnthropicRequest(request, this.settings.effort), stream: true },
+        {
+          ...toAnthropicRequest(
+            request,
+            this.settings.effort,
+            AnthropicClient.capabilities.get(request.model)
+          ),
+          stream: true,
+        },
         { signal }
       )
       const collector = new AnthropicMessageCollector()
