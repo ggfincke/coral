@@ -15,6 +15,7 @@ import { onClosedOutput } from './closed-output.js'
 import { Agent } from '../agent/agent.js'
 import type { AgentInferenceClient, TokenUsage } from '../agent/agent.js'
 import {
+  INTERRUPTED_REPLY_PLACEHOLDER,
   SURFACE_MAX_ITERATIONS,
   type AgentRunOutcome,
 } from '../agent/contracts.js'
@@ -135,8 +136,8 @@ function execStatus(
   aborted: boolean
 ): ExecStatus
 {
-  if (runError || !outcome || outcome.status === 'failed') return 'failed'
   if (aborted) return 'cancelled'
+  if (runError || !outcome || outcome.status === 'failed') return 'failed'
   switch (outcome.status)
   {
     case 'completed':
@@ -164,10 +165,18 @@ function stopReason(
   return undefined
 }
 
-function latestAssistantResponse(agent: Agent): string | undefined
+function latestAssistantResponse(
+  agent: Agent,
+  cancelled: boolean
+): string | undefined
 {
-  return agent.getMessages().findLast((message) => message.role === 'assistant')
-    ?.content
+  return agent
+    .getMessages()
+    .findLast(
+      (message) =>
+        message.role === 'assistant' &&
+        (!cancelled || message.content !== INTERRUPTED_REPLY_PLACEHOLDER)
+    )?.content
 }
 
 function usageResult(agent: Agent): CoralExecResult['usage']
@@ -252,6 +261,7 @@ export async function runCoralExec(
       : {}),
   })
   let streamedResponse = ''
+  let answered = false
   let runError: Error | undefined
   let outcome: AgentRunOutcome | undefined
   let doomLoopMessage: string | undefined
@@ -328,6 +338,10 @@ export async function runCoralExec(
         {
           emit({ type: 'usage', usage, run_id: runId })
         },
+        onAnswer()
+        {
+          answered = true
+        },
         onDone()
         {
           emit({ type: 'done', run_id: runId })
@@ -359,7 +373,8 @@ export async function runCoralExec(
   }
 
   const status = execStatus(outcome, runError, signal?.aborted === true)
-  const finalResponse = latestAssistantResponse(agent) ?? streamedResponse
+  const finalResponse =
+    latestAssistantResponse(agent, status === 'cancelled') ?? streamedResponse
   const error = runError?.message ?? stopReason(status, doomLoopMessage)
   let result: CoralExecResult = {
     version: 1,
@@ -388,6 +403,10 @@ export async function runCoralExec(
   }
   emitResult(result, options.outputFormat, writeStdout, stdoutIsTTY)
   if (result.error) writeStderr(`${terminalText(result.error, stderrIsTTY)}\n`)
+  else if (result.status === 'completed' && !answered)
+  {
+    writeStderr('Warning: the model ended its turn without an answer\n')
+  }
   return result
 }
 

@@ -401,6 +401,8 @@ export class Agent
   // accepted model choices, so a lookup that began before one cannot undo it
   private modelChoices = 0
   private contextResolutionAbort?: AbortController
+  private timedPromptTokens = 0
+  private timedCompletionTokens = 0
   private totalPromptTokens = 0
   private totalCompletionTokens = 0
   private totalPromptEvalDurationNs = 0
@@ -562,7 +564,22 @@ export class Agent
     this.baseSystemContent = initialSystem.baseContent
     this.state = new ConversationState(initialSystem.content)
     this.replay = new ReplayCoordinator(this.state, this.todoState, this.cwd)
-    this.compactor = new CompactionCoordinator(this.state, this.client)
+    this.compactor = new CompactionCoordinator(
+      this.state,
+      this.client,
+      undefined,
+      {
+        onSummaryUsage: (usage) =>
+        {
+          this.addUsage(usage)
+          if (usage.hosted && usage.succeeded && usage.model === this.model)
+            this.calibratePrompt(
+              { ...usage, promptTokens: usage.estimatedPromptTokens },
+              usage.promptTokens
+            )
+        },
+      }
+    )
     if (options.numCtx && options.numCtx > 0)
     {
       this.compactor.setPromptLimit(this.promptLimitFor(options.numCtx))
@@ -697,6 +714,11 @@ export class Agent
     }
     finally
     {
+      this.addUsage(sub.getTokenUsage())
+      this.reliabilityStats = mergeReliabilityStats(
+        this.reliabilityStats,
+        sub.getReliabilityStats()
+      )
       await sub.dispose()
     }
   }
@@ -1353,8 +1375,46 @@ export class Agent
       : undefined
   }
 
-  // expose accumulated Ollama token usage and model time
+  // keep throughput totals paired with the requests that reported timing
+  private addUsage(usage: {
+    promptTokens: number
+    completionTokens: number
+    cachedPromptTokens?: number
+    droppedThinkingBlocks?: number
+    promptEvalDurationNs?: number
+    evalDurationNs?: number
+    timedPromptTokens?: number
+    timedCompletionTokens?: number
+  }): void
+  {
+    this.totalPromptTokens += usage.promptTokens
+    this.totalCompletionTokens += usage.completionTokens
+    this.totalCachedPromptTokens += usage.cachedPromptTokens ?? 0
+    this.totalDroppedThinkingBlocks += usage.droppedThinkingBlocks ?? 0
+    if (
+      usage.promptEvalDurationNs &&
+      Number.isFinite(usage.promptEvalDurationNs) &&
+      usage.promptEvalDurationNs > 0
+    )
+    {
+      this.totalPromptEvalDurationNs += usage.promptEvalDurationNs
+      this.timedPromptTokens += usage.timedPromptTokens ?? usage.promptTokens
+    }
+    if (
+      usage.evalDurationNs &&
+      Number.isFinite(usage.evalDurationNs) &&
+      usage.evalDurationNs > 0
+    )
+    {
+      this.totalEvalDurationNs += usage.evalDurationNs
+      this.timedCompletionTokens +=
+        usage.timedCompletionTokens ?? usage.completionTokens
+    }
+  }
+
   getTokenUsage(): {
+    timedPromptTokens: number
+    timedCompletionTokens: number
     promptTokens: number
     completionTokens: number
     promptEvalDurationNs: number
@@ -1364,6 +1424,8 @@ export class Agent
   }
   {
     return {
+      timedPromptTokens: this.timedPromptTokens,
+      timedCompletionTokens: this.timedCompletionTokens,
       promptTokens: this.totalPromptTokens,
       completionTokens: this.totalCompletionTokens,
       promptEvalDurationNs: this.totalPromptEvalDurationNs,
@@ -1376,6 +1438,7 @@ export class Agent
   // reset usage after undo or redo so /status matches live history
   resetTokenUsage(): void
   {
+    this.timedPromptTokens = this.timedCompletionTokens = 0
     this.totalPromptTokens = 0
     this.totalCompletionTokens = 0
     this.totalPromptEvalDurationNs = 0
@@ -1386,6 +1449,8 @@ export class Agent
 
   resetSessionMetrics(): void
   {
+    this.foldCurrentReliability(this.model)
+    this.reliabilityStats = makeReliabilityStats()
     this.sessionCosts.reset()
     this.turnContext.clearFileObservations()
     this.fileNotices.clear()
@@ -2966,19 +3031,14 @@ export class Agent
                 )
               replanCut =
                 windowCut && promptAteReserve(requestBudget, promptTokens)
-              this.totalPromptTokens += promptTokens
-              this.totalCompletionTokens += completionTokens
-              this.totalCachedPromptTokens += cachedPromptTokens ?? 0
-              this.totalDroppedThinkingBlocks +=
-                chunk.dropped_thinking_count ?? 0
-              if (promptEvalDurationNs && promptEvalDurationNs > 0)
-              {
-                this.totalPromptEvalDurationNs += promptEvalDurationNs
-              }
-              if (evalDurationNs && evalDurationNs > 0)
-              {
-                this.totalEvalDurationNs += evalDurationNs
-              }
+              this.addUsage({
+                promptTokens,
+                completionTokens,
+                promptEvalDurationNs,
+                evalDurationNs,
+                cachedPromptTokens,
+                droppedThinkingBlocks: chunk.dropped_thinking_count,
+              })
               events.onUsage?.({
                 doneReason,
                 promptTokens,

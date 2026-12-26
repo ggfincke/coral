@@ -4,6 +4,7 @@
 import type { AgentInferenceClient } from '../inference-client.js'
 import {
   InferenceConnectionError,
+  type ChatResponse,
   type ModelRequestMessage,
   type OllamaMessage,
 } from '../../types/inference.js'
@@ -131,12 +132,18 @@ function textEnds(
   return { head: head.slice(0, headEnd), tail: tail.slice(tailStart) }
 }
 
+interface PartialSummary
+{
+  text: string
+  cut: 'length' | 'context_length'
+}
+
 // a summary request either produced text or failed w/ a reportable cause. the
 // reason is fixed wording, since a transport error can quote model output
 type SummaryOutcome =
   | { status: 'ok'; summary: string }
-  // partial is what a summary cut by the output limit had written
-  | { status: 'failed'; error: Error; reason: string; partial?: string }
+  // partial is what a summary cut by a token or context limit had written
+  | { status: 'failed'; error: Error; reason: string; partial?: PartialSummary }
 
 // internal manual outcome keeps the original Error so forceCompact can rethrow it
 type InternalForceCompactOutcome =
@@ -149,7 +156,7 @@ type InternalForceCompactOutcome =
 function summaryFailure(
   reason: string,
   cause?: unknown,
-  partial?: string
+  partial?: PartialSummary
 ): SummaryOutcome
 {
   return {
@@ -160,6 +167,28 @@ function summaryFailure(
   }
 }
 
+export interface CompactionSummaryUsage
+{
+  model: string
+  promptTokens: number
+  completionTokens: number
+  cachedPromptTokens?: number
+  promptEvalDurationNs?: number
+  evalDurationNs?: number
+  droppedThinkingBlocks?: number
+  // estimated prompt tokens sent for the summary, for promptScale calibration
+  estimatedPromptTokens: number
+  contextWindow: number
+  hosted: boolean
+  // true when the summary completed cleanly w/ non-empty, untruncated text
+  succeeded: boolean
+}
+
+export interface CompactionCoordinatorHooks
+{
+  onSummaryUsage?: (usage: CompactionSummaryUsage) => void
+}
+
 export interface CompactionRuntime
 {
   model: string
@@ -168,7 +197,7 @@ export interface CompactionRuntime
   // hosted output cap; undefined keeps the local request profile
   hostedOutputTokens?: number
   maxPromptTokens?: number
-  // observed over estimated prompt tokens on a local model
+  // observed over estimated prompt tokens on this model
   promptScale?: number
   toolDefinitionTokens: number
 }
@@ -270,8 +299,8 @@ interface HardFitAttempt extends HardFitCompactionOptions
   summaryFailed: boolean
   // the summarizer worked, but what it wrote did not fit
   summaryTooLarge?: boolean
-  // text of a summary the output limit cut, until a drop uses it as its note
-  partialSummary?: string
+  // text of a cut summary until a drop uses it as its note
+  partialSummary?: PartialSummary
   operation: CompactionOperation
   // the request fits as it is, so a lost server only ends the attempt
   optional?: boolean
@@ -290,7 +319,8 @@ export class CompactionCoordinator
   constructor(
     private readonly state: ConversationState,
     private readonly client: AgentInferenceClient,
-    initialConfig: CompactionConfig = DEFAULT_COMPACTION_CONFIG
+    initialConfig: CompactionConfig = DEFAULT_COMPACTION_CONFIG,
+    private readonly hooks?: CompactionCoordinatorHooks
   )
   {
     this.config = { ...initialConfig }
@@ -852,8 +882,8 @@ export class CompactionCoordinator
     return estimateTotalTokens(handoff) < prepared.replacedTokens
   }
 
-  // a summary cut by the output limit says more than an excerpt, so a drop
-  // uses it whenever it fits the summary share
+  // a summary cut by a token or context limit says more than an excerpt, so a
+  // drop uses it whenever it fits the summary share
   private takeDropNote(attempt: HardFitAttempt): {
     note: string | null
     noteTokens: number
@@ -864,7 +894,11 @@ export class CompactionCoordinator
     attempt.partialSummary = undefined
     if (partial === undefined) return { note: null, noteTokens: excerptTokens }
 
-    const text = `${partial}\n\n[this summary was cut by the output limit]`
+    const suffix =
+      partial.cut === 'context_length'
+        ? '[this summary was cut by the context window]'
+        : '[this summary was cut by the output limit]'
+    const text = `${partial.text}\n\n${suffix}`
     const room = Math.floor(
       this.historyRoom(attempt.budget) * IN_TURN_SUMMARY_SHARE
     )
@@ -1254,8 +1288,19 @@ export class CompactionCoordinator
         'The summary request does not fit the context window'
       )
     }
+    const userMessage: ModelRequestMessage = {
+      role: 'user',
+      content: compactionPrompt,
+    }
+    const estimatedPromptTokens =
+      estimateModelRequestMessageTokens(systemMessage) +
+      estimateModelRequestMessageTokens(userMessage) +
+      estimateRequestFramingTokens(2)
     let summary = ''
     let doneReason: string | undefined
+    let finalChunk: ChatResponse | undefined
+    let failed = false
+    let failedError: unknown
 
     callbacks?.onStart?.()
 
@@ -1264,10 +1309,7 @@ export class CompactionCoordinator
       for await (const chunk of this.client.chatStream(
         {
           model: runtime.model,
-          messages: [
-            systemMessage,
-            { role: 'user', content: compactionPrompt },
-          ],
+          messages: [systemMessage, userMessage],
           num_ctx: runtime.numCtx,
           num_predict: capacity.summaryResponseReserve,
           strictContext: true,
@@ -1277,6 +1319,7 @@ export class CompactionCoordinator
         signal
       ))
       {
+        if (chunk.done) finalChunk = chunk
         signal?.throwIfAborted()
         if (chunk.message.content) summary += chunk.message.content
         if (chunk.done_reason !== undefined) doneReason = chunk.done_reason
@@ -1286,21 +1329,56 @@ export class CompactionCoordinator
     }
     catch (error)
     {
-      return summaryFailure('The summary request failed', error)
+      failed = true
+      failedError = error
     }
 
-    if (doneReason === 'length')
+    let outcome: SummaryOutcome
+    if (failed)
     {
-      return summaryFailure(
-        'The summary response reached its output token limit and was truncated',
+      outcome = summaryFailure('The summary request failed', failedError)
+    }
+    else if (doneReason === 'context_length')
+    {
+      outcome = summaryFailure(
+        'The context window filled up before the summary finished',
         undefined,
-        summary.trim() ? summary : undefined
+        summary.trim() ? { text: summary, cut: 'context_length' } : undefined
       )
     }
-    if (!summary.trim())
+    else if (doneReason === 'length')
     {
-      return summaryFailure('The model returned an empty summary')
+      outcome = summaryFailure(
+        'The summary response reached its output token limit and was truncated',
+        undefined,
+        summary.trim() ? { text: summary, cut: 'length' } : undefined
+      )
     }
-    return { status: 'ok', summary }
+    else if (!summary.trim())
+    {
+      outcome = summaryFailure('The model returned an empty summary')
+    }
+    else
+    {
+      outcome = { status: 'ok', summary }
+    }
+
+    if (finalChunk)
+    {
+      this.hooks?.onSummaryUsage?.({
+        model: runtime.model,
+        promptTokens: finalChunk.prompt_eval_count ?? 0,
+        completionTokens: finalChunk.eval_count ?? 0,
+        cachedPromptTokens: finalChunk.cached_prompt_count,
+        droppedThinkingBlocks: finalChunk.dropped_thinking_count,
+        promptEvalDurationNs: finalChunk.prompt_eval_duration,
+        evalDurationNs: finalChunk.eval_duration,
+        estimatedPromptTokens,
+        contextWindow: capacity.contextWindow,
+        hosted: capacity.hosted,
+        succeeded: outcome.status === 'ok',
+      })
+    }
+    return outcome
   }
 }
