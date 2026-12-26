@@ -43,7 +43,7 @@ import {
   type ModelInfo,
   type ModelRequestMessage,
 } from '../types/inference.js'
-import { toErrorMessage } from '../utils/errors.js'
+import { ollamaCommandHint, toErrorMessage } from '../utils/errors.js'
 import {
   batteryStop,
   CalibrationStop,
@@ -167,7 +167,7 @@ export type CalibrationProgress =
   | { type: 'accuracy skipped'; reason: string }
   | { type: 'window dropped'; window: number; reason: string }
   // cleanup found a runner this run cannot call its own
-  | { type: 'left loaded'; running: string }
+  | { type: 'left loaded'; running: string; stopHint: string }
 
 export type CalibrationResult =
   | {
@@ -230,7 +230,7 @@ export async function prepareCalibration(
   const { client, meter, signal } = deps
   if (!isLoopbackOllamaHost(host))
     throw new CalibrationStop(
-      `${host} is another machine. Run coral calibrate on the machine that runs Ollama.`
+      `${host} is not a loopback URL. Calibration measures local memory. If Ollama runs here, use the same loopback URL (localhost, 127.0.0.1 or [::1]) for calibration and chat. Coral ignores calibration for remote hosts.`
     )
   if (memory.kind !== 'discrete' && process.platform !== 'darwin')
     throw new CalibrationStop(
@@ -250,7 +250,7 @@ export async function prepareCalibration(
   const manifest = findModelManifest(model, models)
   if (manifest.matches.length === 0)
     throw new CalibrationStop(
-      `${model} is not installed. Run: ollama pull ${model}`
+      `${model} is not installed. Run ${ollamaCommandHint('pull', model, host)}.`
     )
   if (!manifest.match)
     throw new CalibrationStop(
@@ -265,7 +265,7 @@ export async function prepareCalibration(
   const running = await client.listRunning(signal)
   if (running.length > 0)
     throw new CalibrationStop(
-      `Ollama already has ${describe(running)} loaded. Run ollama stop on it, then try again.`
+      `Ollama already has ${describe(running)} loaded. Wait for other work to finish before unloading. ${stopHint(running, host)}`
     )
 
   const info = await inspectCalibrationModel(client, installed.name, signal)
@@ -406,7 +406,11 @@ export class CalibrationRun
     if (this.loaded.owned) return
     const running = await this.untilEmpty(EXIT_POLLS, signal)
     if (running.length > 0)
-      this.onProgress({ type: 'left loaded', running: describe(running) })
+      this.onProgress({
+        type: 'left loaded',
+        running: describe(running),
+        stopHint: stopHint(running, this.setup.server),
+      })
   }
 
   private result(capWindow: number | undefined): CalibrationResult
@@ -1248,6 +1252,13 @@ function describe(running: readonly RunningModel[]): string
   return running
     .map(({ name, contextLength }) => `${name} (${contextLength} tokens)`)
     .join(' and ')
+}
+
+function stopHint(running: readonly RunningModel[], host: string): string
+{
+  return running
+    .map(({ name }) => `Run ${ollamaCommandHint('stop', name, host)}.`)
+    .join(' ')
 }
 
 function otherRunner(running: readonly RunningModel[]): CalibrationStop

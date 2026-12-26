@@ -242,7 +242,9 @@ export function formatMcpStatus(status: McpStatus): string
   }
   lines.push(
     '',
-    style('muted')('  Config changes require a new Coral session.')
+    style('muted')(
+      '  Restart Coral to apply config changes. /new keeps the current config.'
+    )
   )
   return lines.join('\n')
 }

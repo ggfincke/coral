@@ -12,7 +12,9 @@ import { DEFAULT_OLLAMA_HOST } from '../ollama/host.js'
 export type ExecPermissionProfile = 'none' | 'read-only' | 'workspace-write'
 export type ExecOutputFormat = 'text' | 'json' | 'stream-json'
 
-const { version } = createRequire(import.meta.url)('../../package.json') as {
+export const { version } = createRequire(import.meta.url)(
+  '../../package.json'
+) as {
   version: string
 }
 
@@ -212,7 +214,7 @@ export function parseCliArgs(argv: string[]): ParsedCli
     .option('--dry-run', 'check and print the plan without loading a model')
     .addHelpText(
       'after',
-      '\nShared options: -m/--model, --host.\nLeave Ollama alone during a run. Ctrl+C stops it and saves nothing.'
+      '\nShared options: -m/--model, --host (loopback URL only).\nLeave Ollama alone during a run. Ctrl+C stops it and saves nothing.'
     )
     .action((model: string | undefined, _opts, command: Command) =>
     {

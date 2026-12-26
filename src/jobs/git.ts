@@ -114,6 +114,21 @@ export async function resolveJobRepository(
       )
     ).trim()
   )
+  // resolve HEAD before suggesting it for a dirty checkout on an unborn branch
+  const revision = ref ?? 'HEAD'
+  const commit = (
+    await git(
+      source,
+      ['rev-parse', '--verify', '--end-of-options', `${revision}^{commit}`],
+      {
+        signal,
+        failure:
+          revision === 'HEAD'
+            ? 'Cannot resolve HEAD. If this branch has no commits, make the first commit before planning a task'
+            : undefined,
+      }
+    )
+  ).trim()
   const dirty = await git(
     source,
     ['status', '--porcelain=v1', '-z', '--untracked-files=normal'],
@@ -122,21 +137,9 @@ export async function resolveJobRepository(
   if (dirty.length > 0 && !ref)
   {
     throw new Error(
-      'Source checkout has uncommitted or untracked files. Explicitly choose committed code with --ref HEAD (or another committed ref); those files will not be copied.'
+      'Source checkout has uncommitted or untracked files. To exclude them, pass --ref HEAD or enter HEAD in the Committed ref field. You can also choose another commit.'
     )
   }
-  const commit = (
-    await git(
-      source,
-      [
-        'rev-parse',
-        '--verify',
-        '--end-of-options',
-        `${ref ?? 'HEAD'}^{commit}`,
-      ],
-      { signal }
-    )
-  ).trim()
   return { source, commonDir, commit }
 }
 

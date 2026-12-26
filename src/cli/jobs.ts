@@ -26,10 +26,16 @@ import {
   readJobEvents,
   readJobSnapshot,
   MAX_JOB_ACTIVE_MS,
+  parseJobActiveMinutes,
 } from '../jobs/store.js'
-import { unsettledShellCommands, type JobRecord } from '../jobs/types.js'
+import {
+  DEFAULT_JOB_ACTIVE_MS,
+  DEFAULT_JOB_REPAIRS,
+  unsettledShellCommands,
+  type JobRecord,
+} from '../jobs/types.js'
 import { DEFAULT_OLLAMA_HOST } from '../ollama/host.js'
-import { nonBlank } from './args.js'
+import { nonBlank, version } from './args.js'
 import { onClosedOutput } from './closed-output.js'
 import { readPromptStream } from './exec.js'
 import { toErrorMessage } from '../utils/errors.js'
@@ -65,17 +71,12 @@ function integer(value: string): number
 
 function minutes(value: string): number
 {
-  const parsed = Number(value)
-  if (
-    !Number.isFinite(parsed) ||
-    parsed <= 0 ||
-    !Number.isSafeInteger(parsed * 60_000) ||
-    parsed * 60_000 > MAX_JOB_ACTIVE_MS
-  )
+  const parsed = parseJobActiveMinutes(value)
+  if (!parsed.ok)
     throw new InvalidArgumentError(
       `Use positive minutes with millisecond precision, at most ${MAX_JOB_ACTIVE_MS} milliseconds total.`
     )
-  return parsed
+  return parsed.minutes
 }
 
 const SUPERVISOR_CHECK_MS = 3_000
@@ -174,7 +175,7 @@ function describe(job: JobRecord, transcript = false, orphan = false): void
   {
     if (!job.snapshot)
       output(
-        'No settled conversation checkpoint yet. Use logs to inspect current progress.'
+        `No settled conversation checkpoint yet. Use coral jobs logs ${job.id} to inspect current progress.`
       )
     else
     {
@@ -314,6 +315,7 @@ export async function runJobsCli(args: string[]): Promise<number>
   }
   const command = new Command()
     .name('coral jobs')
+    .version(version)
     .description(
       'Prepare, run, and review persistent coding tasks in dedicated Git worktrees'
     )
@@ -349,13 +351,13 @@ export async function runJobsCli(args: string[]): Promise<number>
       '--time-limit <minutes>',
       'active execution budget in minutes',
       minutes,
-      120
+      DEFAULT_JOB_ACTIVE_MS / 60_000
     )
     .option(
       '--max-repairs <count>',
       'automatic repair attempt budget',
       integer,
-      3
+      DEFAULT_JOB_REPAIRS
     )
     .option(
       '--json',
@@ -440,7 +442,7 @@ export async function runJobsCli(args: string[]): Promise<number>
           throw new Error('Only a draft task can be started.')
         if (options.approve !== jobSpecDigest(draft.spec))
           throw new Error(
-            'The draft differs from the approved digest. Run jobs show and review its current specification.'
+            `The draft differs from the approved digest. Run coral jobs show ${id} and review its current specification.`
           )
         const response = await control({
           action: 'start',
@@ -565,7 +567,7 @@ export async function runJobsCli(args: string[]): Promise<number>
       else
         output(
           pending
-            ? `Cancellation requested for ${id}; owned processes are stopping. Use jobs show to inspect settlement.`
+            ? `Cancellation requested for ${id}. Owned processes are stopping. Use coral jobs show ${id} to inspect settlement.`
             : `Task ${id}: ${job.status}.`
         )
     })

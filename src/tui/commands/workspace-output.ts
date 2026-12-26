@@ -3,7 +3,7 @@
 
 import { style } from '../theme.js'
 import { MAX_PROJECT_FILES, type IndexStats } from '../../retrieval/types.js'
-import { withPullHint } from '../../utils/errors.js'
+import { ollamaCommandHint } from '../../utils/errors.js'
 import { flattenUntrustedText } from '../../utils/untrusted-text.js'
 
 const MAX_SKIPPED_PATHS_SHOWN = 3
@@ -54,10 +54,11 @@ export function formatIndexResult(stats: IndexStats): string
 export function formatIndexError(
   embeddingModel: string,
   message: string,
-  missingModel = false
+  missingModel = false,
+  host?: string
 ): string
 {
   const base = `Index build failed (embedding model ${embeddingModel}): ${message}`
   if (!missingModel) return base
-  return withPullHint(base, embeddingModel, '\n')
+  return `${base}\nIf the model is missing, run ${ollamaCommandHint('pull', embeddingModel, host)}.`
 }

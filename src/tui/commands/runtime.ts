@@ -11,8 +11,10 @@ import {
 } from '../../providers/router.js'
 import { getBuiltInToolRegistration } from '../../tools/catalog.js'
 import { formatTelemetry, loadTelemetry } from '../../telemetry/store.js'
+import { coralHomePath } from '../../utils/coral-home.js'
 import { toErrorMessage } from '../../utils/errors.js'
 import { currentBranchLabel } from '../../utils/git.js'
+import { revealUntrustedText } from '../../utils/untrusted-text.js'
 import {
   computeTokensPerSecond,
   formatDurationNs,
@@ -584,9 +586,6 @@ const themeCommand: Command = {
 
 // /keybindings command
 
-const PREFS_HINT =
-  '~/.coral/prefs.json -> "keybindings": [{ "action", "chord" }]'
-
 const keybindingsCommand: Command = {
   name: 'keybindings',
   description: 'Show effective keybindings & chord overrides',
@@ -606,7 +605,13 @@ const keybindingsCommand: Command = {
       )
     }
 
-    lines.push('', style('muted')(`overrides — ${PREFS_HINT}`))
+    const prefsPath = revealUntrustedText(coralHomePath('prefs.json'))
+    lines.push(
+      '',
+      style('muted')(
+        `overrides in ${prefsPath} -> "keybindings": [{ "action", "chord" }]`
+      )
+    )
     if (overrideByAction.size === 0)
     {
       lines.push('  none')
