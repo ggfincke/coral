@@ -6,7 +6,7 @@ Errors below are from live source paths. If your build differs, trust the runnin
 
 ## Ollama will not talk
 
-**Symptom:** picker `Failed to load models`, or a warning line above the hosted models when a hosted key is set, or `/model` `Failed to fetch models: …`. Chat: `Cannot reach Ollama at {url}: {detail}`. When the connection drops after it was made, chat adds ` - the server may be down, or the request may have exceeded the model's context or memory`.
+**Symptom:** picker `Failed to load models`, or a warning line above the hosted models when a hosted key is set, or `/model <name>` `Failed to fetch models: …`. Chat: `Cannot reach Ollama at {url}: {detail}`. When the connection drops after it was made, chat adds ` - the server may be down, or the request may have exceeded the model's context or memory`.
 
 **Check:**
 
@@ -17,7 +17,7 @@ Errors below are from live source paths. If your build differs, trust the runnin
 
 **Long silence before the first token:** Ollama is reading the prompt. A large prompt that is not cached can take minutes, and Coral waits without a time limit. Ollama unloads an idle model after 10 minutes, so returning to a long session pays that cost again. Press Esc to cancel. If `ollama ps` stays empty, the model never loaded, so cancel and check the Ollama server log.
 
-**No models:** `No Ollama models found` / `Pull a model or pass --model explicitly.`
+**No models:** the picker shows `No models found` / `Pull an Ollama model, set ANTHROPIC_API_KEY or OPENAI_API_KEY, or pass --model.` Press `r` to reload the list. If a backend failed, the picker lists each error under the heading, followed by `Fix the problem above, pull an Ollama model, or pass --model.` `coral models` prints `No chat models found.` Embedding models do not count.
 
 **`--model` tag missing:** Agent still starts; the first chat then fails against Ollama. Prefer pulling the tag or using the picker.
 
@@ -31,7 +31,7 @@ Streamed reasoning missing without an error: `/api/chat` 400/404/422 whose body 
 
 **Do:** `/compact`, `/new`, fewer MCP `enabledTools`, smaller `@` attachments, or raise the ceiling (`CORAL_NUM_CTX`, `context.maxNumCtx`, or `context.maxPromptTokens`). If memory rather than the ceiling is the limit, set `ollama.minNumCtx` in `~/.coral.json`. Coral already compacts older rounds of a long turn before failing, so this error means the fixed cost or the newest rounds are too large. Remember the **8192** floor, the **57,344** default prompt cap (which also trims the pinned window to 65,536), and memory/native caps. See [Context](context.md).
 
-Pinned window unexpectedly small: full-attention models are KV-capped (`0.75 × RAM − weights − 6 GiB`). Gemma-family sliding-window models pin native after the weight check. Missing weight metadata is treated as 0 (more optimistic), and `/status` then says the model size is unknown. On a small GPU, running Ollama with a quantized K/V cache and declaring it in `~/.coral.json` `ollama.kvCacheType` roughly doubles the window that fits. A model whose weights do not fit in VRAM gets the 8,192 minimum unless `ollama.minNumCtx` raises it; weights at most 1.1× VRAM with a known KV estimate get at least a 256 MiB KV budget instead, which keeps a large window only for tiny-KV hybrids. `/status` shows why a local window sits below the model's native context. These are estimates; run [`coral calibrate`](cli.md#measure-windows-coral-calibrate-model) to measure what fits.
+Pinned window unexpectedly small: full-attention models are KV-capped (`0.75 × RAM − weights − 6 GiB` on unified memory, `VRAM − weights − 4 GiB` on an NVIDIA GPU). Gemma-family sliding-window models pin native after the weight check. Missing weight metadata is treated as 0 (more optimistic), and `/status` then says the model size is unknown. On a small GPU, running Ollama with a quantized K/V cache and declaring it in `~/.coral.json` `ollama.kvCacheType` roughly doubles the window that fits. A model whose weights do not fit in VRAM gets the 8,192 minimum unless `ollama.minNumCtx` raises it; weights at most 1.1× VRAM with a known KV estimate get at least a 256 MiB KV budget instead, which keeps a large window only for tiny-KV hybrids. `/status` shows why a local window sits below the model's native context. These are estimates; run [`coral calibrate`](cli.md#measure-windows-coral-calibrate-model) to measure what fits.
 
 `coral calibrate` says the model does not fit fully on this GPU: even a 16,384-token window left less than 1,024 MiB of VRAM or ran partly on the CPU. Nothing is saved. Coral keeps its estimate, or an earlier measurement if there is one, and names the file to delete. Close other programs that use the GPU, use a smaller quantization, or set `ollama.minNumCtx` to accept a slower model that runs partly on the CPU.
 
@@ -56,7 +56,7 @@ Use `/mcp` first. It never launches a server.
 | Allowlisted tool not exposed                                   | Server did not advertise that exact `enabledTools` name                                                                                                         |
 | Protocol / 16 MiB / 8192 fragments                             | Server stopped; inspect stderr on `/mcp`                                                                                                                        |
 | `tool call timed out; server stopped for this session`         | Restart Coral or switch MCP mode to launch again                                                                                                                |
-| Config edited but `/mcp` unchanged                             | Restart Coral (`Config changes require a new Coral session.`)                                                                                                   |
+| Config edited but `/mcp` unchanged                             | Restart Coral (`Restart Coral to apply config changes. /new keeps the current config.`)                                                                         |
 | Trust prompt every time                                        | Fingerprint includes argv, resolved executable, home `launchCwd`, env **names**, tools; nonempty `yoloTools` is hashed. Home directory change invalidates trust |
 
 Headless `--mcp` still rejects prompts: only pre-trusted + `always_allow` namespaced tools run.
@@ -75,7 +75,7 @@ Timeout 15s, 200 grep hits / 100 glob files. A larger result shows the first hit
 
 ## Semantic search / `/index`
 
-`search_code failed while using embedding model {name}: …` and, if the model is missing, a hint to `ollama pull {name}`.
+`search_code failed while using embedding model {name}: …` and, if the model is missing, a hint to run `ollama pull {name}` with `OLLAMA_HOST` set to the host Coral uses.
 
 With an Ollama chat model, `search_code` is not offered at all while the embedding model is missing from `ollama list` at session start. After `ollama pull {name}`, start a new session or switch models to make it available.
 
@@ -104,7 +104,7 @@ Caps: 2,000 files, 512 KiB each, no symlinks. Huge monorepos will be incomplete;
 
 ## Permissions and yolo
 
-`Ctrl+Y` while a turn/command/transition/approval is active: `Permission mode is locked while a turn or command is running.` `/permissions` is ignored in that state. `always_deny` still blocks in yolo. MCP launch is never auto-trusted. Path symlink escape is not approvable (`Access outside workspace through symlink is not allowed`).
+`Ctrl+Y` while a turn, command, or transition is active: `Permission mode is locked while a turn or command is running.` During an approval the key row says `Permission mode is locked during approval.` `/permissions` is refused during a run (`/permissions is not available during a run; wait for the run to end.`) and stays in the message box. `always_deny` still blocks in yolo. MCP launch is never auto-trusted. Path symlink escape is not approvable (`Access outside workspace through symlink is not allowed`).
 
 ---
 

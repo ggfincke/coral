@@ -19,9 +19,10 @@ Title is derived from the first user message (ellipsized to 80 characters), or `
 `SessionData`:
 
 - **meta:** `id`, `model`, `cwd`, `createdAt`, `updatedAt`, `title`, `messageCount` (non-system messages), optional `compactionCount`, `lastCompactedAt`
-- **messages:** `system` \| `user` \| `assistant` \| `tool` with `content`; optional `displayContent`, `thinking`, `tool_name`, `tool_calls`, `attachmentReport`, `gitContext` (the Git snapshot sent with that user turn)
+- **messages:** `system` \| `user` \| `assistant` \| `tool` with `content`; optional `displayContent`, `thinking`, `tool_name`, `tool_calls`, `attachmentReport`, `gitContext` (the Git snapshot sent with that user turn), `providerState` (what a hosted provider needs back on the next request)
+- **sessionCost:** optional estimated spend on hosted models, by model
 - **todos:** `{ content, status }` with `pending` \| `in_progress` \| `completed`
-- **undo / redo:** up to **10** live-tail turns; persisted JSON byte cap **8 MiB**; Coral says so when the newest turn alone is larger and cannot be undone after a restart. File `before`/`after` snapshots can duplicate secrets. Aligned undo may omit redundant `messages` and rehydrate from history; redo always stores messages
+- **undo / redo:** up to **10** live-tail turns; persisted JSON byte cap **8 MiB**; Coral says so when the newest turn alone is larger and cannot be undone after a restart. File `before`/`after` snapshots can duplicate secrets. A turn that changed the task list also keeps that change (`todoChange`). Aligned undo may omit redundant `messages` and rehydrate from history; redo always stores messages
 
 Invalid files are skipped in lists. Opening one by its full ID says that it is damaged or from a newer Coral and names the file.
 
@@ -39,6 +40,7 @@ Successful compaction count and timestamp survive first save, TUI/ACP resume, an
 
 - After every completed Agent **turn**, and during a turn in the terminal UI after each finished tool round, at most once a second. A round that finishes sooner is saved when the second is over
 - After `/compact`, `/undo`, `/redo`, `/todo clear`, `/new` (save then unbind), `/resume` (save current first), `/model` (persist current)
+- On `/rename`, when an automatic title arrives, on a fork (the original, then the new session), and at shutdown
 - Skipped if there are zero non-system messages **and** no bound session id (`empty`)
 - Skipped if nothing changed since the session was loaded or last saved, so opening and quitting leaves the file alone
 
@@ -71,7 +73,7 @@ If the folder of an explicitly selected session is gone, Coral prints `Cannot re
 
 ## Multi-process
 
-Several Coral processes may share `CORAL_HOME`. Session files are complete snapshots. Histories are never merged: if two processes work on the same ID, the second one to save continues under a new ID. A session that an ACP client holds cannot be opened until it is closed there.
+Several Coral processes may share `CORAL_HOME`. Session files are complete snapshots. Histories are never merged: if two processes work on the same ID, the second one to save continues under a new ID. An ACP client holds its session exclusively: until it closes the session or its process ends, other Coral processes cannot open, save, or rename it.
 
 ---
 
@@ -79,7 +81,7 @@ Several Coral processes may share `CORAL_HOME`. Session files are complete snaps
 
 Session JSON is local. Coral does not upload it.
 
-If `--host` points at a non-local Ollama server, prompts, attachments, tool results, and history go to that server. If MCP is enabled, model-generated arguments go to that subprocess (and onward to whatever it calls).
+With an `anthropic/<id>` or `openai/<id>` model, prompts, attachments, tool results, and history go to that provider. If `--host` points at a non-local Ollama server, the same data goes there. If MCP is enabled, model-generated arguments go to that subprocess (and onward to whatever it calls).
 
 Treat `CORAL_HOME/sessions/` like the workspace: undo snapshots can contain file contents, including secrets.
 

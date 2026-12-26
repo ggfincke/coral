@@ -127,7 +127,7 @@ Launch approvals in ask run sequentially in configuration order. Coral starts at
 
 ## `/mcp` states
 
-`/mcp` prints mode, config issues, and per server: alias, state, executable, working dir, `env` values, forwarded env names, ask tools (`enabledTools`), yolo tools, available namespaced tools when ready, detail, stderr. Footer (when at least one server is listed): `Config changes require a new Coral session.` Problems with the config or a server, and skipped tools, also show once in the transcript when a turn starts the servers.
+`/mcp` shows the mode and config issues. For each server it lists the alias, state, executable, working directory, `env` values, forwarded env names, ask tools (`enabledTools`), yolo tools, available namespaced tools when ready, detail, and stderr. Restart Coral to apply config changes. `/new` keeps the current config. Problems with the config or a server, and skipped tools, also show once in the transcript when a turn starts the servers.
 
 | State         | Meaning                                                                                                                                                                                                                                                 |
 | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

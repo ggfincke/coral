@@ -34,11 +34,12 @@ npm run build
 npm start
 ```
 
-`npm start` runs `node dist/cli/main.js`. After build, that file is also the `coral` binary (`package.json` `"bin": { "coral": "./dist/cli/main.js" }`).
+`npm start` runs `node dist/cli/main.js`. To get the `coral` command that these docs use, run `npm link` once after the build. Rebuild after you update the checkout.
 
-Pass flags after `--` with `npm run dev`:
+Pass flags after `--` with `npm run dev` or `npm start`:
 
 ```bash
+npm run dev -- -C /path/to/project
 npm run dev -- --model gemma4:31b-mlx
 npm run dev -- --host http://localhost:11434
 ```
@@ -46,11 +47,11 @@ npm run dev -- --host http://localhost:11434
 ## First session
 
 1. Start Ollama and confirm `ollama list` shows a model.
-2. From a project directory, run `npm run dev` (or `npm start` after build).
-3. If you did not pass `--model`, Coral opens a **model picker** of tags already installed in Ollama.
+2. From the Coral checkout, run `npm run dev -- -C /path/to/project`. Without `-C`, the workspace is the checkout itself. With the linked `coral` command, run `coral` from the project directory instead.
+3. If you did not pass `--model`, Coral opens a **model picker** with the models installed in Ollama, plus hosted ones when a provider key is set.
    - User [`ollama.defaultModel`](configuration.md#default-model), or `orcarouter/Qwen4-35B-A3B-abliterated:latest` when unset, is pinned to the top and pre-selected **when that model is installed**. A name without a tag means its `:latest` tag.
-   - Below it come local models, then Ollama cloud models (marked `cloud`), then hosted ones, each newest first. Embedding models are not listed.
-   - Exactly one listed model skips the picker for a new session, unless it is an Ollama cloud model that is not your `ollama.defaultModel`. A resumed session skips it only when its own model is listed.
+   - Below it come local models, then a combined group of Ollama cloud (marked `cloud`) and hosted models. Each group is sorted newest first. Embedding models are hidden.
+   - For a new session, Coral selects a lone model automatically only when Ollama answered and there are no backend notices. A lone Ollama cloud model must also be your default. A resumed session skips the picker only when its own model is listed.
 4. Type a normal prompt and press Enter. `/` autocompletes slash commands. `@` picks a project file.
 5. `/help` lists built-in commands, discovered skill names, and keybindings.
    Built-ins stay local; choosing a skill name starts an Agent turn.
@@ -84,11 +85,12 @@ On Linux, Coral also reads keys from the desktop keyring through `secret-tool`.
 Store each key with `secret-tool store --label="Coral API key" application coral provider anthropic`
 or the same command with `provider openai`. An environment variable takes precedence.
 
-`coral models --json` lists the same reachable local and configured hosted models
-for external model pickers. Each hosted model also carries an `effort` object with
-its configured default and the available levels. This only discovers models; it
-does not run inference. `coral models --details <names...>` prints sizing and
-capabilities as JSON for up to 32 models.
+`coral models --json` lists the same reachable local and configured hosted chat
+models for external model pickers. A hosted model that takes effort levels also
+carries an `effort` object with those levels and, when there is one, the default.
+This only discovers models; it does not run inference. `coral models --details
+<names...>` prints sizing and capabilities as JSON for the first 32 distinct
+names. Check `backends` for availability. Hosted models can return fallback limits even when the provider is unavailable. See [CLI](cli.md#list-models-coral-models).
 
 The TUI footer shows estimated USD spent in the session, including tool rounds,
 compaction, subagents, and automatic titles. `/status` breaks it down by provider
