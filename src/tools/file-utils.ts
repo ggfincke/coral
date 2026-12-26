@@ -13,7 +13,6 @@ import {
 export interface FileContent
 {
   ok: true
-  path: string
   content: string
   // invalid UTF-8 bytes were replaced w/ U+FFFD while decoding
   lossy?: true
@@ -23,7 +22,6 @@ export interface FileContent
 export interface FileError
 {
   ok: false
-  path: string
   reason: TextFileReadFailure['reason']
   result: ToolResult
 }
@@ -102,7 +100,6 @@ export async function readFileGuarded(
       : result.message
   return {
     ok: false,
-    path: result.path,
     reason: result.reason,
     result: { output: '', error },
   }

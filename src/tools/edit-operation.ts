@@ -425,8 +425,8 @@ export function describeEditMiss(before: string, oldString: string): string
   {
     if (beforeLines[i].trim() === target)
     {
-      return ` old_string's first line matches file line ${i + 1}, but later lines differ — re-read that region & copy it exactly.`
+      return ` Line ${i + 1} is the earliest match for the first nonblank line of old_string. Re-read the intended region and copy the exact text.`
     }
   }
-  return " No file line matches old_string's first line — re-read the file to copy the exact text."
+  return ' No file line matches the first nonblank line of old_string. Re-read the file to copy the exact text.'
 }

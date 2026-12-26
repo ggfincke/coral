@@ -33,7 +33,7 @@ import {
   resolveMcpExecutable,
   resolveMcpLaunchEnvironment,
 } from './launch.js'
-import { normalizedSecrets, redactDiagnostic } from './output.js'
+import { prepareDiagnosticRedactor } from './output.js'
 import {
   fingerprintMcpLaunch,
   isMcpLaunchTrusted,
@@ -71,12 +71,6 @@ const MAX_SKIP_REASON_CHARS = 300
 const MAX_CONCURRENT_STARTUPS = 2
 // keeps the SDK's own call limit behind the one this manager enforces
 const SDK_TIMEOUT_MARGIN_MS = 60_000
-
-interface McpStderrBuffer
-{
-  decoder: StringDecoder
-  raw: string
-}
 
 export interface McpInitializeOptions
 {
@@ -138,8 +132,6 @@ interface StartupResult
   connected?: ConnectedServer
   error?: unknown
 }
-
-const stderrBuffers = new WeakMap<McpServerStatus, McpStderrBuffer>()
 
 function cloneStatus(status: McpServerStatus): McpServerStatus
 {
@@ -317,30 +309,25 @@ function canonicalToolName(alias: string, toolName: string): string
   return `mcp__${alias}__${toolName}`
 }
 
-function appendStderr(
+function createStderrAppender(
   status: McpServerStatus,
-  chunk: unknown,
   secretValues: readonly string[]
-): void
+): (chunk: unknown) => void
 {
-  let buffer = stderrBuffers.get(status)
-  if (!buffer)
-  {
-    buffer = { decoder: new StringDecoder('utf8'), raw: '' }
-    stderrBuffers.set(status, buffer)
-  }
-
-  const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk))
-  const text = buffer.decoder.write(bytes)
-  const longestSecret = normalizedSecrets(secretValues).reduce(
-    (longest, value) => Math.max(longest, value.length),
-    0
-  )
+  const decoder = new StringDecoder('utf8')
+  const { longestSecret, redact } = prepareDiagnosticRedactor(secretValues)
   const retention = MAX_STDERR_CHARS + Math.max(longestSecret - 1, 0)
-  buffer.raw = trimLeadingLowSurrogate(`${buffer.raw}${text}`.slice(-retention))
-  status.stderr = trimLeadingLowSurrogate(
-    redactDiagnostic(buffer.raw, secretValues).slice(-MAX_STDERR_CHARS)
-  ).trim()
+  let raw = ''
+
+  return (chunk: unknown) =>
+  {
+    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk))
+    const text = decoder.write(bytes)
+    raw = trimLeadingLowSurrogate(`${raw}${text}`.slice(-retention))
+    status.stderr = trimLeadingLowSurrogate(
+      redact(raw).slice(-MAX_STDERR_CHARS)
+    ).trim()
+  }
 }
 
 function schemaSize(schema: JsonSchema): number
@@ -856,9 +843,7 @@ export class McpManager
       env: environment,
       cwd: server.launchCwd,
     })
-    transport.stderr?.on('data', (chunk) =>
-      appendStderr(status, chunk, secretValues)
-    )
+    transport.stderr?.on('data', createStderrAppender(status, secretValues))
 
     const client = new Client(
       { name: 'coral', version: coralVersion },

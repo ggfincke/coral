@@ -249,24 +249,15 @@ export async function captureAttachments(
     options.signal?.throwIfAborted()
     if (canonicalSeen.has(canonical.path)) continue
     canonicalSeen.add(canonical.path)
-    if (!allowed.ok)
+    // the second check catches a link swapped in after the first
+    if (!allowed.ok || !canonical.ok)
     {
       entries.push(
         skip(
           path,
           'outside workspace',
-          allowed.error ?? `Attachment is outside the workspace: ${path}`
-        )
-      )
-      continue
-    }
-    if (!canonical.ok)
-    {
-      entries.push(
-        skip(
-          path,
-          'outside workspace',
-          `Attachment is outside the workspace through a symlink: ${path}`
+          allowed.error ??
+            `Attachment is outside the workspace through a symlink: ${path}`
         )
       )
       continue

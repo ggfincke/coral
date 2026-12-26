@@ -23,12 +23,12 @@ import {
   TEXT_FILE_READ_LIMIT_BYTES,
 } from '../utils/file-read.js'
 
-const EMPTY_OLD_STRING_ERROR = 'old_string must not be empty'
+const EMPTY_OLD_STRING_ERROR =
+  'old_string must not be empty. To fill an empty file, use write_file.'
 const IDENTICAL_STRINGS_ERROR =
   'old_string & new_string are identical — nothing to change'
 
-// explain a refused edit; whitespace-normalized refusals name the real cause so
-// the model doesn't chase a "later lines differ" hint that isn't true
+// whitespace-normalized refusals need a more specific hint than a missing match
 function formatEditRefusal(
   reason: EditRefusalReason,
   count: number,

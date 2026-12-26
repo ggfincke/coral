@@ -356,15 +356,14 @@ export class ToolCatalog
     const ollamaTools = tools.map((tool) =>
       cloneFrozenJson(toolToOllamaFormat(tool))
     )
-    const trustedOllamaTools = trustedTools.map((tool) =>
-      cloneFrozenJson(toolToOllamaFormat(tool))
-    )
     this.tools = Object.freeze(tools)
     this.names = Object.freeze(tools.map((tool) => tool.name))
     this.deniedNames = Object.freeze(deniedNames)
     this.ollamaTools = Object.freeze(ollamaTools)
     this.definitionTokens = estimateOllamaToolTokens(ollamaTools)
-    this.trustedDefinitionTokens = estimateOllamaToolTokens(trustedOllamaTools)
+    this.trustedDefinitionTokens = estimateOllamaToolTokens(
+      ollamaTools.slice(0, trustedTools.length)
+    )
     this.subagentTools = Object.freeze(
       trustedTools.filter((tool) => tool.subagentSafe === true)
     )
