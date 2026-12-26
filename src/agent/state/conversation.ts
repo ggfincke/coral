@@ -93,8 +93,6 @@ export interface ConversationTransition
   afterStoredTokens: number
   beforeMessages: number
   afterMessages: number
-  prunedResults?: number
-  prunedThinking?: number
   removedToolResults?: number
   removedReasoning?: number
 }
@@ -974,14 +972,10 @@ export class ConversationState
     this.rebuildTokenEstimate()
     this.recordSuccessfulCompaction(compactedAt)
     this.touch()
-    return {
-      ...this.makeTransition('pruned', beforeStoredTokens, beforeMessages, {
-        removedToolResults: prunedCount,
-        removedReasoning: prunedThinking,
-      }),
-      prunedResults: prunedCount,
-      prunedThinking,
-    }
+    return this.makeTransition('pruned', beforeStoredTokens, beforeMessages, {
+      removedToolResults: prunedCount,
+      removedReasoning: prunedThinking,
+    })
   }
 
   // drop the oldest live turns down to maxHistory, cutting at a turn start;

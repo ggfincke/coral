@@ -43,7 +43,7 @@ import {
   REJECTION_REASON_MAX_CHARS,
 } from '../../utils/limits.js'
 import { normalizeToolName } from '../../utils/tool-name.js'
-import { sanitizeUntrustedText } from '../../utils/untrusted-text.js'
+import { sanitizeUntrustedLine } from '../../utils/untrusted-text.js'
 import type { AgentEvents, ToolApprovalDecision } from '../contracts.js'
 import {
   NON_INTERACTIVE_APPROVAL_ERROR,
@@ -53,7 +53,7 @@ import {
 } from './doom-loop.js'
 import type { EditDiff } from './edit-verification.js'
 import { estimateModelRequestMessageTokens } from '../request/projection.js'
-import { toolTruncationMarker, truncateToolText } from '../state/compaction.js'
+import { prepareToolTruncation } from '../state/compaction.js'
 
 const TOOL_CALL_INTERRUPTED = 'Tool call interrupted'
 // keep 'Error: ' (7 chars) plus at least one complete UTF-16 code point in the
@@ -425,9 +425,7 @@ export function normalizeApprovalDecision(decision: ToolApprovalDecision): {
         }
   }
   const reason = ellipsize(
-    sanitizeUntrustedText(decision.reason ?? '')
-      .replace(/\s+/g, ' ')
-      .trim(),
+    sanitizeUntrustedLine(decision.reason ?? ''),
     REJECTION_REASON_MAX_CHARS
   )
   return reason ? { approved: false, reason } : { approved: false }
@@ -1141,26 +1139,20 @@ export class ToolRoundExecutor
     )
     const maxTokens =
       minimumTokens + Math.floor(extraTokens / budget.remainingCalls)
-    const baseMarker = toolTruncationMarker(rawContent, toolName)
     // include chars dropped by the tool's own buffer cap so the outer marker
     // reports the real size even when the inner notice is cut away
     const priorOmitted =
       omittedChars !== undefined && omittedChars > 0 ? omittedChars : 0
-    const marker =
-      priorOmitted > 0
-        ? baseMarker.replace(
-            `from ${rawContent.length} chars`,
-            `from ${rawContent.length + priorOmitted} chars`
-          )
-        : baseMarker
-    const maxRetainedChars = Math.max(
-      Math.min(rawContent.length - 1, budget.maxOutputChars - marker.length),
-      0
+    const { maxRetainedChars, truncate } = prepareToolTruncation(
+      rawContent,
+      budget.maxOutputChars,
+      toolName,
+      priorOmitted
     )
     const messageForRetainedChars = (retainedChars: number): OllamaMessage => ({
       role: 'tool',
       tool_name: toolName,
-      content: truncateToolText(rawContent, marker, retainedChars),
+      content: truncate(retainedChars),
     })
     const full: OllamaMessage = {
       role: 'tool',

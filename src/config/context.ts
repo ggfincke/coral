@@ -18,7 +18,7 @@ import {
 import { loadProjectConfig, loadUserConfig } from './project-config.js'
 import { DEFAULT_OLLAMA_HOST, isLoopbackOllamaHost } from '../ollama/host.js'
 import {
-  modelLookupKey,
+  matchesModelName,
   normalizedArtifactDigest,
 } from '../ollama/model-name.js'
 import { readOllamaVersion } from '../ollama/server-version.js'
@@ -293,15 +293,15 @@ export function resolveContextProfile(): ContextProfile
   )
 }
 
+interface LocalWindowLimits
+{
+  nativeContext: number
+  maxNumCtx?: number
+  minNumCtx?: number
+}
+
 // apply local min, ceiling, and native bounds to one raw candidate window
-function clampLocalWindow(
-  window: number,
-  limits: {
-    nativeContext: number
-    maxNumCtx?: number
-    minNumCtx?: number
-  }
-): number
+function clampLocalWindow(window: number, limits: LocalWindowLimits): number
 {
   const raised = Math.max(window, limits.minNumCtx ?? 0)
   const budget = Math.min(raised, limits.maxNumCtx ?? Number.POSITIVE_INFINITY)
@@ -312,11 +312,7 @@ function clampLocalWindow(
 // bounds, anchoring on default so collisions never drop the default selection
 export function filterContextProfileOptions(
   windows: CalibratedWindows,
-  limits: {
-    nativeContext: number
-    maxNumCtx?: number
-    minNumCtx?: number
-  }
+  limits: LocalWindowLimits
 ): ContextProfileOption[]
 {
   const optionFor = (profile: ContextProfile): ContextProfileOption =>
@@ -637,18 +633,17 @@ async function resolveLocalWindow(
   const memoryCap = measured?.window ?? estimate
   const minNumCtx = userMinNumCtx()
 
+  const limits: LocalWindowLimits = {
+    nativeContext,
+    maxNumCtx: config.maxNumCtx,
+    minNumCtx,
+  }
+
   // raise the memory cap before the user ceiling so an explicit ceiling wins,
-  // then enforce the minimum and native bounds
-  const raise = (cap: number) => Math.max(cap, minNumCtx ?? 0)
-  const clamp = (cap: number) =>
-    Math.min(cap, config.maxNumCtx ?? Number.POSITIVE_INFINITY)
-  const pin = (cap: number) =>
-    Math.min(nativeContext, Math.max(MIN_NUM_CTX, cap))
-  const raised = raise(memoryCap)
-  const budget = clamp(raised)
-  const pinnedMemory = pin(memoryCap)
-  const pinnedRaised = pin(raised)
-  const contextWindow = pin(budget)
+  // then enforce the minimum and native bounds via the shared clamp
+  const pinnedMemory = clampLocalWindow(memoryCap, { nativeContext })
+  const pinnedRaised = clampLocalWindow(memoryCap, { nativeContext, minNumCtx })
+  const contextWindow = clampLocalWindow(memoryCap, limits)
   const narrowedByCeiling = contextWindow < pinnedRaised
   const raisedByMin = !narrowedByCeiling && pinnedRaised > pinnedMemory
   // a measurement that something else overrode has nothing to explain
@@ -660,12 +655,8 @@ async function resolveLocalWindow(
       ? measured
       : undefined
   const profileOptions = measured?.windows
-    ? filterContextProfileOptions(measured.windows, {
-        nativeContext,
-        maxNumCtx: config.maxNumCtx,
-        minNumCtx,
-      }).map((option) =>
-        {
+    ? filterContextProfileOptions(measured.windows, limits).map((option) =>
+      {
         const { maxPromptTokens } = configFor(option.measuredWindow)
         return maxPromptTokens === undefined
           ? option
@@ -701,7 +692,7 @@ async function resolveLocalWindow(
     // a ceiling can sit between the estimate & the measurement, so the pin
     // still rests on the measurement when the estimate alone would differ
     staleMeasurement:
-      used || contextWindow !== pin(clamp(raise(estimate)))
+      used || contextWindow !== clampLocalWindow(estimate, limits)
         ? measured?.stale
         : undefined,
     ignoredMeasurement:
@@ -848,14 +839,9 @@ export function findModelManifest(
 ): ListedModelManifest
 {
   const exact = models.find((candidate) => candidate.name === model)
-  const key = modelLookupKey(model)
   const matches = exact
     ? [exact]
-    : models.filter((candidate) =>
-        [candidate.name, candidate.model].some(
-          (name) => typeof name === 'string' && modelLookupKey(name) === key
-        )
-      )
+    : models.filter((candidate) => matchesModelName(candidate, model))
   // ambiguous aliases use the conservative weight without selecting a model
   let bytes = 0
   for (const { size = 0 } of matches)

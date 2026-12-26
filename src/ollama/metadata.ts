@@ -4,10 +4,9 @@
 import type { ModelInfo } from '../types/inference.js'
 import { isPlainObject } from '../utils/guards.js'
 import { normalizeOllamaHost } from './host.js'
-import { modelLookupKey, normalizedArtifactDigest } from './model-name.js'
+import { matchesModelName, normalizedArtifactDigest } from './model-name.js'
 
 const DEFAULT_PS_TIMEOUT_MS = 2_000
-const DEFAULT_PS_TTL_MS = 2_000
 
 // named thinking levels Coral can transmit on ChatRequest.think
 export const OLLAMA_THINKING_LEVELS = ['low', 'medium', 'high'] as const
@@ -47,20 +46,7 @@ export interface RunningModel
   gpuBytes: number
 }
 
-export interface ReadRunningModelsOptions
-{
-  timeoutMs?: number
-  ttlMs?: number
-}
-
-interface CachedRunningModels
-{
-  expiresAt: number
-  models: RunningModel[]
-}
-
 const THINKING_LEVEL_SET = new Set<string>(OLLAMA_THINKING_LEVELS)
-const runningCache = new Map<string, CachedRunningModels>()
 
 // parse one boolean or level into the canonical string form Coral can transmit
 export function parseThinkingOption(
@@ -157,44 +143,23 @@ export function findRunningModel(
   digest?: string
 ): RunningModel | undefined
 {
-  const key = modelLookupKey(name)
   return running.find(
     (entry) =>
-      entry.name.length > 0 &&
-      modelLookupKey(entry.name) === key &&
+      matchesModelName(entry, name) &&
       (!digest || !entry.digest || entry.digest === digest)
   )
 }
 
-// drop cached /api/ps snapshots on endpoint, manifest, or runtime changes
-export function clearOllamaRunningCache(host?: string): void
-{
-  if (host === undefined)
-  {
-    runningCache.clear()
-    return
-  }
-  runningCache.delete(normalizeOllamaHost(host))
-}
-
-// read Ollama /api/ps with a short timeout & TTL; undefined means residency is
-// unknown, while caller cancellation still throws
+// read Ollama /api/ps with a short timeout; undefined means residency is
+// unknown, while caller cancellation still throws. follows redirects unlike
+// OllamaClient.listRunning in src/ollama/client.ts
 export async function readOllamaRunningModels(
   host: string,
   signal?: AbortSignal,
-  options: ReadRunningModelsOptions = {}
+  timeoutMs = DEFAULT_PS_TIMEOUT_MS
 ): Promise<RunningModel[] | undefined>
 {
   const baseUrl = normalizeOllamaHost(host)
-  const ttlMs = options.ttlMs ?? DEFAULT_PS_TTL_MS
-  const now = performance.now()
-  if (ttlMs > 0)
-  {
-    const cached = runningCache.get(baseUrl)
-    if (cached && cached.expiresAt > now) return cached.models
-  }
-
-  const timeoutMs = options.timeoutMs ?? DEFAULT_PS_TIMEOUT_MS
   const timeout = AbortSignal.timeout(timeoutMs)
   try
   {
@@ -202,15 +167,7 @@ export async function readOllamaRunningModels(
       signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
     })
     if (!res.ok) return undefined
-    const models = parseRunningModels(await res.json())
-    if (ttlMs > 0)
-    {
-      runningCache.set(baseUrl, {
-        expiresAt: performance.now() + ttlMs,
-        models,
-      })
-    }
-    return models
+    return parseRunningModels(await res.json())
   }
   catch (err)
   {

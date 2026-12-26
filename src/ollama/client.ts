@@ -31,7 +31,11 @@ import {
   type OllamaThinkingMetadata,
   type RunningModel,
 } from './metadata.js'
-import { modelLookupKey, normalizedArtifactDigest } from './model-name.js'
+import {
+  matchesModelName,
+  modelLookupKey,
+  normalizedArtifactDigest,
+} from './model-name.js'
 import { ellipsize } from '../utils/ellipsize.js'
 import { toErrorMessage } from '../utils/errors.js'
 import { isPlainObject, positiveInteger } from '../utils/guards.js'
@@ -1359,15 +1363,9 @@ export class OllamaClient
     signal?: AbortSignal
   ): Promise<OllamaModelArtifact>
   {
-    const requestedKey = modelLookupKey(model)
     const matches = (await this.listModels(signal)).filter((candidate) =>
-    {
-      if (!candidate || typeof candidate !== 'object') return false
-      const names = [candidate.name, candidate.model].filter(
-        (name): name is string => typeof name === 'string' && name.length > 0
-      )
-      return names.some((name) => modelLookupKey(name) === requestedKey)
-    })
+      matchesModelName(candidate, model)
+    )
 
     if (matches.length === 0)
     {

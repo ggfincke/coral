@@ -412,15 +412,15 @@ export class CompactionCoordinator
   enforceHistoryLimit(
     runtime: CompactionRuntime,
     callbacks?: CompactionCallbacks
-  ): boolean
+  ): void
   {
     const roomy =
       this.estimateContextTokens(runtime.toolDefinitionTokens) <=
       pruneTargetTokens(this.config)
     const cap = roomy ? MAX_ROOMY_HISTORY : DEFAULT_MAX_HISTORY
-    if (this.state.getMessageCount() <= cap) return false
+    if (this.state.getMessageCount() <= cap) return
     const transition = this.state.trimToMax(HISTORY_TRIM_WATERMARK)
-    if (transition.afterMessages === transition.beforeMessages) return false
+    if (transition.afterMessages === transition.beforeMessages) return
     const operation = new CompactionOperation(callbacks)
     this.resultForTransition(
       transition,
@@ -430,7 +430,6 @@ export class CompactionCoordinator
       'message_limit'
     )
     operation.settle()
-    return true
   }
 
   // report awaited summary work even when it failed or could not commit
@@ -552,16 +551,16 @@ export class CompactionCoordinator
   }
 
   // shrink stored history until a rejected request fits: prune, then history
-  // before the active turn, then the turn's older rounds. true when changed
+  // before the active turn, then the turn's older rounds
   async compactHistoryForHardFit(
     options: HardFitCompactionOptions
-  ): Promise<boolean>
+  ): Promise<void>
   {
     options.signal?.throwIfAborted()
     const operation = new CompactionOperation(options.callbacks, options.signal)
     try
     {
-      return await this.fitHistory({
+      await this.fitHistory({
         ...options,
         startTokens: this.state.getEstimatedTokens(),
         summaryFailed: false,
@@ -696,27 +695,27 @@ export class CompactionCoordinator
     await this.commitRoundSummary(attempt, prepared, summaryTokens)
   }
 
-  private async fitHistory(attempt: HardFitAttempt): Promise<boolean>
+  private async fitHistory(attempt: HardFitAttempt): Promise<void>
   {
-    let changed = this.pruneForHardFit(attempt)
-    if (this.fitsWithHeadroom(attempt)) return changed
+    this.pruneForHardFit(attempt)
+    if (this.fitsWithHeadroom(attempt)) return
 
     // a lone frozen summary is re-summarized only when rounds cannot give way
     const liveHistory =
       this.state.indexOf(attempt.anchor) > this.state.getFrozenPrefixLength()
     if (liveHistory)
     {
-      changed = (await this.compactHistoryBeforeTurn(attempt)) || changed
-      if (this.fitsWithHeadroom(attempt)) return changed
+      await this.compactHistoryBeforeTurn(attempt)
+      if (this.fitsWithHeadroom(attempt)) return
     }
 
-    changed = (await this.compactOlderRounds(attempt)) || changed
+    await this.compactOlderRounds(attempt)
     attempt.roundsTried = true
     // turns that no summary could shorten go before any frozen summary does
     const unshortened = liveHistory && this.unshortenedBefore === attempt.anchor
     if (unshortened && this.hardFitOverflow(attempt) > 0)
     {
-      changed = (await this.compactHistoryBeforeTurn(attempt)) || changed
+      await this.compactHistoryBeforeTurn(attempt)
     }
     // frozen summaries are given up only when nothing else is left
     if (
@@ -724,9 +723,8 @@ export class CompactionCoordinator
       this.hardFitOverflow(attempt) > 0
     )
     {
-      changed = (await this.compactHistoryBeforeTurn(attempt, true)) || changed
+      await this.compactHistoryBeforeTurn(attempt, true)
     }
-    return changed
   }
 
   // most stored tokens a hard fit could free while the newest round stays:
@@ -774,7 +772,7 @@ export class CompactionCoordinator
 
   // old tool results go first because dropping them costs no model request. an
   // optional prune has to be worth the cache it breaks
-  private pruneForHardFit(attempt: HardFitAttempt, optional = false): boolean
+  private pruneForHardFit(attempt: HardFitAttempt, optional = false): void
   {
     const { budget } = attempt
     const limits = { ...this.config, contextWindow: budget.promptLimit }
@@ -784,24 +782,23 @@ export class CompactionCoordinator
       pruneTargetTokens(limits) - overheadTokens,
       optional ? pruneMinimumTokens(limits) : 0
     )
-    if (!transition) return false
+    if (!transition) return
     this.resultForTransition(
       transition,
       attempt.runtime,
       optional ? 'automatic' : 'hard_fit',
       attempt.operation
     )
-    return true
   }
 
   private async compactHistoryBeforeTurn(
     attempt: HardFitAttempt,
     lastResort = false
-  ): Promise<boolean>
+  ): Promise<void>
   {
-    if (this.state.indexOf(attempt.anchor) <= 1) return false
+    if (this.state.indexOf(attempt.anchor) <= 1) return
     const prepared = this.state.prepareSummary({ mode: 'hard-fit' })
-    if (!prepared) return false
+    if (!prepared) return
 
     const summary = await this.shorterHistory(attempt, prepared)
     if (summary !== null)
@@ -811,13 +808,14 @@ export class CompactionCoordinator
         summary,
         new Date().toISOString()
       )
-      return this.reportHardFit(attempt, committed, 'hard_fit')
+      this.reportHardFit(attempt, committed, 'hard_fit')
+      return
     }
 
-    if (this.hardFitOverflow(attempt) <= 0) return false
+    if (this.hardFitOverflow(attempt) <= 0) return
     // the turn's own rounds can still be summarized before anything is dropped
     if (!attempt.roundsTried && this.unshortenedBefore === attempt.anchor)
-      return false
+      return
     // the last resort needs every token, so it leaves the short excerpt
     if (lastResort) attempt.partialSummary = undefined
     const excerptTokens = this.dropNoteTokens(attempt.budget)
@@ -842,8 +840,8 @@ export class CompactionCoordinator
       noteTokens = excerptTokens
       dropped = prepareDrop(noteTokens)
     }
-    if (!dropped) return false
-    return this.reportHardFit(
+    if (!dropped) return
+    this.reportHardFit(
       attempt,
       this.state.commitDrop(
         dropped.plan,
@@ -934,18 +932,18 @@ export class CompactionCoordinator
     )
   }
 
-  // replace planned rounds w/ their summary; false leaves them in place
+  // replace planned rounds only when their summary fits
   private async commitRoundSummary(
     attempt: HardFitAttempt,
     prepared: PreparedConversationSummary,
     summaryTokens: number
-  ): Promise<boolean>
+  ): Promise<void>
   {
     // subtract the skill-reload suffix so it cannot push a good summary over
     // the budgeted replacement size and trigger a drop right after
     const bodyLimit =
       summaryTokens - this.turnSummarySkillsTokens(prepared.messages)
-    if (bodyLimit <= 0) return false
+    if (bodyLimit <= 0) return
     const request = this.state.getMessage(attempt.anchor)
     const excerpt = request && {
       role: 'user' as const,
@@ -958,35 +956,35 @@ export class CompactionCoordinator
       ...(excerpt ? [excerpt] : []),
       ...prepared.messages,
     ])
-    if (summary === null) return false
+    if (summary === null) return
     const fitted = this.fitPrompt(summary, bodyLimit, SUMMARY_CUT)
     if (fitted === null)
     {
       attempt.summaryFailed = true
       attempt.summaryTooLarge = true
-      return false
+      return
     }
     const committed = this.state.commitSummary(
       prepared.plan,
       fitted,
       new Date().toISOString()
     )
-    return this.reportHardFit(attempt, committed, 'in_turn')
+    this.reportHardFit(attempt, committed, 'in_turn')
   }
 
   // summarize the active turn's older rounds, or drop them when no summary
   // can be generated or fitted
-  private async compactOlderRounds(attempt: HardFitAttempt): Promise<boolean>
+  private async compactOlderRounds(attempt: HardFitAttempt): Promise<void>
   {
     const { budget } = attempt
     const summaryTokens = this.turnSummaryTokens(attempt)
     const prepared = this.prepareRounds(attempt, summaryTokens)
-    const changed =
-      prepared !== null &&
-      prepared.savedTokens >= this.hardFitOverflow(attempt) &&
-      (await this.commitRoundSummary(attempt, prepared, summaryTokens))
+    if (prepared && prepared.savedTokens >= this.hardFitOverflow(attempt))
+    {
+      await this.commitRoundSummary(attempt, prepared, summaryTokens)
+    }
 
-    if (this.hardFitOverflow(attempt) <= 0) return changed
+    if (this.hardFitOverflow(attempt) <= 0) return
     attempt.signal?.throwIfAborted()
     const excerptTokens = this.dropNoteTokens(budget)
     let { note, noteTokens } = this.takeDropNote(attempt)
@@ -1011,7 +1009,8 @@ export class CompactionCoordinator
         withEarlier.plan,
         `${earlier!.text}\n\n${this.dropNote(rounds, dropLimit)}`
       )
-      return this.reportHardFit(attempt, committed, 'in_turn') || changed
+      this.reportHardFit(attempt, committed, 'in_turn')
+      return
     }
 
     let dropped = this.prepareRounds(attempt, noteTokens)
@@ -1021,7 +1020,7 @@ export class CompactionCoordinator
       noteTokens = excerptTokens
       dropped = this.prepareRounds(attempt, noteTokens)
     }
-    if (!dropped) return changed
+    if (!dropped) return
     const dropLimit = Math.max(
       noteTokens - this.turnSummarySkillsTokens(dropped.messages),
       0
@@ -1030,7 +1029,7 @@ export class CompactionCoordinator
       (note !== null ? this.fitPrompt(note, dropLimit, SUMMARY_CUT) : null) ??
       this.dropNote(dropped.messages, dropLimit)
     const committed = this.state.commitDrop(dropped.plan, dropText)
-    return this.reportHardFit(attempt, committed, 'in_turn') || changed
+    this.reportHardFit(attempt, committed, 'in_turn')
   }
 
   private earlierTurnSummary(
@@ -1127,12 +1126,12 @@ export class CompactionCoordinator
     attempt: HardFitAttempt,
     committed: ConversationSummaryCommit,
     cause: CompactionCause
-  ): boolean
+  ): void
   {
     if (committed.status === 'stale')
     {
       attempt.operation.noteFailure(STALE_HISTORY_REASON)
-      return false
+      return
     }
     const trimReason =
       attempt.summaryFailed && !attempt.summaryTooLarge
@@ -1145,7 +1144,6 @@ export class CompactionCoordinator
       attempt.operation,
       committed.transition.type === 'trimmed' ? trimReason : undefined
     )
-    return true
   }
 
   private contextTokensForStored(
@@ -1186,12 +1184,6 @@ export class CompactionCoordinator
       beforeMessages: transition.beforeMessages,
       afterMessages: transition.afterMessages,
       cause,
-      ...(transition.prunedResults === undefined
-        ? {}
-        : { prunedResults: transition.prunedResults }),
-      ...(transition.prunedThinking === undefined
-        ? {}
-        : { prunedThinking: transition.prunedThinking }),
       ...(transition.removedToolResults === undefined
         ? {}
         : { removedToolResults: transition.removedToolResults }),

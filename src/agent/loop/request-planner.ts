@@ -19,6 +19,7 @@ import {
   createRequestBudgetBreakdown,
   requestBudgetCapacity,
   type RequestBudgetBreakdown,
+  type RequestBudgetCategories,
 } from '../request/budget.js'
 import { compactGitContext } from '../request/git-context.js'
 import {
@@ -109,7 +110,6 @@ export type ModelRequestPlan =
       kind: 'needs_history_compaction'
       budget: RequestBudgetBreakdown
       systemContent: string
-      fileNotices?: readonly PlacedFileNotice[]
     }
 
 export interface RequestMeasurementInput
@@ -208,15 +208,10 @@ export class RequestPlanner
 
   constructor(
     // local prompt cap; undefined keeps the generic one
-    private maxPromptTokens?: number,
+    private readonly maxPromptTokens?: number,
     private readonly thinking = true
   )
   {}
-
-  setMaxPromptTokens(tokens: number | undefined): void
-  {
-    this.maxPromptTokens = tokens
-  }
 
   setHostedOutputTokens(tokens: number | undefined): void
   {
@@ -228,15 +223,34 @@ export class RequestPlanner
     this.promptScale = scale
   }
 
-  fitSystemPrompt(input: SystemPromptFitInput): SystemPromptPlan
+  promptLimitFor(contextWindow: number): number
   {
-    const capacity = requestBudgetCapacity(
-      input.contextWindow,
+    return requestBudgetCapacity(
+      contextWindow,
+      this.hostedOutputTokens,
+      this.maxPromptTokens,
+      this.thinking,
+      this.promptScale
+    ).promptLimit
+  }
+
+  private breakdown(
+    contextWindow: number,
+    categories: Partial<RequestBudgetCategories>
+  ): RequestBudgetBreakdown
+  {
+    return createRequestBudgetBreakdown(
+      contextWindow,
+      categories,
       this.hostedOutputTokens,
       this.maxPromptTokens,
       this.thinking,
       this.promptScale
     )
+  }
+
+  fitSystemPrompt(input: SystemPromptFitInput): SystemPromptPlan
+  {
     const baseContent = input.systemContentAt(0)
     const baseMessage: ModelRequestMessage = {
       role: 'system',
@@ -252,19 +266,12 @@ export class RequestPlanner
       toolDefinitions: estimateModelRequestToolTokens(input.tools),
       framing: estimateRequestFramingTokens(2),
     }
-    const baseBudget = createRequestBudgetBreakdown(
-      input.contextWindow,
-      fixedCategories,
-      this.hostedOutputTokens,
-      this.maxPromptTokens,
-      this.thinking,
-      this.promptScale
-    )
+    const baseBudget = this.breakdown(input.contextWindow, fixedCategories)
     if (!baseBudget.fits)
     {
       return {
         content: baseContent,
-        promptLimit: capacity.promptLimit,
+        promptLimit: baseBudget.promptLimit,
         budget: baseBudget,
       }
     }
@@ -282,7 +289,7 @@ export class RequestPlanner
     {
       return {
         content: desiredContent,
-        promptLimit: capacity.promptLimit,
+        promptLimit: desiredBudget.promptLimit,
         budget: desiredBudget,
       }
     }
@@ -317,7 +324,7 @@ export class RequestPlanner
 
     return {
       content: bestContent,
-      promptLimit: capacity.promptLimit,
+      promptLimit: bestBudget.promptLimit,
       budget: bestBudget,
     }
   }
@@ -335,15 +342,9 @@ export class RequestPlanner
       }) +
       estimateModelRequestToolTokens(input.tools) +
       estimateRequestFramingTokens(2)
-    const capacity = requestBudgetCapacity(
-      input.contextWindow,
-      this.hostedOutputTokens,
-      this.maxPromptTokens,
-      this.thinking,
-      this.promptScale
-    )
+    const promptLimit = this.promptLimitFor(input.contextWindow)
     return (
-      attachmentAllowanceForFixedCost(capacity.promptLimit, fixedPromptTokens) *
+      attachmentAllowanceForFixedCost(promptLimit, fixedPromptTokens) *
       CHARS_PER_TOKEN
     )
   }
@@ -431,7 +432,6 @@ export class RequestPlanner
         kind: 'needs_history_compaction',
         budget: candidate.budget,
         systemContent,
-        fileNotices,
       }
     }
 
@@ -589,13 +589,6 @@ export class RequestPlanner
     }
 
     const baseMessages = this.toolResultMessages(input, systemContent, false)
-    const capacity = requestBudgetCapacity(
-      input.contextWindow,
-      this.hostedOutputTokens,
-      this.maxPromptTokens,
-      this.thinking,
-      this.promptScale
-    )
     const messageCount =
       baseMessages.length + input.minimumResultMessages.length
     const basePromptTokens =
@@ -609,7 +602,7 @@ export class RequestPlanner
       (total, tokens) => total + tokens,
       0
     )
-    const remainingTokens = capacity.promptLimit - basePromptTokens
+    const remainingTokens = budget.promptLimit - basePromptTokens
     if (remainingTokens < remainingMinimumTokens)
     {
       throw new Error(
@@ -698,31 +691,24 @@ export class RequestPlanner
       0
     )
 
-    return createRequestBudgetBreakdown(
-      input.contextWindow,
-      {
-        systemBase: estimateModelRequestMessageTokens(baseSystem),
-        projectContext: estimateModelRequestMessageDeltaTokens(
-          baseSystem,
-          system
-        ),
-        storedHistory,
-        activeTurnBase: estimateModelRequestMessageTokens(baseActive),
-        activeAttachments: estimateModelRequestMessageDeltaTokens(
-          baseActive,
-          activeWithoutGit
-        ),
-        toolDefinitions: estimateModelRequestToolTokens(input.tools),
-        gitContext: gitContextTokens,
-        fileChanges: fileChangeTokens,
-        heldReply: heldReplyTokens,
-        framing: estimateRequestFramingTokens(input.messages.length),
-      },
-      this.hostedOutputTokens,
-      this.maxPromptTokens,
-      this.thinking,
-      this.promptScale
-    )
+    return this.breakdown(input.contextWindow, {
+      systemBase: estimateModelRequestMessageTokens(baseSystem),
+      projectContext: estimateModelRequestMessageDeltaTokens(
+        baseSystem,
+        system
+      ),
+      storedHistory,
+      activeTurnBase: estimateModelRequestMessageTokens(baseActive),
+      activeAttachments: estimateModelRequestMessageDeltaTokens(
+        baseActive,
+        activeWithoutGit
+      ),
+      toolDefinitions: estimateModelRequestToolTokens(input.tools),
+      gitContext: gitContextTokens,
+      fileChanges: fileChangeTokens,
+      heldReply: heldReplyTokens,
+      framing: estimateRequestFramingTokens(input.messages.length),
+    })
   }
 
   private systemPromptBudget(
@@ -737,20 +723,13 @@ export class RequestPlanner
     content: string
   ): RequestBudgetBreakdown
   {
-    return createRequestBudgetBreakdown(
-      contextWindow,
-      {
-        ...fixedCategories,
-        projectContext: estimateModelRequestMessageDeltaTokens(baseMessage, {
-          role: 'system',
-          content,
-        }),
-      },
-      this.hostedOutputTokens,
-      this.maxPromptTokens,
-      this.thinking,
-      this.promptScale
-    )
+    return this.breakdown(contextWindow, {
+      ...fixedCategories,
+      projectContext: estimateModelRequestMessageDeltaTokens(baseMessage, {
+        role: 'system',
+        content,
+      }),
+    })
   }
 
   private activeMessage(input: RequestPlanningSnapshot): OllamaMessage
