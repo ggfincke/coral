@@ -925,7 +925,6 @@ export function useInteractiveSession(
         titleGenerator.offer(
           completion.session,
           handle.agent.getModel(),
-          undefined,
           handle.agent.getFrozenPrefix().contextWindow,
           handle.agent.getSessionInferenceClient()
         )

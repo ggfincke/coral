@@ -1283,7 +1283,6 @@ test('dispatchCommand passes the command abort signal into /index', async () =>
     return {
       store,
       embeddingModel: 'test-embed',
-      embeddingSpace,
       indexer: {
         ensureIndexed: async () => ({
           totalFiles: 1,

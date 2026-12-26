@@ -179,10 +179,7 @@ export class BoundedOutput
 // that keeps them open after the leader exited: its later output is read &
 // dropped (closing the pipes would SIGPIPE it) w/o keeping coral alive. true
 // means such a descendant was left
-export async function drainChildOutput(
-  streams: Readable[],
-  drainMs = OUTPUT_DRAIN_MS
-): Promise<boolean>
+export async function drainChildOutput(streams: Readable[]): Promise<boolean>
 {
   let timer: ReturnType<typeof setTimeout> | undefined
   const closed = streams.map((stream) =>
@@ -194,7 +191,7 @@ export async function drainChildOutput(
     Promise.all(closed),
     new Promise<void>((resolve) =>
     {
-      timer = setTimeout(resolve, drainMs)
+      timer = setTimeout(resolve, OUTPUT_DRAIN_MS)
     }),
   ])
   clearTimeout(timer)

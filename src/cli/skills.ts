@@ -18,12 +18,6 @@ import {
 import { agentsHomePath } from '../utils/agents-home.js'
 import { toErrorMessage } from '../utils/errors.js'
 
-interface SkillsCliIo
-{
-  writeStdout?: (text: string) => void
-  writeStderr?: (text: string) => void
-}
-
 function formatRecord(record: SkillRecord): string[]
 {
   const { name, source, root, description } = skillDisplayFields(record)
@@ -57,30 +51,27 @@ export function formatSkillsList(index: SkillIndex): string
 // skills subcommands share -C with the other entry paths
 export function runSkillsCli(
   action: SkillsCliAction,
-  options: Pick<CliOptions, 'cwd'>,
-  io: SkillsCliIo = {}
+  options: Pick<CliOptions, 'cwd'>
 ): number
 {
-  const writeStdout = io.writeStdout ?? ((text) => process.stdout.write(text))
-  const writeStderr = io.writeStderr ?? ((text) => process.stderr.write(text))
   try
   {
     if (action === 'path')
     {
-      writeStdout(`${agentsHomePath('skills')}\n`)
+      process.stdout.write(`${agentsHomePath('skills')}\n`)
       return 0
     }
     const cwd = resolve(options.cwd ?? process.cwd())
     if (!isSessionDirectory(cwd))
       throw new Error(`Not a workspace directory: ${cwd}`)
-    writeStdout(
+    process.stdout.write(
       formatSkillsList(discoverSkills({ cwd, agentsHome: agentsHomePath() }))
     )
     return 0
   }
   catch (error)
   {
-    writeStderr(`${toErrorMessage(error)}\n`)
+    process.stderr.write(`${toErrorMessage(error)}\n`)
     return 1
   }
 }
