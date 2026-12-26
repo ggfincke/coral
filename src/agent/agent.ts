@@ -54,13 +54,17 @@ import {
   type ConversationMessageAnchor,
 } from './state/conversation.js'
 import {
-  envMaxPromptTokens,
   MAX_REQUEST_PROMPT_TOKENS,
   MIN_NUM_CTX,
   resolveContextConfig,
   resolvePinnedContextWindow,
-  type ResolvedContextWindow,
 } from '../config/context.js'
+import {
+  formatControlOverflowMessage,
+  unsizedPromptLimit,
+  describeContextCap,
+} from '../config/model-controls.js'
+import { hostedEffortChoices } from '../providers/config.js'
 import type { ContextProfile } from '../config/calibration.js'
 import { resolveMemoryBudget } from '../config/memory-budget.js'
 
@@ -364,6 +368,7 @@ export class Agent
   private thinkingChoices: readonly string[] = []
   private profileChoices: readonly ContextProfile[] = []
   private nativeWindow?: number
+  private effortLevels?: readonly HostedEffort[]
   // session override for the configured hosted effort; local models ignore it
   private effort?: HostedEffort
   // keep the instance toolset and Ollama schema separate for restricted subagents
@@ -1088,6 +1093,8 @@ export class Agent
 
     // reset context state because a different model uses a cold runner
     this.model = nextModel
+    this.effectiveProfile = undefined
+    this.effortLevels = undefined
     this.thinkingChoices = []
     this.profileChoices = []
     this.nativeWindow = undefined
@@ -1476,6 +1483,7 @@ export class Agent
   getModelControls()
   {
     return {
+      ...(this.effortLevels && { effortLevels: this.effortLevels }),
       thinking: this.thinkingOverride,
       contextProfile: this.contextProfile,
       ...(this.effectiveProfile
@@ -1492,6 +1500,9 @@ export class Agent
     selection: {
       thinking?: Agent['thinkMode']
       contextProfile?: ContextProfile
+      inheritedContextProfile?: boolean
+      canCompact?: boolean
+      effort?: HostedEffort
     },
     signal: AbortSignal
   ): Promise<void>
@@ -1506,6 +1517,9 @@ export class Agent
       model: string
       thinking?: Agent['thinkMode']
       contextProfile?: ContextProfile
+      inheritedContextProfile?: boolean
+      canCompact?: boolean
+      effort?: HostedEffort
     }
   ): Promise<number>
   {
@@ -1513,7 +1527,7 @@ export class Agent
     const choices = this.modelChoices
     const requestedModel = change?.model ?? original
     const changingModel = requestedModel !== original
-    const profile = change ? change.contextProfile : this.contextProfile
+    let profile = change ? change.contextProfile : this.contextProfile
     const mode = change
       ? (change.thinking ?? this.initialThinking)
       : this.thinkMode
@@ -1522,7 +1536,7 @@ export class Agent
     // gated on it w/o a second /api/tags request
     let listedModels: Model[] | undefined
     let lookupError: unknown
-    const resolved = await resolvePinnedContextWindow(
+    let resolved = await resolvePinnedContextWindow(
       {
         model: requestedModel,
         contextProfile: profile,
@@ -1570,7 +1584,7 @@ export class Agent
 
     const thinkingChoices: readonly string[] = metadata?.thinkingValues ?? []
     const profileChoices: readonly ContextProfile[] = resolved
-      ? effectiveProfiles(this.contextCwd, resolved, mode !== false).map(
+      ? effectiveProfiles(resolved, mode !== false).map(
           (entry) => entry.profile
         )
       : []
@@ -1581,11 +1595,51 @@ export class Agent
       throw new ModelConfigurationError(
         'Unsupported thinking value for this model'
       )
-    if (profile && !profileChoices.includes(profile))
+    if (
+      change?.effort &&
+      !hostedEffortChoices(
+        requestedModel,
+        metadata?.hosted?.effortLevels
+      )?.levels.includes(change.effort)
+    )
       throw new ModelConfigurationError(
-        'This profile is not available for the installed model'
+        'Unsupported reasoning effort for this model'
       )
-
+    const baselineLimit =
+      !changingModel && change && resolved && !this.contextWindowSize
+        ? unsizedPromptLimit(
+            resolved,
+            this.thinkMode !== false,
+            this.promptScale,
+            this.contextProfile
+          )
+        : this.promptLimitFor(this.effectiveContextWindow)
+    if (profile && !profileChoices.includes(profile))
+    {
+      if (
+        change &&
+        (!change.inheritedContextProfile ||
+          changingModel ||
+          profile !== this.contextProfile)
+      )
+        throw new ModelConfigurationError(
+          'This profile is not available for the installed model'
+        )
+      const fallback = resolved?.profileOptions?.find(
+        (option) => option.profile === 'default'
+      )
+      profile = fallback?.profile
+      if (resolved && fallback)
+        resolved = {
+          ...resolved,
+          contextWindow: fallback.window,
+          maxPromptTokens: fallback.maxPromptTokens,
+          activeProfile: fallback.profile,
+          capSource: !fallback.capped
+            ? 'measured, default profile'
+            : resolved.capSource,
+        }
+    }
     const maxPrompt = resolved ? resolved.maxPromptTokens : this.maxPromptTokens
     const contextWindow = resolved
       ? effectiveWindow(resolved, mode !== false)
@@ -1604,7 +1658,8 @@ export class Agent
     const system = this.buildSystemPair(
       requestedModel,
       this.projectContextBudget(contextWindow),
-      catalog
+      catalog,
+      contextWindow
     )
     const planner = new RequestPlanner(maxPrompt, mode !== false)
     planner.setPromptScale(changingModel ? 1 : this.promptScale)
@@ -1614,19 +1669,21 @@ export class Agent
     if (change)
     {
       const budget = this.measureIdle(planner, contextWindow, catalog, system)
-      if (
-        !budget.fits &&
-        (changingModel ||
-          contextWindow < this.contextWindowSize ||
-          budget.promptLimit < this.promptLimitFor(this.contextWindowSize))
-      )
+      if (!budget.fits && (changingModel || budget.promptLimit < baselineLimit))
         throw new ModelConfigurationError(
-          `Current conversation needs ~${budget.promptTokens} tokens, but only ${budget.promptLimit} fit. Compact now on the current model, then retry.`
+          formatControlOverflowMessage({
+            budget,
+            changingModel,
+            canCompact: change.canCompact,
+            compactableHistory: this.state.getMessageCount() >= 4,
+            cap:
+              resolved &&
+              describeContextCap(requestedModel, resolved, contextWindow),
+          })
         )
       if (changingModel) await this.switchModel(requestedModel, signal)
       this.modelChoices++
       this.thinkingOverride = change.thinking
-      this.contextProfile = profile
       this.lastAcceptedRequestBudget = undefined
     }
     this.embeddingModelMissing = missing
@@ -1634,7 +1691,13 @@ export class Agent
     this.thinkMode = mode
     this.thinkingChoices = thinkingChoices
     this.profileChoices = profileChoices
-    this.effectiveProfile = resolved?.activeProfile
+    this.contextProfile = profile
+    this.effortLevels = metadata?.hosted?.effortLevels
+    this.effectiveProfile =
+      resolved?.activeProfile &&
+      (profileChoices.includes(resolved.activeProfile)
+        ? resolved.activeProfile
+        : 'default')
     this.nativeWindow = resolved?.hostedNativeContext ?? resolved?.nativeContext
     this.renderer = metadata?.renderer
     this.requestPlanner = planner
@@ -1642,69 +1705,12 @@ export class Agent
     this.contextWindowSize = contextWindow
     this.hostedOutputTokens = resolved?.hostedOutputTokens
     this.contextCap = resolved
-      ? this.describeContextCap(resolved, contextWindow)
+      ? describeContextCap(requestedModel, resolved, contextWindow)
       : undefined
     this.compactor.setPromptLimit(this.promptLimitFor(contextWindow))
     this.baseSystemContent = system.baseContent
     this.replaceSystemPrompt(system.content)
     return contextWindow
-  }
-
-  // name what set the pinned window when that is not the model's own limit
-  private describeContextCap(
-    resolved: ResolvedContextWindow,
-    contextWindow: number
-  ): Omit<ContextCap, 'window'> | undefined
-  {
-    if (resolved.hostedOutputTokens !== undefined)
-    {
-      // resolved.nativeContext is already the provider-capped window, so a
-      // smaller pinned window means CORAL_NUM_CTX narrowed it further
-      const native = resolved.hostedNativeContext
-      if (native === undefined || native <= contextWindow) return undefined
-      return {
-        native,
-        source:
-          contextWindow < resolved.nativeContext
-            ? 'CORAL_NUM_CTX'
-            : `providers.${parseModelRef(this.model).provider}.maxContextTokens`,
-      }
-    }
-    const {
-      capSource,
-      staleMeasurement,
-      ignoredMeasurement,
-      memoryProbeFailure: probeFailure,
-    } = resolved
-    if (
-      contextWindow >= resolved.nativeContext &&
-      !capSource &&
-      !ignoredMeasurement &&
-      !probeFailure
-    )
-      return undefined
-    const native = resolved.nativeContext
-    // the prompt cap trimmed the window further, so it is the reason to name
-    if (contextWindow < resolved.contextWindow)
-    {
-      return {
-        native,
-        source:
-          envMaxPromptTokens() !== undefined
-            ? 'CORAL_MAX_PROMPT_TOKENS'
-            : 'context.maxPromptTokens',
-        stale: staleMeasurement,
-        ignored: ignoredMeasurement,
-        probeFailure,
-      }
-    }
-    return {
-      native,
-      source: capSource ?? 'memory estimate',
-      stale: staleMeasurement,
-      ignored: ignoredMeasurement,
-      probeFailure,
-    }
   }
 
   // hosted behavior follows the model ref; hostedOutputTokens only sizes the
@@ -1761,13 +1767,20 @@ export class Agent
   }
 
   private calibratePrompt(
-    budget: RequestBudgetBreakdown,
+    budget: Pick<
+      RequestBudgetBreakdown,
+      'hosted' | 'contextWindow' | 'promptTokens'
+    >,
     promptTokens: number
   ): void
   {
-    if (this.isHostedModel()) return
     const observed = observedPromptScale(budget, promptTokens)
     if (observed === undefined) return
+    if (budget.hosted)
+    {
+      this.setPromptScale(Math.max(this.promptScale, observed))
+      return
+    }
     this.lowestPromptScale = Math.min(
       this.lowestPromptScale ?? observed,
       observed
@@ -1805,6 +1818,7 @@ export class Agent
   // since no later count could ever bring it down. true when the limit moved
   private relaxPromptScale(): boolean
   {
+    if (this.isHostedModel()) return false
     const lowest = this.lowestPromptScale
     if (lowest === undefined || lowest >= this.promptScale) return false
     this.setPromptScale(lowest)
@@ -1814,13 +1828,17 @@ export class Agent
   // snapshot mutable Agent inputs for one compaction operation
   private compactionRuntime(): CompactionRuntime
   {
+    const currentScale = () => this.promptScale
     return {
       model: this.model,
       contextWindow: this.effectiveContextWindow,
       numCtx: this.contextWindowSize || undefined,
       hostedOutputTokens: this.hostedOutputTokens,
       maxPromptTokens: this.maxPromptTokens,
-      promptScale: this.promptScale,
+      get promptScale()
+      {
+        return currentScale()
+      },
       toolDefinitionTokens: this.toolCatalog.definitionTokens,
     }
   }
@@ -1963,7 +1981,8 @@ export class Agent
   private buildSystemPair(
     model: string,
     projectContextBudget: number,
-    catalog: ToolCatalog
+    catalog: ToolCatalog,
+    window = this.effectiveContextWindow
   ): { content: string; baseContent: string }
   {
     const snapshot = this.captureProjectContext(projectContextBudget)
@@ -1972,9 +1991,10 @@ export class Agent
         model,
         projectContextBudget,
         catalog,
-        snapshot
+        snapshot,
+        window
       ),
-      baseContent: this.buildSystemContent(model, 0, catalog, snapshot),
+      baseContent: this.buildSystemContent(model, 0, catalog, snapshot, window),
     }
   }
 
@@ -1983,7 +2003,8 @@ export class Agent
     model: string,
     projectContextBudget = this.projectContextBudget(this.contextWindowSize),
     catalog: ToolCatalog = this.toolCatalog,
-    projectContextSnapshot = this.captureProjectContext(projectContextBudget)
+    projectContextSnapshot = this.captureProjectContext(projectContextBudget),
+    window = this.effectiveContextWindow
   ): string
   {
     return buildSystemPrompt({
@@ -1994,9 +2015,7 @@ export class Agent
       projectContextSnapshot,
       skills: this.skills,
       userInstructions: this.userInstructions,
-      supplementalBudget: supplementalBudgetForWindow(
-        this.effectiveContextWindow
-      ),
+      supplementalBudget: supplementalBudgetForWindow(window),
       ...this.promptMode,
     })
   }
@@ -2158,7 +2177,17 @@ export class Agent
         throw new Error('Accepted turn is no longer present in Agent history')
       }
 
+      const wantedResultTokens = (budget: RequestBudgetBreakdown) =>
+        this.compactor.wantedResultTokens(
+          budget,
+          minimumMessages.length,
+          (this.isHostedModel()
+            ? MAX_TOOL_OUTPUT_CHARS
+            : MAX_LOCAL_TOOL_OUTPUT_CHARS) / CHARS_PER_TOKEN
+        )
       const plan = this.requestPlanner.reserveToolResults({
+        allowDropThinking: !this.isHostedModel(),
+        wantedResultTokens,
         contextWindow: this.effectiveContextWindow,
         storedMessages: this.state.getMessages(),
         activeIndex,
@@ -2171,25 +2200,19 @@ export class Agent
         historyCompactionAvailable,
       })
 
+      if (
+        (plan.withoutThinking || plan.kind === 'overflow') &&
+        this.relaxPromptScale()
+      )
+        continue
+      if (plan.withoutThinking) delete assistantMessage.thinking
       if (plan.kind === 'overflow')
       {
-        if (this.relaxPromptScale()) continue
         if (this.state.getSystemContent() !== plan.systemContent)
         {
           this.replaceSystemPrompt(plan.systemContent)
         }
 
-        // the pending message is still private to this round. drop only local
-        // reasoning so reservation, projection & commit use the same reply
-        if (
-          assistantMessage.thinking &&
-          !assistantMessage.providerState &&
-          !this.isHostedModel()
-        )
-        {
-          delete assistantMessage.thinking
-          continue
-        }
         this.lastRequestBudget = plan.budget
         throw new RequestBudgetError('tool_round_overflow', plan.budget)
       }
@@ -2207,19 +2230,14 @@ export class Agent
       {
         const { allowance, budget } = plan.reservation
         const freeTokens = allowance.remainingTokens
-        const wantedTokens = this.compactor.wantedResultTokens(
-          budget,
-          minimumMessages.length,
-          (this.isHostedModel()
-            ? MAX_TOOL_OUTPUT_CHARS
-            : MAX_LOCAL_TOOL_OUTPUT_CHARS) / CHARS_PER_TOKEN
-        )
+        const wantedTokens = wantedResultTokens(budget)
         if (
           !earlyCompaction.blocked &&
           historyCompactionAvailable &&
           freeTokens < wantedTokens
         )
         {
+          const previousScale = this.promptScale
           const early = await this.compactor.makeResultRoom({
             runtime: this.compactionRuntime(),
             anchor,
@@ -2232,7 +2250,7 @@ export class Agent
           signal?.throwIfAborted()
           if (early.summaryFailed) earlyCompaction.blocked = true
           historyCompactionAvailable = false
-          if (early.changed) continue
+          if (early.changed || previousScale !== this.promptScale) continue
         }
         return allowance
       }

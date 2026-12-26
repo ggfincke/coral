@@ -3,7 +3,7 @@
 
 import { randomBytes } from 'node:crypto'
 import { setTimeout as wait } from 'node:timers/promises'
-import { usefulLocalContextWindow } from '../agent/request/budget.js'
+import { effectiveWindow } from '../agent/request/budget.js'
 import {
   ACCURACY_WORKLOAD_VERSION,
   CALIBRATION_RECORD_VERSION,
@@ -20,6 +20,7 @@ import {
   type ContextProfile,
 } from '../config/calibration.js'
 import {
+  findModelManifest,
   resolveKvCacheType,
   resolvePinnedContextWindow,
 } from '../config/context.js'
@@ -34,10 +35,7 @@ import {
 import type { OllamaClient, RunningModel } from '../ollama/client.js'
 import { OllamaApiError } from '../ollama/errors.js'
 import { isLoopbackOllamaHost, normalizeOllamaHost } from '../ollama/host.js'
-import {
-  modelLookupKey,
-  normalizedArtifactDigest,
-} from '../ollama/model-name.js'
+import { modelLookupKey } from '../ollama/model-name.js'
 import { readOllamaVersion } from '../ollama/server-version.js'
 import {
   PromptOverflowError,
@@ -249,15 +247,19 @@ export async function prepareCalibration(
 
   const models = await client.listModels(signal)
   const model = pickModel(models)
-  const key = modelLookupKey(model)
-  const installed = models.find(({ name }) => modelLookupKey(name) === key)
-  if (!installed)
+  const manifest = findModelManifest(model, models)
+  if (manifest.matches.length === 0)
     throw new CalibrationStop(
       `${model} is not installed. Run: ollama pull ${model}`
     )
-  if (installed.remote_host)
+  if (!manifest.match)
+    throw new CalibrationStop(
+      `${model} matches multiple installed models; pass an exact installed tag.`
+    )
+  const installed = manifest.match
+  if (manifest.remote)
     throw new CalibrationStop(`${model} is hosted, so it uses no local memory.`)
-  const digest = normalizedArtifactDigest(installed.digest)
+  const digest = manifest.digest
   if (!digest)
     throw new CalibrationStop(`Ollama reports no digest for ${model}.`)
   const running = await client.listRunning(signal)
@@ -288,10 +290,7 @@ export async function prepareCalibration(
     digest,
     server: normalizeOllamaHost(host),
     nativeContext: resolved.nativeContext,
-    currentWindow: Math.min(
-      resolved.contextWindow,
-      usefulLocalContextWindow(resolved.maxPromptTokens)
-    ),
+    currentWindow: effectiveWindow(resolved),
     machine,
     kvCacheType: resolveKvCacheType(),
     ollamaVersion: await readOllamaVersion(host, signal),

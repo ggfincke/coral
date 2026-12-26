@@ -3,6 +3,7 @@
 
 import type { OllamaMessage } from './inference.js'
 import { cloneAttachmentReport } from './attachments.js'
+import { findSyntheticMessages } from './synthetic-messages.js'
 import { cloneTodoItems, type TodoItem } from './todo.js'
 
 // cap live effect history independently from the persisted byte cap
@@ -63,8 +64,8 @@ export function isUndoTurnAligned(
   return first?.role === 'user' && first.content === turn.userMessage
 }
 
-// aligned undo intervals identify internal corrective prompts inside a turn;
-// older/pruned histories lack this provenance and retain the role-based view
+// skip the user messages Coral wrote. aligned undo intervals also identify
+// untagged corrective prompts; past the undo window those older ones still show
 export function findUserTurnStarts(
   messages: readonly OllamaMessage[],
   turns: readonly UndoTurn[] = []
@@ -87,10 +88,16 @@ export function findUserTurnStarts(
           turn.startIndex < other.endIndex
       )
   )
+  const synthetic = findSyntheticMessages(messages)
+  // a recorded turn opens w/ a typed prompt, even one that quotes a handoff
+  for (const { startIndex } of aligned)
+  {
+    if (!messages[startIndex]!.syntheticKind) synthetic.delete(startIndex)
+  }
   const starts: number[] = []
   for (let index = 0; index < messages.length; index++)
   {
-    if (messages[index]?.role !== 'user') continue
+    if (messages[index]?.role !== 'user' || synthetic.has(index)) continue
     if (
       intervals.some((turn) => index > turn.startIndex && index < turn.endIndex)
     )

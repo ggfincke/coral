@@ -37,6 +37,7 @@ import {
   type AttachmentReport,
 } from '../../types/attachments.js'
 import type { OllamaMessage } from '../../types/inference.js'
+import { syntheticKindOf } from '../../types/synthetic-messages.js'
 
 export const DEFAULT_MAX_HISTORY = 100
 // messages kept while the window is mostly empty, where a trim would only
@@ -355,6 +356,8 @@ export class ConversationState
     const previous = this.messages[0]
     if (previous?.role === 'system')
     {
+      // an unchanged prompt must not make a prepared undo or summary stale
+      if (previous.content === content) return
       this.messages[0] = replacement
       this.estimatedTokenCount +=
         estimateMessageTokens(replacement) - estimateMessageTokens(previous)
@@ -416,7 +419,7 @@ export class ConversationState
       !Number.isInteger(startIndex) ||
       startIndex < this.frozenPrefixLength ||
       startIndex >= this.messages.length ||
-      this.messages[startIndex]?.role !== 'user'
+      !findUserTurnStarts(this.messages, this.undoStack).includes(startIndex)
     )
     {
       return null
@@ -446,6 +449,38 @@ export class ConversationState
   {
     this.undoStack = cloneUndoStack(undoStack).slice(-MAX_UNDO_TURNS)
     this.redoStack = cloneUndoStack(redoStack).slice(-MAX_UNDO_TURNS)
+    for (const turn of [...this.undoStack, ...this.redoStack])
+    {
+      const first = turn.messages[0]
+      if (
+        first &&
+        !first.syntheticKind &&
+        first.content === turn.userMessage &&
+        syntheticKindOf(first) === 'handoff'
+      )
+        first.displayContent = first.content
+    }
+    // a recorded turn opens w/ a typed prompt, so an untagged one that quotes a
+    // handoff was wrongly counted as frozen
+    for (const turn of this.undoStack)
+    {
+      if (
+        isUndoTurnAligned(this.messages, turn) &&
+        !this.messages[turn.startIndex]!.syntheticKind
+      )
+      {
+        const first = this.messages[turn.startIndex]!
+        if (syntheticKindOf(first) === 'handoff')
+          this.messages[turn.startIndex] = {
+            ...first,
+            displayContent: first.content,
+          }
+        this.frozenPrefixLength = Math.min(
+          this.frozenPrefixLength,
+          Math.max(turn.startIndex, 1)
+        )
+      }
+    }
     this.touch()
   }
 
@@ -461,6 +496,8 @@ export class ConversationState
 
     const message: OllamaMessage = { role: 'user', content }
     if (displayContent !== undefined) message.displayContent = displayContent
+    // generated handoffs never carry display text, so this keeps a typed one apart
+    else if (syntheticKindOf(message)) message.displayContent = content
     const anchor = Object.freeze({}) as ConversationMessageAnchor
     messageAnchors.set(anchor, { owner: this, message })
     this.activeAnchor = anchor
@@ -1216,7 +1253,9 @@ export class ConversationState
       return
     }
     const live = this.messages.slice(this.frozenPrefixLength)
-    const holder = live.find((message) => message.role === 'user')
+    const holder = live.find(
+      (message) => message.role === 'user' && !syntheticKindOf(message)
+    )
     if (!holder) return
     // a hard fit can leave the active request as the first live user message.
     // keep its identity while leaving saved manual rollback messages untouched

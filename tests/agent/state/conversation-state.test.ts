@@ -275,7 +275,11 @@ describe('ConversationState', () =>
   {
     const state = new ConversationState('system')
     state.restoreMessages([
-      { role: 'user', content: `${FROZEN_SUMMARY_MARKER} restored summary` },
+      {
+        role: 'user',
+        syntheticKind: 'handoff',
+        content: `${FROZEN_SUMMARY_MARKER} restored summary`,
+      },
       { role: 'user', content: 'older' },
       { role: 'assistant', content: 'older answer' },
       { role: 'user', content: 'newer' },
@@ -401,6 +405,7 @@ describe('ConversationState', () =>
       { role: 'system', content: 'saved system two' },
       {
         role: 'user',
+        syntheticKind: 'handoff',
         content: `${FROZEN_SUMMARY_MARKER} ...]\n\nrestored summary`,
       },
       { role: 'user', content: 'q1' },
@@ -652,7 +657,7 @@ describe('ConversationState', () =>
     ]
     const state = new ConversationState('System.')
     state.restoreMessages([
-      { role: 'user', content: frozenSummary },
+      { role: 'user', syntheticKind: 'handoff', content: frozenSummary },
       {
         role: 'assistant',
         content: 'I need the file before answering.',
@@ -1014,7 +1019,11 @@ describe('compaction helpers', () =>
     }
     const messages: OllamaMessage[] = [
       { role: 'system', content: 'sys' },
-      { role: 'user', content: `${FROZEN_SUMMARY_MARKER} ...]\n\nsummary 1` },
+      {
+        role: 'user',
+        syntheticKind: 'handoff',
+        content: `${FROZEN_SUMMARY_MARKER} ...]\n\nsummary 1`,
+      },
       { role: 'user', content: 'q1' },
       { role: 'assistant', content: 'a1' },
       { role: 'user', content: 'q2' },
@@ -1088,8 +1097,16 @@ describe('compaction helpers', () =>
   {
     const messages: OllamaMessage[] = [
       { role: 'system', content: 'sys' },
-      { role: 'user', content: `${FROZEN_SUMMARY_MARKER} ...]\n\nsummary 1` },
-      { role: 'user', content: `${FROZEN_SUMMARY_MARKER} ...]\n\nsummary 2` },
+      {
+        role: 'user',
+        syntheticKind: 'handoff',
+        content: `${FROZEN_SUMMARY_MARKER} ...]\n\nsummary 1`,
+      },
+      {
+        role: 'user',
+        syntheticKind: 'handoff',
+        content: `${FROZEN_SUMMARY_MARKER} ...]\n\nsummary 2`,
+      },
       { role: 'user', content: 'a normal question' },
       { role: 'assistant', content: 'answer' },
     ]
@@ -1152,6 +1169,7 @@ describe('compaction helpers', () =>
       { length: MAX_FROZEN_SUMMARIES },
       (_unused, i) => ({
         role: 'user' as const,
+        syntheticKind: 'handoff',
         content: `${FROZEN_SUMMARY_MARKER} ...]\n\nsummary ${i + 1}`,
       })
     )

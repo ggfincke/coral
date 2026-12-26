@@ -60,6 +60,41 @@ export interface ProviderState
   provider: string
   model: string
   items: unknown[]
+  phases?: { end: number; phase?: 'commentary' | 'final_answer' }[]
+}
+
+// spans count UTF-16 units in the exact assistant text saved on disk
+export function validReplyPhases(message: ModelRequestMessage): boolean
+{
+  const state = message.providerState
+  if (
+    message.role !== 'assistant' ||
+    state?.provider !== 'openai' ||
+    !Array.isArray(state.phases)
+  )
+    return false
+  let previous = 0
+  let phased = false
+  for (const span of state.phases)
+  {
+    if (
+      !span ||
+      typeof span !== 'object' ||
+      !Number.isSafeInteger(span.end) ||
+      span.end <= previous ||
+      span.end > message.content.length
+    )
+      return false
+    if (span.phase !== undefined)
+    {
+      if (span.phase !== 'commentary' && span.phase !== 'final_answer')
+        return false
+      phased = true
+    }
+    if ((message.content.codePointAt(span.end - 1) ?? 0) > 0xffff) return false
+    previous = span.end
+  }
+  return phased && previous === message.content.length
 }
 
 // exact semantic message shape allowed in a model request
@@ -76,6 +111,7 @@ export interface ModelRequestMessage
 // stored conversation message; display metadata belongs to persistence/ui only
 export interface OllamaMessage extends ModelRequestMessage
 {
+  syntheticKind?: 'handoff' | 'summary' | 'retry'
   displayContent?: string
   attachmentReport?: AttachmentReport
   // exact Git snapshot sent w/ this user turn; projection re-appends it on
@@ -192,6 +228,7 @@ export interface EmbedResponse
 // hosted models have no local weights or modification time
 export interface Model
 {
+  effortLevels?: readonly HostedEffort[]
   name: string
   model?: string
   size?: number
@@ -229,7 +266,11 @@ export interface ModelInfo
   runner?: string
   // present for hosted APIs, which skip local memory sizing; contextLength there
   // is already capped, so nativeContextTokens keeps the model's own limit
-  hosted?: { maxOutputTokens: number; nativeContextTokens?: number }
+  hosted?: {
+    effortLevels?: readonly HostedEffort[]
+    maxOutputTokens: number
+    nativeContextTokens?: number
+  }
 }
 
 // reliability counters for model tool-call recovery, surfaced in /status,

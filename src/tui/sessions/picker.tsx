@@ -7,6 +7,7 @@ import wrapAnsi from 'wrap-ansi'
 import { sameWorkspace } from '../../session/resume.js'
 import { listSessions, loadSessionPreview } from '../../session/store.js'
 import type { OllamaMessage } from '../../types/inference.js'
+import { findSyntheticMessages } from '../../types/synthetic-messages.js'
 import { findUserTurnStarts, type UndoTurn } from '../../types/undo.js'
 import type { SessionMeta } from '../../session/types.js'
 import { toErrorMessage } from '../../utils/errors.js'
@@ -20,10 +21,7 @@ import {
 import { formatBlocksPlain } from '../transcript/plain.js'
 import { sanitizeUntrustedText } from '../transcript/sanitize.js'
 import { sanitizeUntrustedLine } from '../../utils/untrusted-text.js'
-import {
-  buildRestoredBlocks,
-  findCompactionHandoffs,
-} from '../transcript/restored-blocks.js'
+import { buildRestoredBlocks } from '../transcript/restored-blocks.js'
 import { useCoralInput } from '../input/use-coral-input.js'
 import { useLiveState } from '../input/use-live-state.js'
 import { appendDraftInput } from '../prompt/grapheme.js'
@@ -144,7 +142,7 @@ export function buildSessionPreviewTail(
 {
   const budget = Math.max(0, Math.floor(maxRows))
   const turnStarts = new Set(findUserTurnStarts(messages, undo))
-  const handoffs = findCompactionHandoffs(messages)
+  const synthetic = findSyntheticMessages(messages)
   // results wait for the message that made the calls, which shows a failure
   let results: OllamaMessage[] = []
   const groups: string[][] = []
@@ -164,11 +162,11 @@ export function buildSessionPreviewTail(
       group = [message, ...results]
       results = []
     }
-    else if (message.role === 'user' && !handoffs.has(index))
+    else if (message.role === 'user')
     {
-      if (!turnStarts.has(index)) continue
-      // a message in front keeps a typed prompt from reading as a handoff
-      group = [{ role: 'assistant', content: '' }, message]
+      if (turnStarts.has(index))
+        group = [{ role: 'assistant', content: '' }, message]
+      else if ((synthetic.get(index) ?? 'retry') === 'retry') continue
     }
     const lines = formatBlocksPlain(
       buildRestoredBlocks(group).filter(

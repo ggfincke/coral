@@ -6,7 +6,6 @@ import {
   NUM_CTX_GRANULARITY,
   MIN_NUM_CTX,
   envMaxPromptTokens,
-  resolveContextConfig,
   type ContextProfileOption,
   type ResolvedContextWindow,
 } from '../../config/context.js'
@@ -167,7 +166,7 @@ function normalizedWindow(contextWindow: number): number
 
 // hosted APIs bill per token instead of stalling on local prefill, so their
 // prompt is bounded by the pinned window alone and output by the model cap.
-// promptScale shrinks local prompt limits into estimated-token units
+// promptScale converts both prompt limits to estimated-token units
 export function requestBudgetCapacity(
   contextWindow: number,
   hostedOutputTokens?: number,
@@ -177,6 +176,8 @@ export function requestBudgetCapacity(
 ): RequestBudgetCapacity
 {
   const window = normalizedWindow(contextWindow)
+  const estimatedLimit = (tokens: number) =>
+    Math.max(0, Math.floor(tokens / Math.max(promptScale, 1)))
   if (hostedOutputTokens !== undefined)
   {
     const responseReserve = Math.max(
@@ -187,12 +188,12 @@ export function requestBudgetCapacity(
       hosted: true,
       contextWindow: window,
       responseReserve,
-      promptLimit: window,
+      promptLimit: estimatedLimit(window),
       summaryResponseReserve: Math.min(
         MAX_SUMMARY_RESPONSE_RESERVE_TOKENS,
         responseReserve
       ),
-      summaryPromptLimit: window,
+      summaryPromptLimit: estimatedLimit(window),
     }
   }
 
@@ -214,8 +215,6 @@ export function requestBudgetCapacity(
     Number.isFinite(maxPromptTokens) && maxPromptTokens >= 1
       ? Math.floor(maxPromptTokens)
       : MAX_REQUEST_PROMPT_TOKENS
-  const estimatedLimit = (tokens: number) =>
-    Math.max(0, Math.floor(tokens / Math.max(promptScale, 1)))
   const promptLimit = estimatedLimit(
     Math.min(localPromptCap, window - responseReserve)
   )
@@ -253,7 +252,6 @@ export function effectiveWindow(
 
 // apply each measured tier's own prompt ceiling before comparing the windows
 export function effectiveProfiles(
-  cwd: string,
   resolved: ResolvedContextWindow,
   thinking = true
 ): ContextProfileOption[]
@@ -264,8 +262,7 @@ export function effectiveProfiles(
       {
         ...resolved,
         contextWindow: option.window,
-        maxPromptTokens: resolveContextConfig(cwd, option.measuredWindow)
-          .maxPromptTokens,
+        maxPromptTokens: option.maxPromptTokens,
       },
       thinking
     )
@@ -356,18 +353,22 @@ export function createRequestBudgetBreakdown(
   }
 }
 
-// the share of estimated tokens the server counted; undefined w/o a count.
-// Ollama counts the whole prompt even when part of it was cached
+// the full input count already includes cached tokens. a hosted cost ceiling
+// can be smaller than the prompt the provider successfully evaluated
 export function observedPromptScale(
-  breakdown: RequestBudgetBreakdown,
+  breakdown: Pick<
+    RequestBudgetBreakdown,
+    'hosted' | 'contextWindow' | 'promptTokens'
+  >,
   observedPromptTokens: number
 ): number | undefined
 {
   if (breakdown.promptTokens <= 0) return undefined
   if (!Number.isFinite(observedPromptTokens)) return undefined
   if (observedPromptTokens <= 0) return undefined
-  // a count above the window is not a prompt the server could have evaluated
-  const observed = Math.min(observedPromptTokens, breakdown.contextWindow)
+  const observed = breakdown.hosted
+    ? observedPromptTokens
+    : Math.min(observedPromptTokens, breakdown.contextWindow)
   return Math.max(1, observed / breakdown.promptTokens)
 }
 
