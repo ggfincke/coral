@@ -40,7 +40,11 @@ import {
   readRequiredTextFile,
   type TextFileReadResult,
 } from '../../../src/utils/file-read.js'
-import { makeAgentEvents, makeFakeAgent } from '../../helpers/agent-harness.js'
+import {
+  makeAgentEvents,
+  makeFakeAgent,
+  useContextFloor,
+} from '../../helpers/agent-harness.js'
 import { makeTempDirPool } from '../../helpers/temp.js'
 
 describe('attachments', () =>
@@ -1259,8 +1263,9 @@ describe('turn-context', () =>
     assert.equal(agent.getLastRequestBudget()?.contextWindow, MIN_NUM_CTX)
   })
 
-  test('a failed context lookup fails the turn, keeps history, and is retried', async () =>
+  test('a failed context lookup fails the turn, keeps history, and is retried', async (t) =>
   {
+    await useContextFloor(t, await tempDir(), 65_536)
     const cwd = await tempDir('coral-turn-context-lookup-')
     let lookups = 0
     const { agent, streams } = makeFakeAgent(

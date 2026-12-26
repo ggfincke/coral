@@ -3,7 +3,7 @@
 
 import { strict as assert } from 'node:assert'
 import { existsSync } from 'node:fs'
-import { readFile, writeFile } from 'node:fs/promises'
+import { readFile, realpath, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -110,8 +110,10 @@ function managerFor(
   })
 }
 
-test('MCP stdio bridge exposes only strict allowlisted namespaced tools', async () =>
+test('MCP stdio bridge exposes only strict allowlisted namespaced tools', async (t) =>
 {
+  // the child reports the physical cwd even when macOS gives us a linked home
+  const physicalHome = await realpath(homedir())
   const coralHome = await tempDir('coral-mcp-bridge-home-')
   const workspace = await tempDir('coral-mcp-bridge-ws-')
   const pidPath = join(coralHome, 'bridge.pid')
@@ -226,9 +228,10 @@ test('MCP stdio bridge exposes only strict allowlisted namespaced tools', async 
           /unsupported MCP image content: image\/png/
         )
         assert.match(echoResult?.content ?? '', /embedded resource text/)
-        // launch CWD is exactly the neutral home directory
         assert.ok(
-          echoResult?.content?.includes(`"cwd": ${JSON.stringify(homedir())}`)
+          echoResult?.content?.includes(
+            `"cwd": ${JSON.stringify(physicalHome)}`
+          )
         )
         assert.match(echoResult?.content ?? '', /"envForwarded": true/)
         // structured output carries the tuple through output validation
@@ -286,6 +289,8 @@ test('MCP stdio bridge exposes only strict allowlisted namespaced tools', async 
     },
     { mcpMode: 'ask', mcpConfig, numCtx: 8_192 }
   )
+  // a failed assertion before the disconnect must also close the stdio child
+  t.after(() => agent.dispose())
   let launchApprovals = 0
   let approvalCheckedBeforeSpawn = false
   const approvalLabels: string[] = []
