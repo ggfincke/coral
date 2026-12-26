@@ -1,9 +1,31 @@
 // tests/utils/untrusted-text.test.ts
-// untrusted-text sanitizer stays linear on unterminated OSC starts
+// terminal sanitization & visible escapes for approval text
 
 import { strict as assert } from 'node:assert'
 import { test } from 'node:test'
-import { sanitizeUntrustedText } from '../../src/utils/untrusted-text.js'
+import {
+  hasHiddenControls,
+  revealUntrustedText,
+  sanitizeUntrustedText,
+} from '../../src/utils/untrusted-text.js'
+
+test('approval escapes and warnings distinguish invisible text from emoji and CRLF', () =>
+{
+  for (const [raw, shown, warn] of [
+    ['a\u202eb', 'a\\u{202e}b', true],
+    ['a\u200bb', 'a\\u{200b}b', true],
+    ['a\u200db', 'a\\u{200d}b', true],
+    ['a\ufe0fb', 'a\\u{fe0f}b', true],
+    ['👩‍💻', '👩‍💻', false],
+    ['❤️', '❤️', false],
+    ['a\r\nb\r\n', 'a\nb\n', false],
+    ['a\r', 'a\\x0d', true],
+  ] as const)
+  {
+    assert.equal(revealUntrustedText(raw), shown, shown)
+    assert.equal(hasHiddenControls(raw), warn, shown)
+  }
+})
 
 test('unterminated OSC starts sanitize in linear time', () =>
 {

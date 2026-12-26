@@ -92,6 +92,41 @@ describe('shutdown', () =>
     assert.equal(count, 1)
   })
 
+  test('a closing terminal keeps SIGHUP handled and drops only its own stream errors', () =>
+  {
+    const stdout = new EventEmitter()
+    const stdin = new EventEmitter()
+    const proc = Object.assign(new EventEmitter(), { stdout, stdin })
+    let count = 0
+    const unregister = registerSignalHandlers(proc, () =>
+    {
+      count += 1
+    })
+
+    // the terminal sends SIGHUP twice; an unhandled second one kills the save
+    proc.emit('SIGHUP')
+    proc.emit('SIGHUP')
+    assert.equal(count, 2)
+
+    for (const stream of [stdout, stdin])
+    {
+      for (const code of ['EIO', 'EPIPE'])
+        stream.emit('error', Object.assign(new Error(code), { code }))
+      const unrelated = Object.assign(new Error('disk full'), {
+        code: 'ENOSPC',
+      })
+      assert.throws(
+        () => stream.emit('error', unrelated),
+        (error) => error === unrelated
+      )
+    }
+
+    unregister()
+    assert.equal(proc.listenerCount('SIGHUP'), 0)
+    assert.equal(stdout.listenerCount('error'), 0)
+    assert.equal(stdin.listenerCount('error'), 0)
+  })
+
   test('createShutdownCoordinator runs cleanup and exit only once', async () =>
   {
     const calls: string[] = []
