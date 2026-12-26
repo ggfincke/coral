@@ -11,8 +11,14 @@ import {
   type SetStateAction,
 } from 'react'
 import type { Agent } from '../../agent/agent.js'
-import type { AcceptedTurn, AgentEvents } from '../../agent/contracts.js'
+import { idleContext, requestContext } from './status-line.js'
+import type {
+  AcceptedTurn,
+  AgentEvents,
+  TokenUsage,
+} from '../../agent/contracts.js'
 import type { SessionData } from '../../session/types.js'
+import { formatWritePath } from '../../shared/workspace-path.js'
 import { previewToolDiff } from '../../tools/preview.js'
 import { pluralize } from '../../utils/pluralize.js'
 import { toErrorMessage } from '../../utils/errors.js'
@@ -320,7 +326,6 @@ export function useAgentTurn(
     }
   }
   const runStartTimeRef = useRef<number | null>(null)
-  const toolStartTimesRef = useRef<Map<number, number>>(new Map())
   const {
     streamBuf,
     appendText,
@@ -361,7 +366,6 @@ export function useAgentTurn(
     setRunStage('idle')
     setWaitStartedAt(null)
     runStartTimeRef.current = null
-    toolStartTimesRef.current.clear()
   }, [resetAnimation, resetStreamBuffer])
 
   const restoreSession = useCallback(
@@ -463,6 +467,8 @@ export function useAgentTurn(
       const runAgent = operation.agent
       const presentedContent = runOptions.displayContent ?? value
       let acceptedTurn: AcceptedTurn | null = null
+      // only needed if the turn fails before a started call reports its result
+      const runningTools = new Map<number, number>()
 
       const completeFailedTurn = (message: string) =>
       {
@@ -479,7 +485,7 @@ export function useAgentTurn(
         }))
         onInterrupted()
         const pendingBlocks = consumeBufferedBlocks()
-        const toolStarts = new Map(toolStartTimesRef.current)
+        const toolStarts = new Map(runningTools)
         const finishedAt = Date.now()
         setOutput((previous) => [
           ...failPendingToolCalls(previous, toolStarts, finishedAt),
@@ -506,6 +512,20 @@ export function useAgentTurn(
       const turn = acceptedTurn
       // the loop the user declined to continue; the run then ends w/o an abort
       let declinedLoop: string | null = null
+      let answered = false
+      let summaryFailureShown = false
+
+      // reserving room for tools can replace history several times before the
+      // streamed reply belongs to it. keep that reply across those rebuilds
+      let unstoredReply: OutputBlock[] = []
+      const flushReply = (notice?: string, rebuilt = false) =>
+      {
+        const pending = consumeBufferedBlocks()
+        unstoredReply.push(...pending)
+        const blocks = rebuilt ? [...unstoredReply] : pending
+        if (notice) blocks.push({ type: 'system', content: notice })
+        if (blocks.length) setOutput((previous) => [...previous, ...blocks])
+      }
 
       // a settled launch or doom prompt hands a live turn back to prefill
       // (a declined doom prompt ends it right after), so the wait indicator
@@ -553,6 +573,8 @@ export function useAgentTurn(
         beginWait()
         resetStreamBuffer()
 
+        let latestUsage: TokenUsage | undefined
+        let answerUsage: TokenUsage | undefined
         const events: AgentEvents = {
           onAttachments(expansion)
           {
@@ -580,13 +602,29 @@ export function useAgentTurn(
             setRunStage('responding')
             appendText(token)
           },
+          onRetryBoundary()
+          {
+            if (!acceptsEvent(operation)) return
+            flushReply()
+            unstoredReply = []
+            setRunStage('waiting')
+            beginWait()
+          },
+          onAnswer()
+          {
+            if (acceptsEvent(operation))
+            {
+              answered = true
+              answerUsage = latestUsage
+            }
+          },
           onToolCall(name, args, callId, presentation)
           {
             if (!acceptsEvent(operation)) return
             stopWaiting()
             const pendingBlocks = consumeBufferedBlocks()
             setRunStage(`tool:${presentation?.label ?? name}`)
-            toolStartTimesRef.current.set(callId, Date.now())
+            unstoredReply = []
             setOutput((previous) => [
               ...previous,
               ...pendingBlocks,
@@ -597,6 +635,35 @@ export function useAgentTurn(
                 callId,
                 display: presentation,
               } satisfies ToolCallBlock,
+            ])
+          },
+          onToolStart(callId)
+          {
+            if (acceptsEvent(operation)) runningTools.set(callId, Date.now())
+          },
+          onToolSkipped(name, args, callId, error)
+          {
+            if (!isCurrentOperation(operation)) return
+            const pendingBlocks = consumeBufferedBlocks()
+            const display = runAgent.presentToolCall(name, args)
+            setOutput((previous) => [
+              ...previous,
+              ...pendingBlocks,
+              {
+                type: 'tool_call',
+                toolName: name,
+                args,
+                callId,
+                display,
+                status: 'error',
+              },
+              {
+                type: 'tool_result',
+                toolName: name,
+                callId,
+                content: error,
+                isError: true,
+              },
             ])
           },
           async onToolApproval(
@@ -625,13 +692,18 @@ export function useAgentTurn(
                 preview?.kind === 'message' ? preview.message : undefined,
               previewOmitted:
                 preview?.kind === 'message' && preview.omitted === true,
+              resolvedPath: preview?.resolvedPath,
               presentation,
               promoted: promoted === true,
               protectedPath: protectedPath === true,
             })
             // the yes counts for the file as previewed; a change since is refused
             return decision === true && preview?.beforeHash !== undefined
-              ? { approved: true, previewHash: preview.beforeHash }
+              ? {
+                  approved: true,
+                  previewHash: preview.beforeHash,
+                  previewResolvedPath: preview.resolvedPath ?? null,
+                }
               : decision
           },
           onMcpNotice(notices)
@@ -668,19 +740,13 @@ export function useAgentTurn(
           onVerification(result)
           {
             if (!acceptsEvent(operation)) return
-            setOutput((previous) => [
-              ...previous,
-              { type: 'system', content: formatVerification(result) },
-            ])
+            flushReply(formatVerification(result))
           },
-          onToolResult(name, result, error, callId, diff)
+          onToolResult(name, result, error, callId, diff, details)
           {
             // an interrupted tool still reports what it did before it stopped
             if (!isCurrentOperation(operation)) return
-            const startedAt = toolStartTimesRef.current.get(callId)
-            const duration =
-              startedAt != null ? Date.now() - startedAt : undefined
-            toolStartTimesRef.current.delete(callId)
+            runningTools.delete(callId)
             if (acceptsEvent(operation))
             {
               setRunStage('waiting')
@@ -701,7 +767,17 @@ export function useAgentTurn(
                   next[index] = {
                     ...block,
                     status: error ? 'error' : 'success',
-                    duration,
+                    duration: details?.durationMs,
+                    ...(details?.resolvedPath && {
+                      display: {
+                        label: block.display?.label ?? name,
+                        mcp: false,
+                        summary: formatWritePath(
+                          String(block.args.path),
+                          details.resolvedPath
+                        ),
+                      },
+                    }),
                   }
                   break
                 }
@@ -745,6 +821,7 @@ export function useAgentTurn(
           },
           onUsage(usage)
           {
+            latestUsage = usage
             if (!acceptsEvent(operation)) return
             const prefillTps = computeTokensPerSecond(
               usage.promptTokens,
@@ -757,8 +834,7 @@ export function useAgentTurn(
             setTokenUsage((previous) => ({
               prompt: usage.totalPromptTokens,
               completion: usage.totalCompletionTokens,
-              context: usage.contextTokens,
-              contextEstimated: false,
+              ...requestContext(usage),
               lastPrefillTps:
                 prefillTps > 0 ? prefillTps : previous.lastPrefillTps,
               lastDecodeTps: decodeTps > 0 ? decodeTps : previous.lastDecodeTps,
@@ -771,21 +847,25 @@ export function useAgentTurn(
           },
           onCompaction(result)
           {
+            latestUsage = answerUsage = undefined
             if (!acceptsEvent(operation)) return
             replaceTranscript(runAgent)
-            setOutput((previous) => [
-              ...previous,
-              { type: 'system', content: formatAutoCompactionResult(result) },
-            ])
+            flushReply(formatAutoCompactionResult(result), true)
             // another summary may follow a replacement, so its stage lasts
             // until the operation stops
             if (result.type !== 'pruned') return
             setRunStage('waiting')
             beginWait()
           },
-          onCompactionStop()
+          onCompactionStop(stop)
           {
             if (!acceptsEvent(operation)) return
+            // a committed trim ends as completed & already explains the loss
+            if (stop.status === 'failed' && !summaryFailureShown)
+            {
+              summaryFailureShown = true
+              flushReply(`Older context was not summarized: ${stop.error}`)
+            }
             setRunStage('waiting')
             beginWait()
           },
@@ -795,17 +875,18 @@ export function useAgentTurn(
             if (!completion.accepted) return
             setTokenUsage((previous) => ({
               ...previous,
-              context: runAgent.getEstimatedTokens(),
-              contextEstimated: true,
+              ...idleContext(
+                runAgent.getEstimatedTokens(),
+                completion.aborted ? undefined : answerUsage
+              ),
             }))
             const pendingBlocks = consumeBufferedBlocks()
             const savedBlocks = persistenceBlocks(completion)
-            setLastOutcome(completion.aborted ? 'interrupted' : 'complete')
-
             if (completion.aborted)
             {
+              setLastOutcome('interrupted')
               onInterrupted()
-              const toolStarts = new Map(toolStartTimesRef.current)
+              const toolStarts = new Map(runningTools)
               const finishedAt = Date.now()
               setOutput((previous) => [
                 ...failPendingToolCalls(previous, toolStarts, finishedAt),
@@ -816,6 +897,8 @@ export function useAgentTurn(
             }
             else
             {
+              const unanswered = !answered && declinedLoop === null
+              setLastOutcome(unanswered ? 'failed' : 'complete')
               const stopNotice: OutputBlock[] = []
               if (declinedLoop !== null)
               {
@@ -823,6 +906,14 @@ export function useAgentTurn(
                 stopNotice.push({
                   type: 'system',
                   content: `Stopped by the doom-loop guard: ${sanitizeUntrustedText(declinedLoop)}`,
+                })
+              }
+              else if (unanswered)
+              {
+                onInterrupted()
+                stopNotice.push({
+                  type: 'system',
+                  content: 'The model ended its turn without an answer.',
                 })
               }
               setOutput((previous) => [

@@ -1060,23 +1060,29 @@ export function buildLiveTranscript(
   if (streamingThinking) gap = ['']
 
   // render streaming assistant text after reasoning
-  const live: string[] = []
   if (streaming)
   {
-    appendLines(live, gap)
-    live.push(speaker(chalk.bold('Coral')))
     appendLines(
-      live,
+      lines,
+      physicalLines([...gap, speaker(chalk.bold('Coral'))], width)
+    )
+    // stable rows are already wrapped to width inside renderStreamingMarkdown
+    appendLines(
+      lines,
       renderStreamingMarkdown(streaming, width, themeGeneration)
     )
   }
   else if (showWaitingIndicator)
   {
-    appendLines(live, gap)
-    live.push(speaker(shimmerText('thinking...', waitingElapsed)))
+    appendLines(
+      lines,
+      physicalLines(
+        [...gap, speaker(shimmerText('waiting for model...', waitingElapsed))],
+        width
+      )
+    )
   }
 
-  appendLines(lines, physicalLines(live, width))
   return { lines, results }
 }
 

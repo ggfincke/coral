@@ -1,8 +1,10 @@
 // src/tui/palette/command-palette.tsx
 // interactive command palette for slash commands and keybindings
 
+import { InputCursor, type CursorPosition } from '../prompt/prompt-input.js'
 import { useMemo, useRef } from 'react'
 import {
+  paletteFilterCursor,
   buildPaletteLines,
   filterPaletteEntries,
   reducePaletteInput,
@@ -17,6 +19,7 @@ import { LineList } from '../components/line-list.js'
 
 export interface CommandPaletteProps
 {
+  origin?: CursorPosition
   entries: PaletteEntry[]
   width: number
   height: number
@@ -35,6 +38,7 @@ export default function CommandPalette({
   entries,
   width,
   height,
+  origin,
   active = true,
   chordOverrides,
   onSelect,
@@ -125,5 +129,13 @@ export default function CommandPalette({
     }
   )
 
-  return <LineList lines={lines} />
+  const cursor = paletteFilterCursor(query, width, height)
+  return (
+    <>
+      {origin && active && cursor && (
+        <InputCursor x={origin.x + cursor.x} y={origin.y + cursor.y} />
+      )}
+      <LineList lines={lines} />
+    </>
+  )
 }

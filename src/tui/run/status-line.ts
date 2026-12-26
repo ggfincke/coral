@@ -2,6 +2,7 @@
 // run stage labels & two-sided status rows
 
 import wrapAnsi from 'wrap-ansi'
+import type { TokenUsage } from '../../agent/contracts.js'
 import type { RunStage } from './run-stage.js'
 import { sanitizeUntrustedText } from '../transcript/sanitize.js'
 import { visibleWidth } from '../wrap.js'
@@ -35,6 +36,43 @@ export function describeRunStage(stage: RunStage): string
     return `running ${sanitizeUntrustedText(stage.slice(5))}`
   }
   return 'ready'
+}
+
+export interface ContextGauge
+{
+  context: number
+  // drawn as ~: Coral's own count instead of the server's
+  contextEstimated: boolean
+}
+
+// what one request filled, from the server's count when it sent a usable one
+export function requestContext(usage: TokenUsage): ContextGauge
+{
+  const measured = !usage.missingPromptTokens && usage.promptTokens > 0
+  return {
+    context: measured ? usage.promptTokens : usage.contextTokens,
+    contextEstimated: !measured,
+  }
+}
+
+// what the next request starts from. only an accepted answer w/ both counts
+// covers the history; pass none after a cancel, failure or config change
+export function idleContext(
+  estimatedTokens: number,
+  answer?: TokenUsage
+): ContextGauge
+{
+  const measured =
+    answer !== undefined &&
+    !requestContext(answer).contextEstimated &&
+    !answer.missingCompletionTokens &&
+    answer.completionTokens > 0
+  return {
+    context: measured
+      ? answer.promptTokens + answer.completionTokens
+      : estimatedTokens,
+    contextEstimated: !measured,
+  }
 }
 
 export function buildStatusLine(

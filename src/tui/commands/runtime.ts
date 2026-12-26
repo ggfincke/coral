@@ -5,8 +5,10 @@ import chalk from 'chalk'
 import type { ContextCap } from '../../agent/contracts.js'
 import { isEmbeddingOnlyModel } from '../../config/model-controls.js'
 import { loadPrefs, savePrefs } from '../../config/prefs.js'
-import { parseModelRef } from '../../providers/model-ref.js'
-import { createInferenceClient } from '../../providers/router.js'
+import {
+  createInferenceClient,
+  type ListedModelsByBackend,
+} from '../../providers/router.js'
 import { getBuiltInToolRegistration } from '../../tools/catalog.js'
 import { formatTelemetry, loadTelemetry } from '../../telemetry/store.js'
 import { toErrorMessage } from '../../utils/errors.js'
@@ -33,6 +35,7 @@ import { sessionCostStatusLines } from '../shell/session-cost.js'
 import {
   describePermissionMode,
   formatMcpStatus,
+  formatModelNotFound,
   formatPermissionsExtraWords,
   formatPermissionsHelp,
   formatToolGrantRevoked,
@@ -99,13 +102,13 @@ const statusCommand: Command = {
       )
     }
 
-    // cumulative throughput — averaged over all turns in the session
+    // cumulative throughput over the replies that reported a duration
     const avgPrefillTps = computeTokensPerSecond(
-      usage.promptTokens,
+      usage.timedPromptTokens,
       usage.promptEvalDurationNs
     )
     const avgDecodeTps = computeTokensPerSecond(
-      usage.completionTokens,
+      usage.timedCompletionTokens,
       usage.evalDurationNs
     )
     const prefillStr = formatTokensPerSecond(avgPrefillTps)
@@ -270,17 +273,18 @@ const modelCommand: Command = {
     ctx.pushOutput(systemBlock(`Looking up model: ${requestedModel}...`))
 
     const client = createInferenceClient(ctx.host)
+    let listed: ListedModelsByBackend
     let availableModels: string[]
     let embeddingModels: string[]
     try
     {
-      const models = await client.listModels(ctx.signal)
+      listed = await client.listModelsByBackend(ctx.signal)
       if (ctx.signal?.aborted)
       {
         ctx.pushTerminalOutput(systemBlock('Model switch interrupted'))
         return
       }
-      const names = models.map((m) => m.name.trim()).filter(Boolean)
+      const names = listed.models.map((m) => m.name.trim()).filter(Boolean)
       embeddingModels = names.filter((name) => isEmbeddingOnlyModel(name))
       availableModels = names.filter((name) => !isEmbeddingOnlyModel(name))
     }
@@ -336,37 +340,7 @@ const modelCommand: Command = {
       }
       else
       {
-        if (parseModelRef(requestedModel).provider === 'ollama')
-        {
-          // surface an Ollama outage instead of calling a local model missing
-          try
-          {
-            await client.listModels(ctx.signal, { localOnly: true })
-            if (ctx.signal?.aborted)
-            {
-              ctx.pushTerminalOutput(systemBlock('Model switch interrupted'))
-              return
-            }
-          }
-          catch (err)
-          {
-            if (ctx.signal?.aborted)
-            {
-              ctx.pushTerminalOutput(systemBlock('Model switch interrupted'))
-              return
-            }
-            ctx.pushOutput(
-              systemBlock(`Failed to fetch models: ${toErrorMessage(err)}`)
-            )
-            return
-          }
-        }
-        ctx.pushOutput(
-          systemBlock(
-            `Model "${requestedModel}" not found.\n` +
-              `Use ${style('user')('/model')} to open the picker, or pull it first.`
-          )
-        )
+        ctx.pushOutput(systemBlock(formatModelNotFound(requestedModel, listed)))
       }
       return
     }

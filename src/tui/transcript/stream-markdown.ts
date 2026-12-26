@@ -5,6 +5,7 @@ import chalk from 'chalk'
 import { foldText, needsGap, renderMarkdownToAnsi } from './markdown.js'
 import { sanitizeUntrustedText } from './sanitize.js'
 import { getThemeGeneration } from '../theme.js'
+import { physicalLines } from '../wrap.js'
 
 // lines the body up under the name beside the sprig
 const BODY_INDENT = '    '
@@ -182,13 +183,24 @@ export function splitStableMarkdown(text: string): StreamingSplit
   }
 }
 
-// cache keyed by the exact stable text: between paragraph boundaries the
-// styled region is byte-identical every frame, so lexing runs only when a
-// boundary actually advances
-interface StableRenderCache
+const bodyWidth = (width: number): number =>
+  Math.max(width - BODY_INDENT.length, 1)
+
+interface StableRender
+{
+  lines: readonly string[]
+  // last pre-wrap line before indent, so gap checks stay exact at narrow widths
+  lastRawLine: string | undefined
+}
+
+const EMPTY_STABLE: StableRender = { lines: [], lastRawLine: undefined }
+
+// cache wrapped screen rows by exact stable text: between paragraph boundaries
+// the styled region is byte-identical every frame, so lexing & wrapping run
+// only when a boundary advances or presentation changes
+interface StableRenderCache extends StableRender
 {
   key: string
-  lines: string[]
 }
 const STABLE_RENDER_CACHES = new Map<string, StableRenderCache>()
 
@@ -196,27 +208,39 @@ function renderStableRegion(
   stableText: string,
   width: number,
   themeGeneration: number
-): string[]
+): StableRender
 {
-  if (!stableText.trim()) return []
+  if (!stableText.trim()) return EMPTY_STABLE
 
   const key = `${themeGeneration}:${chalk.level}:${width}`
   const cached = STABLE_RENDER_CACHES.get(key)
-  if (cached && cached.key === stableText) return cached.lines
+  if (cached && cached.key === stableText)
+  {
+    STABLE_RENDER_CACHES.delete(key)
+    STABLE_RENDER_CACHES.set(key, cached)
+    return cached
+  }
 
-  const lines = renderMarkdownToAnsi(stableText, width).split('\n')
-  STABLE_RENDER_CACHES.set(key, { key: stableText, lines })
-  // one entry per (generation,width) keeps memory bounded across themes
+  const raw = renderMarkdownToAnsi(stableText, bodyWidth(width)).split('\n')
+  const lines = physicalLines(
+    raw.map((row) => BODY_INDENT + row),
+    width
+  )
+  const entry: StableRenderCache = {
+    key: stableText,
+    lines,
+    lastRawLine: raw.at(-1),
+  }
+  STABLE_RENDER_CACHES.delete(key)
+  STABLE_RENDER_CACHES.set(key, entry)
+  // one entry per (generation, color, width) keeps memory bounded across themes
   if (STABLE_RENDER_CACHES.size > 8)
   {
     const oldest = STABLE_RENDER_CACHES.keys().next().value
     if (oldest !== undefined) STABLE_RENDER_CACHES.delete(oldest)
   }
-  return lines
+  return entry
 }
-
-const bodyWidth = (width: number): number =>
-  Math.max(width - BODY_INDENT.length, 1)
 
 // a settled answer, w/ the same rows its stream ended on
 export function renderAssistantMarkdown(
@@ -229,8 +253,8 @@ export function renderAssistantMarkdown(
     .map((row) => BODY_INDENT + row)
 }
 
-// styled completed paragraphs + plain live tail; malformed mid-stream
-// constructs stay in the plain region so nothing flickers or half-renders
+// styled completed paragraphs + plain live tail, already wrapped to width;
+// malformed mid-stream constructs stay plain so nothing flickers
 export function renderStreamingMarkdown(
   content: string,
   width: number,
@@ -238,21 +262,29 @@ export function renderStreamingMarkdown(
 ): string[]
 {
   const { stableText, unstableTail } = splitStableMarkdown(content)
-  const inner = bodyWidth(width)
-  const lines = [...renderStableRegion(stableText, inner, themeGeneration)]
+  const stable = renderStableRegion(stableText, width, themeGeneration)
+  // copy so callers & the live tail below never mutate cached stable rows
+  const lines = stable.lines.slice()
 
   if (unstableTail)
   {
     // the newline that ends a line is not a row yet
     const tail = foldText(
       sanitizeUntrustedText(unstableTail.replace(/\n$/, '')),
-      inner
+      bodyWidth(width)
     )
+    const tailRows: string[] = []
     // the tail starts a new block, so keep the blank row the final render has
-    const above = lines.at(-1)
-    if (above !== undefined && needsGap(above, tail[0]!)) lines.push('')
-    for (const row of tail) lines.push(row)
+    if (
+      stable.lastRawLine !== undefined &&
+      needsGap(stable.lastRawLine, tail[0]!)
+    )
+    {
+      tailRows.push(BODY_INDENT)
+    }
+    for (const row of tail) tailRows.push(BODY_INDENT + row)
+    for (const row of physicalLines(tailRows, width)) lines.push(row)
   }
 
-  return lines.map((row) => BODY_INDENT + row)
+  return lines
 }
