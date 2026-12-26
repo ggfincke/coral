@@ -108,12 +108,6 @@ function capState(
   return state
 }
 
-function sliceNewestTurns(turns: UndoTurn[], maxTurns: number): UndoTurn[]
-{
-  if (!Number.isFinite(maxTurns) || maxTurns < 0) return turns
-  return turns.slice(-maxTurns)
-}
-
 export function serializeUndoStateWithReport(
   messages: OllamaMessage[],
   undo: UndoTurn[],
@@ -121,8 +115,8 @@ export function serializeUndoStateWithReport(
   options: SerializeOptions = {}
 ): SerializedUndoResult
 {
-  const cappedUndo = sliceNewestTurns(undo, MAX_UNDO_TURNS)
-  const cappedRedo = sliceNewestTurns(redo, MAX_UNDO_TURNS)
+  const cappedUndo = undo.slice(-MAX_UNDO_TURNS)
+  const cappedRedo = redo.slice(-MAX_UNDO_TURNS)
 
   const state: PersistedUndoState = {
     undo: cappedUndo.map((turn) =>
@@ -155,24 +149,17 @@ function hydrateUndoTurn(
   requirePersistedMessages: boolean
 ): UndoTurn | undefined
 {
-  if (turn.messages)
-  {
-    const hydrated: UndoTurn = {
-      ...turn,
-      messages: cloneMessages(turn.messages),
-      changes: cloneChanges(turn.changes),
-    }
-    if (turn.todoChange)
-      hydrated.todoChange = cloneUndoTodoChange(turn.todoChange)
-    return hydrated
-  }
-
-  if (requirePersistedMessages) return undefined
-  if (!isUndoTurnAligned(messages, turn)) return undefined
+  if (
+    !turn.messages &&
+    (requirePersistedMessages || !isUndoTurnAligned(messages, turn))
+  )
+    return undefined
 
   const hydrated: UndoTurn = {
     ...turn,
-    messages: cloneMessages(messages.slice(turn.startIndex, turn.endIndex)),
+    messages: cloneMessages(
+      turn.messages ?? messages.slice(turn.startIndex, turn.endIndex)
+    ),
     changes: cloneChanges(turn.changes),
   }
   if (turn.todoChange)

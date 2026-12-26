@@ -149,15 +149,9 @@ interface CoralAcpControllerDependencies
     options?: ListModelsOptions
   ) => Promise<Model[]>
   listByBackend?: (signal?: AbortSignal) => Promise<ListedModelsByBackend>
-  createRuntimeIdentity: () => ProcessSessionRuntimeIdentity
-  acquireLease: typeof acquireSessionLease
-  createSession: typeof createProviderSession
-  findSessionFile: typeof findSessionFile
-  loadSession: typeof loadSession
   saveTurn: typeof saveProviderSession
   retryTurn: typeof retryProviderSessionSave
   saveMetadata: typeof saveProviderSessionMetadata
-  recordTelemetry: typeof recordReliability
 }
 
 type PendingWrite =
@@ -167,7 +161,7 @@ type PendingWrite =
 interface BoundSession
 {
   agent: CoralAcpAgent
-  modelNames: string[]
+  modelNames: readonly string[]
   session: SessionData
   lease: SessionLease
   runtimeIdentity: ProcessSessionRuntimeIdentity
@@ -357,15 +351,9 @@ export class CoralAcpController
       listByBackend: dependencies.listModels
         ? undefined
         : (signal) => client.listModelsByBackend(signal),
-      createRuntimeIdentity: createSessionRuntimeIdentity,
-      acquireLease: acquireSessionLease,
-      createSession: createProviderSession,
-      findSessionFile,
-      loadSession,
       saveTurn: saveProviderSession,
       retryTurn: retryProviderSessionSave,
       saveMetadata: saveProviderSessionMetadata,
-      recordTelemetry: recordReliability,
       ...dependencies,
     }
   }
@@ -650,13 +638,9 @@ export class CoralAcpController
     return preferred
   }
 
-  private configOptions(
-    agent: CoralAcpAgent,
-    names: readonly string[],
-    runtimeMode: CoralRuntimeMode,
-    effort: HostedEffort | undefined
-  ): acp.SessionConfigOption[]
+  private sessionOptions(binding: BoundSession): acp.SessionConfigOption[]
   {
+    const { agent, modelNames, runtimeMode, effort } = binding
     // --no-think always wins over effort, so the option would do nothing
     const effortOption =
       this.options.think === false
@@ -667,12 +651,14 @@ export class CoralAcpController
             this.settingsEnabled,
             agent.getModelControls?.().effortLevels
           )
-    return [
-      buildModelConfigOption(agent.getModel(), names),
+    const options = [
+      buildModelConfigOption(agent.getModel(), modelNames),
       buildRuntimeModeConfigOption(runtimeMode),
       ...controlOptions(agent.getModelControls?.()),
       ...(effortOption ? [effortOption] : []),
     ]
+    binding.shownOptions = JSON.stringify(options)
+    return options
   }
 
   // thinking & profile choices exist only once the model's limits are known
@@ -698,18 +684,6 @@ export class CoralAcpController
     {
       clearTimeout(timer)
     }
-  }
-
-  private sessionOptions(binding: BoundSession): acp.SessionConfigOption[]
-  {
-    const options = this.configOptions(
-      binding.agent,
-      binding.modelNames,
-      binding.runtimeMode,
-      binding.effort
-    )
-    binding.shownOptions = JSON.stringify(options)
-    return options
   }
 
   // tell the client about options that a turn or compaction filled in
@@ -782,8 +756,7 @@ export class CoralAcpController
           binding.dirtyError = undefined
           return saved.meta
         },
-        recordTelemetry: (model, stats) =>
-          this.dependencies.recordTelemetry(model, stats),
+        recordTelemetry: recordReliability,
         onPromptChange: () =>
         {},
         onSessionChange: (meta) =>
@@ -800,7 +773,7 @@ export class CoralAcpController
     )
     const binding: BoundSession = {
       agent,
-      modelNames: [...modelNames],
+      modelNames,
       session,
       lease,
       runtimeIdentity,
@@ -874,11 +847,11 @@ export class CoralAcpController
       const model = await this.selectedNewModel(models, names, signal, listing)
       // build the Agent first so a construction failure leaves no session file
       const agent = this.dependencies.createAgent(model, cwd, undefined)
-      const runtimeIdentity = this.dependencies.createRuntimeIdentity()
+      const runtimeIdentity = createSessionRuntimeIdentity()
       let created: ReturnType<typeof createProviderSession>
       try
       {
-        created = this.dependencies.createSession({
+        created = createProviderSession({
           model,
           cwd,
           runtime: runtimeIdentity,
@@ -930,12 +903,10 @@ export class CoralAcpController
       this.phase = 'binding'
       assertBaselineSessionRequest(request)
       const cwd = canonicalDirectory(request.cwd)
-      const initial = this.dependencies.loadSession(request.sessionId)
+      const initial = loadSession(request.sessionId)
       if (!initial)
       {
-        const existingPath = this.dependencies.findSessionFile(
-          request.sessionId
-        )
+        const existingPath = findSessionFile(request.sessionId)
         if (existingPath)
         {
           throw coralAcpError(
@@ -961,16 +932,13 @@ export class CoralAcpController
       }
       const names = await this.modelNames(signal)
       signal.throwIfAborted()
-      const runtimeIdentity = this.dependencies.createRuntimeIdentity()
-      const lease = this.dependencies.acquireLease(
-        request.sessionId,
-        runtimeIdentity
-      )
+      const runtimeIdentity = createSessionRuntimeIdentity()
+      const lease = acquireSessionLease(request.sessionId, runtimeIdentity)
       let binding: BoundSession
       let agent: CoralAcpAgent | undefined
       try
       {
-        const stored = this.dependencies.loadSession(request.sessionId)
+        const stored = loadSession(request.sessionId)
         const moved = stored && isSessionDirectoryGone(stored.meta.cwd)
         if (
           !stored ||
@@ -1078,16 +1046,37 @@ export class CoralAcpController
     }
   }
 
+  private async trackTask<T>(
+    binding: BoundSession,
+    task: Promise<T>,
+    kind: 'turn' | 'command'
+  ): Promise<T>
+  {
+    binding.activeTask = task
+    binding.turnActive = kind === 'turn'
+    try
+    {
+      return await task
+    }
+    finally
+    {
+      if (binding.activeTask === task)
+      {
+        binding.turnActive = false
+        binding.activeTask = undefined
+      }
+    }
+  }
+
   private async prompt(
     request: acp.PromptRequest,
     client: acp.AgentContext,
     signal: AbortSignal
   ): Promise<acp.PromptResponse>
   {
-    let binding: BoundSession | undefined
     try
     {
-      binding = this.requireBinding(request.sessionId)
+      const binding = this.requireBinding(request.sessionId)
       this.recoverPendingWrite(binding)
       if (binding.activeTask)
       {
@@ -1098,17 +1087,7 @@ export class CoralAcpController
       }
       const prompt = normalizeAcpPrompt(request.prompt)
       const task = this.executePrompt(binding, prompt, client, signal)
-      binding.activeTask = task
-      binding.turnActive = true
-      try
-      {
-        return await task
-      }
-      finally
-      {
-        binding.turnActive = false
-        if (binding.activeTask === task) binding.activeTask = undefined
-      }
+      return await this.trackTask(binding, task, 'turn')
     }
     catch (error)
     {
@@ -1292,15 +1271,7 @@ export class CoralAcpController
         throw coralAcpError('session_busy', 'Wait for Coral to finish first')
       this.recoverPendingWrite(binding)
       const task = this.compactIdle(binding, client, signal)
-      binding.activeTask = task
-      try
-      {
-        return await task
-      }
-      finally
-      {
-        if (binding.activeTask === task) binding.activeTask = undefined
-      }
+      return await this.trackTask(binding, task, 'command')
     }
     catch (error)
     {
@@ -1484,15 +1455,7 @@ export class CoralAcpController
           await binding.insights?.publish(client, request.sessionId)
         return result
       })
-      binding.activeTask = task
-      try
-      {
-        return await task
-      }
-      finally
-      {
-        if (binding.activeTask === task) binding.activeTask = undefined
-      }
+      return await this.trackTask(binding, task, 'command')
     }
     catch (error)
     {
@@ -1544,11 +1507,11 @@ export class CoralAcpController
         async () =>
         {
           const { names, listing } = await this.listAvailableModels(signal)
+          binding.modelNames = names
           const agent = handle.agent
           const model = isControl(request.configId)
             ? agent.getModel()
             : await this.selectedConfigModel(request, names, signal, listing)
-          binding.modelNames = [...names]
           const changed = model !== agent.getModel()
           const hasSettings = request._meta?.[SETTINGS_KEY] !== undefined
           if (hasSettings && !this.settingsEnabled)
@@ -1622,19 +1585,7 @@ export class CoralAcpController
             },
           }
           binding.pendingWrite = { kind: 'metadata', input }
-          try
-          {
-            const saved = this.saveMetadataWithRecovery(binding, input)
-            binding.session = saved
-            binding.pendingWrite = undefined
-            binding.dirtyError = undefined
-            binding.runtime.updateCurrentSession(saved.meta)
-          }
-          catch (error)
-          {
-            binding.dirtyError = toError(error)
-            throw error
-          }
+          this.recoverPendingWrite(binding)
           return this.sessionOptions(binding)
         }
       )
@@ -1707,10 +1658,9 @@ export class CoralAcpController
     requestSignal: AbortSignal
   ): Promise<acp.SetSessionModeResponse>
   {
-    let binding: BoundSession | undefined
     try
     {
-      binding = this.requireBinding(request.sessionId)
+      const binding = this.requireBinding(request.sessionId)
       this.recoverPendingWrite(binding)
       if (binding.activeTask)
       {
@@ -1720,15 +1670,7 @@ export class CoralAcpController
         )
       }
       const task = this.executeSetMode(binding, request, requestSignal)
-      binding.activeTask = task
-      try
-      {
-        return await task
-      }
-      finally
-      {
-        if (binding.activeTask === task) binding.activeTask = undefined
-      }
+      return await this.trackTask(binding, task, 'command')
     }
     catch (error)
     {

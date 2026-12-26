@@ -117,7 +117,6 @@ interface PendingPrompt<A extends InteractiveLifetimeAgent>
   prompt: ActivePrompt
   // the Agent whose operation asked; its workspace owns persisted grants
   agent: A
-  settled: boolean
   resolve: (settlement: PromptSettlement) => void
 }
 
@@ -528,7 +527,6 @@ export class InteractiveSessionRuntime<A extends InteractiveLifetimeAgent>
       this.prompt = {
         prompt,
         agent: handle.agent,
-        settled: false,
         resolve,
       }
       this.dependencies.onPromptChange(prompt)
@@ -727,9 +725,7 @@ export class InteractiveSessionRuntime<A extends InteractiveLifetimeAgent>
   saveOperation(handle: OperationHandle<A>): SessionMeta | null
   {
     const active = this.operation
-    if (!active || active.handle !== handle) return null
-    if (handle.kind !== 'command' || !this.acceptsCommandTerminal(handle))
-      return null
+    if (!active || !this.acceptsCommandTerminal(handle)) return null
     return this.persistToBinding(handle.agent, active.binding)
   }
 
@@ -847,9 +843,8 @@ export class InteractiveSessionRuntime<A extends InteractiveLifetimeAgent>
   private settlePromptInternal(settlement: PromptSettlement): boolean
   {
     const pending = this.prompt
-    if (!pending || pending.settled) return false
+    if (!pending) return false
 
-    pending.settled = true
     this.prompt = null
     this.dependencies.onPromptChange(null)
     pending.resolve(settlement)
