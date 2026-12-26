@@ -1,7 +1,11 @@
 // src/acp/events.ts
 // project Coral run callbacks into ordered ACP session updates
 
-import { completeCost, type SessionInsights } from './session-insights.js'
+import {
+  measuredPromptTokens,
+  completeCost,
+  type SessionInsights,
+} from './session-insights.js'
 import { randomUUID } from 'node:crypto'
 import { isAbsolute, resolve } from 'node:path'
 import type {
@@ -13,12 +17,18 @@ import type {
   Usage,
 } from '@agentclientprotocol/sdk/unstable'
 import { methods } from '@agentclientprotocol/sdk/unstable'
-import { SURFACE_MAX_ITERATIONS, type AgentEvents } from '../agent/contracts.js'
+import {
+  SURFACE_MAX_ITERATIONS,
+  type AgentEvents,
+  type ToolApprovalDecision,
+} from '../agent/contracts.js'
 import type {
   CompactionResult,
   CompactionStop,
 } from '../agent/state/compaction.js'
 import { sessionToolGrantFingerprint } from '../runtime/interactive-session.js'
+import { previewToolDiff } from '../tools/preview.js'
+import { formatWritePath } from '../shared/workspace-path.js'
 import { getBuiltInToolRegistration } from '../tools/catalog.js'
 import { describeCommit, describePush } from '../tools/git.js'
 import type { ToolCallPresentation } from '../tools/tool.js'
@@ -198,7 +208,9 @@ function boundedDiff(diff: string): string
   return `${truncated.head}\n\n[${truncated.omitted} characters omitted]`
 }
 
-function toolInput(call: ActiveToolCall): Record<string, unknown>
+type ToolInput = Pick<ActiveToolCall, 'name' | 'args'>
+
+function toolInput(call: ToolInput): Record<string, unknown>
 {
   return {
     toolName: call.name,
@@ -211,7 +223,7 @@ function toolInput(call: ActiveToolCall): Record<string, unknown>
 }
 
 // bound tool_call notifications so large writes stay small; approvals stay whole
-function boundedToolInput(call: ActiveToolCall): Record<string, unknown>
+function boundedToolInput(call: ToolInput): Record<string, unknown>
 {
   const raw = toolInput(call)
   const text = stringifyForDisplay(raw)
@@ -432,7 +444,7 @@ export class AcpEventProjection
     callId: number | undefined,
     crossesWorkspace: boolean,
     protectedPath: boolean
-  ): Promise<boolean>
+  ): Promise<ToolApprovalDecision>
   {
     if (callId === undefined) return false
     const call = this.tools.get(callId)
@@ -478,6 +490,33 @@ export class AcpEventProjection
     await this.drain()
     if (!this.options.isCurrent()) return false
 
+    const preview =
+      name === 'write_file' || name === 'edit_file'
+        ? await previewToolDiff(name, args, {
+            cwd: this.options.cwd,
+            allowOutsideWorkspace: crossesWorkspace,
+          })
+        : null
+    if (!this.options.isCurrent()) return false
+    const target = preview?.resolvedPath
+    const approval =
+      preview?.beforeHash === undefined
+        ? true
+        : {
+            approved: true,
+            previewHash: preview.beforeHash,
+            previewResolvedPath: target ?? null,
+          }
+    const permission = permissionToolCall(
+      call,
+      protectedPath,
+      target ? formatWritePath(String(args.path), target) : note
+    )
+    if (target)
+      permission.locations = [
+        ...(toolLocations(name, this.options.cwd, args) ?? []),
+        { path: target },
+      ]
     const allowId = `${call.acpId}:allow-once`
     const alwaysId = `${call.acpId}:allow-always`
     const rejectId = `${call.acpId}:reject-once`
@@ -485,7 +524,7 @@ export class AcpEventProjection
       methods.client.session.requestPermission,
       {
         sessionId: this.options.sessionId,
-        toolCall: permissionToolCall(call, protectedPath, note),
+        toolCall: permission,
         options: [
           {
             optionId: allowId,
@@ -518,9 +557,9 @@ export class AcpEventProjection
     if (response.outcome.optionId === alwaysId && !protectedPath)
     {
       this.options.sessionToolGrants.add(grantKey)
-      return true
+      return approval
     }
-    return response.outcome.optionId === allowId
+    return response.outcome.optionId === allowId ? approval : false
   }
 
   private emitPlan(): void
@@ -531,6 +570,7 @@ export class AcpEventProjection
   events(): AgentEvents
   {
     return {
+      onRetryBoundary: () => this.resetMessageSegments(),
       onToken: (token) =>
       {
         this.thoughtMessageId = undefined
@@ -582,11 +622,29 @@ export class AcpEventProjection
           status: 'in_progress',
         })
       },
-      onToolResult: (name, result, error, callId, diff) =>
+      onToolSkipped: (name, args, _callId, error) =>
+      {
+        this.resetMessageSegments()
+        const output = boundedToolOutput(error)
+        this.enqueue({
+          sessionUpdate: 'tool_call',
+          toolCallId: this.ids.next('tool'),
+          title: toolTitle(name),
+          kind: toolKind(name),
+          status: 'failed',
+          rawInput: boundedToolInput({ name, args }),
+          content: [
+            { type: 'content', content: { type: 'text', text: output } },
+          ],
+          rawOutput: { output: '', error: output },
+        })
+      },
+      onToolResult: (name, result, error, callId, diff, details) =>
       {
         this.resetMessageSegments()
         const call = this.tools.get(callId)
         const toolCallId = call?.acpId ?? this.ids.next('tool')
+        const target = details?.resolvedPath
         const output = boundedToolOutput(
           error ? (result ? `${error}\n${result}` : error) : result
         )
@@ -594,6 +652,18 @@ export class AcpEventProjection
           sessionUpdate: 'tool_call_update',
           toolCallId,
           status: error ? 'failed' : 'completed',
+          ...(target && {
+            locations: [
+              ...(toolLocations(name, this.options.cwd, call?.args ?? {}) ??
+                []),
+              { path: target },
+            ],
+            title: toolTitle(name, {
+              label: call?.presentation?.label ?? name,
+              mcp: false,
+              summary: formatWritePath(String(call?.args.path ?? name), target),
+            }),
+          }),
           content: output
             ? [{ type: 'content', content: { type: 'text', text: output } }]
             : undefined,
@@ -652,7 +722,8 @@ export class AcpEventProjection
             ? { cachedWriteTokens: this.promptCachedWriteTokens }
             : {}),
         }
-        this.latestContextTokens = usage.contextTokens
+        this.latestContextTokens =
+          measuredPromptTokens(usage) ?? usage.contextTokens
         this.reportUsage(
           this.options.insights?.observe(usage, this.latestUsage)
         )

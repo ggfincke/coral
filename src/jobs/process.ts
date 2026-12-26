@@ -64,7 +64,7 @@ function ps(args: string[], maxBuffer = OUTPUT_LIMIT): Promise<string>
     execFile(
       '/bin/ps',
       args,
-      { maxBuffer, env: { ...process.env, TZ: 'UTC', LC_ALL: 'C' } },
+      { maxBuffer, env: childProcessEnv({ TZ: 'UTC', LC_ALL: 'C' }) },
       (error, stdout) =>
       {
         if (error && Number(error.code) !== 1) reject(psLaunchError(error))

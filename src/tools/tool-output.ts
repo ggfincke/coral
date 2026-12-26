@@ -14,6 +14,8 @@ import { trimLeadingLowSurrogate } from '../utils/ellipsize.js'
 export interface CapToolOutputOptions
 {
   preserveTail?: boolean
+  // replace the default "narrow the scope" hint when a tool cannot narrow it
+  truncationGuidance?: string | null
 }
 
 // cap oversized tool output, keeping the head and noting what was dropped
@@ -36,16 +38,23 @@ export function capToolOutput(
     const redactionNote = output.includes('[redacted]')
       ? '\n[redacted] content present in omitted output'
       : ''
-    return (
-      `${head}\n\n${truncationFooter(omitted, output.length)}` +
-      `${redactionNote}\n\n${tail}`
+    const footer = truncationFooter(
+      omitted,
+      output.length,
+      options.truncationGuidance
     )
+    return `${head}\n\n${footer}${redactionNote}\n\n${tail}`
   }
 
   const { head, omitted, truncated } = truncateToLineBoundary(output, budget)
   if (!truncated) return output
 
-  return `${head}\n\n${truncationFooter(omitted, output.length)}`
+  const footer = truncationFooter(
+    omitted,
+    output.length,
+    options.truncationGuidance
+  )
+  return head ? `${head}\n\n${footer}` : footer
 }
 
 // cap an oversized error string fed back to the model, keeping the head and

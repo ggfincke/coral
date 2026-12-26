@@ -3,6 +3,7 @@
 
 import { execFile } from 'node:child_process'
 import { isPlainObject } from '../utils/guards.js'
+import { childProcessEnv } from '../utils/process.js'
 
 export interface DarwinProcessIdentity
 {
@@ -66,6 +67,7 @@ function invoke(pids: number[] | null): Promise<unknown>
       '/usr/bin/osascript',
       ['-l', 'JavaScript', '-e', QUERY_SCRIPT, JSON.stringify(pids)],
       {
+        env: childProcessEnv(),
         encoding: 'utf8',
         timeout: 10_000,
         maxBuffer: 4 * 1024 * 1024,

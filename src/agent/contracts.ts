@@ -97,7 +97,13 @@ export const INTERRUPTED_REPLY_PLACEHOLDER = '(interrupted)'
 // a rejection may carry the user's free-text reason; an approval may carry the
 // previewed file's digest (null when absent) so disk changes refuse execution
 export type ToolApprovalDecision =
-  boolean | { approved: boolean; reason?: string; previewHash?: string | null }
+  | boolean
+  | {
+      approved: boolean
+      reason?: string
+      previewHash?: string | null
+      previewResolvedPath?: string | null
+    }
 
 // callbacks for streaming tokens, tool calls, and completion
 export interface AgentEvents
@@ -111,6 +117,13 @@ export interface AgentEvents
     callId: number,
     presentation?: ToolCallPresentation
   ) => void
+  onRetryBoundary?: () => void
+  onToolSkipped?: (
+    name: string,
+    args: Record<string, unknown>,
+    callId: number,
+    error: string
+  ) => void
   // report that an announced call runs now, after any approval
   onToolStart?: (callId: number) => void
   onToolResult: (
@@ -118,7 +131,8 @@ export interface AgentEvents
     result: string,
     error: string | undefined,
     callId: number,
-    diff?: string
+    diff?: string,
+    details?: { durationMs?: number; resolvedPath?: string }
   ) => void
   // report a tool round whose calls & results are both in history
   onToolRound?: () => void
@@ -161,6 +175,7 @@ export interface AgentEvents
 export interface AgentMcpManager
 {
   initialize(options: {
+    maxToolNameLength?: number
     signal?: AbortSignal
     onLaunchApproval?: (request: McpLaunchApprovalRequest) => Promise<boolean>
   }): Promise<Tool[]>

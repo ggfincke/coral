@@ -103,7 +103,7 @@ import {
 import {
   parseToolCallsFromContent,
   stripTrailingToolCallsFromContent,
-  STALL_NUDGE_MESSAGE,
+  stallNudgeMessage,
   MAX_STALL_NUDGES,
   looksLikeAttemptedToolCall,
   REPROMPT_MESSAGE,
@@ -312,7 +312,8 @@ function finalizedTodoChange(
 function collectSubagentText(
   messages: readonly OllamaMessage[],
   toolNames: readonly string[],
-  localModel: boolean
+  localModel: boolean,
+  deniedNames: readonly string[]
 ): string
 {
   let out = ''
@@ -336,7 +337,11 @@ function collectSubagentText(
     if (message.content === INTERRUPTED_REPLY_PLACEHOLDER) continue
     const content =
       localModel && message.tool_calls?.length
-        ? stripTrailingToolCallsFromContent(message.content, toolNames)
+        ? stripTrailingToolCallsFromContent(
+            message.content,
+            toolNames,
+            deniedNames
+          )
         : message.content
     append(content)
   }
@@ -420,6 +425,7 @@ export class Agent
   private producedModels = new Set<string>()
   private readonly todoState: TodoState
   private readonly turnContext: TurnContextAssembler
+  private readonly customGitContext: boolean
   private readonly replay: ReplayCoordinator
   private readonly compactor: CompactionCoordinator
   // local prompt cap from config, or lifted by a measured window once resolved
@@ -509,6 +515,7 @@ export class Agent
       .map((tool) =>
         tool.name === 'skill' ? createSkillTool(this.skills) : tool
       )
+    this.permissions = options.permissions ?? resolvePermissions(this.cwd)
     this.wireToolCatalog()
     this.maxIterations = options.maxIterations
     this.verifyEditsFromProject = options.verifyEdits === undefined
@@ -517,6 +524,7 @@ export class Agent
     this.codeIntel = options.codeIntel ?? new TypeScriptCodeIntel(this.cwd)
     this.ownsCodeIntel = options.codeIntel === undefined
     this.todoState = options.todoState ?? new AgentTodoState()
+    this.customGitContext = options.turnContext?.buildGitContext !== undefined
     this.turnContext = new TurnContextAssembler(
       this.cwd,
       options.turnContext,
@@ -526,8 +534,6 @@ export class Agent
     // keep the interactive default in sync with explicitly selected sessions
     if (cwd) setCwd(this.cwd)
 
-    // load per-tool policies unless a caller injects them
-    this.permissions = options.permissions ?? resolvePermissions(this.cwd)
     // defer manager construction so no-MCP sessions do not load the SDK graph
     this.mcpScope = new McpToolScope({
       mode: options.mcpMode ?? 'off',
@@ -567,6 +573,7 @@ export class Agent
       ((prompt, signal, gitContext) =>
         this.runReadOnlySubagent(prompt, signal, gitContext))
     this.toolRounds = new ToolRoundExecutor({
+      interactive: options.interactive,
       cwd: this.cwd,
       ollamaHost: this.baseUrl ?? DEFAULT_OLLAMA_HOST,
       permissions: this.permissions,
@@ -678,7 +685,8 @@ export class Agent
         text: collectSubagentText(
           transcript,
           sub.toolCatalog.names,
-          !sub.isHostedModel()
+          !sub.isHostedModel(),
+          sub.toolCatalog.deniedNames
         ),
         error,
         aborted:
@@ -1851,6 +1859,11 @@ export class Agent
     )
   }
 
+  hasTool(name: string): boolean
+  {
+    return this.toolCatalog.has(name)
+  }
+
   private createToolCatalog(
     dynamicTools: readonly Tool[] = [],
     model = this.model,
@@ -1859,6 +1872,7 @@ export class Agent
   {
     const local = parseModelRef(model).provider === 'ollama'
     return new ToolCatalog({
+      permissions: this.permissions,
       // retain the source tools so a provider switch can restore them
       trustedTools: this.baseTools.filter(
         (tool) => !local || this.offeredLocally(tool.name, missing)
@@ -1913,6 +1927,8 @@ export class Agent
   {
     await this.mcpScope.bootstrap({
       maxDynamicToolTokens: this.dynamicToolTokenBudget(),
+      maxToolNameLength:
+        parseModelRef(this.model).provider === 'anthropic' ? 128 : undefined,
       signal,
       onLaunchApproval:
         this.mcpScope.getMode() === 'ask'
@@ -2540,7 +2556,11 @@ export class Agent
         onStop: events.onCompactionStop,
       }
 
-      const turnGitContext = await this.turnContext.gatherGit(signal)
+      const hasTools = this.toolCatalog.names.length > 0
+      const turnGitContext =
+        hasTools || this.customGitContext
+          ? await this.turnContext.gatherGit(signal)
+          : null
       signal.throwIfAborted()
       // store the snapshot w/ its turn so later turns replay the same bytes;
       // an unchanged one is skipped because the newest stored copy still holds
@@ -3106,7 +3126,11 @@ export class Agent
             )
           if (
             held &&
-            !parseToolCallsFromContent(fullContent, this.toolCatalog.names)
+            !parseToolCallsFromContent(
+              fullContent,
+              this.toolCatalog.names,
+              this.toolCatalog.deniedNames
+            )
           )
           {
             answerOnlyRound = true
@@ -3151,7 +3175,8 @@ export class Agent
         {
           const repaired = parseToolCallsFromContent(
             fullContent,
-            this.toolCatalog.names
+            this.toolCatalog.names,
+            this.toolCatalog.deniedNames
           )
 
           if (repaired)
@@ -3159,7 +3184,8 @@ export class Agent
             toolCalls = repaired
             spoken = stripTrailingToolCallsFromContent(
               fullContent,
-              this.toolCatalog.names
+              this.toolCatalog.names,
+              this.toolCatalog.deniedNames
             )
             this.reliabilityStats.repairedToolCalls += repaired.length
           }
@@ -3256,11 +3282,17 @@ export class Agent
           {
             stallNudges++
             this.reliabilityStats.stallNudges++
-            this.pushMessage({ role: 'user', content: STALL_NUDGE_MESSAGE })
+            this.pushMessage({
+              role: 'user',
+              syntheticKind: 'retry',
+              content: stallNudgeMessage(hasTools),
+            })
+            events.onRetryBoundary?.()
             continue
           }
 
           if (
+            hasTools &&
             !actionNudged &&
             !this.isHostedModel() &&
             looksLikeUnfinishedAction(reply.content)
@@ -3268,12 +3300,18 @@ export class Agent
           {
             actionNudged = true
             this.reliabilityStats.stallNudges++
-            this.pushMessage({ role: 'user', content: ACTION_NUDGE_MESSAGE })
+            this.pushMessage({
+              role: 'user',
+              syntheticKind: 'retry',
+              content: ACTION_NUDGE_MESSAGE,
+            })
+            events.onRetryBoundary?.()
             continue
           }
 
           // reprompt a botched call that repair could not recover
           if (
+            hasTools &&
             reprompts < MAX_REPROMPTS &&
             !this.isHostedModel() &&
             reply.content.trim() &&
@@ -3282,7 +3320,12 @@ export class Agent
           {
             reprompts++
             this.reliabilityStats.reprompts++
-            this.pushMessage({ role: 'user', content: REPROMPT_MESSAGE })
+            this.pushMessage({
+              role: 'user',
+              syntheticKind: 'retry',
+              content: REPROMPT_MESSAGE,
+            })
+            events.onRetryBoundary?.()
             continue
           }
 
@@ -3318,8 +3361,10 @@ export class Agent
                 this.reliabilityStats.verifyReprompts++
                 this.pushMessage({
                   role: 'user',
+                  syntheticKind: 'retry',
                   content: buildVerifyReprompt(verdict.reason),
                 })
+                events.onRetryBoundary?.()
                 continue
               }
             }

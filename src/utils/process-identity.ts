@@ -8,10 +8,11 @@ import {
 } from 'node:child_process'
 import { readFileSync, readlinkSync } from 'node:fs'
 import { uptime } from 'node:os'
+import { childProcessEnv } from './process.js'
 
 const PS_PATH = '/bin/ps'
 // one clock & locale, so a recorded start time stays comparable as a string
-const PS_ENV = { ...process.env, TZ: 'UTC', LC_ALL: 'C' }
+const PS_ENV = childProcessEnv({ TZ: 'UTC', LC_ALL: 'C' })
 // start time, group, & state from one ps row
 const IDENTITY_COLUMNS = ['-o', 'lstart=', '-o', 'pgid=', '-o', 'stat=']
 // ps lstart in the C locale, e.g. "Sun Nov  8 17:44:26 2026"
@@ -290,6 +291,7 @@ function readDarwinMachineId(): string | undefined
       '/usr/sbin/ioreg',
       ['-rd1', '-c', 'IOPlatformExpertDevice'],
       {
+        env: childProcessEnv(),
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'ignore'],
         timeout: SYNC_READ_TIMEOUT_MS,
@@ -361,6 +363,7 @@ function darwinBootSession(): Promise<string>
     execFile(
       '/usr/sbin/sysctl',
       ['-n', 'kern.bootsessionuuid'],
+      { env: childProcessEnv() },
       (error, stdout) =>
       {
         const identity = stdout.trim().toLowerCase()

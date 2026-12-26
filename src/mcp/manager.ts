@@ -80,6 +80,7 @@ interface McpStderrBuffer
 
 export interface McpInitializeOptions
 {
+  maxToolNameLength?: number
   signal?: AbortSignal
   onLaunchApproval?: (request: McpLaunchApprovalRequest) => Promise<boolean>
 }
@@ -118,6 +119,7 @@ interface LaunchCandidate
   executable: string
   environment: Record<string, string>
   allowedTools: string[]
+  advisories: string[]
   secretValues: string[]
 }
 
@@ -500,7 +502,7 @@ export class McpManager
         continue
       }
 
-      const allowedTools = modeTools.filter(
+      const permitted = modeTools.filter(
         (name) =>
           getToolPolicy(
             this.permissions,
@@ -508,13 +510,32 @@ export class McpManager
           ) !== 'always_deny'
       )
 
-      if (allowedTools.length === 0)
+      if (permitted.length === 0)
       {
         status.state = 'blocked'
         status.message =
           this.mode === 'ask'
             ? 'all configured tools are denied by permission policy'
             : 'all yolo-enabled tools are denied by permission policy'
+        continue
+      }
+
+      // filter the full name before launch and discovery budgets, keeping trust tied to config
+      const advisories: string[] = []
+      const limit = options.maxToolNameLength
+      const allowedTools = permitted.filter((rawName) =>
+      {
+        const name = canonicalToolName(server.alias, rawName)
+        if (limit === undefined || name.length <= limit) return true
+        advisories.push(
+          `tool name exceeds the model's ${limit}-character limit: ${name}`
+        )
+        return false
+      })
+      if (!allowedTools.length)
+      {
+        status.state = 'blocked'
+        status.message = formatMcpStatusMessage(advisories.join('; '), [])
         continue
       }
 
@@ -590,6 +611,7 @@ export class McpManager
           executable,
           environment,
           allowedTools,
+          advisories,
           secretValues,
         })
       }
@@ -669,7 +691,7 @@ export class McpManager
     }
     const discovered = new Map(connected.tools.map((tool) => [tool.name, tool]))
     const serverTools: Tool[] = []
-    const advisories: string[] = []
+    const advisories = candidate.advisories
     const skipReason = (error: unknown): string =>
       ellipsize(
         formatMcpStatusMessage(error, secretValues),

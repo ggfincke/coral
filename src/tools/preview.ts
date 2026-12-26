@@ -15,16 +15,22 @@ import { fileContentHash } from './file-utils.js'
 import { describeCommit, describePush } from './git.js'
 import { builtInCatalog } from './registry.js'
 import { validateToolArgs } from './validation.js'
-import { checkWorkspacePath } from '../shared/workspace-path.js'
+import { checkWritePath } from '../shared/workspace-path.js'
 
 export type ToolDiffPreview =
-  | { kind: 'diff'; diff: string; beforeHash?: string | null }
+  | {
+      kind: 'diff'
+      diff: string
+      beforeHash?: string | null
+      resolvedPath?: string
+    }
   // omitted: the call can go through although the user cannot read its content
   | {
       kind: 'message'
       message: string
       omitted?: boolean
       beforeHash?: string | null
+      resolvedPath?: string
     }
 
 export interface ToolDiffPreviewOptions
@@ -111,65 +117,61 @@ async function previewCall(
   {
     return { kind: 'message', message: await describeCommit(cwd) }
   }
-  if (toolName === 'write_file')
-  {
-    const allowed = await checkWorkspacePath(
-      cwd,
-      args.path as string | undefined,
-      allowOutsideWorkspace
-    )
-    if (!allowed.ok)
-    {
-      return { kind: 'message', message: `Preview skipped: ${allowed.error}` }
-    }
+  if (toolName !== 'write_file' && toolName !== 'edit_file') return null
 
-    const before = await readOptionalPreviousTextFile(allowed.path, {
-      root: allowed.root,
-    })
-    if (!before.ok)
-    {
-      return { kind: 'message', message: formatPreviewSkipMessage(before) }
-    }
-    const beforeHash = before.existed ? fileContentHash(before.content) : null
-    if (before.lossy && beforeHash)
-    {
-      return notUtf8Preview(allowed.path, beforeHash)
-    }
-    return diffPreview(before.content, String(args.content ?? ''), beforeHash)
+  const allowed = await checkWritePath(
+    cwd,
+    args.path as string,
+    allowOutsideWorkspace
+  )
+  if (!allowed.ok)
+  {
+    return { kind: 'message', message: `Preview skipped: ${allowed.error}` }
   }
-
-  if (toolName === 'edit_file')
+  const { path, root, target, link } = allowed
+  const read =
+    toolName === 'write_file'
+      ? readOptionalPreviousTextFile
+      : readRequiredTextFile
+  const before = await read(path, { root, expectedTarget: target })
+  if (!before.ok)
   {
-    const allowed = await checkWorkspacePath(
-      cwd,
-      args.path as string | undefined,
-      allowOutsideWorkspace
-    )
-    if (!allowed.ok)
-    {
-      return { kind: 'message', message: `Preview skipped: ${allowed.error}` }
+    return {
+      kind: 'message',
+      message: formatPreviewSkipMessage(before),
+      ...link,
     }
-
-    const before = await readRequiredTextFile(allowed.path, {
-      root: allowed.root,
-    })
-    if (!before.ok)
-    {
-      return { kind: 'message', message: formatPreviewSkipMessage(before) }
-    }
-    const beforeHash = fileContentHash(before.content)
-    if (before.lossy) return notUtf8Preview(allowed.path, beforeHash)
+  }
+  const beforeHash = before.existed ? fileContentHash(before.content) : null
+  if (before.lossy && beforeHash)
+  {
+    return { ...notUtf8Preview(path, beforeHash), ...link }
+  }
+  let after = String(args.content ?? '')
+  if (toolName === 'edit_file' && beforeHash)
+  {
     const result = applyEdit(
       before.content,
       String(args.old_string ?? ''),
       String(args.new_string ?? ''),
       Boolean(args.replace_all)
     )
-    return result.ok
-      ? diffPreview(before.content, result.after, beforeHash)
-      : editRefusalPreview(allowed.path, result, beforeHash)
+    if (!result.ok)
+      return { ...editRefusalPreview(path, result, beforeHash), ...link }
+    after = result.after
   }
-  return null
+  const preview = diffPreview(before.content, after, beforeHash)
+  if (preview) return { ...preview, ...link }
+  // even an empty create through a linked folder needs a target to approve
+  if (!link.resolvedPath) return null
+  return {
+    kind: 'message',
+    message: before.existed
+      ? 'File contents unchanged.'
+      : 'Creates an empty file.',
+    beforeHash,
+    ...link,
+  }
 }
 
 // compute an approval diff without touching disk; null means no preview

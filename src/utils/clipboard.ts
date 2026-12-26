@@ -4,6 +4,7 @@
 import { spawn } from 'node:child_process'
 import { platform } from 'node:os'
 import { toErrorMessage } from './errors.js'
+import { childProcessEnv } from './process.js'
 
 // what is known to have taken the text: tmux & the terminal accept a copy
 // w/o saying whether it reached the system clipboard
@@ -64,6 +65,7 @@ function pipeToCommand(
   return new Promise((resolve) =>
   {
     const child = spawn(command.file, command.args, {
+      env: childProcessEnv(),
       stdio: ['pipe', 'ignore', 'pipe'],
       timeout: COMMAND_TIMEOUT_MS,
       killSignal: 'SIGKILL',

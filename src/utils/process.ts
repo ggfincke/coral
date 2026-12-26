@@ -10,8 +10,9 @@ import { toErrorMessage } from './errors.js'
 // default stdout/stderr buffer cap for spawned processes (1 MB)
 export const DEFAULT_CHILD_PROCESS_MAX_BUFFER = 1024 * 1024
 
-// hosted provider credentials only coral's own clients use; model-directed
-// children never need them, so they are dropped from every child env
+// hosted provider credentials only coral's own clients use; childProcessEnv
+// drops them so other children don't inherit them by accident. a child running
+// as the same user can still read them from coral's own process
 const HOSTED_CREDENTIAL_ENV = [
   'ANTHROPIC_API_KEY',
   'ANTHROPIC_AUTH_TOKEN',
