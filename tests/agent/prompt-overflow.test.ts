@@ -45,18 +45,23 @@ test('a refused prompt is compacted to its true size and retried', async () =>
   let rounds = 0
   let refused = 0
   let oversized = 0
+  let normalCalls = 0
+  let summaryCalls = 0
   const { agent } = makeFakeAgent(
     dir,
-    async function* ({ tools })
+    async function* (request)
     {
-      if (!tools)
+      assert.equal(request.strictContext, true)
+      if (!request.tools)
       {
+        summaryCalls++
         yield {
           message: { role: 'assistant', content: 'Summary.' },
           done: true,
         }
         return
       }
+      normalCalls++
       const { promptTokens } = agent.getLastRequestBudget()!
       const real = Math.ceil(promptTokens * ratio)
       if (real > CONTEXT_WINDOW)
@@ -79,6 +84,8 @@ test('a refused prompt is compacted to its true size and retried', async () =>
   assert.equal(outcome.status, 'completed')
   assert.ok(oversized > CONTEXT_WINDOW)
   assert.equal(refused, 1)
+  assert.ok(normalCalls > 0)
+  assert.ok(summaryCalls > 0)
   await agent.dispose()
 })
 
@@ -135,9 +142,10 @@ test('a reply that fills the window after a small prompt is not replanned', asyn
   let requests = 0
   const { agent } = makeFakeAgent(
     dir,
-    async function* ()
+    async function* (request)
     {
       requests++
+      assert.equal(request.strictContext, true)
       yield {
         message: { role: 'assistant', content: '' },
         done: true,
@@ -197,9 +205,10 @@ test('the Ollama client asks for a refusal and reports the counts it carries', a
       })
       assert.equal(body.truncate, false)
       assert.equal(body.shift, false)
-      // summaries keep the server default so an oversized one still runs
+      // omitting strictContext keeps Ollama's server defaults
       await assert.rejects(send(false))
       assert.equal('truncate' in body, false)
+      assert.equal('shift' in body, false)
     }
   )
 })

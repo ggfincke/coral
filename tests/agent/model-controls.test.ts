@@ -129,6 +129,33 @@ test('getIdleBudget stays undefined until sized, then applies local and hosted r
   }
 })
 
+test('configureModel switches the model sent on the next turn', async () =>
+{
+  const dir = await tempDir('coral-switch-model-')
+  const models: string[] = []
+  const { agent } = makeFakeAgent(
+    dir,
+    async function* (request)
+    {
+      models.push(request.model)
+      yield { message: { role: 'assistant', content: 'ok' }, done: true }
+    },
+    { tools: subagentTools }
+  )
+  try
+  {
+    assert.equal(agent.getModel(), 'fake-model')
+    await agent.configureModel('other-model', {}, new AbortController().signal)
+    await agent.run('one turn', makeAgentEvents())
+    assert.equal(agent.getModel(), 'other-model')
+    assert.deepEqual(models, ['other-model'])
+  }
+  finally
+  {
+    await agent.dispose()
+  }
+})
+
 test('configureModel applies thinkingValues, resets false to auto, and retains config on unsupported values', async () =>
 {
   const dir = await tempDir('coral-thinking-controls-')

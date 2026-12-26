@@ -806,26 +806,57 @@ describe('ConversationState', () =>
       'change'
     )
 
-    const failedFileReplay = requireReadyReplay(state.prepareRedo())
-    const beforeFailedReplay = {
-      messages: state.getMessages(),
-      undo: state.getUndoStack(),
-      redo: state.getRedoStack(),
+    const expectedReplayTurn: UndoTurn = {
+      startIndex: 1,
+      endIndex: 3,
+      userMessage: 'change files',
+      messages: [
+        { role: 'user', content: 'change files' },
+        { role: 'assistant', content: 'changed' },
+      ],
+      changes: [{ path: 'file.txt', before: 'old', after: 'new' }],
+      todoChange: {
+        before: [{ content: 'change', status: 'pending' }],
+        after: [{ content: 'change', status: 'completed' }],
+      },
     }
+    // prepareRedo must return the exact turn w/o mutating state before commit
+    const failedFileReplay = requireReadyReplay(state.prepareRedo())
+    assert.deepEqual(failedFileReplay.turn, expectedReplayTurn)
+    failedFileReplay.turn.userMessage = 'mutated redo plan'
+    failedFileReplay.turn.messages[0]!.content = 'mutated redo plan'
     assert.deepEqual(
       {
         messages: state.getMessages(),
         undo: state.getUndoStack(),
         redo: state.getRedoStack(),
       },
-      beforeFailedReplay
+      {
+        messages: [{ role: 'system', content: 'system' }],
+        undo: [],
+        redo: [expectedReplayTurn],
+      }
     )
     assert.deepEqual(state.commitReplay(failedFileReplay.plan), {
       status: 'committed',
       kind: 'redo',
       restoredMessages: 2,
     })
-    assert.equal(state.getMessages()[1]!.content, 'change files')
+    assert.deepEqual(
+      {
+        messages: state.getMessages(),
+        undo: state.getUndoStack(),
+        redo: state.getRedoStack(),
+      },
+      {
+        messages: [
+          { role: 'system', content: 'system' },
+          ...expectedReplayTurn.messages,
+        ],
+        undo: [expectedReplayTurn],
+        redo: [],
+      }
+    )
     assertExactEstimate(state)
 
     const staleUndo = requireReadyReplay(state.prepareUndo())
@@ -968,6 +999,92 @@ describe('ConversationState', () =>
     const liveMessages = state.getMessageCount() - frozenPrefixLength
     assert.equal(state.truncateToTurn(frozenPrefixLength), liveMessages)
     assert.deepEqual(state.getMessages(), state.getFrozenPrefix())
+    assertExactEstimate(state)
+  })
+
+  test('automatic compaction consolidates capped frozen summaries back into one', () =>
+  {
+    const state = new ConversationState('You are Coral.')
+    const summaries: OllamaMessage[] = Array.from(
+      { length: MAX_FROZEN_SUMMARIES - 1 },
+      (_unused, i) => ({
+        role: 'user' as const,
+        syntheticKind: 'handoff',
+        content: `${FROZEN_SUMMARY_MARKER} ...]\n\nsummary ${i + 1}`,
+      })
+    )
+    state.restoreMessages([
+      ...summaries,
+      { role: 'user', content: 'q0' },
+      { role: 'assistant', content: 'a0' },
+      { role: 'user', content: 'q1' },
+      { role: 'assistant', content: 'a1' },
+    ])
+    assert.equal(state.getFrozenPrefixLength(), MAX_FROZEN_SUMMARIES)
+
+    // below the cap, automatic compaction appends w/o re-summarizing prior blocks
+    const appendPlan = state.prepareSummary({
+      mode: 'automatic',
+      config: compactConfig,
+    })
+    assert.ok(appendPlan)
+    assert.equal(
+      appendPlan.messages.some((m) =>
+        m.content.startsWith(FROZEN_SUMMARY_MARKER)
+      ),
+      false
+    )
+    const prefixBeforeAppend = state.getFrozenPrefix()
+    assert.equal(
+      state.commitSummary(
+        appendPlan.plan,
+        `summary ${MAX_FROZEN_SUMMARIES}`,
+        '2026-09-23T12:00:00.000Z'
+      ).status,
+      'committed'
+    )
+    assert.equal(state.getFrozenPrefixLength(), MAX_FROZEN_SUMMARIES + 1)
+    assert.deepEqual(
+      state.getMessages().slice(0, prefixBeforeAppend.length),
+      prefixBeforeAppend
+    )
+    assertExactEstimate(state)
+
+    // once at the cap, prepareSummary pulls all frozen summaries into one
+    state.appendMessages([
+      { role: 'user', content: 'q2' },
+      { role: 'assistant', content: 'a2' },
+    ])
+    const consolidatePlan = state.prepareSummary({
+      mode: 'automatic',
+      config: compactConfig,
+    })
+    assert.ok(consolidatePlan)
+    assert.equal(
+      consolidatePlan.messages.filter((m) =>
+        m.content.startsWith(FROZEN_SUMMARY_MARKER)
+      ).length,
+      MAX_FROZEN_SUMMARIES
+    )
+    assert.equal(
+      state.commitSummary(
+        consolidatePlan.plan,
+        'one consolidated summary',
+        '2026-09-23T12:01:00.000Z'
+      ).status,
+      'committed'
+    )
+    assert.equal(state.getFrozenPrefixLength(), 2)
+    assert.equal(state.getMessages()[0]!.content, 'You are Coral.')
+    assert.match(state.getMessages()[1]!.content, /Conversation handoff/)
+    assert.match(state.getMessages()[1]!.content, /one consolidated summary/)
+    assert.deepEqual(
+      state
+        .getMessages()
+        .slice(2)
+        .map((m) => m.content),
+      ['q2', 'a2']
+    )
     assertExactEstimate(state)
   })
 })
@@ -1153,55 +1270,6 @@ describe('compaction helpers', () =>
     assert.deepEqual(messages.slice(0, fplAfterFirst), prefixAfterFirst)
     assert.equal(countFrozenPrefix(messages), 3)
     assert.equal(messages[0]!.content, 'You are Coral.')
-  })
-
-  test('consolidation collapses capped summary blocks back into one', () =>
-  {
-    const config: CompactionConfig = {
-      contextWindow: 4_000,
-      minRecentMessages: 2,
-      minMessagesForCompaction: 4,
-    }
-
-    // seed a capped prefix so compaction must consolidate it
-    const system: OllamaMessage = { role: 'system', content: 'You are Coral.' }
-    const summaries: OllamaMessage[] = Array.from(
-      { length: MAX_FROZEN_SUMMARIES },
-      (_unused, i) => ({
-        role: 'user' as const,
-        syntheticKind: 'handoff',
-        content: `${FROZEN_SUMMARY_MARKER} ...]\n\nsummary ${i + 1}`,
-      })
-    )
-    const messages: OllamaMessage[] = [
-      system,
-      ...summaries,
-      { role: 'user', content: 'q' },
-      { role: 'assistant', content: 'a' },
-      { role: 'user', content: 'q2' },
-      { role: 'assistant', content: 'a2' },
-    ]
-
-    // start from the system message so capped summaries are re-summarized
-    const frozenPrefixLength = countFrozenPrefix(messages)
-    assert.equal(frozenPrefixLength - 1 >= MAX_FROZEN_SUMMARIES, true)
-
-    const { toSummarize, toKeep } = splitForCompaction(messages, config, 1)
-
-    assert.ok(
-      toSummarize.some((m) => m.content.startsWith(FROZEN_SUMMARY_MARKER))
-    )
-
-    const consolidated = buildCompactedMessages(
-      messages.slice(0, 1),
-      'one consolidated summary',
-      toKeep
-    )
-
-    // consolidation bounds the prefix at one summary block
-    assert.equal(countFrozenPrefix(consolidated), 2)
-    assert.equal(consolidated[0]!.content, 'You are Coral.')
-    assert.match(consolidated[1]!.content, /Conversation handoff/)
   })
 
   test('pruneToolResults removes old large tool results but keeps recent ones', () =>
