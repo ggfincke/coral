@@ -11,8 +11,6 @@ import {
 } from './ripgrep-utils.js'
 
 const MAX_RESULTS = 200
-// longer lines (minified bundles, one-line JSON) show only their start
-const MAX_LINE_BYTES = 2000
 // a pattern that names CR itself already says how to treat it
 const NAMES_CR_RE = /\r|\\r|\\(?:x|u|U)(?:0*d(?![\da-f])|\{0*d\})/i
 
@@ -82,14 +80,14 @@ export const grepTool: Tool = {
           '-n',
           '-H',
           '--sort=path',
-          `--max-columns=${MAX_LINE_BYTES}`,
-          '--max-columns-preview',
+          '--column',
+          '--null',
+          '--field-match-separator',
+          '\\x00',
           '--regexp',
           regex,
           ...(plan?.args ?? []),
           ...rgScopeArgs(target),
-          // a NUL after the path lets the ignore check read it safely
-          ...(overridesIgnore ? ['--null'] : []),
           // '--' ends rg options so a model-supplied path is never a flag
           '--',
           target.searchPath,
@@ -98,6 +96,7 @@ export const grepTool: Tool = {
         {
           target,
           overridesIgnore,
+          matchWindows: true,
           signal: context?.signal,
           maxItems: MAX_RESULTS,
           label: 'matches',
