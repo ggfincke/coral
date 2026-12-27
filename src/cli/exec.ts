@@ -326,6 +326,10 @@ export async function runCoralExec(
             }
           }
         },
+        onInstructionNotice(message)
+        {
+          writeStderr(`Warning: ${message}\n`)
+        },
         async onMcpLaunchApproval(request)
         {
           emit({

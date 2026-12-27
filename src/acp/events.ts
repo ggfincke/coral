@@ -571,6 +571,12 @@ export class AcpEventProjection
   {
     return {
       onRetryBoundary: () => this.resetMessageSegments(),
+      onInstructionNotice: (text) =>
+        this.enqueue({
+          sessionUpdate: 'agent_message_chunk',
+          messageId: this.ids.next('message'),
+          content: { type: 'text', text },
+        }),
       onToken: (token) =>
       {
         this.thoughtMessageId = undefined

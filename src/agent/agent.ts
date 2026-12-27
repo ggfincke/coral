@@ -452,8 +452,11 @@ export class Agent
   private readonly mcpScope: McpToolScope
   // the MCP notices already reported, so each set is told once
   private lastMcpNotices = ''
+  private lastInstructionNotice: string | null = null
   private readonly skills: SkillIndex
-  private readonly userInstructions: string
+  private readonly userInstructions: NonNullable<
+    AgentOptions['userInstructions']
+  >
   private readonly projectContext: boolean
   private readonly promptMode: Pick<
     AgentOptions,
@@ -839,7 +842,13 @@ export class Agent
     const { notices } = captureProjectContext(this.cwd, {
       maxTotalChars: this.projectContextBudget(this.contextWindowSize),
     })
-    const personal = personalInstructionsNotice({
+    const personal = this.personalNotice()
+    return personal ? [...notices, personal] : notices
+  }
+
+  private personalNotice(): string | null
+  {
+    return personalInstructionsNotice({
       userInstructions: this.userInstructions,
       model: this.model,
       skills: this.toolCatalog.has('skill') ? this.skills : undefined,
@@ -847,7 +856,6 @@ export class Agent
         this.effectiveContextWindow
       ),
     })
-    return personal ? [...notices, personal] : notices
   }
 
   private dynamicToolTokenBudget(): number
@@ -2631,6 +2639,13 @@ export class Agent
         await this.initializeMcp(events, signal)
         signal.throwIfAborted()
         this.fitSystemPromptToBudget(runAnchor)
+        if (events.onInstructionNotice)
+        {
+          const notice = this.personalNotice()
+          if (notice && notice !== this.lastInstructionNotice)
+            events.onInstructionNotice(notice)
+          this.lastInstructionNotice = notice
+        }
         attachmentBudgetChars = this.attachmentBudgetChars(
           runAnchor,
           userMessage

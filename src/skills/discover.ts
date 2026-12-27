@@ -41,6 +41,8 @@ export type {
 export const USER_INSTRUCTIONS_READ_LIMIT_BYTES = 32_768
 export const USER_INSTRUCTIONS_TRUNCATED_MARKER =
   '\n... (AGENTS_HOME/AGENTS.md truncated)'
+export const LOCAL_USER_INSTRUCTIONS_TRUNCATED_MARKER =
+  '\n... (AGENTS_HOME/AGENTS.local.md truncated)'
 const CATALOG_DESCRIPTION_MAX_CHARS = 400
 
 export const PERSONAL_SKILLS_HINT =
@@ -50,6 +52,17 @@ export interface DiscoverSkillsOptions
 {
   cwd: string
   agentsHome: string
+}
+
+// personal standing rules; prompt assembly picks one body per model
+export interface UserInstructions
+{
+  // AGENTS_HOME/AGENTS.md, or '' when missing, blank, or unreadable
+  regular: string
+  // AGENTS_HOME/AGENTS.local.md, which replaces `regular` for Ollama models
+  local?: string
+  // why an AGENTS.local.md that exists was not loaded; absent when missing
+  localIssue?: 'empty' | 'unreadable'
 }
 
 export type SkillLoadResult =
@@ -354,26 +367,63 @@ export function formatSkillCatalog(
   return `${prefix}${truncateUtf8(marker, markerBytes)}`
 }
 
-export function loadUserInstructions(agentsHome: string): string
+// '' when the file holds only whitespace; throws when it cannot be read
+function readInstructionsFile(path: string, truncatedMarker: string): string
 {
-  const path = join(agentsHome, 'AGENTS.md')
+  const read = readRegularFileSync(path, USER_INSTRUCTIONS_READ_LIMIT_BYTES)
+  if (!read.truncated)
+  {
+    const content = read.bytes.toString('utf-8')
+    return content.trim() ? content : ''
+  }
+  // leave a partial trailing UTF-8 code point out of the retained prefix, &
+  // stand in for the unread rest so the prefix also ends at a line break
+  const prefix = new StringDecoder('utf8').write(read.bytes)
+  const { head } = truncateToLineBoundary(`${prefix}…`, prefix.length)
+  return head.trim() ? `${head}${truncatedMarker}` : ''
+}
+
+function loadRegularInstructions(agentsHome: string): string
+{
   try
   {
-    const read = readRegularFileSync(path, USER_INSTRUCTIONS_READ_LIMIT_BYTES)
-    if (!read.truncated)
-    {
-      const content = read.bytes.toString('utf-8')
-      return content.trim() ? content : ''
-    }
-    // leave a partial trailing UTF-8 code point out of the retained prefix, &
-    // stand in for the unread rest so the prefix also ends at a line break
-    const prefix = new StringDecoder('utf8').write(read.bytes)
-    const { head } = truncateToLineBoundary(`${prefix}…`, prefix.length)
-    return head.trim() ? `${head}${USER_INSTRUCTIONS_TRUNCATED_MARKER}` : ''
+    return readInstructionsFile(
+      join(agentsHome, 'AGENTS.md'),
+      USER_INSTRUCTIONS_TRUNCATED_MARKER
+    )
   }
   catch
   {
     return ''
+  }
+}
+
+// only a missing file is silent; lstat sees a dangling link as present
+function loadLocalInstructions(
+  agentsHome: string
+): Pick<UserInstructions, 'local' | 'localIssue'>
+{
+  const path = join(agentsHome, 'AGENTS.local.md')
+  try
+  {
+    if (!lstatSync(path, { throwIfNoEntry: false })) return {}
+    const local = readInstructionsFile(
+      path,
+      LOCAL_USER_INSTRUCTIONS_TRUNCATED_MARKER
+    )
+    return local ? { local } : { localIssue: 'empty' }
+  }
+  catch
+  {
+    return { localIssue: 'unreadable' }
+  }
+}
+
+export function loadUserInstructions(agentsHome: string): UserInstructions
+{
+  return {
+    regular: loadRegularInstructions(agentsHome),
+    ...loadLocalInstructions(agentsHome),
   }
 }
 
