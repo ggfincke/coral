@@ -332,7 +332,7 @@ export async function runJobsCli(args: string[]): Promise<number>
     )
     .requiredOption(
       '-m, --model <model>',
-      'Ollama model, or anthropic/<id> or openai/<id> for a hosted API',
+      'Ollama model, or anthropic/<id>, google/<id>, or openai/<id> for a hosted API',
       nonBlank
     )
     .option(

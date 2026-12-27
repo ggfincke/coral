@@ -157,7 +157,7 @@ The model picker shows selection keys and whether Esc/Ctrl+C quits startup or re
 
 - Up/`k`, Down/`j`, and PageUp/PageDown move, Enter selects, Esc / Ctrl+C cancel in loading, error, and ready states (startup quits; an existing session returns to chat).
 - `r` / `R` retries after an error and reloads an empty list.
-- Empty: `No models found` / `Pull an Ollama model, set ANTHROPIC_API_KEY or OPENAI_API_KEY, or pass --model.` If a backend failed, the picker lists each error under the heading, followed by `Fix the problem above, pull an Ollama model, or pass --model.`
+- Empty: `No models found` / `Pull an Ollama model, set ANTHROPIC_API_KEY, GEMINI_API_KEY, or OPENAI_API_KEY, or pass --model.` If a backend failed, the picker lists each error under the heading, followed by `Fix the problem above, pull an Ollama model, or pass --model.`
 
 Preferred pin: user [`ollama.defaultModel`](configuration.md#default-model), else `orcarouter/Qwen4-35B-A3B-abliterated:latest`.
 

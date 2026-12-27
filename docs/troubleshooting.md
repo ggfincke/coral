@@ -17,7 +17,9 @@ Errors below are from live source paths. If your build differs, trust the runnin
 
 **Long silence before the first token:** Ollama is reading the prompt. A large prompt that is not cached can take minutes, and Coral waits without a time limit. Coral asks Ollama to keep idle chat models loaded for 10 minutes by default. To change that, set [`ollama.keepAlive`](configuration.md#ollama-keep-alive) in `~/.coral.json` and restart Coral. Press Esc to cancel. If `ollama ps` stays empty, the model never loaded, so cancel and check the Ollama server log.
 
-**No models:** the picker shows `No models found` / `Pull an Ollama model, set ANTHROPIC_API_KEY or OPENAI_API_KEY, or pass --model.` Press `r` to reload the list. If a backend failed, the picker lists each error under the heading, followed by `Fix the problem above, pull an Ollama model, or pass --model.` `coral models` prints `No chat models found.` Embedding models do not count.
+**No models:** the picker shows `No models found` / `Pull an Ollama model, set ANTHROPIC_API_KEY, GEMINI_API_KEY, or OPENAI_API_KEY, or pass --model.` Press `r` to reload the list. If a backend failed, the picker lists each error under the heading, followed by `Fix the problem above, pull an Ollama model, or pass --model.` `coral models` prints `No chat models found.` Embedding models do not count.
+
+**Google quota error (`429`):** Many models, including Gemini 4 Carbon, are unavailable with a free-tier key. Check that your key has access to the model before retrying.
 
 **`--model` tag missing:** Agent still starts; the first chat then fails against Ollama. Prefer pulling the tag or using the picker.
 

@@ -1,11 +1,12 @@
 // src/providers/model-ref.ts
 // split a Coral model string into its inference provider and native name
 
-export type HostedProvider = 'anthropic' | 'openai'
+export type HostedProvider = 'anthropic' | 'google' | 'openai'
 export type InferenceProvider = 'ollama' | HostedProvider
 
 export const HOSTED_PROVIDERS: readonly HostedProvider[] = [
   'anthropic',
+  'google',
   'openai',
 ]
 

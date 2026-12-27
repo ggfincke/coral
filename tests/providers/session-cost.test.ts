@@ -144,6 +144,40 @@ test('billing normalization prices cache lifetimes and inclusive output without 
     estimateRequestCost({ ...openai, serviceTier: 'unknown' }),
     undefined
   )
+  const helium: BillingUsage = {
+    model: 'google/gemini-helium',
+    serviceTier: 'standard',
+    inputTokens: 1_000,
+    cacheReadTokens: 2_000,
+    cacheWriteShortTokens: 0,
+    cacheWriteLongTokens: 0,
+    outputTokens: 400,
+  }
+  near(estimateRequestCost(helium), 0.005025)
+  near(
+    estimateRequestCost({
+      ...helium,
+      model: 'google/gemini-3.1-pro-preview',
+      inputTokens: 150_000,
+      cacheReadTokens: 50_000,
+      outputTokens: 1_000,
+    }),
+    0.322
+  )
+  near(
+    estimateRequestCost({
+      ...helium,
+      model: 'google/gemini-3.1-pro-preview',
+      inputTokens: 150_001,
+      cacheReadTokens: 50_000,
+      outputTokens: 1_000,
+    }),
+    0.638004
+  )
+  assert.equal(
+    estimateRequestCost({ ...helium, model: 'google/gemini-future' }),
+    undefined
+  )
 })
 
 test('the session boundary records unknown usage, unpriced models, and known rejection separately', async () =>

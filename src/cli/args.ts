@@ -104,7 +104,7 @@ export function parseCliArgs(argv: string[]): ParsedCli
     .addHelpText('after', '\nDurable coding tasks: coral jobs --help')
     .option(
       '-m, --model <model>',
-      'Ollama model, or anthropic/<id> or openai/<id> for a hosted API',
+      'Ollama model, or anthropic/<id>, google/<id>, or openai/<id> for a hosted API',
       modelName
     )
     .option('--host <url>', 'Ollama host URL', nonBlank, DEFAULT_OLLAMA_HOST)
@@ -184,7 +184,7 @@ export function parseCliArgs(argv: string[]): ParsedCli
     .option('--no-mcp', 'disable configured MCP servers')
     .addHelpText(
       'after',
-      `\nShared options: -m/--model, --host, --no-think, -C/--cwd, -V/--version.\nUse --thinking <level> for Ollama only (${OLLAMA_THINKING_LEVELS.join(', ')}). It conflicts with --no-think.\nA model is required for exec. Bare names use the Ollama host; anthropic/ and openai/ refs use ANTHROPIC_API_KEY or OPENAI_API_KEY.`
+      `\nShared options: -m/--model, --host, --no-think, -C/--cwd, -V/--version.\nUse --thinking <level> for Ollama only (${OLLAMA_THINKING_LEVELS.join(', ')}). It conflicts with --no-think.\nA model is required for exec. Bare names use the Ollama host; anthropic/, google/, and openai/ refs use ANTHROPIC_API_KEY, GEMINI_API_KEY, or OPENAI_API_KEY.`
     )
     .action((prompt: string | undefined, _opts, command: Command) =>
     {

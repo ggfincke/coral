@@ -3,6 +3,7 @@
 
 import { type BigIntStats, statSync } from 'node:fs'
 import { resolve } from 'node:path'
+import { HOSTED_PROVIDERS } from '../providers/model-ref.js'
 import { userHome } from '../utils/coral-home.js'
 import { toErrorMessage } from '../utils/errors.js'
 import { readRegularFileSync } from '../utils/file-read.js'
@@ -197,7 +198,7 @@ function providerFieldIssues(raw: unknown): string[]
   if (raw === undefined) return []
   if (!isPlainObject(raw)) return ['~/.coral.json: providers must be an object']
   const issues: string[] = []
-  for (const name of ['anthropic', 'openai'] as const)
+  for (const name of HOSTED_PROVIDERS)
   {
     const section = raw[name]
     if (section === undefined) continue

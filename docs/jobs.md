@@ -109,9 +109,9 @@ use the shell’s API keys. The supervisor holds that environment in memory
 only (it is never written to task records) until the worker launches. Setup, check,
 and Agent shell commands spawned by the worker run in a filtered child
 environment that removes hosted API keys (`ANTHROPIC_API_KEY`,
-`ANTHROPIC_AUTH_TOKEN`, `OPENAI_API_KEY`), though commands still run on the host
-as your OS user. If the supervisor stops while a task is still queued, the
-environment is gone, so the task moves to `needs_input` and asks you to resume
+`ANTHROPIC_AUTH_TOKEN`, `OPENAI_API_KEY`, `GEMINI_API_KEY`), though commands
+still run on the host as your OS user. If the supervisor stops while a task is
+still queued, the environment is gone, so the task moves to `needs_input` and asks you to resume
 it from the intended shell.
 
 For Python, use `uv run` in checks, or a setup command that installs the

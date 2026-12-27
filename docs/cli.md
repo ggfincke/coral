@@ -16,7 +16,7 @@ An initial positional prompt is submitted exactly once after model/session start
 
 | Option                | Behavior                                                                                                                                                      |
 | --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `-m, --model <model>` | Select an Ollama tag, `anthropic/<id>`, or `openai/<id>`; overrides a resumed session's model when supplied                                                   |
+| `-m, --model <model>` | Select an Ollama tag, `anthropic/<id>`, `openai/<id>`, or `google/<id>`; overrides a resumed session's model when supplied                                    |
 | `--host <url>`        | Ollama host, default `http://localhost:11434`; HTTP(S), without userinfo, query, or fragment                                                                  |
 | `--thinking <level>`  | Request a specific Ollama thinking level for the first model                                                                                                  |
 | `--no-think`          | Lock reasoning requests off for this launch                                                                                                                   |
@@ -142,15 +142,19 @@ Result-file write failures set `error` to `failed to write result file: …`, or
 ones for each provider with an API key. Embedding models are left out. It does
 not run a model.
 
+For Google, Coral lists current Gemini chat models. It skips image, speech,
+live, embedding and other non-chat models, `-latest` aliases, Gemini 2.x and
+retired IDs. You can still pass an unlisted ID with `-m`.
+
 | Option                 | Behavior                                                          |
 | ---------------------- | ----------------------------------------------------------------- |
 | `--host <url>`         | Ollama host                                                       |
 | `--json`               | Print the preferred model, the backends that answered, and models |
 | `--details <names...>` | Print capabilities and context sizing for these models, as JSON   |
 
-With `--json`, a hosted model that takes effort levels has an `effort` object
-with its `levels` and, when there is one, its `default`. Other models have no
-`effort`.
+With `--json`, `backends.google` says whether Google answered. A hosted model
+that takes effort levels has an `effort` object with its `levels` and, when
+there is one, its `default`. Other models have no `effort`.
 
 An empty list is not an error. Text output then prints nothing on stdout and
 `No chat models found.` on stderr, `--json` prints an empty `models` array, and

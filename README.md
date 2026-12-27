@@ -6,11 +6,11 @@ delegate read-only research, and preserve multi-turn sessions from a terminal.
 
 Coral has no remote telemetry. Model requests go to the Ollama host you
 configure (`http://localhost:11434` by default) unless you pick an
-`anthropic/<id>` or `openai/<id>` model and export that provider's API key, and
-Coral's reliability telemetry stays in local files under `CORAL_HOME`. Optional MCP
-servers are separate subprocesses that you explicitly configure and trust; they
-may access local files, the host, or remote services according to their own
-behavior.
+`anthropic/<id>`, `openai/<id>`, or `google/<id>` model and export that
+provider's API key, and Coral's reliability telemetry stays in local files under
+`CORAL_HOME`. Optional MCP servers are separate subprocesses that you explicitly
+configure and trust; they may access local files, the host, or remote services
+according to their own behavior.
 
 > Coral is pre-1.0 and built for capable local models. Interfaces, session data,
 > and configuration may still change between minor releases.
@@ -79,7 +79,7 @@ ollama pull nomic-embed-text
 | Option                  | Behavior                                                                             |
 | ----------------------- | ------------------------------------------------------------------------------------ |
 | `-V`, `--version`       | Print the Coral version                                                              |
-| `-m`, `--model <model>` | Use an Ollama model, or `anthropic/<id>` / `openai/<id>`, without opening the picker |
+| `-m`, `--model <model>` | Skip the picker with an Ollama tag, `anthropic/<id>`, `openai/<id>` or `google/<id>` |
 | `--host <url>`          | Set the Ollama host; defaults to `http://localhost:11434`                            |
 | `-C, --cwd <path>`      | Use a workspace; with `--resume`, restrict selection to that workspace               |
 | `--thinking <level>`    | Request an Ollama thinking level in the TUI or `coral exec`                          |
@@ -693,12 +693,14 @@ open is unsafe. To clear them, first close every Coral process, then remove the
 desired files under `CORAL_HOME/retrieval/`; they are reproducible caches.
 
 Coral does not upload these files or emit remote telemetry. If you use a hosted
-`anthropic/<id>` or `openai/<id>` model, prompts, attached files, tool results,
-and conversation context are sent to that provider. If you set `--host` to a
-non-local Ollama server, they are sent to that server. If you enable MCP,
-Coral sends model-generated MCP arguments to the trusted subprocess and returns
-its results to the model, so any remote service used by that subprocess becomes
-an additional data boundary.
+`anthropic/<id>`, `openai/<id>`, or `google/<id>` model, prompts, attached files,
+tool results, and conversation context are sent to that provider. With a
+free-tier key, or a project in its invite-only Contributor Tier, Google may use
+prompts and replies to improve its products and people may read them. If you set
+`--host` to a non-local Ollama server, they are sent to that server. If you
+enable MCP, Coral sends model-generated MCP arguments to the trusted subprocess
+and returns its results to the model, so any remote service used by that
+subprocess becomes an additional data boundary.
 
 ## Development
 

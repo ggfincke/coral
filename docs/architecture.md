@@ -16,7 +16,7 @@ That loop — stream, tools, settle, repeat — is the product. Conversational Q
 
 Facts that follow from that:
 
-- **Inference is Ollama by default.** Bare model names go to the host you configure (`http://localhost:11434` by default), and `search_code` / `/index` sends chunks of up to 2,000 workspace files to that host for embedding. The only hosted options are `anthropic/<id>` (Anthropic Messages API) and `openai/<id>` (OpenAI Responses API): prompts and conversations go there only when you pick such a model, though whenever `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` is present in the environment or Linux keyring, Coral also contacts those APIs to list available models (no prompt or code sent) in the startup model picker, `/model`, `coral models`, and ACP `session/new`, `session/resume`, and model/control config changes (`model`, `coral.thinking`, `coral.contextProfile`; ACP `coral.runtime-mode` and `coral.effort` skip model listing). Embeddings stay on Ollama.
+- **Inference is Ollama by default.** Bare model names go to the host you configure (`http://localhost:11434` by default), and `search_code` / `/index` sends chunks of up to 2,000 workspace files to that host for embedding. The only hosted options are `anthropic/<id>` (Anthropic Messages API), `openai/<id>` (OpenAI Responses API), and `google/<id>` (Google Gemini API): prompts and conversations go there only when you pick such a model, though whenever `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or `GEMINI_API_KEY` is present in the environment or Linux keyring, Coral also contacts those APIs to list available models (no prompt or code sent) in the startup model picker, `/model`, `coral models`, and ACP `session/new`, `session/resume`, and model/control config changes (`model`, `coral.thinking`, `coral.contextProfile`; ACP `coral.runtime-mode` and `coral.effort` skip model listing). Embeddings stay on Ollama.
 - **No remote telemetry.** Reliability counters stay in files under `CORAL_HOME` (default `~/.coral`). Coral does not upload them.
 - **MCP is an extra data boundary you opt into.** Local stdio subprocesses you define in `~/.coral.json` may reach files, the host, or remote APIs according to _their_ behavior. Coral does not sandbox them.
 - **Coding agent, not chatbot wrapper.** The model sees a structured tool catalog, a system prompt that scopes the model to those tools, a Git snapshot per turn when the repository changed, optional `@` file attachments, and conversation history that Coral compact/prune/trims when the window fills.
@@ -29,7 +29,7 @@ Package version at the time of this writing is `0.18.0`. Node.js `>=24` is requi
 
 ## What Coral is not
 
-- Not a general multi-provider agent. Bare model names go to Ollama; `anthropic/<id>` and `openai/<id>` are the only other backends. The `AgentInferenceClient` seam is an Ollama-shaped test/runtime injection point. Production constructs a `RoutingInferenceClient` (`src/providers/router.ts`) over the Ollama client and the two hosted clients.
+- Not a general multi-provider agent. Bare model names go to Ollama; `anthropic/<id>`, `openai/<id>`, and `google/<id>` are the only other backends. The `AgentInferenceClient` seam is an Ollama-shaped test/runtime injection point. Production constructs a `RoutingInferenceClient` (`src/providers/router.ts`) over the Ollama client and the three hosted clients.
 - Not a remote-hosted service. Processes on your machine own the TUI, the Agent, tools, and local files. Durable tasks add a local background supervisor and worker process; nothing runs elsewhere.
 - Not a hostile-process sandbox. `bash` and MCP servers run as ordinary host processes. Headless permission profiles are **deterministic tool catalogs**, not isolation.
 - Not an IDE. TypeScript/JavaScript code intelligence is a bundled language-server tool (`code_intel`), not an editor.
@@ -103,7 +103,9 @@ flowchart TB
 
 `src/ollama/client.ts` is the REST client. It streams `POST /api/chat` as NDJSON, lists models via `/api/tags`, resolves model metadata for context pinning, and (separately from the Agent chat loop) embeds text for semantic search.
 
-The Agent does not depend on that whole class. It consumes `AgentInferenceClient` in `src/agent/inference-client.ts`: `startKeepAlive`, `showModel`, `listModels`, `chatStream`. Production constructs `createInferenceClient(baseUrl)` (`RoutingInferenceClient` in `src/providers/router.ts`), routing bare model names to `OllamaClient` and `anthropic/` or `openai/` refs to lazily loaded hosted clients, unless a test injects a double.
+The Agent does not depend on that whole class. It consumes `AgentInferenceClient` in `src/agent/inference-client.ts`: `startKeepAlive`, `showModel`, `listModels`, `chatStream`. Production constructs `createInferenceClient(baseUrl)` (`RoutingInferenceClient` in `src/providers/router.ts`), routing bare model names to `OllamaClient` and `anthropic/`, `openai/`, or `google/` refs to lazily loaded hosted clients, unless a test injects a double.
+
+Coral calls the Google Gemini API directly over HTTPS without a Google SDK. It sends `store: false` and keeps no conversation state on Google's servers. The [session file](sessions.md) holds Gemini thought signatures for replay across tool rounds.
 
 Default host is `http://localhost:11434`. URLs must be `http` or `https`, with no credentials, query string, or fragment. Trailing slashes on the path are stripped.
 
@@ -622,7 +624,7 @@ Useful granularity for navigating behavior, not every file.
 | `src/agent/effects/`            | Undo/redo coordination and file replay                                                                                                                                                                          |
 | `src/agent/request/`            | System prompt, budget, attachments, git/project context, projection                                                                                                                                             |
 | `src/ollama/`                   | Host canonicalize, REST client, API errors, running-model metadata                                                                                                                                              |
-| `src/providers/`                | `RoutingInferenceClient`, model refs, hosted pricing/config, lazy Anthropic/OpenAI adapters                                                                                                                     |
+| `src/providers/`                | `RoutingInferenceClient`, model refs, hosted pricing/config, lazy Anthropic/OpenAI/Google adapters                                                                                                              |
 | `src/inventory/`                | `coral models` inventory and per-model sizing/capability details                                                                                                                                                |
 | `src/tools/`                    | Built-ins, catalog, registry, path policy                                                                                                                                                                       |
 | `src/mcp/`                      | Manager, launch, trust, adapter, output, stdio bounds                                                                                                                                                           |
@@ -676,7 +678,7 @@ These names and strings are what a stuck session actually prints. They are not a
 
 ## Explicit non-goals
 
-- A general provider matrix or OpenAI-compatible “just add another client” shim beyond the two hosted APIs.
+- A general provider matrix or OpenAI-compatible “just add another client” shim beyond the three hosted APIs.
 - Remote telemetry, crash reporting, or usage analytics.
 - Sandboxing `bash` or MCP (no seccomp, no containers-by-default).
 - Remote MCP transports, OAuth, MCP resources/prompts/sampling/elicitation as first-class, hot reload of MCP config, MCP inside subagents, parallel MCP calls.

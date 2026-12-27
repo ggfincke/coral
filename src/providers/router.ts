@@ -29,6 +29,7 @@ const OLLAMA_LOOKUP_TIMEOUT_MS = 30_000
 
 const PROVIDER_LABELS: Record<HostedProvider, string> = {
   anthropic: 'Anthropic',
+  google: 'Google',
   openai: 'OpenAI',
 }
 
@@ -66,6 +67,7 @@ export interface BackendAvailability
   ollama: boolean
   openai: boolean
   anthropic: boolean
+  google: boolean
 }
 
 export interface ListedModelsByBackend
@@ -86,6 +88,12 @@ const DEFAULT_LOADERS: Record<HostedProvider, HostedClientLoader> = {
     const { AnthropicClient } = await import('./anthropic/client.js')
     return new AnthropicClient(settings)
   },
+  google: async () =>
+  {
+    const settings = await resolveHostedSettings('google')
+    const { GoogleClient } = await import('./google/client.js')
+    return new GoogleClient(settings)
+  },
   openai: async () =>
   {
     const settings = await resolveHostedSettings('openai')
@@ -103,8 +111,8 @@ export interface RoutingInferenceClientOptions
 
 /**
  * Inference client that dispatches each call by its model ref. Bare model
- * strings stay on Ollama; `anthropic/` and `openai/` refs go to lazily
- * constructed hosted clients that receive the unprefixed native name.
+ * strings stay on Ollama; `anthropic/`, `google/`, and `openai/` refs go to
+ * lazily constructed hosted clients that receive the unprefixed native name.
  */
 export class RoutingInferenceClient implements AgentInferenceClient
 {
@@ -183,7 +191,12 @@ export class RoutingInferenceClient implements AgentInferenceClient
     {
       return {
         models: await this.listOllama(signal),
-        backends: { ollama: true, openai: false, anthropic: false },
+        backends: {
+          ollama: true,
+          openai: false,
+          anthropic: false,
+          google: false,
+        },
       }
     }
 
@@ -199,6 +212,7 @@ export class RoutingInferenceClient implements AgentInferenceClient
       ollama: false,
       openai: false,
       anthropic: false,
+      google: false,
     }
     const models: Model[] = []
     const errors: unknown[] = []

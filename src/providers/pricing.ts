@@ -17,8 +17,9 @@ interface RateCard
   ultrafastLong?: Rates
 }
 
-// sources: developers.openai.com/api/docs/pricing
-// & platform.claude.com/docs/en/about-claude/pricing
+// sources: developers.openai.com/api/docs/pricing,
+// platform.claude.com/docs/en/about-claude/pricing,
+// & ai.google.dev/gemini-api/docs/pricing
 const OPENAI_RATES: Record<string, RateCard> = {
   // read from OpenAI's page on 2026-12-25. ultrafast is left out: its price is
   // a promotion that ends on 2027-02-28
@@ -289,13 +290,45 @@ const ANTHROPIC_RATES: Record<string, RateCard> = {
   'anthropic/claude-3-5-haiku-20241022': claude(0.8, 4),
 }
 
+const GOOGLE_RATES: Record<string, RateCard> = {
+  // read from Google's page on 2026-12-27; it reports no cache-write count, so
+  // Gemini 4 & Helium inputs (4, 3 & 1.5) carry the 1.25x write rate due
+  // 2027-01-12. the 3.8 & 3.6 Flash rates are the ones due 2027-01-01
+  'google/gemini-4-carbon': { standard: [5, 20, 0.2, null, null] },
+  'google/gemini-4-neon': { standard: [3.75, 15, 0.15, null, null] },
+  'google/gemini-helium': { standard: [1.875, 7.5, 0.075, null, null] },
+  'google/gemini-4-hydrogen': { standard: [1.875, 7.5, 0.075, null, null] },
+  'google/gemini-3.8-flash': { standard: [1.5, 7.5, 0.15, null, null] },
+  'google/gemini-3.6-flash': { standard: [1.5, 7.5, 0.15, null, null] },
+  'google/gemini-3.5-flash-lite': { standard: [0.3, 2.5, 0.03, null, null] },
+  'google/gemini-3.1-flash-lite': { standard: [0.25, 1.5, 0.025, null, null] },
+  'google/gemini-3.1-pro-preview': {
+    threshold: 200_000,
+    standard: [2, 12, 0.2, null, null],
+    standardLong: [4, 18, 0.4, null, null],
+  },
+  'google/gemini-3.1-pro-preview-customtools': {
+    threshold: 200_000,
+    standard: [2, 12, 0.2, null, null],
+    standardLong: [4, 18, 0.4, null, null],
+  },
+  'google/gemini-3-flash-preview': { standard: [0.5, 3, 0.05, null, null] },
+}
+
 // providers report dated snapshots (gpt-5-nano-2025-08-07, claude-haiku-4-5-20251001);
 // an exact entry wins so differently priced snapshots keep their own rates
 const SNAPSHOT_SUFFIX = /-(\d{4}-\d{2}-\d{2}|\d{8})$/
 
 function rateCard(model: string): RateCard | undefined
 {
-  const table = model.startsWith('anthropic/') ? ANTHROPIC_RATES : OPENAI_RATES
+  const table = model.startsWith('anthropic/')
+    ? ANTHROPIC_RATES
+    : model.startsWith('google/')
+      ? GOOGLE_RATES
+      : model.startsWith('openai/')
+        ? OPENAI_RATES
+        : undefined
+  if (!table) return undefined
   return table[model] ?? table[model.replace(SNAPSHOT_SUFFIX, '')]
 }
 
@@ -335,13 +368,13 @@ function estimateSingleAttempt(
   values: readonly number[]
 ): number | undefined
 {
-  const anthropic = usage.model.startsWith('anthropic/')
+  const openai = usage.model.startsWith('openai/')
   const card = rateCard(usage.model)
   if (!card) return undefined
   const tier =
     usage.serviceTier === 'default' || usage.serviceTier === 'standard'
       ? 'standard'
-      : usage.serviceTier === 'priority' && !anthropic
+      : usage.serviceTier === 'priority' && openai
         ? 'fast'
         : usage.serviceTier
   if (!['standard', 'flex', 'fast', 'ultrafast'].includes(tier))
