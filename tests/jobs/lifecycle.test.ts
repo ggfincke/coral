@@ -59,8 +59,7 @@ async function waitFor(
 
 async function shortClient(
   request?: JobRequest,
-  environment: Record<string, string> = {},
-  cwd?: string
+  environment: Record<string, string> = {}
 ): Promise<void>
 {
   const moduleUrl = new URL('../../src/jobs/client.ts', import.meta.url).href
@@ -80,7 +79,7 @@ async function shortClient(
       JSON.stringify(environment),
       ...(request ? [JSON.stringify(request)] : []),
     ],
-    { timeout: 15_000, maxBuffer: 256_000, cwd }
+    { timeout: 15_000, maxBuffer: 256_000 }
   )
   assert.equal(result.ok, true, result.stderr || result.stdout)
 }
@@ -301,7 +300,7 @@ test(
         CORAL_HOME: join(alias, 'home'),
         TZ: 'America/New_York',
       }),
-      shortClient(undefined, { CORAL_HOME: 'home' }, root),
+      shortClient(undefined, { HOME: root, CORAL_HOME: 'home' }),
     ])
     const owner = readSupervisorOwner()
     assert.ok(owner)
