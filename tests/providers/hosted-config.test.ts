@@ -8,7 +8,9 @@ import { test } from 'node:test'
 import { MIN_NUM_CTX } from '../../src/config/context.js'
 import {
   DEFAULT_HOSTED_MAX_CONTEXT_TOKENS,
+  hostedEffortLevels,
   resolveHostedSettings,
+  supportedEffort,
 } from '../../src/providers/config.js'
 import { makeTempDirPool } from '../helpers/temp.js'
 
@@ -49,4 +51,20 @@ test('fractional and sub-minimum maxContextTokens stay usable', async (t) =>
     assert.equal(settings.maxContextTokens, expected, String(configured))
     assert.equal(settings.apiKeySource, 'ANTHROPIC_API_KEY')
   }
+})
+
+test('Google effort levels cap xhigh per model and omit Gemini 2.x', () =>
+{
+  assert.equal(
+    supportedEffort('xhigh', hostedEffortLevels('google', 'gemini-4-carbon')),
+    'high'
+  )
+  assert.equal(
+    supportedEffort('xhigh', hostedEffortLevels('google', 'gemini-4-neon')),
+    'xhigh'
+  )
+  assert.equal(
+    supportedEffort('xhigh', hostedEffortLevels('google', 'gemini-2.5-pro')),
+    undefined
+  )
 })

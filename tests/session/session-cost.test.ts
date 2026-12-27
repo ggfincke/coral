@@ -38,6 +38,12 @@ after(async () =>
   await cleanup()
 })
 
+const googleProviderState = {
+  provider: 'google',
+  model: 'gemini-helium',
+  items: [{ text: 'Fixture answer', thoughtSignature: 'sig-google' }],
+}
+
 function client(gate?: Promise<void>): AgentInferenceClient
 {
   return {
@@ -65,7 +71,13 @@ function client(gate?: Promise<void>): AgentInferenceClient
         },
       }
       yield {
-        message: { role: 'assistant', content: 'Fixture answer' },
+        message: {
+          role: 'assistant',
+          content: 'Fixture answer',
+          ...(request.model.startsWith('google/') && {
+            providerState: googleProviderState,
+          }),
+        },
         done: true,
         prompt_eval_count: 1000,
         eval_count: 100,
@@ -111,13 +123,32 @@ test('costs survive persistence, undo/redo, model switching, and resume; forks a
 
   await agent.switchModel('openai/gpt-6.1-sol')
   await agent.run('second task', makeAgentEvents())
+  await agent.switchModel('google/gemini-helium')
+  await agent.run('google task', makeAgentEvents())
+  await agent.switchModel('openai/gpt-6.1-sol')
   const meta = persistAgentSession(agent, null)!
   assert.ok(meta)
   renameSession(meta.id, 'Explicit title')
   const stored = loadSession(meta.id)!
   assert.deepEqual(stored.sessionCost, agent.getSessionCost())
+  assert.equal(stored.sessionCost!.entries[2]!.model, 'google/gemini-helium')
+  assert.ok(
+    Math.abs(stored.sessionCost!.entries[2]!.usd - 0.002625) < 1e-12,
+    String(stored.sessionCost!.entries[2]!.usd)
+  )
+  assert.deepEqual(
+    stored.messages.find((msg) => msg.providerState?.provider === 'google')
+      ?.providerState,
+    googleProviderState
+  )
   const resumed = primary(cwd, client(), stored)
   assert.deepEqual(resumed.getSessionCost(), agent.getSessionCost())
+  assert.deepEqual(
+    resumed
+      .getMessages()
+      .find((msg) => msg.providerState?.provider === 'google')?.providerState,
+    googleProviderState
+  )
   await resumed.run('third task', makeAgentEvents())
   assert.equal(resumed.getSessionCost().entries[1]!.requests, 2)
   assert.equal(resumed.getSessionCost().entries[1]!.usd, 0.006)

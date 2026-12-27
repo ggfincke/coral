@@ -37,13 +37,14 @@ async function inspectModels(
     collectModelDetails({ names, cwd, host }),
     hosted ? collectModelInventory({ host }).catch(() => undefined) : undefined,
   ])
-  const { ollama, openai, anthropic } = details.backends
+  const { ollama, openai, anthropic, google } = details.backends
   return {
     ...details,
     backends: {
       ollama,
       openai: openai && listed?.backends.openai === true,
       anthropic: anthropic && listed?.backends.anthropic === true,
+      google: google && listed?.backends.google === true,
     },
   }
 }

@@ -73,6 +73,7 @@ function commandLines(title: string, commands: string[]): string[]
 
 const HOSTED_PROVIDER_LABELS: Record<HostedProvider, string> = {
   anthropic: 'Anthropic',
+  google: 'Google',
   openai: 'OpenAI',
 }
 

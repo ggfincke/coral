@@ -15,9 +15,9 @@ and `/status`, on exec stderr, in ACP updates or in the job's event log.
 This choice leaves project instructions and skill lookup
 unchanged. Each personal instruction file has a 32 KiB read limit.
 
-Hosted models (`anthropic/` and `openai/` refs) always use `AGENTS.md` as
-loaded, plus a skill catalog of up to 6 KiB. For Ollama models, standing rules
-and the discovered skill catalog (`name` and bounded `description`) share a
+Hosted models (`anthropic/`, `openai/`, and `google/` refs) always use
+`AGENTS.md` as loaded, plus a skill catalog of up to 6 KiB. For Ollama models,
+standing rules and the discovered skill catalog (`name` and bounded `description`) share a
 prompt allowance of one eighth of the
 context window, between 4 KiB and 10 KiB. While skills are available, standing
 rules take at most half of it (and never more than 4 KiB); the catalog gets the

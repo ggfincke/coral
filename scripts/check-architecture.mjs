@@ -44,6 +44,7 @@ const HOSTED_SDK_BOUNDARIES = [
 ]
 const HOSTED_CLIENTS = [
   'src/providers/anthropic/client.ts',
+  'src/providers/google/client.ts',
   'src/providers/openai/client.ts',
 ]
 const KNOWN_HOSTED_PROVIDERS = new Set(

@@ -1,6 +1,7 @@
 // src/tui/shell/session-cost.ts
 // format estimated costs consistently across footer and status
 
+import { HOSTED_PROVIDERS } from '../../providers/model-ref.js'
 import type { SessionCostSnapshot } from '../../types/session-cost.js'
 import { sanitizeUntrustedText } from '../transcript/sanitize.js'
 
@@ -53,7 +54,7 @@ export function sessionCostStatusLines(
   const total = formatSessionCost(snapshot)
   if (!total && !snapshot.historicalUsageUnknown) return []
   const lines = [`  Session cost (USD, est): ${total ?? 'cost unknown'}`]
-  for (const provider of ['anthropic', 'openai'])
+  for (const provider of HOSTED_PROVIDERS)
   {
     const entries = snapshot.entries.filter((entry) =>
       entry.model.startsWith(`${provider}/`)

@@ -20,7 +20,10 @@ import { loadUserConfig } from '../../config/project-config.js'
 import { formatBytes } from '../../utils/bytes.js'
 import { truncateUtf8 } from '../../utils/ellipsize.js'
 import { CHARS_PER_TOKEN } from '../../utils/limits.js'
-import { parseModelRef } from '../../providers/model-ref.js'
+import {
+  parseModelRef,
+  type HostedProvider,
+} from '../../providers/model-ref.js'
 
 // local prompts: standing instructions & the skill catalog share an allowance
 // that scales w/ the context window; instructions take at most half while
@@ -267,10 +270,11 @@ function truncationNotice(
     : null
 }
 
-const HOSTED_BACKEND_LABELS = {
+const HOSTED_BACKEND_LABELS: Record<HostedProvider, string> = {
   anthropic: 'the Anthropic API',
+  google: 'the Google Gemini API',
   openai: 'the OpenAI API',
-} as const
+}
 
 // the shell's dialect differs by system; fixed for the process, so it never
 // changes the cached prompt prefix

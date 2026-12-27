@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Google Gemini:** set `GEMINI_API_KEY` or store the key in the Linux
+  keyring. Run `coral -m google/gemini-helium` or choose a `google/<id>` model
+  with the picker or `/model`.
 - **Coral Light:** a theme for light terminals. Pick it with
   `/theme coral-light` or `--theme coral-light`. With no theme chosen, Coral
   starts in it when the terminal reports a light background.
