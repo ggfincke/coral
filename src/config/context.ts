@@ -15,7 +15,11 @@ import {
   type MemoryBudget,
   type MemoryKind,
 } from './memory-budget.js'
-import { loadProjectConfig, loadUserConfig } from './project-config.js'
+import {
+  loadProjectConfig,
+  loadUserConfig,
+  resolveOllamaKeepAlive,
+} from './project-config.js'
 import { DEFAULT_OLLAMA_HOST, isLoopbackOllamaHost } from '../ollama/host.js'
 import {
   matchesModelName,
@@ -345,13 +349,14 @@ function userMinNumCtx(): number | undefined
   return Number.isInteger(value) ? positiveInteger(value) : undefined
 }
 
-// values in the ollama section that the readers above & the startup model skip
+// values in the ollama section that their readers skip
 export function ollamaConfigIssues(): string[]
 {
   const raw = loadUserConfig().ollama
   if (raw === undefined) return []
   if (!isPlainObject(raw)) return ['~/.coral.json: ollama must be an object']
-  const { kvCacheType, contextProfile, defaultModel, minNumCtx } = raw
+  const { kvCacheType, contextProfile, defaultModel, minNumCtx, keepAlive } =
+    raw
   const oneOf = (names: Iterable<string>) => `one of ${[...names].join(', ')}`
   const expected: Array<readonly [string, unknown, boolean, string]> = [
     [
@@ -378,6 +383,12 @@ export function ollamaConfigIssues(): string[]
       minNumCtx,
       userMinNumCtx() !== undefined,
       'a positive integer',
+    ],
+    [
+      'keepAlive',
+      keepAlive,
+      resolveOllamaKeepAlive() !== undefined,
+      'a whole duration above zero in s, m or h, such as 30m',
     ],
   ]
   return expected.flatMap(([key, value, valid, wanted]) =>

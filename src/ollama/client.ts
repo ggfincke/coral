@@ -754,13 +754,15 @@ function scanContextLength(info: Record<string, unknown>): number
 export class OllamaClient
 {
   private baseUrl: string
+  private readonly defaultKeepAlive?: string | number
   private lastModel: string | null = null
   private thinkSupportByModel = new Map<string, ThinkSupport>()
   private readonly thinkingDigests = new Map<string, string>()
 
-  constructor(baseUrl = DEFAULT_OLLAMA_HOST)
+  constructor(baseUrl = DEFAULT_OLLAMA_HOST, keepAlive?: string | number)
   {
     this.baseUrl = normalizeOllamaHost(baseUrl)
+    this.defaultKeepAlive = keepAlive
   }
 
   // identify whether the server rejected the think field specifically
@@ -784,7 +786,8 @@ export class OllamaClient
     const body: Record<string, unknown> = {
       model: request.model,
       messages: wireMessages(request.messages),
-      keep_alive: request.keep_alive ?? DEFAULT_KEEP_ALIVE,
+      keep_alive:
+        request.keep_alive ?? this.defaultKeepAlive ?? DEFAULT_KEEP_ALIVE,
       stream: true,
     }
 
