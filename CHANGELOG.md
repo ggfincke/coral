@@ -32,6 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Updated the MCP, Anthropic and OpenAI SDKs, `marked` and `strip-ansi`.
 - Coral hides `always_deny` tools from model requests and removes hosted keys from clipboard helpers and external editors. Linked file approvals show the requested and resolved paths.
 
 - **New terminal look:** tool calls branch off the reply that made them, with
@@ -367,6 +368,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- Updated `hono`, `@hono/node-server` and `ip-address` in Coral and the image
+  inspector, plus `minimatch` and `semver` in Coral's development tools.
 - **Protected files:** on macOS and Windows, look-alike spellings of Coral's
   control files count as protected. Changing a program or script that a configured
   MCP server runs always asks.
