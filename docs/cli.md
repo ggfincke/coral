@@ -18,7 +18,8 @@ An initial positional prompt is submitted exactly once after model/session start
 | --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `-m, --model <model>` | Select an Ollama tag, `anthropic/<id>`, or `openai/<id>`; overrides a resumed session's model when supplied                                                   |
 | `--host <url>`        | Ollama host, default `http://localhost:11434`; HTTP(S), without userinfo, query, or fragment                                                                  |
-| `--no-think`          | Disable reasoning requests; default on                                                                                                                        |
+| `--thinking <level>`  | Request a specific Ollama thinking level for the first model                                                                                                  |
+| `--no-think`          | Lock reasoning requests off for this launch                                                                                                                   |
 | `-C, --cwd <path>`    | Existing workspace directory; filters `--resume` and `--sessions` when supplied                                                                               |
 | `-V, --version`       | Print version and exit                                                                                                                                        |
 | `--yolo`              | Auto-approve gated calls; denied tools stay blocked; MCP still requires exact pre-trusted tools                                                               |
@@ -29,6 +30,26 @@ An initial positional prompt is submitted exactly once after model/session start
 | `-h, --help`          | Show help and exit                                                                                                                                            |
 
 Interactive conversations require terminal stdin **and** stdout, and a terminal other than `TERM=dumb`. Otherwise Coral writes an actionable message to stderr and exits 1. Help, version, and session listing work without a TTY. An explicitly requested unavailable or ambiguous session fails; it does not start a new conversation.
+
+### Ollama thinking
+
+Interactive Coral and `coral exec` accept `--thinking <low|medium|high|xhigh>`.
+Use `coral models --details <model>` to check which levels the model advertises.
+Coral rejects unsupported levels before inference. The flag conflicts with
+`--no-think` and `--sessions`. Hosted models use [provider effort](configuration.md).
+
+In the TUI, `/think` shows the current mode and available choices.
+Use `/think <value>` to select a reported level. For models that advertise
+boolean choices, use `/think on` or `/think off` (`true` and `false` also work).
+`/think auto` restores the default request, `think: true`.
+Coral leaves the level up to Ollama even when the model reports a default.
+`/status` shows the current mode. `Ctrl+T` only changes reasoning visibility.
+
+The launch level applies to the first selected model. Temporary choices reset
+to Auto when you switch models, clear the conversation (`/clear` or `/new`),
+resume a session or fork in the TUI. Sessions do not save them. `--no-think`
+keeps thinking off across these changes and locks the controls until restart,
+including in [ACP](acp.md).
 
 ## Headless: `coral exec [options] [prompt]`
 
@@ -86,7 +107,7 @@ project root.
 
 **In neither profile:** `git_add`, `git_commit`, `git_switch`, `git_push`, `task`, `todo_write`.
 
-`--mcp` copies `mcp__*` keys from `resolvePermissions(cwd)` into the map. Only tools that are already launch-trusted **and** `always_allow` can run; launch prompts and `require_approval` MCP calls are rejected. `verifyEdits` is always `false` (project `verify.enabled` is ignored). A turn is capped at 100 model rounds and then ends as `iteration_limited`. Thinking requests default to on; `--no-think` disables them.
+`--mcp` copies `mcp__*` keys from `resolvePermissions(cwd)` into the map. Only tools that are already launch-trusted **and** `always_allow` can run; launch prompts and `require_approval` MCP calls are rejected. `verifyEdits` is always `false` (project `verify.enabled` is ignored). A turn is capped at 100 model rounds and then ends as `iteration_limited`. [Ollama thinking](#ollama-thinking) defaults to Auto.
 
 These profiles are catalogs, not a sandbox. `bash` still runs on the host.
 
@@ -135,6 +156,11 @@ An empty list is not an error. Text output then prints nothing on stdout and
 `No chat models found.` on stderr, `--json` prints an empty `models` array, and
 the exit code is 0. When no backend answers, Coral prints
 `Cannot list Coral models: …` and exits 1.
+
+For Ollama models, `--details` lists supported choices from `/api/show` in
+`thinking` as strings, including `"true"` and `"false"` for boolean choices
+(`off` becomes `"false"`). `thinkingDefault` appears only when the reported
+default is among those choices. Both fields are absent without usable choices.
 
 `--details` trims the names, drops duplicates, and inspects the first 32. A note
 on stderr says when it left some out. If a model cannot be sized, its entry has

@@ -15,13 +15,15 @@ Errors below are from live source paths. If your build differs, trust the runnin
 3. Host URL rules: `http` or `https` only; no username/password; no query or fragment. Errors: `Invalid Ollama host URL`, `Invalid Ollama host protocol …; use http or https`, `Ollama host URLs cannot include credentials…`, `…cannot include a query string or fragment`. Startup wraps these as `Cannot start Coral: …`.
 4. API failures: `Ollama API error: {status} {body}`. For a model that is not on this machine, chat adds `Pull the model with: ollama pull <model>`. Coral does not follow redirects; the error names the target for `--host`. Empty stream body: `No response body`. `/api/tags` without a models array: `Ollama /api/tags response did not include a models array`.
 
-**Long silence before the first token:** Ollama is reading the prompt. A large prompt that is not cached can take minutes, and Coral waits without a time limit. Ollama unloads an idle model after 10 minutes, so returning to a long session pays that cost again. Press Esc to cancel. If `ollama ps` stays empty, the model never loaded, so cancel and check the Ollama server log.
+**Long silence before the first token:** Ollama is reading the prompt. A large prompt that is not cached can take minutes, and Coral waits without a time limit. Coral asks Ollama to keep idle chat models loaded for 10 minutes by default. To change that, set [`ollama.keepAlive`](configuration.md#ollama-keep-alive) in `~/.coral.json` and restart Coral. Press Esc to cancel. If `ollama ps` stays empty, the model never loaded, so cancel and check the Ollama server log.
 
 **No models:** the picker shows `No models found` / `Pull an Ollama model, set ANTHROPIC_API_KEY or OPENAI_API_KEY, or pass --model.` Press `r` to reload the list. If a backend failed, the picker lists each error under the heading, followed by `Fix the problem above, pull an Ollama model, or pass --model.` `coral models` prints `No chat models found.` Embedding models do not count.
 
 **`--model` tag missing:** Agent still starts; the first chat then fails against Ollama. Prefer pulling the tag or using the picker.
 
-Streamed reasoning missing without an error: `/api/chat` 400/404/422 whose body mentions `think` or `unknown field` is retried once without `think`. `--no-think` sends `think: false`. `Ctrl+T` only hides UI.
+**Unsupported thinking value:** Check `coral models --details <model>` or `/think` for available choices. In the TUI, use `/think auto` to clear an unsupported launch level. If `/status` shows a `--no-think` lock, restart without the flag to enable thinking.
+
+**Missing reasoning:** `Ctrl+T` toggles visibility only. If Ollama explicitly rejects `think` before output, Coral retries once without it. After a successful retry, Coral skips the rejected value for that model. If Ollama rejected the field itself, Coral omits it for all values. See [Ollama transport](architecture.md#1-ollama-transport).
 
 ---
 

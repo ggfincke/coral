@@ -107,9 +107,11 @@ The Agent does not depend on that whole class. It consumes `AgentInferenceClient
 
 Default host is `http://localhost:11434`. URLs must be `http` or `https`, with no credentials, query string, or fragment. Trailing slashes on the path are stripped.
 
-Chat requests send `keep_alive: '10m'` unless a caller overrides `ChatRequest.keep_alive`. They also send `options.num_ctx` (the pinned window) and `options.num_predict` (the request's reply limit, at least its response reserve). Streamed reasoning uses Ollama's `think` field when the Agent think flag is on. `--no-think` still sends `think: false`; it does not omit the field.
+The routing client reads user-only [`ollama.keepAlive`](configuration.md#ollama-keep-alive) when it constructs its Ollama client. Chat requests use `ChatRequest.keep_alive` first, then an explicit client override, then the configured duration, then `10m`. Evals pin `10m`. Calibration and embeddings keep their own settings. Chat requests also send `options.num_ctx` (the pinned window) and `options.num_predict` (the request's reply limit, at least its response reserve).
 
-If `/api/chat` returns HTTP **400, 404, or 422** and the error body mentions `think` or `unknown field`, the client retries **once** without `think`, and caches that the model does not support it only if the retry works. Other rejections are not retried.
+Auto requests `think: true` regardless of the advertised default level. Explicit Ollama choices must appear in the model's reported values. `--no-think` locks requests to `think: false` even on models without advertised controls.
+
+Before any output, an explicit `think` rejection in an HTTP **400, 404, or 422** response or the first nonblank NDJSON record triggers **one** retry without `think`. Only a completed retry caches the rejection for that model. A rejected value suppresses just that value on later requests. A rejected field suppresses every value. An observed model digest change clears the cache for that model. Unrelated errors and errors after output do not trigger this fallback.
 
 Every non-cancelled chat stream must end with a valid `done: true` record. The client accepts an unterminated final line and metadata-only completion records, preserves server error messages, and rejects malformed records or premature EOF. On failure, Agent retains streamed text with its reasoning (reasoning-only output is not stored), discards incomplete tool calls, and reports failure without `onDone`.
 
@@ -178,11 +180,13 @@ Not a fifth runtime layer, but a separate disk contract:
 
 ### Agent Skills (composition-root capability)
 
-Skills are instruction packs, not a runtime plugin layer. Interactive and exec
-composition roots discover an immutable `SkillIndex` from personal and project
-roots, load bounded `AGENTS_HOME/AGENTS.md`, bind the built-in `skill` tool, and
-inject both into `Agent`. Agent and read-only subagents consume that snapshot;
-they never scan the real home or execute skill scripts.
+The TUI, exec, ACP and durable task workers discover an immutable `SkillIndex`
+from personal and project roots and load bounded personal instructions for
+the primary `Agent`.
+Prompt assembly selects `AGENTS_HOME/AGENTS.md` for hosted models and prefers
+`AGENTS_HOME/AGENTS.local.md` for Ollama. The built-in `skill` tool uses the
+same index regardless of which file supplies the instructions. Loading a
+skill never runs its scripts.
 
 ASCII case-folded identity and precedence are owned by `src/skills/`. Personal
 packages win, then `.coral`, then `.agents`; collision diagnostics retain every
@@ -453,7 +457,7 @@ flowchart TB
 
 Slash-command **order** is mixed across the four bundles plus `/help`, `/queue`, `/jobs`, and `/transcript`, and is fixed in `src/tui/commands/registry.ts`. `/help`, `/` completion, and the palette all use that order. Palette titles are canonical names (`/permissions`, not `/perm`).
 
-**Headless** constructs an Agent with a profile tool list, always-reject approvals, `verifyEdits: false`, thinking on unless `--no-think` is set, and `mcpMode: 'ask'` only if `--mcp` (except `none`, which always keeps MCP off; approvals and launch prompts are still rejected). It never calls the session store.
+**Headless** constructs an Agent with a profile tool list, always-reject approvals, `verifyEdits: false`, the [CLI thinking selection](cli.md#ollama-thinking), and `mcpMode: 'ask'` only if `--mcp` (except `none`, which always keeps MCP off; approvals and launch prompts are still rejected). It never calls the session store.
 
 | Profile               | Tools (configured `always_deny` still wins)                                                                                                                                                                                      |
 | --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -582,7 +586,7 @@ A separate **message-count guard** (`CompactionCoordinator.enforceHistoryLimit`)
 | `turnContext`            | `TurnContextDependencies`                             | Git and attachment I/O. Tests replace it; the self-check and the read-only phases of a task use it to leave out the Git snapshot. |
 | `skills`                 | `SkillIndex`                                          | Composition roots discover and inject skills; Agent never scans the home directory.                                               |
 
-Other options you can observe: `think` (CLI/TUI pass boolean; the type also allows `'low' \| 'medium' \| 'high'` but the interactive CLI does not), `tools`, `maxIterations`, `numCtx`, `verifyEdits`, `permissions`, `codeIntel`, `mcpMode`, `mcpConfig`, `todoState`.
+Other options you can observe: `think` (boolean or `low`, `medium`, `high`, `xhigh`), `tools`, `maxIterations`, `numCtx`, `verifyEdits`, `permissions`, `codeIntel`, `mcpMode`, `mcpConfig`, `todoState`.
 
 `dispose()` aborts Agent-local work, disposes MCP, and stops LSP if owned. It does **not** evict models from the Ollama host.
 

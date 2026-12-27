@@ -66,7 +66,7 @@ Fails if `old_string` is empty, equals `new_string`, is missing, or matches more
 
 Regex search via `rg -n -H --sort=path --hidden --regexp`, skipping `.git/` and files that ignore rules match. **Required:** `pattern`. Optional `path` (default cwd), non-empty `include` glob. `$` also matches before a CRLF line end. [Search rules](#search-rules) cover both.
 
-Max **200** hits. A line over 2,000 bytes shows only its start. No matches: `No matches found.` Missing `rg`: install hint `https://github.com/BurntSushi/ripgrep#installation`.
+Max **200** hits. For every provider, each matching line shows up to **2,000 source bytes** around the start of its first match. An ellipsis marks each clipped end. A long match can extend past the preview. No matches: `No matches found.` Missing `rg`: install hint `https://github.com/BurntSushi/ripgrep#installation`.
 
 ### `glob`
 

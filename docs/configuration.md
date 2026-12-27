@@ -35,7 +35,7 @@ Numeric `context.maxNumCtx` is still clamped to supported token bounds later. St
 | Theme            | `--theme` > `prefs.json` > `coral-light` when the terminal reports a light background, else `coral-reef`                                                                                              |
 | Ollama host      | `--host` else `http://localhost:11434` (not `OLLAMA_HOST`)                                                                                                                                            |
 | Model            | TUI: `--model` else resumed session's model else picker (starts on user `ollama.defaultModel`); ACP: `session/resume` keeps the saved session's model and `--model` sets the new-session default only |
-| Think requests   | `--no-think` else on                                                                                                                                                                                  |
+| Think requests   | `--no-think` locks requests off. Ollama defaults to Auto (`think: true`), with temporary [`--thinking` and `/think` overrides](cli.md#ollama-thinking)                                                |
 | Permission mode  | `--yolo` else ask                                                                                                                                                                                     |
 
 Project policy rank: `always_allow` < `require_approval` < `always_deny`. A clone can deny `bash`; it cannot silently make a user-gated tool `always_allow`. Unknown tool names (including `mcp__…` you have not set) default to `require_approval`.
@@ -50,6 +50,7 @@ Coral does **not** live-reload JSON on an existing Agent:
 | ---------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Permissions + tools + verify | Agent construction                                                                                                                                          |
 | MCP config snapshot          | Interactive session hook mount (app start)                                                                                                                  |
+| Ollama chat keep-alive       | When Coral constructs the routing client                                                                                                                    |
 | Local prompt cap             | With the context window                                                                                                                                     |
 | Context window               | First need for this Agent/model; `/model` re-resolves                                                                                                       |
 | Retrieval / embedding        | Whenever an indexer is constructed (`search_code` or `/index`), and during context sizing (first need and `/model`) to gate `search_code` for Ollama models |
@@ -196,6 +197,16 @@ installed, Coral uses the most recently modified local chat model, never an
 embedding, hosted, or Ollama cloud model. `--model` still wins, and project files
 cannot set this.
 
+### Ollama keep-alive
+
+Set `ollama.keepAlive` in `~/.coral.json` to request how long Ollama keeps an
+idle chat model loaded. Use a positive whole number followed by `s`, `m` or
+`h`, such as `"90s"`, `"30m"` or `"2h"`. Missing or invalid values fall back
+to `"10m"`. Project config cannot set this.
+
+An explicit request or client override takes priority. Evals pin `10m`.
+Calibration and embedding requests ignore this setting.
+
 ### Measured windows
 
 Coral can use a window that was measured on this machine instead of its memory
@@ -318,7 +329,7 @@ Coral-owned reads in `src/`:
 | `CORAL_HYPERLINKS`        | `1` opts in to OSC 8 file hyperlinks in the TUI (ignored when `SSH_CONNECTION` is set)                                                                                                                                                                                                                                                       |
 | `ANTHROPIC_API_KEY`       | Enables `anthropic/<id>` models and lists them when models are listed; re-read after the provider rejects it (see below)                                                                                                                                                                                                                     |
 | `OPENAI_API_KEY`          | Enables `openai/<id>` models and lists them when models are listed; re-read after the provider rejects it (see below)                                                                                                                                                                                                                        |
-| `AGENTS_HOME`             | Shared Agents directory; defaults to `~/.agents`. A leading `~` is your home folder, and a relative value resolves against it. Personal skills use `skills/`, and standing instructions use `AGENTS.md`                                                                                                                                      |
+| `AGENTS_HOME`             | Shared Agents directory; defaults to `~/.agents`. A leading `~` is your home folder, and a relative value resolves against it. Personal skills use `skills/`. [Standing instructions](skills.md#prompt-and-loading) use `AGENTS.md` with an optional `AGENTS.local.md` replacement for Ollama                                                |
 
 On Linux, hosted credentials can also be stored in the desktop keyring with
 `secret-tool`, using attributes `application coral` and `provider anthropic` or

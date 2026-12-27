@@ -20,9 +20,10 @@ When `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` is available (env or Linux
 keyring), `session/new`, `session/resume`, and `session/set_config_option` for
 `model`, `coral.thinking`, or `coral.contextProfile` query the provider model
 lists (with no conversation or code sent); `coral.runtime-mode` and
-`coral.effort` update synchronously and skip model listing. `--no-think` turns
-thinking requests off and hides the `coral.effort` option. A local name without
-a tag means `:latest`, as in Ollama.
+`coral.effort` update synchronously and skip model listing. `--no-think` locks
+thinking requests off for the launch and hides both `coral.thinking` and
+`coral.effort`. Neither individual changes nor bundled settings can re-enable
+them. A local name without a tag means `:latest`, as in Ollama.
 The normal `coral` command still opens the current TUI. ACP dispatch does not
 load that TUI.
 
@@ -52,7 +53,9 @@ load that TUI.
   calibrated `safe` / `default` / `aggressive` profiles when more than one
   distinct window exists for the installed model). Choices populate once the
   model's limits resolve and are announced via `config_option_update` if filled
-  in after setup.
+  in after setup. Thinking values are strings (`true`, `false`, `low`,
+  `medium`, `high`, `xhigh`) when advertised. With thinking enabled, `auto`
+  sends the boolean `think: true` and leaves the level to Ollama.
 - Negotiate Coral extension capabilities by sending value `1` under
   `clientCapabilities._meta` during `initialize` (Coral echoes enabled keys in
   `agentCapabilities._meta`):
@@ -68,6 +71,15 @@ load that TUI.
     `_meta['coral.dev/settings']` (`thinking`, `contextProfile`, `effort`) to
     apply model and settings atomically, and exposes `auto` reset on
     `coral.effort`.
+  - `coral.dev/userGoal` lets a client mark the user's request within a longer
+    prompt. After negotiating version `1`, send `{ block, start, end }` in
+    `session/prompt` request `_meta['coral.dev/userGoal']`. `block` is the
+    zero-based index in the original `prompt` array and must identify a text
+    block. Count UTF-16 code units within that block, from `start` inclusive
+    to `end` exclusive. Coral uses the span for the initial session title and
+    the active request excerpt during in-turn compaction. The full normalized
+    prompt still goes to the model and stays in history for replay. Coral
+    ignores unnegotiated, invalid or blank spans.
 - Follow each tool call from `pending` through `in_progress`, when it starts to
   run, to `completed` or `failed`. Permission requests carry the full arguments.
   Updates shorten long arguments and mark them `truncated`, and long output keeps
