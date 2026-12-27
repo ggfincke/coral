@@ -192,6 +192,7 @@ interface MessageAnchorRecord
 {
   owner: ConversationState
   message: OllamaMessage
+  userGoal?: string
 }
 
 interface SummaryPlanRecord
@@ -325,6 +326,12 @@ export class ConversationState
   {
     const message = this.resolveAnchor(anchor)
     return message ? cloneMessages([message])[0] : undefined
+  }
+
+  getActiveUserGoal(anchor: ConversationMessageAnchor): string | undefined
+  {
+    if (!this.resolveActiveAnchor(anchor)) return undefined
+    return messageAnchors.get(anchor)?.userGoal
   }
 
   indexOf(anchor: ConversationMessageAnchor): number
@@ -484,7 +491,8 @@ export class ConversationState
 
   acceptUserMessage(
     content: string,
-    displayContent?: string
+    displayContent?: string,
+    userGoal?: string
   ): ConversationMessageAnchor
   {
     if (this.activeAnchor)
@@ -497,7 +505,7 @@ export class ConversationState
     // generated handoffs never carry display text, so this keeps a typed one apart
     else if (syntheticKindOf(message)) message.displayContent = content
     const anchor = Object.freeze({}) as ConversationMessageAnchor
-    messageAnchors.set(anchor, { owner: this, message })
+    messageAnchors.set(anchor, { owner: this, message, userGoal })
     this.activeAnchor = anchor
     // a new turn gives the summarizer another chance
     this.compactFailureCount = 0
@@ -514,7 +522,7 @@ export class ConversationState
   {
     if (this.activeAnchor !== anchor) return false
     const message = this.resolveAnchor(anchor)
-    this.activeAnchor = undefined
+    this.releaseActiveAnchor()
     const index = message ? this.messages.lastIndexOf(message) : -1
     if (!message || index < this.frozenPrefixLength) return false
     this.messages.splice(index, 1)
@@ -587,7 +595,7 @@ export class ConversationState
       return { recorded: false, warningAdded: false }
     }
     const message = this.resolveActiveAnchor(anchor)
-    this.activeAnchor = undefined
+    this.releaseActiveAnchor()
     if (!message)
     {
       const warningAdded = this.appendMissingUndoWarning(changes)
@@ -1124,6 +1132,15 @@ export class ConversationState
   {
     if (this.activeAnchor !== anchor) return undefined
     return this.resolveAnchor(anchor)
+  }
+
+  // finalized anchors can still locate history, but the goal ends with the turn
+  private releaseActiveAnchor(): void
+  {
+    if (!this.activeAnchor) return
+    const record = messageAnchors.get(this.activeAnchor)
+    if (record?.owner === this) delete record.userGoal
+    this.activeAnchor = undefined
   }
 
   private consumeCurrentSummaryPlan(

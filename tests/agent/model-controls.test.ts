@@ -322,3 +322,43 @@ test('configureModel rejects a smaller local window that cannot fit history and 
     await agent.dispose()
   }
 })
+
+test('launch levels reset on changes and clearing, while --no-think stays locked', async (t) =>
+{
+  const cwd = await tempDir()
+  const signal = new AbortController().signal
+  const inferenceClient = {
+    showModel: async () => ({
+      contextLength: 8192,
+      architecture: 'gemma',
+      thinkingValues: ['false', 'true', 'xhigh'],
+    }),
+  }
+  const { agent, streams } = makeFakeAgent(cwd, [], {
+    think: 'xhigh',
+    inferenceClient,
+  })
+  t.after(() => agent.dispose())
+  await agent.fetchContextWindow()
+  await assert.rejects(
+    agent.configureModel('other', { thinking: 'low' }, signal),
+    /Unsupported thinking/
+  )
+  assert.equal(agent.getModelControls().thinking, 'xhigh')
+  await agent.configureModel('other', {}, signal)
+  assert.equal(agent.getModelControls().thinking, undefined)
+  await agent.configureModel('other', { thinking: false }, signal)
+  agent.clearHistory()
+  assert.equal(agent.getModelControls().thinking, undefined)
+  await agent.fetchContextWindow()
+  assert.equal(streams(), 0)
+  const locked = makeFakeAgent(cwd, [], { think: false, inferenceClient }).agent
+  t.after(() => locked.dispose())
+  await locked.configureModel('other', {}, signal)
+  locked.resetSessionMetrics()
+  assert.equal(locked.getModelControls().thinkingLocked, true)
+  await assert.rejects(
+    locked.configureModel('other', { thinking: 'xhigh' }, signal),
+    /--no-think/
+  )
+})

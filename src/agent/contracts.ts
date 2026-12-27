@@ -24,7 +24,7 @@ import type {
 } from './request/turn-context.js'
 import type { VerificationResult } from './loop/edit-verification.js'
 import type { SessionCostSnapshot } from '../types/session-cost.js'
-import type { HostedEffort } from '../types/inference.js'
+import type { HostedEffort, ThinkingMode } from '../types/inference.js'
 
 // token usage reported by the inference backend; durations use nanoseconds
 export interface TokenUsage
@@ -195,7 +195,8 @@ export interface SamplingOverrides
 
 export interface AgentOptions
 {
-  think?: boolean | 'low' | 'medium' | 'high'
+  // false locks thinking off for this launch; a named choice is temporary
+  think?: ThinkingMode
   // override the configured hosted effort; local models ignore it
   effort?: HostedEffort
   // restrict the tool set for read-only subagents

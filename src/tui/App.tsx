@@ -12,6 +12,7 @@ import {
 import { Box, Static, Text, useApp, useStdout } from 'ink'
 import type { OutputBlock } from './transcript/types.js'
 import type { Agent } from '../agent/agent.js'
+import type { OllamaThinkingLevel } from '../ollama/metadata.js'
 import { clamp } from '../utils/clamp.js'
 import { buildModelPickerLines } from './model/model-picker.js'
 import { buildWelcomeLines } from './shell/welcome.js'
@@ -161,6 +162,7 @@ export interface AppProps
   initialPrompt?: string
   host: string
   think: boolean
+  thinking?: OllamaThinkingLevel
   yolo: boolean
   resumeSessionId?: string
 }
@@ -239,6 +241,7 @@ export default function App({
   model,
   host,
   think,
+  thinking,
   yolo: initialYolo,
   resumeSessionId,
   cwd,
@@ -436,6 +439,7 @@ export default function App({
     model,
     host,
     think,
+    thinking,
     initialYolo,
     cwd,
     initialSession: resumeSession,
@@ -449,6 +453,7 @@ export default function App({
     activeModel,
     yolo,
     contextWindow,
+    launchConfigError,
     transition: sessionTransition,
     activePrompt,
     sessionLabelId,
@@ -456,6 +461,7 @@ export default function App({
     refreshProjectFiles,
     activateModel,
     switchModel,
+    setThinking,
     resumeSession: resumeSessionById,
     forkSessionAtTurn,
     saveOperationSession,
@@ -680,6 +686,25 @@ export default function App({
     setOutput,
     transcriptEpoch,
   ])
+
+  // surface an unsupported launch --thinking before inference so /think auto
+  // can recover without waiting for a failed turn
+  const shownLaunchErrorRef = useRef('')
+  useEffect(() =>
+  {
+    if (!launchConfigError) return
+    const key = `${launchConfigError.generation}:${launchConfigError.message}`
+    if (shownLaunchErrorRef.current === key) return
+    shownLaunchErrorRef.current = key
+    const detail = sanitizeUntrustedText(launchConfigError.message)
+    const suffix = detail.includes('/think')
+      ? ''
+      : `${detail.endsWith('.') ? '' : '.'} Use /think auto to reset to the model default.`
+    setOutput((previous) => [
+      ...previous,
+      { type: 'error', content: `${detail}${suffix}` },
+    ])
+  }, [launchConfigError, setOutput])
 
   // the measurement is read only once the window resolves; one line per launch
   // is enough, since /status keeps the reason
@@ -1902,6 +1927,8 @@ export default function App({
             },
             switchModel: (nextModel) =>
               switchModel(nextModel, commandOperation),
+            setThinking: (nextThinking) =>
+              setThinking(nextThinking, commandOperation),
             setYolo: (nextYolo) =>
               setPermissionMode(nextYolo, commandOperation),
             exitApp: () =>
@@ -2012,6 +2039,7 @@ export default function App({
       setOutput,
       setRawMode,
       setSessionPickerOpen,
+      setThinking,
       setVimMode,
       shutdown,
       switchModel,

@@ -16,6 +16,7 @@ import {
   collectModelInventory,
   MAX_MODEL_DETAILS_BATCH,
 } from '../../src/inventory/models.js'
+import { parseOllamaThinkingMetadata } from '../../src/ollama/metadata.js'
 import type { ModelInfo } from '../../src/types/inference.js'
 import { captureCoralHome } from '../helpers/coral-home.js'
 import { withFetch } from '../helpers/fetch.js'
@@ -108,7 +109,10 @@ test('collectModelDetails honors calibrated profile limits and collapses collidi
           ],
           showOllamaMetadata: async () => ({
             info: DENSE_MODEL,
-            thinking: { values: ['true', 'false'], default: 'true' },
+            thinking: parseOllamaThinkingMetadata({
+              values: ['xhigh', 'off', false, 'other', 'high', true],
+              default: 'off',
+            }),
           }),
           readRunning: async () => [
             {
@@ -135,7 +139,8 @@ test('collectModelDetails honors calibrated profile limits and collapses collidi
     vramBytes: 18e9,
     profiles: ['safe', 'default', 'aggressive'],
     profileWindows: { safe: 32_768, default: 65_536, aggressive: 98_304 },
-    thinking: ['true', 'false'],
+    thinking: ['xhigh', 'false', 'high', 'true'],
+    thinkingDefault: 'false',
   })
 
   const midCappedDir = tempDirSync('coral-inv-midcap-')

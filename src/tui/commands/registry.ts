@@ -163,6 +163,7 @@ const commands: readonly Command[] = [
   runtimeCommands.model,
   runtimeCommands.permissions,
   runtimeCommands.verify,
+  runtimeCommands.think,
   runtimeCommands.theme,
   runtimeCommands.keybindings,
   conversationCommands.undo,

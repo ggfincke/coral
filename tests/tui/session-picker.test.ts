@@ -782,6 +782,7 @@ function makeCommandContext(
     reopenModelPicker()
     {},
     switchModel: async () => ({ status: 'unchanged' }),
+    setThinking: async () => ({ status: 'unchanged' }),
     getCwd: () => '/tmp/project',
     async setYolo()
     {},

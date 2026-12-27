@@ -878,3 +878,76 @@ test('embed rejects invalid response shapes', async () =>
     )
   }
 })
+
+test('think fallback scopes a split streaming rejection to the value and live digest', async () =>
+{
+  const client = new OllamaClient('http://localhost:11434', '3h')
+  const sent: Array<ChatRequest['think']> = []
+  let digest = 'v1'
+  const done = { message: { role: 'assistant', content: 'ok' }, done: true }
+  await withFetch(
+    async (input, init) =>
+    {
+      if (String(input).endsWith('/api/tags'))
+        return Response.json({ models: [{ name: 'local:latest', digest }] })
+      const body = parseFetchJsonBody<ChatRequest>(init)
+      sent.push(body.think)
+      assert.equal(body.keep_alive, body.think === 'low' ? 0 : '3h')
+      if (body.think === 'low')
+        return new Response('json: unknown field "shift"', { status: 400 })
+      if (body.think === 'medium')
+        return buildNdjsonResponse([
+          { ...done, done: false },
+          { error: 'invalid thinking level' },
+        ])
+      if (body.think === 'xhigh' && digest === 'v1')
+        return new Response(
+          new ReadableStream({
+            start(controller)
+            {
+              for (const chunk of [
+                '\n{"err',
+                'or":"unsupported thinking level xhigh"}\n',
+              ])
+                controller.enqueue(Buffer.from(chunk))
+              controller.close()
+            },
+          })
+        )
+      return buildNdjsonResponse([done])
+    },
+    async () =>
+    {
+      const run = async (think: ChatRequest['think']) =>
+      {
+        const chunks = []
+        for await (const chunk of client.chatStream({
+          model: 'local',
+          messages: [],
+          think,
+          ...(think === 'low' ? { keep_alive: 0 } : {}),
+        }))
+          chunks.push(chunk)
+        return chunks
+      }
+      await client.listModels()
+      assert.ok((await run('xhigh'))[0]!.thinkingOmitted)
+      assert.ok((await run('xhigh'))[0]!.thinkingOmitted)
+      await run('high')
+      await assert.rejects(run('low'), /shift/)
+      await assert.rejects(run('medium'), /invalid thinking level/)
+      digest = 'v2'
+      await client.listModels()
+      assert.equal((await run('xhigh'))[0]!.thinkingOmitted, undefined)
+      assert.deepEqual(sent, [
+        'xhigh',
+        undefined,
+        undefined,
+        'high',
+        'low',
+        'medium',
+        'xhigh',
+      ])
+    }
+  )
+})

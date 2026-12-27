@@ -18,7 +18,18 @@ export const SETTINGS_KEY = 'coral.dev/settings'
 const THINKING = 'coral.thinking'
 const PROFILE = 'coral.contextProfile'
 
-export function controlOptions(controls?: Controls): SessionConfigOption[]
+function choiceName(key: string): string
+{
+  if (key === 'true') return 'On'
+  if (key === 'false') return 'Off'
+  if (key === 'xhigh') return 'Extra High'
+  return key.charAt(0).toUpperCase() + key.slice(1)
+}
+
+export function controlOptions(
+  controls?: Controls,
+  thinkingEnabled = true
+): SessionConfigOption[]
 {
   if (!controls) return []
   const options: SessionConfigOption[] = []
@@ -44,16 +55,12 @@ export function controlOptions(controls?: Controls): SessionConfigOption[]
       currentValue,
       options: ['auto', ...choices].map((key) => ({
         value: key,
-        name:
-          key === 'true'
-            ? 'On'
-            : key === 'false'
-              ? 'Off'
-              : key.charAt(0).toUpperCase() + key.slice(1),
+        name: choiceName(key),
       })),
     })
   }
-  add(THINKING, 'Thinking', controls.thinking, controls.thinkingChoices)
+  if (thinkingEnabled)
+    add(THINKING, 'Thinking', controls.thinking, controls.thinkingChoices)
   add(
     PROFILE,
     'Context profile',
@@ -82,7 +89,8 @@ function optionalChoice<T extends string>(
 export function readControlChange(
   request: SetSessionConfigOptionRequest,
   model: string,
-  current?: Controls
+  current?: Controls,
+  thinkingEnabled = true
 )
 {
   const bundled = request._meta?.[SETTINGS_KEY]
@@ -98,10 +106,11 @@ export function readControlChange(
     throw invalidAcpParams(
       'These settings do not apply to the selected backend'
     )
+  const inheritedThinking = thinkingEnabled ? current?.thinking : undefined
   const thinking = individual
     ? request.configId === THINKING
       ? request.value
-      : String(current?.thinking ?? 'auto')
+      : String(inheritedThinking ?? 'auto')
     : values.thinking
   const profile = individual
     ? request.configId === PROFILE
@@ -113,6 +122,10 @@ export function readControlChange(
     'false',
     ...OLLAMA_THINKING_LEVELS,
   ] as const)
+  if (!thinkingEnabled && mode !== undefined && mode !== 'false')
+    throw invalidAcpParams(
+      'Thinking cannot be enabled because Coral was started with --no-think'
+    )
   const contextProfile = optionalChoice(profile, CONTEXT_PROFILES)
   const effort = optionalChoice(values.effort, HOSTED_EFFORTS)
   if (local ? effort : mode || contextProfile)

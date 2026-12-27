@@ -51,6 +51,27 @@ test('root discovery and shared options work before runtime startup, including n
     assert.equal(parsed.options.model, 'fixture')
     assert.equal(parsed.options.prompt, 'prompt')
   }
+  const local = parseCliArgs([
+    'exec',
+    '--thinking',
+    'xhigh',
+    '-m',
+    'fixture',
+    'test',
+  ])
+  assert.equal(local.kind, 'exec')
+  if (local.kind === 'exec') assert.equal(local.options.thinking, 'xhigh')
+  for (const args of [
+    ['--thinking', 'high', '--no-think'],
+    ['--no-think', 'exec', '--thinking', 'low', '-m', 'fixture', 'test'],
+    ['--thinking', 'medium', '-m', 'openai/hosted'],
+    ['--thinking', 'unknown'],
+  ])
+  {
+    const rejected = cli(args)
+    assert.equal(rejected.status, 1)
+    assert.match(rejected.stderr, /--thinking/)
+  }
   const interactive = cli(['-m', 'fixture'])
   assert.equal(interactive.status, 1)
   assert.match(interactive.stderr, /requires terminal stdin and stdout/)

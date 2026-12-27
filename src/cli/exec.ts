@@ -26,9 +26,11 @@ import {
   type ToolPermissions,
 } from '../config/permissions.js'
 import { normalizeOllamaHost } from '../ollama/host.js'
+import { parseModelRef } from '../providers/model-ref.js'
 import { discoverSkills, loadUserInstructions } from '../skills/discover.js'
 import { allTools, subagentTools } from '../tools/registry.js'
 import type { Tool } from '../tools/tool.js'
+import type { ThinkingMode } from '../types/inference.js'
 import { toErrorMessage } from '../utils/errors.js'
 import { agentsHomePath } from '../utils/agents-home.js'
 import { resolveUserFile, writeUserJsonFile } from '../utils/json.js'
@@ -44,7 +46,7 @@ export type ExecStatus =
 export interface CoralExecOptions
 {
   prompt: string
-  think?: boolean
+  think?: ThinkingMode
   cwd: string
   model: string
   host: string
@@ -269,6 +271,11 @@ export async function runCoralExec(
   try
   {
     emit({ type: 'init', run_id: runId, model: options.model })
+    if (
+      typeof options.think === 'string' &&
+      parseModelRef(options.model).provider !== 'ollama'
+    )
+      throw new Error('--thinking requires an Ollama model')
     outcome = await agent.run(
       options.prompt,
       {
@@ -604,7 +611,7 @@ async function execute(opts: CliOptions, signal: AbortSignal): Promise<number>
         cwd,
         model,
         host,
-        think: opts.think,
+        think: opts.thinking ?? opts.think,
         permissionProfile: opts.permissionProfile,
         outputFormat: opts.outputFormat,
         resultFile,

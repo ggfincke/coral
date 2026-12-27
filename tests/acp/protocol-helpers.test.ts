@@ -13,7 +13,7 @@ import {
   buildModelConfigOption,
   selectedModelFromRequest,
 } from '../../src/acp/model-config.js'
-import { normalizeAcpPrompt } from '../../src/acp/prompt.js'
+import { normalizeAcpPrompt, readUserGoal } from '../../src/acp/prompt.js'
 import {
   buildInteractionModes,
   buildRuntimeModeConfigOption,
@@ -238,4 +238,18 @@ test('event projection preserves exact tool identity and session permission', as
     ).options.map((option) => option.kind),
     ['allow_once', 'allow_always', 'reject_once']
   )
+})
+
+test('goal offsets cannot cross blocks or split UTF-16 characters', () =>
+{
+  const blocks = [{ type: 'text' as const, text: 'x🌊y  ' }]
+  assert.equal(readUserGoal(blocks, { block: 0, start: 1, end: 3 }), '🌊')
+  for (const span of [
+    { block: 0, start: 2, end: 3 },
+    { block: 0, start: 4, end: 6 },
+    { block: 1, start: 0, end: 1 },
+    { block: 0, start: 0, end: 7 },
+    null,
+  ])
+    assert.equal(readUserGoal(blocks, span), undefined)
 })

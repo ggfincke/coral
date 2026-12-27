@@ -21,6 +21,7 @@ import {
   findRunningModel,
   readOllamaRunningModels,
   type OllamaShowMetadata,
+  type OllamaThinkingOption,
   type RunningModel,
 } from '../ollama/metadata.js'
 import { normalizedArtifactDigest } from '../ollama/model-name.js'
@@ -58,6 +59,7 @@ export interface ModelInventoryEntry
   profiles?: ContextProfile[]
   profileWindows?: Partial<Record<ContextProfile, number>>
   thinking?: string[]
+  thinkingDefault?: OllamaThinkingOption
 }
 
 export interface ModelInventoryOutput
@@ -403,6 +405,12 @@ export async function collectModelDetails(
         if (controls.thinking && controls.thinking.values.length > 0)
         {
           entry.thinking = [...controls.thinking.values]
+          const defaultValue = controls.thinking.default
+          if (
+            defaultValue !== undefined &&
+            entry.thinking.includes(defaultValue)
+          )
+            entry.thinkingDefault = defaultValue
         }
         return entry
       }

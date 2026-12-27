@@ -5,16 +5,22 @@ import chalk from 'chalk'
 import type { ContextCap } from '../../agent/contracts.js'
 import { isEmbeddingOnlyModel } from '../../config/model-controls.js'
 import { loadPrefs, savePrefs } from '../../config/prefs.js'
+import { parseThinkingOption } from '../../ollama/metadata.js'
+import { parseModelRef } from '../../providers/model-ref.js'
 import {
   createInferenceClient,
   type ListedModelsByBackend,
 } from '../../providers/router.js'
 import { getBuiltInToolRegistration } from '../../tools/catalog.js'
 import { formatTelemetry, loadTelemetry } from '../../telemetry/store.js'
+import type { ThinkingMode } from '../../types/inference.js'
 import { coralHomePath } from '../../utils/coral-home.js'
 import { toErrorMessage } from '../../utils/errors.js'
 import { currentBranchLabel } from '../../utils/git.js'
-import { revealUntrustedText } from '../../utils/untrusted-text.js'
+import {
+  revealUntrustedText,
+  sanitizeUntrustedText,
+} from '../../utils/untrusted-text.js'
 import {
   computeTokensPerSecond,
   formatDurationNs,
@@ -66,10 +72,21 @@ const statusCommand: Command = {
     const gitBranch = await currentBranchLabel(cwd, { signal: ctx.signal })
     const usage = ctx.agent.getTokenUsage()
 
+    const controls = ctx.agent.getModelControls?.()
+    const isHosted = parseModelRef(model).provider !== 'ollama'
+    const thinkingStatus = controls?.thinkingLocked
+      ? 'off (locked by --no-think)'
+      : isHosted
+        ? null
+        : formatThinkingValue(controls?.thinking)
+
     const lines: string[] = [
       coralHeader('status'),
       '',
       `  Model:        ${style('output')(model)}`,
+      ...(thinkingStatus
+        ? [`  Thinking:     ${style('muted')(thinkingStatus)}`]
+        : []),
       `  Permissions:  ${ctx.yolo ? style('warning')(permissions) : style('muted')(permissions)}`,
       `  Session:      ${style('muted')(session)}`,
       `  Messages:     ${style('muted')(String(messages))}`,
@@ -532,6 +549,82 @@ const verifyCommand: Command = {
   },
 }
 
+// /think command
+
+function formatThinkingValue(value: ThinkingMode | string | undefined): string
+{
+  if (value === undefined) return 'auto'
+  if (String(value) === 'true') return 'on'
+  if (String(value) === 'false') return 'off'
+  return String(value)
+}
+
+const thinkCommand: Command = {
+  name: 'think',
+  description: 'Show or set Ollama thinking (/think [auto|value])',
+  async execute(args, ctx)
+  {
+    const show = (message: string) => ctx.pushOutput(systemBlock(message))
+    const raw = args.trim().toLowerCase()
+    if (ctx.agent.getModelControls().thinkingLocked)
+      return show('Thinking: off (locked by --no-think)')
+    if (parseModelRef(ctx.activeModel).provider !== 'ollama')
+      return show('Thinking controls only apply to local Ollama models.')
+
+    if (!raw && !ctx.agent.getFrozenPrefix().contextWindow)
+    {
+      try
+      {
+        await ctx.agent.fetchContextWindow(ctx.signal)
+      }
+      catch (error)
+      {
+        if (ctx.signal?.aborted) return
+        if (!ctx.agent.getModelControls().thinkingChoices.length)
+          return show(sanitizeUntrustedText(toErrorMessage(error)))
+      }
+    }
+    const { thinking, thinkingChoices } = ctx.agent.getModelControls()
+    const choices = ['auto', ...thinkingChoices.map(formatThinkingValue)].join(
+      ', '
+    )
+    if (!raw)
+    {
+      const rejected =
+        thinking !== undefined && !thinkingChoices.includes(String(thinking))
+      return show(
+        `Thinking: ${formatThinkingValue(thinking)}${rejected ? ' (unsupported)' : ''}\nChoices: ${choices}`
+      )
+    }
+    const option = raw === 'on' ? 'true' : parseThinkingOption(raw)
+    if (
+      raw !== 'auto' &&
+      (!option || (thinkingChoices.length && !thinkingChoices.includes(option)))
+    )
+      return show(`Unsupported thinking value. Choices: ${choices}`)
+    const mode = option === 'true' ? true : option === 'false' ? false : option
+    try
+    {
+      const result = await ctx.setThinking(mode)
+      if (result.status === 'changed' || result.status === 'unchanged')
+        ctx.pushTerminalOutput(
+          systemBlock(`Thinking: ${formatThinkingValue(mode)}`)
+        )
+      else if (result.status === 'busy')
+        show('Another session transition is still running.')
+      else if (result.status === 'aborted')
+        ctx.pushTerminalOutput(systemBlock('Thinking update interrupted'))
+    }
+    catch (err)
+    {
+      if (!ctx.signal?.aborted)
+        show(
+          `Failed to update thinking: ${sanitizeUntrustedText(toErrorMessage(err))}`
+        )
+    }
+  },
+}
+
 // /theme command
 
 const themeCommand: Command = {
@@ -690,6 +783,7 @@ export const runtimeCommands = {
   model: modelCommand,
   permissions: permissionsCommand,
   verify: verifyCommand,
+  think: thinkCommand,
   theme: themeCommand,
   keybindings: keybindingsCommand,
   telemetry: telemetryCommand,

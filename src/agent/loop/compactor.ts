@@ -948,7 +948,9 @@ export class CompactionCoordinator
     const excerpt = request && {
       role: 'user' as const,
       content: ellipsize(
-        request.displayContent ?? request.content,
+        this.state.getActiveUserGoal(attempt.anchor) ??
+          request.displayContent ??
+          request.content,
         REQUEST_EXCERPT_CHARS
       ),
     }
