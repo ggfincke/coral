@@ -2046,10 +2046,11 @@ export class Agent
     signal?: AbortSignal
   ): Promise<void>
   {
+    const provider = parseModelRef(this.model).provider
     await this.mcpScope.bootstrap({
       maxDynamicToolTokens: this.dynamicToolTokenBudget(),
       maxToolNameLength:
-        parseModelRef(this.model).provider === 'anthropic' ? 128 : undefined,
+        provider === 'anthropic' || provider === 'google' ? 128 : undefined,
       signal,
       onLaunchApproval:
         this.mcpScope.getMode() === 'ask'

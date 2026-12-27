@@ -16,10 +16,11 @@ session's model and ignores `--model`). Without it, a new session uses
 [`ollama.defaultModel`](configuration.md#default-model) or another installed
 local chat model, never an embedding model or a hosted one, and an Ollama cloud
 model only when it is that default. An unreachable Ollama is reported as such.
-When `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` is available (env or Linux
-keyring), `session/new`, `session/resume`, and `session/set_config_option` for
-`model`, `coral.thinking`, or `coral.contextProfile` query the provider model
-lists (with no conversation or code sent); `coral.runtime-mode` and
+When `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or `GEMINI_API_KEY` is available
+(env or Linux keyring), `session/new`, `session/resume`, and
+`session/set_config_option` for `model`, `coral.thinking`, or
+`coral.contextProfile` query the provider model lists (with no conversation or
+code sent); `coral.runtime-mode` and
 `coral.effort` update synchronously and skip model listing. `--no-think` locks
 thinking requests off for the launch and hides both `coral.thinking` and
 `coral.effort`. Neither individual changes nor bundled settings can re-enable

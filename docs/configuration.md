@@ -93,7 +93,8 @@ Hosted model tuning lives only in the user file, so a cloned repository cannot r
 {
   "providers": {
     "anthropic": { "effort": "high", "maxContextTokens": 200000 },
-    "openai": { "effort": "medium", "maxContextTokens": 128000 }
+    "openai": { "effort": "medium", "maxContextTokens": 128000 },
+    "google": { "effort": "high", "maxContextTokens": 200000 }
   }
 }
 ```
@@ -104,6 +105,8 @@ Hosted model tuning lives only in the user file, so a cloned repository cannot r
 | `providers.<name>.maxContextTokens` | number `>= 1` (floored, raised to at least 8,192), capped by the model's own limit | `200000`                     |
 
 Coral resends history on every turn, so `maxContextTokens` is effectively the per-turn cost ceiling. `--no-think` requests disabled thinking where available and otherwise uses the lowest supported setting up to `low`. Coral omits reasoning controls on known non-reasoning models. If a provider reports a limited set of effort levels, Coral chooses the highest supported level at or below the request and omits effort when none fits.
+
+The same defaults apply to `providers.google.maxContextTokens` and `providers.google.effort`. Gemini 4 Neon, Helium and Hydrogen accept `low` through `xhigh`. Gemini 2.x takes no effort setting. Other Gemini models accept `low` through `high`. Coral caps effort at the model's highest level.
 
 Skills catalog preferences also live only in the user file:
 
@@ -329,25 +332,27 @@ Coral-owned reads in `src/`:
 | `CORAL_HYPERLINKS`        | `1` opts in to OSC 8 file hyperlinks in the TUI (ignored when `SSH_CONNECTION` is set)                                                                                                                                                                                                                                                       |
 | `ANTHROPIC_API_KEY`       | Enables `anthropic/<id>` models and lists them when models are listed; re-read after the provider rejects it (see below)                                                                                                                                                                                                                     |
 | `OPENAI_API_KEY`          | Enables `openai/<id>` models and lists them when models are listed; re-read after the provider rejects it (see below)                                                                                                                                                                                                                        |
+| `GEMINI_API_KEY`          | Enables `google/<id>` models and lists them when models are listed; re-read after the provider rejects it (see below). Gemini API keys only, not Vertex AI                                                                                                                                                                                   |
 | `AGENTS_HOME`             | Shared Agents directory; defaults to `~/.agents`. A leading `~` is your home folder, and a relative value resolves against it. Personal skills use `skills/`. [Standing instructions](skills.md#prompt-and-loading) use `AGENTS.md` with an optional `AGENTS.local.md` replacement for Ollama                                                |
 
 On Linux, hosted credentials can also be stored in the desktop keyring with
-`secret-tool`, using attributes `application coral` and `provider anthropic` or
-`provider openai`. Environment variables take precedence over keyring entries.
+`secret-tool`, using attributes `application coral` and `provider anthropic`,
+`provider openai`, or `provider google`. Environment variables take precedence
+over keyring entries.
 
-When either hosted key is available (in the environment or Linux keyring), Coral
+When any hosted key is available (in the environment or Linux keyring), Coral
 contacts that provider's model-list endpoint before any hosted model is selected
 (no prompt or workspace code is sent): in the startup model picker, `/model`,
 `coral models`, and ACP `session/new`, `session/resume`, and model/control
 config changes (`model`, `coral.thinking`, `coral.contextProfile`). ACP
 `coral.runtime-mode` and `coral.effort` updates skip model listing. Context sizing and task planning restrict model lists to Ollama. Looking up an individual hosted model can still request metadata from its provider.
 
-No other user-configured `CORAL_*` variables are read by the product (`CORAL_JOB_PROCESS_TOKEN` is set internally by the durable-task supervisor on spawned processes to track owned process groups). Coral does not read `OLLAMA_HOST`, `ANTHROPIC_BASE_URL`, or `OPENAI_BASE_URL`; hosted requests always go to the official APIs.
+No other user-configured `CORAL_*` variables are read by the product (`CORAL_JOB_PROCESS_TOKEN` is set internally by the durable-task supervisor on spawned processes to track owned process groups). Coral does not read `OLLAMA_HOST`, `ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`, or `GOOGLE_API_KEY`; hosted requests always go to the official APIs.
 `AGENTS_HOME` is separate from `CORAL_HOME` and is not relocated with it.
 
 MCP `passEnv` names are read from `process.env` at launch. **Unset** names disable that server for the session. An empty string is not treated as missing.
 
-The bundled TypeScript language server inherits a copy of `process.env` minus the hosted API keys (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `OPENAI_API_KEY`).
+The bundled TypeScript language server inherits a copy of `process.env` minus the hosted API keys (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `OPENAI_API_KEY`, `GEMINI_API_KEY`).
 
 ---
 

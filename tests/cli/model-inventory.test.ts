@@ -178,7 +178,12 @@ test('inventory and details never choose a hosted default during an Ollama outag
     const inventory = await collectModelInventory({
       host: HOST,
       listModelsByBackend: async () => ({
-        backends: { ollama: false, openai: true, anthropic: true },
+        backends: {
+          ollama: false,
+          openai: true,
+          anthropic: true,
+          google: false,
+        },
         models: [
           { name: 'anthropic/claude-sonnet-4-6' },
           { name: 'openai/gpt-5.4' },
@@ -195,6 +200,7 @@ test('inventory and details never choose a hosted default during an Ollama outag
       ollama: false,
       openai: true,
       anthropic: true,
+      google: false,
     })
     assert.deepEqual(
       inventory.models.map((entry) => entry.name),
@@ -234,6 +240,7 @@ test('inventory and details never choose a hosted default during an Ollama outag
       ollama: false,
       openai: false,
       anthropic: true,
+      google: false,
     })
     assert.deepEqual(details.models[0], {
       name: 'local-down:latest',

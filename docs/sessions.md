@@ -24,6 +24,8 @@ Title is derived from the first user message (ellipsized to 80 characters), or `
 - **todos:** `{ content, status }` with `pending` \| `in_progress` \| `completed`
 - **undo / redo:** up to **10** live-tail turns; persisted JSON byte cap **8 MiB**; Coral says so when the newest turn alone is larger and cannot be undone after a restart. File `before`/`after` snapshots can duplicate secrets. A turn that changed the task list also keeps that change (`todoChange`). Aligned undo may omit redundant `messages` and rehydrate from history; redo always stores messages
 
+For Google models, Coral saves thought signatures in `providerState` so reasoning carries across tool rounds. After a model switch or when older rounds are pruned, Coral rebuilds the affected history without those signatures.
+
 Invalid files are skipped in lists. Opening one by its full ID says that it is damaged or from a newer Coral and names the file.
 
 ### Not stored in the session file
@@ -81,7 +83,7 @@ Several Coral processes may share `CORAL_HOME`. Session files are complete snaps
 
 Session JSON is local. Coral does not upload it.
 
-With an `anthropic/<id>` or `openai/<id>` model, prompts, attachments, tool results, and history go to that provider. If `--host` points at a non-local Ollama server, the same data goes there. If MCP is enabled, model-generated arguments go to that subprocess (and onward to whatever it calls).
+With an `anthropic/<id>`, `openai/<id>`, or `google/<id>` model, prompts, attachments, tool results, and history go to that provider. If `--host` points at a non-local Ollama server, the same data goes there. If MCP is enabled, model-generated arguments go to that subprocess (and onward to whatever it calls).
 
 Treat `CORAL_HOME/sessions/` like the workspace: undo snapshots can contain file contents, including secrets.
 

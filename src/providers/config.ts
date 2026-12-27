@@ -18,8 +18,9 @@ export interface HostedProviderSettings
   maxContextTokens: number
 }
 
-const API_KEY_ENV: Record<HostedProvider, string> = {
+export const API_KEY_ENV: Record<HostedProvider, string> = {
   anthropic: 'ANTHROPIC_API_KEY',
+  google: 'GEMINI_API_KEY',
   openai: 'OPENAI_API_KEY',
 }
 
@@ -39,6 +40,19 @@ const EFFORTS = new Set<string>(HOSTED_EFFORTS)
 // its model list reports no capabilities, so other names stay unknown
 const NON_REASONING_OPENAI =
   /^gpt-4(?:o(?:-mini)?|\.1(?:-(?:mini|nano))?)(?:-\d{4}-\d{2}-\d{2})?$/
+// Gemini models never accept max; only these three accept xhigh
+const GOOGLE_XHIGH_MODELS = new Set([
+  'gemini-4-neon',
+  'gemini-helium',
+  'gemini-4-hydrogen',
+])
+const GOOGLE_EFFORTS: readonly HostedEffort[] = ['low', 'medium', 'high']
+const GOOGLE_XHIGH_EFFORTS: readonly HostedEffort[] = [
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+]
 // printable ASCII without whitespace; headers reject newlines and non-ASCII
 const INVALID_API_KEY_CHAR = /[^\x21-\x7e]/
 
@@ -108,8 +122,8 @@ export function configuredHostedEffort(provider: HostedProvider): HostedEffort
     : DEFAULT_HOSTED_EFFORT
 }
 
-// levels one model takes: what its provider reported, none for a known
-// non-reasoning model, & every level when nothing is known
+// levels one model takes: what its provider reported, provider-known limits,
+// & every level when nothing is known
 export function hostedEffortLevels(
   provider: HostedProvider,
   name: string,
@@ -117,6 +131,11 @@ export function hostedEffortLevels(
 ): readonly HostedEffort[]
 {
   if (reported) return reported
+  if (provider === 'google')
+  {
+    if (name.startsWith('gemini-2.')) return []
+    return GOOGLE_XHIGH_MODELS.has(name) ? GOOGLE_XHIGH_EFFORTS : GOOGLE_EFFORTS
+  }
   return provider === 'openai' && NON_REASONING_OPENAI.test(name)
     ? []
     : HOSTED_EFFORTS

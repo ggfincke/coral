@@ -285,7 +285,7 @@ function isSessionCost(value: unknown): boolean
     if (
       !isPlainObject(entry) ||
       typeof entry.model !== 'string' ||
-      !/^(anthropic|openai)\/.+/.test(entry.model) ||
+      !/^(anthropic|google|openai)\/.+/.test(entry.model) ||
       typeof entry.serviceTier !== 'string' ||
       typeof entry.usd !== 'number' ||
       !Number.isFinite(entry.usd) ||

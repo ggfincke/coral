@@ -11,6 +11,10 @@ test('exact hosted prefixes route to their provider with the native id', () =>
     provider: 'anthropic',
     name: 'claude-opus-5-5',
   })
+  assert.deepEqual(parseModelRef('google/gemini-helium'), {
+    provider: 'google',
+    name: 'gemini-helium',
+  })
   assert.deepEqual(parseModelRef('openai/gpt-6-astra'), {
     provider: 'openai',
     name: 'gpt-6-astra',

@@ -70,20 +70,24 @@ Permission mode starts as **ask** (prompt before gated calls) unless you pass `-
 
 ## Hosted models (optional)
 
-Claude Max and ChatGPT Pro subscriptions include monthly API credits you can claim from each provider's billing page. Coral can spend them on hosted models alongside Ollama:
+Claude Max and ChatGPT Pro subscriptions include monthly API credits you can claim from each provider's billing page. Coral can spend them on hosted models alongside Ollama. A Gemini API key works too:
 
 ```bash
 export ANTHROPIC_API_KEY=...
 export OPENAI_API_KEY=...
+export GEMINI_API_KEY=...
 npm run dev -- --model anthropic/claude-opus-5-5
 npm run dev -- --model openai/gpt-6-astra
+npm run dev -- --model google/gemini-helium
 ```
 
 With a key set, the picker also lists that provider's models (shown as `cloud`), and `/model` can switch between local and hosted models mid-session. Hosted requests send your prompts, attached files, and tool results to that provider. Coral caps hosted context at 200,000 tokens and uses `high` reasoning effort unless you change `providers` in `~/.coral.json` (see [Configuration](configuration.md)). `/status` shows cached prompt tokens.
 
+With a free-tier key, or a project in Google's invite-only Contributor Tier, Google may use prompts and replies to improve its products and people may read them.
+
 On Linux, Coral also reads keys from the desktop keyring through `secret-tool`.
 Store each key with `secret-tool store --label="Coral API key" application coral provider anthropic`
-or the same command with `provider openai`. An environment variable takes precedence.
+or the same command with `provider openai` or `provider google`. An environment variable takes precedence.
 
 `coral models --json` lists the same reachable local and configured hosted chat
 models for external model pickers. A hosted model that takes effort levels also
@@ -98,6 +102,11 @@ and model. Costs survive resume and undo; a new or forked session starts at zero
 `+` means the total is incomplete, such as an interrupted request with missing
 usage or a model without bundled pricing. These estimates do not track your
 account balance or included plan allowance.
+
+For Google, `/status` assumes paid standard-tier rates even when your free-tier
+key incurs no charge. Google reports no cache-write count, so Coral prices all
+uncached input for Gemini 4 and Helium at the cache-write rate. This can make
+the estimate a little high.
 
 ## Models larger than VRAM (optional)
 

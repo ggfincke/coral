@@ -6,6 +6,7 @@ import {
   isOllamaCloudModel,
   sortChatModels,
 } from '../../config/model-controls.js'
+import { API_KEY_ENV } from '../../providers/config.js'
 import {
   HOSTED_PROVIDERS,
   parseModelRef,
@@ -44,7 +45,7 @@ export function hostedListingGap(
   if (error !== undefined) return toErrorMessage(error)
   if (!listed.backends[provider])
   {
-    return `No API key is set for ${provider}/ models; set ${provider.toUpperCase()}_API_KEY and restart Coral`
+    return `No API key is set for ${provider}/ models; set ${API_KEY_ENV[provider]} and restart Coral`
   }
   return sortModels(listed.models).some(
     (model) => parseModelRef(model.name).provider === provider
@@ -105,7 +106,7 @@ export function buildModelPickerLines(
       style('muted')(
         notice
           ? 'Fix the problem above, pull an Ollama model, or pass --model.'
-          : 'Pull an Ollama model, set ANTHROPIC_API_KEY or OPENAI_API_KEY, or pass --model.'
+          : 'Pull an Ollama model, set ANTHROPIC_API_KEY, GEMINI_API_KEY, or OPENAI_API_KEY, or pass --model.'
       ),
     ]
       .slice(0, rows)

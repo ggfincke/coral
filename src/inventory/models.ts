@@ -238,6 +238,7 @@ export async function collectModelDetails(
     ollama: false,
     openai: false,
     anthropic: false,
+    google: false,
   }
   if (names.length === 0) return { backends, models: [] }
 

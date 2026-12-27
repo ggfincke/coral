@@ -1,5 +1,5 @@
 // src/providers/hosted-wire.ts
-// sdk-free request and result policy shared by both hosted adapters
+// sdk-free request and result policy shared by the hosted adapters
 
 import {
   InferenceConnectionError,

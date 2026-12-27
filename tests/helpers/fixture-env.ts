@@ -15,6 +15,7 @@ export function isolateFixtureEnv(home: string, env = process.env): () => void
     AGENTS_HOME: undefined,
     ANTHROPIC_API_KEY: undefined,
     ANTHROPIC_AUTH_TOKEN: undefined,
+    GEMINI_API_KEY: undefined,
     OPENAI_API_KEY: undefined,
     OLLAMA_HOST: undefined,
     // prevent secret-tool from contacting a desktop keyring
