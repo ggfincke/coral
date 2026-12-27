@@ -1,10 +1,15 @@
 // tests/scripts/eval/types.ts
 // shared type contract for the model eval harness
 
+import type {
+  CompactionResult,
+  CompactionStop,
+} from '../../../src/agent/state/compaction.js'
 import type { ToolsConfig } from '../../../src/config/tools.js'
 import type {
   OllamaMessage,
   ReliabilityStats,
+  ThinkingMode,
 } from '../../../src/types/inference.js'
 
 // smoke tasks check that the agent works at all; hard tasks rank models. a run
@@ -46,6 +51,8 @@ export interface GradeResult
 // per-run measurements captured around a single agent run
 export interface RunMetrics
 {
+  // mean per-rep share for a task, absent from older reports
+  cacheShare?: number | null
   // onToolResult callbacks fired during the run
   toolCallsExecuted: number
   // onToolResult callbacks whose error arg is defined
@@ -66,6 +73,18 @@ export interface RunMetrics
   firstRoundPromptTokens: number
 }
 
+// why a follow-up request ran within one turn
+export type EvalRequestReason =
+  'answer_only' | 'continuation' | 'window_replan' | 'overflow_retry'
+
+// compaction lifecycle callbacks captured independently during one rep
+export interface RunCompaction
+{
+  starts: number
+  changes: CompactionResult[]
+  stops: CompactionStop[]
+}
+
 // stopped: the run ended before the agent finished, so its work has no verdict
 // (time limit, iteration limit, doom loop, or a one-off error); scores as a miss.
 // ungraded: setup, the grader, the sandbox, or the model server broke
@@ -79,6 +98,10 @@ export interface RunOutcome extends RunMetrics
   detail: string
   // window the Agent planned its last request for; null when it sent none
   contextWindow: number | null
+  // structured reason the rep ended early; null when it completed normally
+  stopKind?: string | null
+  // compaction events observed during the rep; absent in older reports
+  compaction?: RunCompaction
 }
 
 export interface RoundSample
@@ -93,6 +116,19 @@ export interface RoundSample
   promptEvalDurationNs: number | null
   evalDurationNs: number | null
   doneReason: string | null
+  // thinking control requested on this round; absent in older reports
+  requestedThinking?: ThinkingMode
+  // scale used to plan this request before its counts recalibrated the next one
+  promptScale?: number
+  // why this follow-up request ran; absent on ordinary rounds & older reports
+  requestReason?: EvalRequestReason
+  // true when Ollama rejected the think field and omitted it
+  thinkingOmitted?: boolean
+  // prompt tokens served from cache; null when the backend omitted it
+  cachedPromptTokens?: number | null
+  // true when the backend omitted prompt or completion token counts
+  missingPromptTokens?: boolean
+  missingCompletionTokens?: boolean
 }
 
 // passes over the runs that count, w/ a 95% interval on the rate
@@ -132,6 +168,7 @@ export interface ModelReport
   score: PassScore | null
   ungraded: number
   meanCleanliness: number
+  meanCacheShare?: number | null
   meanTokensPerSecond: number
   // median across tasks of each task's median first-round prompt tokens
   firstRoundPromptTokens: number
@@ -168,7 +205,7 @@ export interface RunMetadata
   // workspace holds a JS or TS project
   tools: string[]
   reps: number
-  think: boolean | 'low' | 'medium' | 'high'
+  think: ThinkingMode
   sampling: 'pinned' | 'model'
   maxIterations: number
   timeoutMs: number
@@ -190,7 +227,7 @@ export interface EvalOptions
   reps?: number
   maxIterations?: number
   timeoutMs?: number
-  think?: boolean | 'low' | 'medium' | 'high'
+  think?: ThinkingMode
   // pinned (smoke default) sends temperature 0 and seed = rep index so reps
   // differ only by what changed; model (hard default) keeps Ollama's sampling
   sampling?: 'pinned' | 'model'

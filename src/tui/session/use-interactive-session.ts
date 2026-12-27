@@ -3,15 +3,17 @@
 
 import { isSessionDirectory } from '../../session/resume.js'
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { Agent } from '../../agent/agent.js'
+import { ModelConfigurationError, type Agent } from '../../agent/agent.js'
 import { ProjectWatcher } from '../../agent/watcher.js'
 import { resolveMcpConfig } from '../../config/mcp.js'
+import type { OllamaThinkingLevel } from '../../ollama/metadata.js'
 import { createInferenceClient } from '../../providers/router.js'
 import type { ActiveMcpMode } from '../../mcp/types.js'
 import { SessionPersistenceError } from '../../session/errors.js'
 import { loadSession, renameSession } from '../../session/store.js'
 import type { SessionData, SessionMeta } from '../../session/types.js'
 import { recordReliability } from '../../telemetry/store.js'
+import type { ThinkingMode } from '../../types/inference.js'
 import type { TodoItem } from '../../types/todo.js'
 import type { SessionCostSnapshot } from '../../types/session-cost.js'
 import { toErrorMessage } from '../../utils/errors.js'
@@ -56,6 +58,7 @@ export interface UseInteractiveSessionOptions
   cwd?: string
   host: string
   think: boolean
+  thinking?: OllamaThinkingLevel
   initialYolo: boolean
   initialSession: SessionData | null
   exit: () => void
@@ -90,12 +93,19 @@ export type ModelTransitionResult =
   | { status: 'changed'; persistence: SessionSaveResult }
   | Exclude<LifecycleChangeResult, { status: 'changed' }>
 
+export interface LaunchConfigError
+{
+  generation: number
+  message: string
+}
+
 export interface InteractiveSession
 {
   agent: Agent | null
   activeModel: string
   yolo: boolean
   contextWindow: number
+  launchConfigError: LaunchConfigError | null
   transition: LifecycleTransitionSnapshot | null
   activePrompt: ActivePrompt | null
   sessionLabelId: string | null
@@ -110,6 +120,10 @@ export interface InteractiveSession
     model: string,
     owner?: OperationHandle<Agent>
   ) => Promise<ModelTransitionResult>
+  setThinking: (
+    thinking: ThinkingMode | undefined,
+    owner?: OperationHandle<Agent>
+  ) => Promise<LifecycleChangeResult>
   resumeSession: (id: string, owner?: OperationHandle<Agent>) => boolean
   forkSessionAtTurn: (
     startIndex: number,
@@ -293,6 +307,10 @@ export function useInteractiveSession(
   // one shared transport for every primary Agent this hook builds; the Agent
   // owns it, subagents inherit it, and background titles reuse the same one
   const [inferenceClient] = useState(() => createInferenceClient(options.host))
+  // launch --thinking applies only to the first selected primary Agent
+  const pendingLaunchThinkingRef = useRef<OllamaThinkingLevel | undefined>(
+    options.model || !options.think ? undefined : options.thinking
+  )
   const [initialAgent] = useState(() =>
   {
     if (!options.model) return null
@@ -300,7 +318,7 @@ export function useInteractiveSession(
       model: options.model,
       host: options.host,
       cwd: options.initialSession?.meta.cwd ?? options.cwd,
-      think: options.think,
+      think: options.think ? (options.thinking ?? true) : false,
       mcpMode: activeMcpMode(options.initialYolo),
       mcpConfig,
       restored: options.initialSession,
@@ -316,6 +334,12 @@ export function useInteractiveSession(
   )
   const [yolo, setYolo] = useState(options.initialYolo)
   const [contextWindow, setContextWindow] = useState(0)
+  const [launchConfigError, setLaunchConfigError] =
+    useState<LaunchConfigError | null>(null)
+  const blockedWindowLookupRef = useRef<{
+    agent: Agent
+    generation: number
+  } | null>(null)
   const [transition, setTransition] =
     useState<LifecycleTransitionSnapshot | null>(null)
   const [activePrompt, setActivePrompt] = useState<ActivePrompt | null>(null)
@@ -401,10 +425,31 @@ export function useInteractiveSession(
         {
           if (size > 0 && runtime.isCurrentAgent(target, generation))
           {
+            blockedWindowLookupRef.current = null
             setContextWindow(size)
+            setLaunchConfigError(null)
           }
         })
-        .catch(() => undefined)
+        .catch((error: unknown) =>
+        {
+          if (
+            !(error instanceof ModelConfigurationError) ||
+            !runtime.isCurrentAgent(target, generation)
+          )
+          {
+            return
+          }
+          const blocked = blockedWindowLookupRef.current
+          if (blocked?.agent === target && blocked.generation === generation)
+          {
+            return
+          }
+          blockedWindowLookupRef.current = { agent: target, generation }
+          setLaunchConfigError({
+            generation,
+            message: toErrorMessage(error),
+          })
+        })
     },
     [runtime]
   )
@@ -468,6 +513,8 @@ export function useInteractiveSession(
       setAgent(nextAgent)
       setSessionCost(nextAgent.getSessionCost())
       setActiveModel(nextAgent.getModel())
+      blockedWindowLookupRef.current = null
+      setLaunchConfigError(null)
       setContextWindow(0)
       if (restored) viewRef.current.restoreSession(restored, nextAgent)
       else viewRef.current.resetTokenUsage(nextAgent.getEstimatedTokens())
@@ -484,9 +531,9 @@ export function useInteractiveSession(
     ]
   )
 
-  const switchModel = useCallback(
+  const updateModel = useCallback(
     (
-      nextModel: string,
+      change: { model: string } | { thinking: ThinkingMode | undefined },
       owner?: OperationHandle<Agent>
     ): Promise<ModelTransitionResult> =>
     {
@@ -499,7 +546,12 @@ export function useInteractiveSession(
       const target = runtime.getAgent()
       if (!target || closingRef.current || runtime.isClosing())
         return Promise.resolve({ status: 'stale' })
-      if (target.getModel() === nextModel)
+      if (
+        'model' in change
+          ? target.getModel() === change.model
+          : target.getModelControls().thinking === change.thinking &&
+            target.getFrozenPrefix().contextWindow > 0
+      )
         return Promise.resolve({ status: 'unchanged' })
 
       const transition = runtime.beginTransition('model', owner)
@@ -518,7 +570,18 @@ export function useInteractiveSession(
         if (transition.signal.aborted) return { status: 'aborted' }
         try
         {
-          await target.switchModel(nextModel, transition.signal)
+          if ('model' in change)
+            await target.switchModel(change.model, transition.signal)
+          else
+            await target.configureModel(
+              target.getModel(),
+              {
+                thinking: change.thinking,
+                contextProfile: target.getModelControls().contextProfile,
+                inheritedContextProfile: true,
+              },
+              transition.signal
+            )
         }
         catch (error)
         {
@@ -529,10 +592,13 @@ export function useInteractiveSession(
         {
           return { status: 'stale' }
         }
-        setActiveModel(nextModel)
-        setContextWindow(0)
+        setActiveModel(target.getModel())
+        blockedWindowLookupRef.current = null
+        setLaunchConfigError(null)
+        setContextWindow(target.getFrozenPrefix().contextWindow)
         runtime.markTransitionCommitted(transition)
-        const persistence = persistCurrent()
+        const persistence: SessionSaveResult =
+          'model' in change ? persistCurrent() : { status: 'empty' }
         fetchContextWindow(target)
         return { status: 'changed', persistence }
       })()
@@ -541,15 +607,30 @@ export function useInteractiveSession(
     [fetchContextWindow, persistCurrent, runtime, titleGenerator]
   )
 
-  // every primary Agent built after mount shares one host, think setting, MCP
-  // mode source, MCP config, and inference client
+  const switchModel = useCallback<InteractiveSession['switchModel']>(
+    (model, owner) => updateModel({ model }, owner),
+    [updateModel]
+  )
+  const setThinking = useCallback<InteractiveSession['setThinking']>(
+    (thinking, owner) => updateModel({ thinking }, owner),
+    [updateModel]
+  )
+
+  // every primary Agent built after mount shares one host, think lock, MCP
+  // mode source, MCP config, and inference client; launch thinking is passed
+  // only for the first selected Agent
   const buildAgent = useCallback(
-    (model: string, cwd: string | undefined, restored: SessionData | null) =>
+    (
+      model: string,
+      cwd: string | undefined,
+      restored: SessionData | null,
+      launchThinking?: OllamaThinkingLevel
+    ) =>
       buildPrimaryAgent({
         model,
         host: options.host,
         cwd,
-        think: options.think,
+        think: options.think ? (launchThinking ?? true) : false,
         mcpMode: activeMcpMode(yoloRef.current),
         mcpConfig,
         restored,
@@ -572,11 +653,18 @@ export function useInteractiveSession(
       }
       if (closingRef.current || runtime.isClosing()) return { status: 'stale' }
 
+      const launchThinking = pendingLaunchThinkingRef.current
       const adopted = adoptAgent(
         () =>
-          buildAgent(nextModel, restored?.meta.cwd ?? options.cwd, restored),
+          buildAgent(
+            nextModel,
+            restored?.meta.cwd ?? options.cwd,
+            restored,
+            launchThinking
+          ),
         restored
       )
+      if (adopted) pendingLaunchThinkingRef.current = undefined
       return adopted
         ? { status: 'changed', persistence: { status: 'empty' } }
         : { status: 'busy' }
@@ -634,11 +722,18 @@ export function useInteractiveSession(
     current?.clearHistory()
     current?.clearTodos()
     current?.resetSessionMetrics()
+    blockedWindowLookupRef.current = null
+    setLaunchConfigError(null)
     saveRefusals.forgetRefusals()
     runtime.replaceSession(null)
     viewRef.current.clearSession()
     viewRef.current.resetTokenUsage(current?.getEstimatedTokens() ?? 0)
-  }, [runtime, saveRefusals])
+    if (current)
+    {
+      setContextWindow(current.getFrozenPrefix().contextWindow)
+      fetchContextWindow(current)
+    }
+  }, [fetchContextWindow, runtime, saveRefusals])
 
   const resetTokenUsage = useCallback(() =>
   {
@@ -843,8 +938,19 @@ export function useInteractiveSession(
 
   useEffect(() =>
   {
-    if (agent && contextWindow === 0) fetchContextWindow(agent)
-  }, [agent, contextWindow, fetchContextWindow])
+    const blocked = blockedWindowLookupRef.current
+    if (
+      agent &&
+      contextWindow === 0 &&
+      !(
+        blocked?.agent === agent &&
+        blocked.generation === runtime.getGeneration()
+      )
+    )
+    {
+      fetchContextWindow(agent)
+    }
+  }, [agent, contextWindow, fetchContextWindow, runtime])
 
   useEffect(() =>
   {
@@ -931,8 +1037,18 @@ export function useInteractiveSession(
       }
       // a failed window lookup (offline hosted provider) would otherwise hide
       // the context meter until the Agent changes; each turn retries it
-      if (completion.accepted && contextWindowRef.current === 0)
+      const blocked = blockedWindowLookupRef.current
+      if (
+        completion.accepted &&
+        contextWindowRef.current === 0 &&
+        !(
+          blocked?.agent === handle.agent &&
+          blocked.generation === handle.generation
+        )
+      )
+      {
         fetchContextWindow(handle.agent)
+      }
       return {
         ...completion,
         saveRefused,
@@ -996,6 +1112,7 @@ export function useInteractiveSession(
     activeModel,
     yolo,
     contextWindow,
+    launchConfigError,
     transition,
     activePrompt,
     sessionLabelId: sessionMeta?.id ?? null,
@@ -1003,6 +1120,7 @@ export function useInteractiveSession(
     refreshProjectFiles,
     activateModel,
     switchModel,
+    setThinking,
     resumeSession,
     forkSessionAtTurn,
     saveOperationSession,

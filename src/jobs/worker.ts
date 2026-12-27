@@ -478,6 +478,7 @@ export async function executeJob(
     pendingThinking = ''
   }
   const events: AgentEvents = {
+    onInstructionNotice: (message) => event('notice', message),
     onToken(token)
     {
       response += token

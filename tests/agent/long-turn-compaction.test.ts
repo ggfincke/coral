@@ -67,6 +67,11 @@ async function runLongTurn(summary: () => FakeChunk): Promise<LongTurn>
       if (!request.tools)
       {
         summaryRequests++
+        const summaryText = request.messages
+          .map((message) => message.content)
+          .join('\n')
+        assert.match(summaryText, /real request/)
+        assert.doesNotMatch(summaryText, /Implement the assignment/)
         yield summary()
         return
       }
@@ -77,8 +82,11 @@ async function runLongTurn(summary: () => FakeChunk): Promise<LongTurn>
     },
     { numCtx: CONTEXT_WINDOW }
   )
-  const outcome = await agent.run(REQUEST, makeAgentEvents({ onError()
-  {} }))
+  const outcome = await agent.run(
+    { content: REQUEST, userGoal: 'real request' },
+    makeAgentEvents({ onError()
+    {} })
+  )
   await agent.dispose()
   return { status: outcome.status, requests, summaryRequests }
 }

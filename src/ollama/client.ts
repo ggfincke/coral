@@ -11,6 +11,7 @@ import type {
   ModelRequestMessage,
   OllamaTool,
   OllamaToolCall,
+  ThinkingMode,
 } from '../types/inference.js'
 import {
   InferenceConnectionError,
@@ -89,7 +90,21 @@ const TENSOR_ELEMENT_BYTES: ReadonlyMap<string, number> = new Map([
   ['Q4_K', 144 / 256],
   ['IQ4_NL', 18 / 32],
 ])
-type ThinkSupport = 'unknown' | 'supported' | 'unsupported'
+type ThinkRejectionKind = 'field' | 'value'
+
+class ThinkRejection extends Error
+{
+  constructor(readonly kind: ThinkRejectionKind)
+  {
+    super('Ollama rejected think')
+  }
+}
+
+interface ChatAttempt
+{
+  includeThink: boolean
+  retryIndex: number
+}
 
 export type { OllamaShowMetadata, OllamaThinkingMetadata, RunningModel }
 
@@ -112,7 +127,6 @@ interface OpenedChatStream
 {
   reader: ReadableStreamDefaultReader<Uint8Array>
   firstChunk: Uint8Array | null
-  omitted: boolean
 }
 
 // a misbehaving host must not push megabytes of error text into messages
@@ -129,6 +143,59 @@ const PROMPT_OVERFLOW =
 
 // Ollama's own refusal under shift: false, which names no sizes
 const UNCOUNTED_PROMPT_OVERFLOW = /the prompt is longer than the context length/
+
+// only a specific field or value error justifies replaying a request. a
+// model name containing "think", an unrelated unknown field or an error
+// envelope echoing the request must never trigger fallback
+function checkThinkRejection(raw: string): void
+{
+  let message = raw.trim()
+  if (message.startsWith('{'))
+  {
+    try
+    {
+      const parsed: unknown = JSON.parse(message)
+      if (!isPlainObject(parsed) || typeof parsed.error !== 'string') return
+      message = parsed.error
+    }
+    catch
+    {
+      return
+    }
+  }
+  throwIfPromptOverflow(message)
+  const error = message.slice(0, MAX_ERROR_BODY_CHARS).replace(/["']/g, '')
+  if (
+    /\b(?:invalid|unknown|unsupported|unrecognized) (?:[\w.-]+ )?think(?:ing)? (?:level|value|mode|type|option)\b/i.test(
+      error
+    ) ||
+    /\bthink(?:ing)? (?:level|value|mode|type|option)\b.{0,80}\b(?:invalid|unsupported|not supported|must be|expected|not allowed)\b/i.test(
+      error
+    ) ||
+    /\b(?:invalid|unsupported) (?:value|type)\b.{0,60}\bfor (?:field )?think\b/i.test(
+      error
+    ) ||
+    /\bcannot (?:unmarshal\b.{0,90}\bfield (?:ChatRequest\.)?think\b|validate thinking level\b)/i.test(
+      error
+    ) ||
+    /\bthink(?:ing)? (?:must be|only accepts|only supports|expects)\b/i.test(
+      error
+    )
+  )
+    throw new ThinkRejection('value')
+  if (
+    /\b(?:unknown|unrecognized|unsupported|unexpected) (?:field|parameter|key):? think(?=$|[\s.,:])/i.test(
+      error
+    ) ||
+    /\b(?:does not|doesnt) support thinking(?: mode)?(?:$|[.,!])/i.test(
+      error.trim()
+    ) ||
+    /^(?:think(?:ing)?(?: field| parameter| mode)?) (?:is )?(?:unsupported|not supported)\b/i.test(
+      error.trim()
+    )
+  )
+    throw new ThinkRejection('field')
+}
 
 function throwIfPromptOverflow(message: string): void
 {
@@ -558,7 +625,11 @@ function streamToolCall(value: unknown): OllamaToolCall
 }
 
 // reject protocol failures before Agent consumes partial text or tool calls
-function streamResponse(line: string, baseUrl: string): ChatResponse
+function streamResponse(
+  line: string,
+  baseUrl: string,
+  checkThink: boolean
+): ChatResponse
 {
   let value: unknown
   try
@@ -591,6 +662,7 @@ function streamResponse(line: string, baseUrl: string): ChatResponse
       throw new Error('Invalid Ollama chat stream error response')
     }
     throwIfPromptOverflow(value.error)
+    if (checkThink) checkThinkRejection(value.error)
     throw new Error(
       `Ollama stream error: ${
         value.error
@@ -754,23 +826,18 @@ function scanContextLength(info: Record<string, unknown>): number
 export class OllamaClient
 {
   private baseUrl: string
+  private readonly defaultKeepAlive?: string | number
   private lastModel: string | null = null
-  private thinkSupportByModel = new Map<string, ThinkSupport>()
+  private readonly thinkRejectionsByModel = new Map<
+    string,
+    Set<ThinkingMode> | 'field'
+  >()
   private readonly thinkingDigests = new Map<string, string>()
 
-  constructor(baseUrl = DEFAULT_OLLAMA_HOST)
+  constructor(baseUrl = DEFAULT_OLLAMA_HOST, keepAlive?: string | number)
   {
     this.baseUrl = normalizeOllamaHost(baseUrl)
-  }
-
-  // identify whether the server rejected the think field specifically
-  private shouldRetryWithoutThink(status: number, errorText: string): boolean
-  {
-    if (!THINK_FALLBACK_STATUS.has(status)) return false
-
-    const normalized = errorText.toLowerCase()
-    // retry only when the error clearly references the think field
-    return normalized.includes('think') || normalized.includes('unknown field')
+    this.defaultKeepAlive = keepAlive
   }
 
   // build a /api/chat payload and optionally omit think
@@ -784,7 +851,8 @@ export class OllamaClient
     const body: Record<string, unknown> = {
       model: request.model,
       messages: wireMessages(request.messages),
-      keep_alive: request.keep_alive ?? DEFAULT_KEEP_ALIVE,
+      keep_alive:
+        request.keep_alive ?? this.defaultKeepAlive ?? DEFAULT_KEEP_ALIVE,
       stream: true,
     }
 
@@ -826,16 +894,17 @@ export class OllamaClient
     return body
   }
 
-  // read cached think capability for one model
-  private getThinkSupport(model: string): ThinkSupport
+  // clear cached think rejections whenever an observed model digest changes
+  private observeModelDigest(model: string, rawDigest: unknown): void
   {
-    return this.thinkSupportByModel.get(modelLookupKey(model)) ?? 'unknown'
-  }
-
-  // cache think capability for one model
-  private setThinkSupport(model: string, support: ThinkSupport): void
-  {
-    this.thinkSupportByModel.set(modelLookupKey(model), support)
+    if (typeof rawDigest !== 'string' || !rawDigest.trim()) return
+    const digest = normalizedArtifactDigest(rawDigest) ?? rawDigest.trim()
+    const key = modelLookupKey(model)
+    if (this.thinkingDigests.get(key) !== digest)
+    {
+      this.thinkRejectionsByModel.delete(key)
+    }
+    this.thinkingDigests.set(key, digest)
   }
 
   // post a chat body and translate dropped-socket failures into an actionable error
@@ -1004,22 +1073,17 @@ export class OllamaClient
   // failures before byte 1 while preserving independent think fallback
   private async openChatStream(
     request: ChatRequest,
+    attempt: ChatAttempt,
     signal?: AbortSignal
   ): Promise<OpenedChatStream | null>
   {
-    const thinkSupport = this.getThinkSupport(request.model)
-    let includeThink =
-      request.think !== undefined && thinkSupport !== 'unsupported'
-    let fellBackWithoutThink = false
-    let retryIndex = 0
-
     while (true)
     {
       let res: Response
       try
       {
         res = await this.chatFetch(
-          this.buildChatBody(request, includeThink),
+          this.buildChatBody(request, attempt.includeThink),
           signal
         )
       }
@@ -1027,11 +1091,14 @@ export class OllamaClient
       {
         if (
           !signal?.aborted &&
-          retryIndex < CHAT_RETRY_DELAYS_MS.length &&
+          attempt.retryIndex < CHAT_RETRY_DELAYS_MS.length &&
           isTransientConnectionError(err)
         )
         {
-          await waitForRetry(CHAT_RETRY_DELAYS_MS[retryIndex++]!, signal)
+          await waitForRetry(
+            CHAT_RETRY_DELAYS_MS[attempt.retryIndex++]!,
+            signal
+          )
           continue
         }
         throw err
@@ -1042,14 +1109,11 @@ export class OllamaClient
         const errorBody = await readErrorBody(res, signal)
         const contentType = res.headers.get('content-type')
         if (
-          includeThink &&
-          this.shouldRetryWithoutThink(res.status, errorBody)
+          attempt.includeThink &&
+          THINK_FALLBACK_STATUS.has(res.status) &&
+          !isHtmlBody(errorBody, contentType)
         )
-        {
-          includeThink = false
-          fellBackWithoutThink = true
-          continue
-        }
+          checkThinkRejection(errorBody)
         throwApiError(res.status, errorBody, contentType)
       }
 
@@ -1061,36 +1125,20 @@ export class OllamaClient
       {
         if (
           !signal?.aborted &&
-          retryIndex < CHAT_RETRY_DELAYS_MS.length &&
+          attempt.retryIndex < CHAT_RETRY_DELAYS_MS.length &&
           isTransientConnectionError(readResult.error)
         )
         {
-          await waitForRetry(CHAT_RETRY_DELAYS_MS[retryIndex++]!, signal)
+          await waitForRetry(
+            CHAT_RETRY_DELAYS_MS[attempt.retryIndex++]!,
+            signal
+          )
           continue
         }
         throw midStreamConnectionError(this.baseUrl, readResult.error)
       }
 
-      if (readResult.chunk)
-      {
-        if (fellBackWithoutThink)
-        {
-          // cache unsupported only after the retry without think actually succeeds
-          this.setThinkSupport(request.model, 'unsupported')
-        }
-        else if (includeThink)
-        {
-          this.setThinkSupport(request.model, 'supported')
-        }
-      }
-
-      return {
-        reader,
-        firstChunk: readResult.chunk,
-        omitted:
-          request.think !== undefined &&
-          this.getThinkSupport(request.model) === 'unsupported',
-      }
+      return { reader, firstChunk: readResult.chunk }
     }
   }
 
@@ -1340,10 +1388,7 @@ export class OllamaClient
           : ({ ...entry, name } as unknown as Model)
       if (typeof model.digest === 'string' && model.digest.length > 0)
       {
-        const key = modelLookupKey(name)
-        if (this.thinkingDigests.get(key) !== model.digest)
-          this.thinkSupportByModel.delete(key)
-        this.thinkingDigests.set(key, model.digest)
+        this.observeModelDigest(name, model.digest)
       }
       models.push(model)
     }
@@ -1354,7 +1399,15 @@ export class OllamaClient
   async listRunning(signal?: AbortSignal): Promise<RunningModel[]>
   {
     const data = await this.jsonRequest<unknown>('/api/ps', { signal })
-    return parseRunningModels(data)
+    const running = parseRunningModels(data)
+    for (const model of running)
+    {
+      if (model.name && model.digest)
+      {
+        this.observeModelDigest(model.name, model.digest)
+      }
+    }
+    return running
   }
 
   // resolve a display label to Ollama's immutable local manifest digest
@@ -1459,13 +1512,64 @@ export class OllamaClient
     return embeddings
   }
 
-  // stream chat completions via NDJSON
+  // a rejection can arrive as HTTP or in the first NDJSON record. neither a
+  // broken fallback nor a response from an old digest should teach the cache
   async *chatStream(
     request: ChatRequest,
     signal?: AbortSignal
   ): AsyncGenerator<ChatResponse>
   {
-    const opened = await this.openChatStream(request, signal).catch(
+    const key = modelLookupKey(request.model)
+    const digest = this.thinkingDigests.get(key)
+    const rejected = this.thinkRejectionsByModel.get(key)
+    const { think } = request
+    const attempt: ChatAttempt = {
+      includeThink:
+        think !== undefined && rejected !== 'field' && !rejected?.has(think),
+      retryIndex: 0,
+    }
+    let rejection: ThinkRejectionKind | undefined
+    while (!signal?.aborted)
+    {
+      try
+      {
+        for await (const chunk of this.chatAttempt(request, attempt, signal))
+        {
+          if (chunk.done && think !== undefined && !attempt.includeThink)
+          {
+            if (rejection && digest === this.thinkingDigests.get(key))
+            {
+              const previous = this.thinkRejectionsByModel.get(key)
+              this.thinkRejectionsByModel.set(
+                key,
+                rejection === 'field' || previous === 'field'
+                  ? 'field'
+                  : (previous ?? new Set<ThinkingMode>()).add(think)
+              )
+            }
+            yield { ...chunk, thinkingOmitted: true }
+          }
+          else yield chunk
+        }
+        return
+      }
+      catch (error)
+      {
+        if (!(error instanceof ThinkRejection) || !attempt.includeThink)
+          throw error
+        rejection = error.kind
+        attempt.includeThink = false
+      }
+    }
+  }
+
+  private async *chatAttempt(
+    request: ChatRequest,
+    attempt: ChatAttempt,
+    signal?: AbortSignal
+  ): AsyncGenerator<ChatResponse>
+  {
+    const opened = await this.openChatStream(request, attempt, signal).catch(
       (error: unknown) =>
       {
         throw withModelHint(error, request.model, this.baseUrl)
@@ -1473,7 +1577,8 @@ export class OllamaClient
     )
     if (!opened) return
 
-    const { reader, firstChunk, omitted } = opened
+    const { reader, firstChunk } = opened
+    let firstRecord = true
     const decoder = new TextDecoder()
     // pieces of the unfinished line, joined once when its newline arrives
     const pending: string[] = []
@@ -1537,7 +1642,13 @@ export class OllamaClient
           const line = lines[index]!
           if (line.trim())
           {
-            const chunk = streamResponse(line, this.baseUrl)
+            if (line.length > MAX_STREAM_LINE_CHARS) throwLineTooLong()
+            const chunk = streamResponse(
+              line,
+              this.baseUrl,
+              firstRecord && attempt.includeThink
+            )
+            firstRecord = false
             if (chunk.done)
             {
               completed = true
@@ -1545,9 +1656,7 @@ export class OllamaClient
                 tail.length > 0 ||
                 lines.slice(index + 1).some((rest) => rest.length > 0)
             }
-            yield omitted && chunk.done
-              ? { ...chunk, thinkingOmitted: true }
-              : chunk
+            yield chunk
             if (chunk.done) return
           }
         }
@@ -1560,11 +1669,14 @@ export class OllamaClient
         const final = pending.join('') + decoder.decode()
         if (final.trim())
         {
-          const chunk = streamResponse(final, this.baseUrl)
+          if (final.length > MAX_STREAM_LINE_CHARS) throwLineTooLong()
+          const chunk = streamResponse(
+            final,
+            this.baseUrl,
+            firstRecord && attempt.includeThink
+          )
           if (chunk.done) completed = true
-          yield omitted && chunk.done
-            ? { ...chunk, thinkingOmitted: true }
-            : chunk
+          yield chunk
           if (chunk.done) return
         }
         if (!signal?.aborted)

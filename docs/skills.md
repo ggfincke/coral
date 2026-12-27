@@ -6,14 +6,22 @@ auto-executes files under `scripts/`.
 
 ## Prompt and loading
 
-Coral reads standing rules from `AGENTS_HOME/AGENTS.md` (default
-`~/.agents/AGENTS.md`) through a 32 KiB file limit. Hosted models (`anthropic/`
-and `openai/` refs) get the standing rules as loaded, plus a skill catalog of up
-to 6 KiB. For Ollama models, standing rules and the discovered skill catalog
-(`name` and bounded `description`) share a prompt allowance of one eighth of the
+Coral reads personal standing rules from `AGENTS_HOME/AGENTS.md` (default
+`~/.agents/AGENTS.md`). In the TUI, `coral exec`, ACP and durable tasks,
+Ollama uses `AGENTS_HOME/AGENTS.local.md` in place of that file when available.
+If the local file is missing, Coral silently uses `AGENTS.md`. If it is blank
+or unreadable, Coral falls back to `AGENTS.md`. Warnings appear in the TUI
+and `/status`, on exec stderr, in ACP updates or in the job's event log.
+This choice leaves project instructions and skill lookup
+unchanged. Each personal instruction file has a 32 KiB read limit.
+
+Hosted models (`anthropic/` and `openai/` refs) always use `AGENTS.md` as
+loaded, plus a skill catalog of up to 6 KiB. For Ollama models, standing rules
+and the discovered skill catalog (`name` and bounded `description`) share a
+prompt allowance of one eighth of the
 context window, between 4 KiB and 10 KiB. While skills are available, standing
 rules take at most half of it (and never more than 4 KiB); the catalog gets the
-rest, up to 6 KiB. When your `AGENTS.md` is cut, the TUI and `/status` say how
+rest, up to 6 KiB. When the selected file is cut, the TUI and `/status` say how
 much was loaded. Catalog entries from project roots are marked `(project)` so
 the model can tell repository-supplied packages from personal ones. Personal
 skills come first. A catalog that does not fit ends with an omitted-count line,

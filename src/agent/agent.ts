@@ -15,6 +15,7 @@ import {
   type OllamaToolCall,
   type ProviderState,
   type ReliabilityStats,
+  type ThinkingMode,
 } from '../types/inference.js'
 import { PromptOverflowError } from '../types/inference.js'
 import { allTools, builtInCatalog, subagentTools } from '../tools/registry.js'
@@ -202,6 +203,7 @@ import {
   type AgentRunOutcome,
   type ContextCap,
   type SamplingOverrides,
+  type TokenUsage,
 } from './contracts.js'
 
 // how far past the window a prompt refused w/o a count is taken to be
@@ -372,9 +374,8 @@ export class Agent
   private baseUrl?: string
   private cwd: string
   private permissions: ToolPermissions
-  private thinkMode: boolean | 'low' | 'medium' | 'high'
-  private readonly initialThinking: Agent['thinkMode']
-  private thinkingOverride?: Agent['thinkMode']
+  private readonly thinkingLocked: boolean
+  private thinkingOverride?: ThinkingMode
   private effectiveProfile?: ContextProfile
   private contextProfile?: ContextProfile
   private thinkingChoices: readonly string[] = []
@@ -452,8 +453,11 @@ export class Agent
   private readonly mcpScope: McpToolScope
   // the MCP notices already reported, so each set is told once
   private lastMcpNotices = ''
+  private lastInstructionNotice: string | null = null
   private readonly skills: SkillIndex
-  private readonly userInstructions: string
+  private readonly userInstructions: NonNullable<
+    AgentOptions['userInstructions']
+  >
   private readonly projectContext: boolean
   private readonly promptMode: Pick<
     AgentOptions,
@@ -476,9 +480,11 @@ export class Agent
     this.maxPromptTokens =
       options.maxPromptTokens ??
       resolveContextConfig(this.contextCwd).maxPromptTokens
+    this.thinkingLocked = options.think === false
+    if (typeof options.think === 'string') this.thinkingOverride = options.think
     this.requestPlanner = new RequestPlanner(
       this.maxPromptTokens,
-      options.think !== false
+      this.thinkMode !== false
     )
     const transport = options.inferenceClient ?? createInferenceClient(baseUrl)
     this.sessionCosts =
@@ -492,7 +498,6 @@ export class Agent
       transport instanceof SessionInferenceClient
         ? transport
         : new SessionInferenceClient(transport, this.sessionCosts)
-    this.initialThinking = this.thinkMode = options.think ?? true
     this.effort = options.effort
     this.sampling = options.sampling
     this.skills = options.skills ?? EMPTY_SKILL_INDEX
@@ -614,7 +619,7 @@ export class Agent
   // each delegation pays its own cold prefill
   private createReadOnlySubagent(gitContext: boolean): Agent
   {
-    return new Agent(this.model, this.baseUrl, this.cwd, {
+    const child = new Agent(this.model, this.baseUrl, this.cwd, {
       inferenceClient: this.client,
       // the parent's policy decides, not a config file edited since it started
       permissions: this.permissions,
@@ -639,6 +644,9 @@ export class Agent
         ? undefined
         : { buildGitContext: async () => null },
     })
+    // the parent already validated the level against this model's metadata
+    child.thinkingChoices = this.thinkingChoices
+    return child
   }
 
   // size injected project files for a window, or skip them for a bare prompt
@@ -835,7 +843,13 @@ export class Agent
     const { notices } = captureProjectContext(this.cwd, {
       maxTotalChars: this.projectContextBudget(this.contextWindowSize),
     })
-    const personal = personalInstructionsNotice({
+    const personal = this.personalNotice()
+    return personal ? [...notices, personal] : notices
+  }
+
+  private personalNotice(): string | null
+  {
+    return personalInstructionsNotice({
       userInstructions: this.userInstructions,
       model: this.model,
       skills: this.toolCatalog.has('skill') ? this.skills : undefined,
@@ -843,7 +857,6 @@ export class Agent
         this.effectiveContextWindow
       ),
     })
-    return personal ? [...notices, personal] : notices
   }
 
   private dynamicToolTokenBudget(): number
@@ -1093,6 +1106,7 @@ export class Agent
   {
     signal?.throwIfAborted()
     this.lifecycleAbort.signal.throwIfAborted()
+    if (nextModel === this.model) return
     this.contextResolutionAbort?.abort()
     await this.contextWindowPromise?.catch(() => undefined)
     signal?.throwIfAborted()
@@ -1127,7 +1141,6 @@ export class Agent
     this.profileChoices = []
     this.nativeWindow = undefined
     this.thinkingOverride = this.contextProfile = undefined
-    this.thinkMode = this.initialThinking
     this.maxPromptTokens = maxPromptTokens
     this.requestPlanner = new RequestPlanner(
       maxPromptTokens,
@@ -1140,6 +1153,9 @@ export class Agent
     this.contextCap = undefined
     this.lastAcceptedRequestBudget = undefined
     this.setPromptScale(1)
+    this.compactor.setPromptLimit(
+      this.promptLimitFor(this.effectiveContextWindow)
+    )
     this.lowestPromptScale = undefined
 
     // rebuild the system prompt with the new model name
@@ -1154,6 +1170,7 @@ export class Agent
   clearHistory(): number
   {
     this.assertNoAcceptedTurn('clear history')
+    this.resetThinking()
     this.turnContext.clearFileObservations()
     // the next turn rewrites the whole prefix, so refresh the root listing
     this.rootSummary = undefined
@@ -1420,6 +1437,7 @@ export class Agent
 
   resetSessionMetrics(): void
   {
+    this.resetThinking()
     this.foldCurrentReliability(this.model)
     this.reliabilityStats = makeReliabilityStats()
     this.sessionCosts.reset()
@@ -1427,6 +1445,33 @@ export class Agent
     this.fileNotices.clear()
     this.resetTokenUsage()
     this.state.resetCompactionMetrics()
+  }
+
+  private get thinkMode(): ThinkingMode
+  {
+    return this.thinkingOverride ?? !this.thinkingLocked
+  }
+
+  private resetThinking(): void
+  {
+    if (this.thinkingOverride === undefined) return
+    const needsResize = this.thinkingOverride === false && !this.thinkingLocked
+    this.thinkingOverride = undefined
+    this.lastAcceptedRequestBudget = undefined
+    if (!needsResize) return
+
+    // the reserve can change which measured profiles fit. keep the requested
+    // profile & let the next window lookup apply the usual fallback rules
+    this.modelChoices++
+    this.contextWindowSize = 0
+    this.contextCap = undefined
+    this.effectiveProfile = undefined
+    this.profileChoices = []
+    this.requestPlanner = new RequestPlanner(this.maxPromptTokens)
+    this.requestPlanner.setPromptScale(this.promptScale)
+    this.compactor.setPromptLimit(
+      this.promptLimitFor(this.effectiveContextWindow)
+    )
   }
 
   getCompactionCount(): number
@@ -1494,7 +1539,14 @@ export class Agent
   {
     signal?.throwIfAborted()
     this.lifecycleAbort.signal.throwIfAborted()
-    if (this.contextWindowSize > 0) return this.contextWindowSize
+    // hosted evals historically pass low/medium/high through think. xhigh
+    // on a hosted model belongs to effort instead
+    if (this.isHostedModel() && this.thinkMode === 'xhigh')
+      throw new ModelConfigurationError(
+        'Unsupported thinking value for this model'
+      )
+    if (this.contextWindowSize > 0 && !this.needsThinkingValidation())
+      return this.contextWindowSize
 
     // share one request and clear the memo after failure so the next call retries
     if (!this.contextWindowPromise)
@@ -1521,13 +1573,16 @@ export class Agent
     const callerSignal = signal
       ? AbortSignal.any([signal, this.lifecycleAbort.signal])
       : this.lifecycleAbort.signal
-    return raceAbort(this.contextWindowPromise, callerSignal)
+    const window = await raceAbort(this.contextWindowPromise, callerSignal)
+    // a reset can invalidate a newer choice while an older lookup is pending
+    return window || this.fetchContextWindow(signal)
   }
 
   getModelControls()
   {
     return {
       ...(this.effortLevels && { effortLevels: this.effortLevels }),
+      ...(this.thinkingLocked && { thinkingLocked: true as const }),
       thinking: this.thinkingOverride,
       contextProfile: this.contextProfile,
       ...(this.effectiveProfile
@@ -1539,10 +1594,30 @@ export class Agent
     }
   }
 
+  private needsThinkingValidation(): boolean
+  {
+    return (
+      typeof this.thinkMode === 'string' &&
+      !this.isHostedModel() &&
+      !this.thinkingChoices.includes(this.thinkMode)
+    )
+  }
+
+  private validateThinking(
+    value: ThinkingMode | undefined,
+    choices: readonly string[]
+  ): void
+  {
+    if (value !== undefined && !choices.includes(String(value)))
+      throw new ModelConfigurationError(
+        'Unsupported thinking value for this model'
+      )
+  }
+
   async configureModel(
     model: string,
     selection: {
-      thinking?: Agent['thinkMode']
+      thinking?: ThinkingMode
       contextProfile?: ContextProfile
       inheritedContextProfile?: boolean
       canCompact?: boolean
@@ -1552,6 +1627,28 @@ export class Agent
   ): Promise<void>
   {
     this.assertNoAcceptedTurn('configure model')
+    signal.throwIfAborted()
+    this.lifecycleAbort.signal.throwIfAborted()
+    if (this.thinkingLocked && selection.thinking)
+      throw new ModelConfigurationError(
+        'Thinking cannot be enabled because Coral was started with --no-think'
+      )
+    if (
+      selection.thinking !== undefined &&
+      parseModelRef(model).provider !== 'ollama'
+    )
+      throw new ModelConfigurationError(
+        'Unsupported thinking value for this model'
+      )
+    if (
+      model === this.model &&
+      this.contextWindowSize > 0 &&
+      selection.thinking === this.thinkingOverride &&
+      selection.contextProfile === this.contextProfile &&
+      selection.effort === undefined &&
+      !this.needsThinkingValidation()
+    )
+      return
     await this.resolveContextWindow(signal, { model, ...selection })
   }
 
@@ -1559,7 +1656,7 @@ export class Agent
     signal?: AbortSignal,
     change?: {
       model: string
-      thinking?: Agent['thinkMode']
+      thinking?: ThinkingMode
       contextProfile?: ContextProfile
       inheritedContextProfile?: boolean
       canCompact?: boolean
@@ -1571,10 +1668,20 @@ export class Agent
     const choices = this.modelChoices
     const requestedModel = change?.model ?? original
     const changingModel = requestedModel !== original
+    // a caller can pin numCtx without inheriting a parent's validated level
+    if (!change && this.contextWindowSize > 0)
+    {
+      const info = await this.client.showModel(original, signal)
+      signal?.throwIfAborted()
+      if (this.model === original && this.modelChoices === choices)
+      {
+        const values = info.thinkingValues ?? []
+        this.thinkingChoices = values
+        this.validateThinking(this.thinkingOverride, values)
+      }
+      return this.contextWindowSize
+    }
     let profile = change ? change.contextProfile : this.contextProfile
-    const mode = change
-      ? (change.thinking ?? this.initialThinking)
-      : this.thinkMode
     let metadata: ModelInfo | undefined
     // keep the listing local sizing already fetches so search_code can be
     // gated on it w/o a second /api/tags request
@@ -1627,18 +1734,17 @@ export class Agent
         : new Error(`Could not read the limits of ${requestedModel}`)
 
     const thinkingChoices: readonly string[] = metadata?.thinkingValues ?? []
+    const override = change ? change.thinking : this.thinkingOverride
+    // an invalid launch level should still let /think show the available choices
+    if (!change) this.thinkingChoices = thinkingChoices
+    if (parseModelRef(requestedModel).provider === 'ollama')
+      this.validateThinking(override, thinkingChoices)
+    const mode = override ?? !this.thinkingLocked
     const profileChoices: readonly ContextProfile[] = resolved
       ? effectiveProfiles(resolved, mode !== false).map(
           (entry) => entry.profile
         )
       : []
-    if (
-      change?.thinking !== undefined &&
-      !thinkingChoices.includes(String(change.thinking))
-    )
-      throw new ModelConfigurationError(
-        'Unsupported thinking value for this model'
-      )
     if (
       change?.effort &&
       !hostedEffortChoices(
@@ -1732,7 +1838,6 @@ export class Agent
     }
     this.embeddingModelMissing = missing
     this.toolCatalog = catalog
-    this.thinkMode = mode
     this.thinkingChoices = thinkingChoices
     this.profileChoices = profileChoices
     this.contextProfile = profile
@@ -2348,6 +2453,9 @@ export class Agent
         : {
             content: input.content,
             displayContent: input.displayContent,
+            ...(input.userGoal !== undefined
+              ? { userGoal: input.userGoal }
+              : {}),
             attachmentPaths: input.attachmentPaths
               ? Object.freeze([...input.attachmentPaths])
               : undefined,
@@ -2364,7 +2472,8 @@ export class Agent
     })
     const anchor = this.state.acceptUserMessage(
       semanticInput.content,
-      displayContent
+      displayContent,
+      semanticInput.userGoal
     )
     this.acceptedTurn = { handle, anchor, running: false }
     return handle
@@ -2531,6 +2640,13 @@ export class Agent
         await this.initializeMcp(events, signal)
         signal.throwIfAborted()
         this.fitSystemPromptToBudget(runAnchor)
+        if (events.onInstructionNotice)
+        {
+          const notice = this.personalNotice()
+          if (notice && notice !== this.lastInstructionNotice)
+            events.onInstructionNotice(notice)
+          this.lastInstructionNotice = notice
+        }
         attachmentBudgetChars = this.attachmentBudgetChars(
           runAnchor,
           userMessage
@@ -2548,11 +2664,12 @@ export class Agent
         {
           return finish()
         }
-        // the model never saw a prompt that cannot fit, & keeping it would make
-        // the next message compact the real conversation away
+        // a rejected launch setting or a prompt that cannot fit must not
+        // leave an unsent request in the next turn's history
         if (
-          err instanceof RequestBudgetError &&
-          err.code === 'fixed_cost_overflow'
+          err instanceof ModelConfigurationError ||
+          (err instanceof RequestBudgetError &&
+            err.code === 'fixed_cost_overflow')
         )
         {
           this.state.discardActiveUserMessage(runAnchor)
@@ -2595,6 +2712,7 @@ export class Agent
       let lengthRetried = false
       // one round w/o thinking after thinking spent the whole output cap
       let answerOnlyRound = false
+      let requestReason: TokenUsage['requestReason']
       // a refused or window-cut request is replanned once before it fails
       let overflowRetried = false
       // refusals since the last request the server accepted
@@ -2895,7 +3013,9 @@ export class Agent
           // capture the accepted plan right before inference so rejected attempts
           // cannot overwrite it
           this.lastAcceptedRequestBudget = requestBudget
-          const replyLimit = replyTokenLimit(requestBudget, this.promptScale)
+          const promptScale = this.promptScale
+          const requestedThinking = answerOnlyRound ? false : this.thinkMode
+          const replyLimit = replyTokenLimit(requestBudget, promptScale)
           const dispatchStartedAt = performance.now()
           let firstTokenMs: number | undefined
           let firstThinkingMs: number | undefined
@@ -2905,7 +3025,7 @@ export class Agent
               model: this.model,
               messages: requestMessages,
               tools: [...this.toolCatalog.ollamaTools],
-              think: answerOnlyRound ? false : this.thinkMode,
+              think: requestedThinking,
               effort: this.effort,
               num_ctx: this.contextWindowSize || undefined,
               num_predict: replyLimit,
@@ -2990,6 +3110,9 @@ export class Agent
               })
               events.onUsage?.({
                 doneReason,
+                requestedThinking,
+                promptScale,
+                ...(requestReason ? { requestReason } : {}),
                 promptTokens,
                 completionTokens,
                 totalPromptTokens: this.tokenUsage.promptTokens,
@@ -3048,6 +3171,7 @@ export class Agent
             refusals++
             // a counted size is exact, so it is worth one retry only
             overflowRetried = err.promptTokens !== undefined
+            requestReason = 'overflow_retry'
             continue
           }
 
@@ -3086,6 +3210,7 @@ export class Agent
 
         refusals = 0
         answerOnlyRound = false
+        requestReason = undefined
         if (doneReason === 'context_length')
         {
           savePartial(piece)
@@ -3103,6 +3228,7 @@ export class Agent
           {
             overflowRetried = true
             answerOnlyRound = cutReply.pending
+            requestReason = 'window_replan'
             continue
           }
 
@@ -3119,6 +3245,7 @@ export class Agent
           {
             lengthRetried = true
             answerOnlyRound = true
+            requestReason = 'answer_only'
             continue
           }
 
@@ -3143,6 +3270,7 @@ export class Agent
           )
           {
             answerOnlyRound = true
+            requestReason = 'continuation'
             // the continuation is a new request, so it gets its own replan
             overflowRetried = false
             continue

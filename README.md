@@ -82,13 +82,18 @@ ollama pull nomic-embed-text
 | `-m`, `--model <model>` | Use an Ollama model, or `anthropic/<id>` / `openai/<id>`, without opening the picker |
 | `--host <url>`          | Set the Ollama host; defaults to `http://localhost:11434`                            |
 | `-C, --cwd <path>`      | Use a workspace; with `--resume`, restrict selection to that workspace               |
-| `--no-think`            | Disable streamed reasoning requests                                                  |
+| `--thinking <level>`    | Request an Ollama thinking level in the TUI or `coral exec`                          |
+| `--no-think`            | Lock reasoning requests off for this launch, including ACP                           |
 | `--yolo`                | Auto-approve gated calls; denies stay blocked; use exact pre-trusted MCP `yoloTools` |
 | `--resume`              | Resume the most recent usable session                                                |
 | `--session <id>`        | Resume an exact session ID or a unique start of one                                  |
 | `--sessions`            | List saved sessions and exit                                                         |
 | `--theme <name>`        | Select a color theme; `/theme` lists available names                                 |
 | `-h`, `--help`          | Show CLI help                                                                        |
+
+Use `coral models --details <model>` to see which levels the model offers
+(`low`, `medium`, `high`, `xhigh`). The [launch level](docs/cli.md#ollama-thinking)
+applies only to the first model and conflicts with `--no-think`.
 
 ## Headless execution
 
@@ -275,7 +280,8 @@ measurements show a dash. `/status` includes the session ID and message count.
 | `/queue [pause\|resume\|edit <id>\|remove <id>\|clear]`                    | List or manage queued messages                                          |
 | `/clear` (`/reset`)                                                        | Clear conversation history and the transcript                           |
 | `/compact`                                                                 | Summarize older conversation history to free context                    |
-| `/status`                                                                  | Show model, session, token, context, permission, and Git branch info    |
+| `/status`                                                                  | Show model, thinking, session, tokens, context, permissions, Git branch |
+| `/think [auto\|value]`                                                     | Show or change the current Ollama model's thinking mode                 |
 | `/mcp`                                                                     | Show MCP config, launch, server, and available-tool status              |
 | `/skills`                                                                  | Show skill winners, rejected name collisions, and skipped packages      |
 | `/model [name]`                                                            | Open the model picker or switch to a named installed model              |
@@ -478,6 +484,10 @@ replaces it. Run `coral calibrate` to measure one. The
 resolved window remains stable for the session so Ollama does not reload the
 runner between turns.
 
+To keep an idle Ollama chat model loaded longer, set
+[`ollama.keepAlive`](docs/configuration.md#ollama-keep-alive) in `~/.coral.json`.
+The default is `10m`.
+
 Configuration is pinned to the lifetime of its owner rather than live-reloaded:
 permissions and verification resolve when an Agent is created, MCP config when
 the interactive application starts, context when the active model session
@@ -650,6 +660,8 @@ By default Coral stores:
 
 Personal skills live under `AGENTS_HOME/skills` (default
 `~/.agents/skills`), with standing instructions in `AGENTS_HOME/AGENTS.md`.
+For Ollama, an optional [`AGENTS_HOME/AGENTS.local.md`](docs/skills.md#prompt-and-loading)
+replaces those instructions.
 Those user-owned paths are not relocated by `CORAL_HOME`.
 
 `CORAL_HOME` relocates every path in this table. The separate read-only user

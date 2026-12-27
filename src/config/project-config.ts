@@ -11,6 +11,16 @@ import { isPlainObject, positiveInteger } from '../utils/guards.js'
 const MAX_CONFIG_BYTES = 1_048_576
 const HOSTED_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max'])
 
+const DURATION_UNIT_SECONDS: ReadonlyMap<string, number> = new Map([
+  ['s', 1],
+  ['m', 60],
+  ['h', 3_600],
+])
+
+// Ollama parses durations as signed 64-bit nanoseconds, so a longer one would
+// fail every request that carries it
+const MAX_DURATION_SECONDS = Number((2n ** 63n - 1n) / 10n ** 9n)
+
 interface SharedCoralConfig
 {
   permissions?: unknown
@@ -278,6 +288,21 @@ export function loadUserConfig(): UserCoralConfig
     result.skills = { localAllowlist: [...config.skills.localAllowlist] }
   }
   return result
+}
+
+// how long Ollama keeps a model loaded, from ~/.coral.json ollama.keepAlive
+// only so a cloned repo cannot hold GPU memory; unset or unusable is undefined
+export function resolveOllamaKeepAlive(): string | undefined
+{
+  const raw = loadUserConfig().ollama
+  const value = isPlainObject(raw) ? raw.keepAlive : undefined
+  if (typeof value !== 'string') return undefined
+  const [, digits, unit] = /^(\d+)([smh])$/.exec(value.trim()) ?? []
+  const count = Number(digits)
+  const seconds = count * (DURATION_UNIT_SECONDS.get(unit ?? '') ?? NaN)
+  return seconds > 0 && seconds <= MAX_DURATION_SECONDS
+    ? `${count}${unit}`
+    : undefined
 }
 
 // load the project-level .coral.json file

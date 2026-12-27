@@ -233,6 +233,7 @@ export async function runInteractiveCli(
       initialPrompt: opts.prompt,
       host: opts.host,
       think: opts.think ?? true,
+      thinking: opts.thinking,
       yolo: opts.yolo ?? false,
       resumeSessionId,
     },

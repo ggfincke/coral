@@ -11,6 +11,7 @@ import { AgentTodoState } from '../../agent/state/todos.js'
 import { SessionCostTracker } from '../../agent/session-cost.js'
 import type { McpConfigResolution } from '../../config/mcp.js'
 import type { McpMode } from '../../mcp/types.js'
+import { parseModelRef } from '../../providers/model-ref.js'
 import {
   createSession,
   derivedSessionTitle,
@@ -25,7 +26,7 @@ import {
   type SessionMetaHint,
 } from '../../session/types.js'
 import { discoverSkills, loadUserInstructions } from '../../skills/discover.js'
-import type { OllamaMessage } from '../../types/inference.js'
+import type { OllamaMessage, ThinkingMode } from '../../types/inference.js'
 import { syntheticKindOf } from '../../types/synthetic-messages.js'
 import { findUserTurnStarts, type UndoTurn } from '../../types/undo.js'
 import { toErrorMessage } from '../../utils/errors.js'
@@ -43,7 +44,7 @@ export interface PrimaryAgentOptions
   model: string
   host: string
   cwd?: string
-  think: boolean
+  think: ThinkingMode
   mcpMode: McpMode
   mcpConfig: McpConfigResolution
   restored?: SessionData | null
@@ -68,6 +69,12 @@ export function resolveStartupSession(
 
 export function buildPrimaryAgent(options: PrimaryAgentOptions): Agent
 {
+  // the picker may supply the model after CLI argument validation
+  if (
+    typeof options.think === 'string' &&
+    parseModelRef(options.model).provider !== 'ollama'
+  )
+    throw new Error('--thinking requires an Ollama model')
   // interactive launch always threads a concrete cwd; the Agent keeps its own
   // ambient fallback when none is given, matching pre-skills behavior
   const agentsHome = agentsHomePath()

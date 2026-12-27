@@ -145,6 +145,8 @@ export interface OllamaTool
   }
 }
 
+export type ThinkingMode = boolean | 'low' | 'medium' | 'high' | 'xhigh'
+
 // reasoning depth accepted by hosted providers
 export type HostedEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max'
 
@@ -153,7 +155,7 @@ export interface ChatRequest
   model: string
   messages: ModelRequestMessage[]
   tools?: OllamaTool[]
-  think?: boolean | 'low' | 'medium' | 'high'
+  think?: ThinkingMode
   // session override for the configured hosted effort; local transports ignore it
   effort?: HostedEffort
   keep_alive?: string | number

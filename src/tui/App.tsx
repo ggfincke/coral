@@ -12,6 +12,8 @@ import {
 import { Box, Static, Text, useApp, useStdout } from 'ink'
 import type { OutputBlock } from './transcript/types.js'
 import type { Agent } from '../agent/agent.js'
+import type { OllamaThinkingLevel } from '../ollama/metadata.js'
+import { parseModelRef } from '../providers/model-ref.js'
 import { clamp } from '../utils/clamp.js'
 import { buildModelPickerLines } from './model/model-picker.js'
 import { buildWelcomeLines } from './shell/welcome.js'
@@ -161,6 +163,7 @@ export interface AppProps
   initialPrompt?: string
   host: string
   think: boolean
+  thinking?: OllamaThinkingLevel
   yolo: boolean
   resumeSessionId?: string
 }
@@ -239,6 +242,7 @@ export default function App({
   model,
   host,
   think,
+  thinking,
   yolo: initialYolo,
   resumeSessionId,
   cwd,
@@ -436,6 +440,7 @@ export default function App({
     model,
     host,
     think,
+    thinking,
     initialYolo,
     cwd,
     initialSession: resumeSession,
@@ -449,6 +454,7 @@ export default function App({
     activeModel,
     yolo,
     contextWindow,
+    launchConfigError,
     transition: sessionTransition,
     activePrompt,
     sessionLabelId,
@@ -456,6 +462,7 @@ export default function App({
     refreshProjectFiles,
     activateModel,
     switchModel,
+    setThinking,
     resumeSession: resumeSessionById,
     forkSessionAtTurn,
     saveOperationSession,
@@ -642,19 +649,20 @@ export default function App({
 
   const currentCwd = agent?.getCwd() ?? cwd ?? getCwd()
 
-  // say once per working dir and transcript which settings were ignored & which
-  // instruction files were cut or not loaded (/resume, /clear, /undo, and
+  // report ignored config once per cwd & transcript, & instruction fallback or
+  // truncation once per profile and window (/resume, /clear, /undo, and
   // compaction replace the transcript); /status repeats the files
-  const noticeKeys = useRef({ config: '', context: '' })
+  const noticeKeys = useRef({ config: '', context: '', lastContextText: '' })
   useEffect(() =>
   {
     if (!agent) return
-    const key = `${transcriptEpoch}:${currentCwd}`
+    const configKey = `${transcriptEpoch}:${currentCwd}`
     const shown = noticeKeys.current
     const notices: string[] = []
-    if (shown.config !== key)
+    if (shown.config !== configKey)
     {
-      shown.config = key
+      shown.config = configKey
+      shown.lastContextText = ''
       notices.push(...coralConfigIssues(currentCwd).map(sanitizeUntrustedText))
       for (const issue of [
         ...keybindingConfig.errors,
@@ -664,15 +672,30 @@ export default function App({
         notices.push(`Keybinding config: ${sanitizeUntrustedText(issue)}`)
       }
     }
-    // how much of a file fits depends on the window
-    if (contextWindow > 0 && shown.context !== key)
+    // how much of a file fits depends on the window, & personal instructions
+    // switch between local (AGENTS.local.md) and hosted (AGENTS.md) profiles
+    const instructionProfile =
+      parseModelRef(agent.getModel()).provider === 'ollama' ? 'local' : 'hosted'
+    const contextKey = `${configKey}:${instructionProfile}:${contextWindow}`
+    if (contextWindow > 0 && shown.context !== contextKey)
     {
-      shown.context = key
-      notices.push(...agent.getProjectContextNotices())
+      shown.context = contextKey
+      const contextNotices = agent.getProjectContextNotices()
+      const contextText = contextNotices.join('\n')
+      if (contextText && contextText !== shown.lastContextText)
+      {
+        shown.lastContextText = contextText
+        notices.push(...contextNotices)
+      }
+      else if (!contextText)
+      {
+        shown.lastContextText = ''
+      }
     }
     if (notices.length === 0) return
     setOutput((previous) => [...previous, systemBlock(notices.join('\n'))])
   }, [
+    activeModel,
     agent,
     contextWindow,
     currentCwd,
@@ -680,6 +703,25 @@ export default function App({
     setOutput,
     transcriptEpoch,
   ])
+
+  // surface an unsupported launch --thinking before inference so /think auto
+  // can recover without waiting for a failed turn
+  const shownLaunchErrorRef = useRef('')
+  useEffect(() =>
+  {
+    if (!launchConfigError) return
+    const key = `${launchConfigError.generation}:${launchConfigError.message}`
+    if (shownLaunchErrorRef.current === key) return
+    shownLaunchErrorRef.current = key
+    const detail = sanitizeUntrustedText(launchConfigError.message)
+    const suffix = detail.includes('/think')
+      ? ''
+      : `${detail.endsWith('.') ? '' : '.'} Use /think auto to reset to the model default.`
+    setOutput((previous) => [
+      ...previous,
+      { type: 'error', content: `${detail}${suffix}` },
+    ])
+  }, [launchConfigError, setOutput])
 
   // the measurement is read only once the window resolves; one line per launch
   // is enough, since /status keeps the reason
@@ -1902,6 +1944,8 @@ export default function App({
             },
             switchModel: (nextModel) =>
               switchModel(nextModel, commandOperation),
+            setThinking: (nextThinking) =>
+              setThinking(nextThinking, commandOperation),
             setYolo: (nextYolo) =>
               setPermissionMode(nextYolo, commandOperation),
             exitApp: () =>
@@ -2012,6 +2056,7 @@ export default function App({
       setOutput,
       setRawMode,
       setSessionPickerOpen,
+      setThinking,
       setVimMode,
       shutdown,
       switchModel,

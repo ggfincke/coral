@@ -1,7 +1,7 @@
 // tests/scripts/eval/report.ts
 // renders an EvalReport as plain aligned text or pretty JSON
 
-import { median } from './harness.js'
+import { median, passScore } from './harness.js'
 import { TASKS } from './tasks.js'
 import type {
   EvalReport,
@@ -10,9 +10,70 @@ import type {
   RoundSample,
   RunMetadata,
   RunOutcome,
+  RunVerdict,
   TaskResult,
   TaskSet,
 } from './types.js'
+
+// a report read back from disk. reports from before run metadata have none, &
+// the first ones w/ metadata do not name their set
+export type SavedReport = Omit<EvalReport, 'metadata'> & {
+  metadata?: Omit<RunMetadata, 'set'> & { set?: TaskSet }
+}
+
+// per-run & per-task verdicts written before outcomes & scores replaced them
+type SavedRun = Partial<RunOutcome> & {
+  passed?: boolean
+  aborted?: boolean
+  errored?: boolean
+}
+type SavedTask = Omit<TaskResult, 'runs'> & {
+  passes?: number
+  runs?: SavedRun[]
+}
+
+function savedVerdict({ passed, aborted, errored }: SavedRun): RunVerdict
+{
+  if (passed) return 'passed'
+  return aborted || errored ? 'stopped' : 'failed'
+}
+
+function upgradeTask(task: SavedTask): TaskResult
+{
+  const runs = (task.runs ?? []).map((run) => ({
+    ...run,
+    rounds: run.rounds ?? [],
+    outcome: run.outcome ?? savedVerdict(run),
+  })) as RunOutcome[]
+  return {
+    ...task,
+    runs,
+    score:
+      task.passes === undefined
+        ? (task.score ?? null)
+        : passScore(task.passes, task.reps),
+    stopped:
+      task.stopped ?? runs.filter((run) => run.outcome === 'stopped').length,
+    ungraded: task.ungraded ?? 0,
+  }
+}
+
+// fill in what an older report lacks so it renders; compare never uses this
+export function upgradeSavedReport(report: SavedReport): SavedReport
+{
+  const models = report.models.map((model) =>
+  {
+    const results = model.results.map(upgradeTask)
+    const total = (key: 'passes' | 'scored') =>
+      results.reduce((sum, task) => sum + (task.score?.[key] ?? 0), 0)
+    return {
+      ...model,
+      results,
+      score: model.score ?? passScore(total('passes'), total('scored')),
+    }
+  })
+  return { ...report, models, complete: report.complete ?? true }
+}
 
 // format a 0..1 rate as a right-padded percent string
 function pct(rate: number): string
@@ -47,7 +108,7 @@ export function scoreVerdict(
 }
 
 // one line naming the Coral build a report measured
-export function formatRevision({ coral }: RunMetadata): string
+export function formatRevision({ coral }: Pick<RunMetadata, 'coral'>): string
 {
   const diff = coral.diff ? ` + changes ${coral.diff.slice(0, 8)}` : ''
   return `${coral.revision.slice(0, 10)}${diff}`
@@ -80,22 +141,31 @@ function followUpFirstRounds(run: RunOutcome): RoundSample[]
   )
 }
 
-// median of one per-rep figure, skipping ungraded reps, which every figure
-// leaves out, & reps that could not report it
+// ungraded reps say nothing about the model, so every figure leaves them out
+function gradedRuns(task: TaskResult): RunOutcome[]
+{
+  return task.runs.filter((run) => run.outcome !== 'ungraded')
+}
+
+function gradedRounds(task: TaskResult): RoundSample[]
+{
+  return gradedRuns(task).flatMap((run) => run.rounds ?? [])
+}
+
+// median of one per-rep figure, skipping reps that could not report it
 function medianAcrossReps(
   task: TaskResult,
   figure: (run: RunOutcome) => number | null
 ): number | null
 {
-  const values = task.runs
-    .filter((run) => run.outcome !== 'ungraded')
+  const values = gradedRuns(task)
     .map(figure)
     .filter((value) => value !== null)
   return values.length === 0 ? null : median(values)
 }
 
 // median across reps of total prompt-eval time. prompt_eval_count is the full
-// prompt even on a cache hit, so time is the only signal that tracks misses
+// prompt even on a cache hit, so time tracks misses w/o any cached counts
 export function taskPromptEvalMs(task: TaskResult): number | null
 {
   return medianAcrossReps(task, (run) => promptEvalMs(run.rounds ?? []))
@@ -106,6 +176,225 @@ export function taskPromptEvalMs(task: TaskResult): number | null
 export function taskFollowUpPrefillMs(task: TaskResult): number | null
 {
   return medianAcrossReps(task, (run) => promptEvalMs(followUpFirstRounds(run)))
+}
+
+// a count the server left out was summed as 0, so totals built on it are wrong
+export function lacksCounts(
+  tasks: TaskResult[],
+  field: 'missingPromptTokens' | 'missingCompletionTokens'
+): boolean
+{
+  return tasks.some((task) => gradedRounds(task).some((round) => round[field]))
+}
+
+export function lacksFirstRoundCount(tasks: TaskResult[]): boolean
+{
+  return tasks.some((task) =>
+    gradedRuns(task).some((run) => run.rounds?.[0]?.missingPromptTokens)
+  )
+}
+
+interface CacheUse
+{
+  cachedTokens: number
+  promptTokens: number
+  // rounds that reported both counts, out of all of them
+  covered: number
+  rounds: number
+}
+
+// add up rounds rather than the run totals, which include summary requests
+function cacheUse(task: TaskResult): CacheUse
+{
+  const rounds = gradedRounds(task)
+  const use = {
+    cachedTokens: 0,
+    promptTokens: 0,
+    covered: 0,
+    rounds: rounds.length,
+  }
+  for (const round of rounds)
+  {
+    if (typeof round.cachedPromptTokens !== 'number') continue
+    if (round.missingPromptTokens) continue
+    use.cachedTokens += round.cachedPromptTokens
+    use.promptTokens += round.promptTokens
+    use.covered++
+  }
+  return use
+}
+
+// mean of the reps' cached shares; null unless every round reported its counts
+export function taskCacheShare(task: TaskResult): number | null
+{
+  return task.metrics.cacheShare ?? null
+}
+
+function describeCache(task: TaskResult): string
+{
+  const { cachedTokens, promptTokens, covered, rounds } = cacheUse(task)
+  if (covered === 0) return 'unavailable'
+  const share = taskCacheShare(task)
+  if (share !== null)
+  {
+    return `mean ${pct(share)} (${cachedTokens} of ${promptTokens} prompt tok, ${rounds} rounds)`
+  }
+  const idle = gradedRuns(task).filter((run) => run.rounds.length === 0).length
+  return (
+    `share unavailable, ${cachedTokens} tok cached on ${covered}/${rounds} rounds` +
+    (idle > 0 ? `, ${idle} reps w/o a round` : '')
+  )
+}
+
+const REQUEST_REASONS: Record<
+  NonNullable<RoundSample['requestReason']>,
+  string
+> = {
+  answer_only: 'reply-limit retry',
+  continuation: 'continuation',
+  window_replan: 'window replan',
+  overflow_retry: 'overflow retry',
+}
+
+// count each value in first-seen order, such as `high 10, false 2`
+function tally(values: unknown[]): string
+{
+  const counts = new Map<string, number>()
+  for (const value of values.map(String))
+  {
+    counts.set(value, (counts.get(value) ?? 0) + 1)
+  }
+  return counts.size === 0
+    ? 'none'
+    : [...counts].map(([value, count]) => `${value} ${count}`).join(', ')
+}
+
+// keep a figure that was never recorded apart from one that is zero
+function withCoverage(
+  text: string,
+  known: number,
+  total: number,
+  unit: string
+): string
+{
+  if (known === 0) return 'unavailable'
+  return known === total ? text : `${text} (partial, ${known}/${total} ${unit})`
+}
+
+// a round w/ none of these fields predates them, so a missing request reason
+// there does not mean an ordinary request
+function recordsRequest(round: RoundSample): boolean
+{
+  return [
+    round.requestedThinking,
+    round.promptScale,
+    round.requestReason,
+    round.cachedPromptTokens,
+  ].some((value) => value !== undefined)
+}
+
+function describeThinking(rounds: RoundSample[]): string
+{
+  const requested = rounds.flatMap(({ requestedThinking }) =>
+    requestedThinking === undefined ? [] : [requestedThinking]
+  )
+  const omitted = rounds.filter((round) => round.thinkingOmitted).length
+  const text = withCoverage(
+    tally(requested),
+    requested.length,
+    rounds.length,
+    'rounds'
+  )
+  return `requested ${text}; omitted on ${withCoverage(
+    `${omitted}`,
+    rounds.filter(recordsRequest).length,
+    rounds.length,
+    'rounds'
+  )}`
+}
+
+function describeScale(rounds: RoundSample[]): string
+{
+  const scales = rounds.flatMap(({ promptScale }) =>
+    promptScale === undefined ? [] : [promptScale]
+  )
+  const low = Math.min(...scales).toFixed(2)
+  const high = Math.max(...scales).toFixed(2)
+  return withCoverage(
+    low === high ? low : `${low}-${high}`,
+    scales.length,
+    rounds.length,
+    'rounds'
+  )
+}
+
+function describeRetries(rounds: RoundSample[]): string
+{
+  const reasons = rounds.flatMap(({ requestReason }) =>
+    requestReason ? [REQUEST_REASONS[requestReason] ?? requestReason] : []
+  )
+  return withCoverage(
+    tally(reasons),
+    rounds.filter(recordsRequest).length,
+    rounds.length,
+    'rounds'
+  )
+}
+
+// starts, changes, & stops do not pair up: pruning changes history w/o a start
+// or a stop, & one operation can make several changes
+function describeCompaction(runs: RunOutcome[]): string
+{
+  const known = runs.flatMap(({ compaction }) => compaction ?? [])
+  const starts = known.reduce((sum, { starts }) => sum + starts, 0)
+  const changes = known.flatMap(({ changes }) => changes.map((c) => c.type))
+  const stops = known.flatMap(({ stops }) => stops.map((s) => s.status))
+  return withCoverage(
+    `starts ${starts}; changes ${tally(changes)}; stops ${tally(stops)}`,
+    known.length,
+    runs.length,
+    'reps'
+  )
+}
+
+function describeStops(runs: RunOutcome[]): string
+{
+  const known = runs.filter((run) => run.stopKind !== undefined)
+  return withCoverage(
+    tally(known.flatMap(({ stopKind }) => stopKind ?? [])),
+    known.length,
+    runs.length,
+    'reps'
+  )
+}
+
+export type EvidenceTopic =
+  'cache' | 'thinking' | 'scale' | 'retries' | 'compaction' | 'stopped by'
+
+// what a task's requests did, totalled over its graded reps, as short text.
+// stop kinds cover every rep, since a dead server leaves its rep ungraded
+export function taskEvidence(task: TaskResult): Record<EvidenceTopic, string>
+{
+  const rounds = gradedRounds(task)
+  return {
+    cache: describeCache(task),
+    thinking: describeThinking(rounds),
+    scale: describeScale(rounds),
+    retries: describeRetries(rounds),
+    compaction: describeCompaction(gradedRuns(task)),
+    'stopped by': describeStops(task.runs),
+  }
+}
+
+// true when any rep recorded evidence; older reports have none to show
+export function hasEvidence(task: TaskResult): boolean
+{
+  return task.runs.some(
+    (run) =>
+      run.compaction !== undefined ||
+      run.stopKind !== undefined ||
+      (run.rounds ?? []).some(recordsRequest)
+  )
 }
 
 // pad a string to width on the right (left-align)
@@ -143,7 +432,12 @@ function formatTaskLine(task: TaskResult, idWidth: number): string
     `  ${padRight(task.taskId, idWidth)}`,
     padLeft(score ? `${score.passes}/${score.scored}` : 'n/a', 7),
     padLeft(pct(task.metrics.cleanlinessRate), 6),
-    padLeft(tps(task.metrics.tokensPerSecond), 8),
+    padLeft(
+      lacksCounts([task], 'missingCompletionTokens')
+        ? 'n/a'
+        : tps(task.metrics.tokensPerSecond),
+      8
+    ),
     padLeft(secs(task.metrics.wallMs), 6),
     padLeft(prefillSecs(taskPromptEvalMs(task)), 7),
     padRight(status, 8),
@@ -159,10 +453,48 @@ function formatTaskLine(task: TaskResult, idWidth: number): string
   return `${cols.join('  ')}  ${notes.join('  ')}`
 }
 
-// per-model block: summary line then one line per task
+function formatEvidence(task: TaskResult): string[]
+{
+  if (!hasEvidence(task)) return ['    run evidence unavailable']
+  return Object.entries(taskEvidence(task)).map(
+    ([topic, text]) => `    ${topic}: ${text}`
+  )
+}
+
+function formatRound(
+  sample: RoundSample,
+  rep: number,
+  multiTurn: boolean
+): string
+{
+  const duration = (ns: number | null) =>
+    ns === null ? 'unavailable' : `${(ns / 1e6).toFixed(1)}ms`
+  const count = (tokens: number, missing?: boolean) =>
+    missing ? 'unavailable' : `${tokens}`
+  const { cachedPromptTokens, requestedThinking, promptScale, requestReason } =
+    sample
+  const turn = multiTurn ? `, turn ${sample.turn ?? 1}` : ''
+  return [
+    `    rep ${rep} round ${sample.round}${turn}: prompt ${count(sample.promptTokens, sample.missingPromptTokens)}`,
+    `decode ${count(sample.completionTokens, sample.missingCompletionTokens)}`,
+    `context ~${sample.contextTokens}`,
+    `prompt time ${duration(sample.promptEvalDurationNs)}`,
+    `decode time ${duration(sample.evalDurationNs)}`,
+    `reason ${sample.doneReason ?? 'unavailable'}`,
+    ...(cachedPromptTokens === undefined
+      ? []
+      : [`cached ${cachedPromptTokens ?? 'unavailable'}`]),
+    ...(requestedThinking === undefined ? [] : [`think ${requestedThinking}`]),
+    ...(sample.thinkingOmitted ? ['thinking omitted'] : []),
+    ...(promptScale === undefined ? [] : [`scale ${promptScale.toFixed(2)}`]),
+    ...(requestReason ? [REQUEST_REASONS[requestReason] ?? requestReason] : []),
+  ].join(', ')
+}
+
+// per-model block: summary line, then each task w/ its evidence & rounds
 function formatModelBlock(
   model: ModelReport,
-  set: TaskSet,
+  set: TaskSet | undefined,
   pinned: boolean
 ): string
 {
@@ -170,27 +502,31 @@ function formatModelBlock(
     (max, t) => Math.max(max, t.taskId.length),
     0
   )
+  const lacksDecode = lacksCounts(model.results, 'missingCompletionTokens')
+  // the first saved reports did not record this figure
+  const recorded = model.firstRoundPromptTokens as number | undefined
+  const firstRound =
+    recorded === undefined || lacksFirstRoundCount(model.results)
+      ? 'n/a'
+      : `${recorded.toFixed(0)} tok`
+  const cache = model.meanCacheShare
 
   const summary =
     `${model.model}  ` +
-    `${SCORE_LABELS[set]} ${formatScore(model.score, pinned)}  ` +
+    `${set ? SCORE_LABELS[set] : 'pass rate'} ${formatScore(model.score, pinned)}  ` +
     `cleanliness ${pct(model.meanCleanliness)}  ` +
-    `tok/s ${tps(model.meanTokensPerSecond)}  ` +
-    `first-round ${model.firstRoundPromptTokens.toFixed(0)} tok  ` +
+    `tok/s ${lacksDecode ? 'n/a' : tps(model.meanTokensPerSecond)}  ` +
+    `first-round ${firstRound}  ` +
+    `cache ${typeof cache === 'number' ? pct(cache) : 'n/a'}  ` +
     `window ${model.contextWindow ?? 'unknown'}`
 
   const lines = model.results.flatMap((task) => [
     formatTaskLine(task, idWidth),
+    ...formatEvidence(task),
     ...task.runs.flatMap((run, rep) =>
     {
       const multiTurn = run.rounds.some((sample) => (sample.turn ?? 1) > 1)
-      return run.rounds.map((sample) =>
-      {
-        const duration = (ns: number | null) =>
-          ns === null ? 'unavailable' : `${(ns / 1e6).toFixed(1)}ms`
-        const turn = multiTurn ? `, turn ${sample.turn ?? 1}` : ''
-        return `    rep ${rep + 1} round ${sample.round}${turn}: prompt ${sample.promptTokens}, decode ${sample.completionTokens}, context ~${sample.contextTokens}, prompt time ${duration(sample.promptEvalDurationNs)}, decode time ${duration(sample.evalDurationNs)}, reason ${sample.doneReason ?? 'unavailable'}`
-      })
+      return run.rounds.map((sample) => formatRound(sample, rep + 1, multiTurn))
     }),
   ])
 
@@ -198,7 +534,7 @@ function formatModelBlock(
 }
 
 // say how much an incomplete report is missing
-function incompleteNote(report: EvalReport): string[]
+function incompleteNote(report: SavedReport): string[]
 {
   if (report.complete) return []
   const tasks = report.models.flatMap((model) => model.results)
@@ -280,11 +616,12 @@ function formatRanking(report: EvalReport): string[]
   ]
 }
 
-function formatMetadata(metadata: RunMetadata): string
+function formatMetadata(metadata: SavedReport['metadata']): string
 {
+  if (!metadata) return 'Coral eval: run metadata unavailable'
   return [
     `Coral eval: ${formatRevision(metadata)}`,
-    `${metadata.set} set`,
+    ...(metadata.set ? [`${metadata.set} set`] : []),
     `Ollama ${metadata.ollamaVersion} (${metadata.server})`,
     `reps ${metadata.reps}`,
     `think ${metadata.think}`,
@@ -293,18 +630,22 @@ function formatMetadata(metadata: RunMetadata): string
 }
 
 // human-readable report: header, a block per model, then their order
-export function formatReport(report: EvalReport): string
+export function formatReport(report: SavedReport): string
 {
-  const { set, sampling } = report.metadata
-  const pinned = sampling === 'pinned'
+  const { metadata } = report
+  const set = metadata?.set
+  // unknown sampling cannot promise independent reps, so it gets no range
+  const pinned = metadata?.sampling !== 'model'
   return [
-    formatMetadata(report.metadata),
+    formatMetadata(metadata),
     ...incompleteNote(report),
     '',
     ...interleave(
       report.models.map((model) => formatModelBlock(model, set, pinned))
     ),
-    ...(set === 'hard' ? formatRanking(report) : []),
+    ...(metadata && set === 'hard'
+      ? formatRanking({ ...report, metadata: { ...metadata, set } })
+      : []),
   ].join('\n')
 }
 

@@ -19,6 +19,8 @@ export interface TurnInput
 {
   content: string
   displayContent?: string
+  // original ACP request for in-turn summaries only
+  userGoal?: string
   attachmentPaths?: readonly string[]
 }
 

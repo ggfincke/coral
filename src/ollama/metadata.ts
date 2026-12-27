@@ -9,7 +9,12 @@ import { matchesModelName, normalizedArtifactDigest } from './model-name.js'
 const DEFAULT_PS_TIMEOUT_MS = 2_000
 
 // named thinking levels Coral can transmit on ChatRequest.think
-export const OLLAMA_THINKING_LEVELS = ['low', 'medium', 'high'] as const
+export const OLLAMA_THINKING_LEVELS = [
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+] as const
 
 export type OllamaThinkingLevel = (typeof OLLAMA_THINKING_LEVELS)[number]
 
@@ -57,6 +62,7 @@ export function parseThinkingOption(
   if (value === false) return 'false'
   if (typeof value !== 'string') return undefined
   const normalized = value.trim().toLowerCase()
+  if (normalized === 'off') return 'false'
   if (normalized === 'true' || normalized === 'false') return normalized
   return THINKING_LEVEL_SET.has(normalized)
     ? (normalized as OllamaThinkingLevel)

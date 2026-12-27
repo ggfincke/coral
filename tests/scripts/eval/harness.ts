@@ -7,11 +7,19 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import {
   Agent,
+  ModelConfigurationError,
   type AgentEvents,
   type TokenUsage,
 } from '../../../src/agent/agent.js'
 import type { AgentRunOutcome } from '../../../src/agent/contracts.js'
+import { RequestBudgetError } from '../../../src/agent/request/budget.js'
 import { defaultToolPermissions } from '../../../src/config/permissions.js'
+import {
+  isOllamaMissingModelError,
+  OllamaModelIdentityError,
+} from '../../../src/ollama/errors.js'
+import { MissingKeyError } from '../../../src/providers/config.js'
+import { RejectedKeyError } from '../../../src/providers/hosted-wire.js'
 import { createInferenceClient } from '../../../src/providers/router.js'
 import { allTools } from '../../../src/tools/registry.js'
 import type { Tool } from '../../../src/tools/tool.js'
@@ -39,6 +47,7 @@ import type {
   EvalTask,
   ModelReport,
   PassScore,
+  RunCompaction,
   RunMetrics,
   RunOutcome,
   RunVerdict,
@@ -50,6 +59,8 @@ import type {
 const DEFAULT_MAX_ITERATIONS = 15
 // a dead server fails at once; a healthy one may have to load a large model
 const SERVER_PROBE_TIMEOUT_MS = 120_000
+// pin Ollama residency for eval agents & probes regardless of user settings
+const EVAL_KEEP_ALIVE = '10m'
 
 // a ranking needs reps that differ, which temperature 0 does not give
 const SET_DEFAULTS = {
@@ -79,25 +90,33 @@ type EvalAgent = Pick<
 interface RunRepDependencies
 {
   createAgent?: () => EvalAgent
+  probeChatServer?: (
+    model: string,
+    settings: EvalSettings,
+    contextWindow: number | null
+  ) => Promise<boolean>
 }
 
 interface StopResult
 {
+  kind: string
   reason: string
-  // true for runtime/server errors; false for timeouts, caps, & doom loops
-  failed: boolean
+  // true only when a live chat probe should separate a dead server from a miss
+  probe: boolean
+  // true for invalid setup/config rejections that are ungraded without probing
+  invalidSetup: boolean
 }
 
 // what driving the agent produced, before any grading
 interface AgentRun
 {
   // why the run ended early; null when every turn completed
-  stop: string | null
-  failed: boolean
+  stop: StopResult | null
   messages: OllamaMessage[]
   contextWindow: number | null
   metrics: RunMetrics
   rounds: RoundSample[]
+  compaction: RunCompaction
 }
 
 function evalToolsForSet(set: TaskSet): readonly Tool[]
@@ -167,6 +186,39 @@ function extractFinalText(
   return ''
 }
 
+// setup & configuration rejections say nothing about the model & skip chat probes
+function isInvalidSetupError(err: unknown): boolean
+{
+  return (
+    err instanceof ModelConfigurationError ||
+    err instanceof MissingKeyError ||
+    err instanceof RejectedKeyError ||
+    err instanceof OllamaModelIdentityError ||
+    isOllamaMissingModelError(err)
+  )
+}
+
+function stopForError(err: unknown): StopResult
+{
+  const message = toErrorMessage(err)
+  if (isInvalidSetupError(err))
+  {
+    return {
+      kind: 'invalid_setup',
+      reason: `invalid setup: ${message}`,
+      probe: false,
+      invalidSetup: true,
+    }
+  }
+  return {
+    kind: 'run_failed',
+    reason: `run failed: ${message}`,
+    // local history/tool-round budget overflows are not server crashes
+    probe: !(err instanceof RequestBudgetError),
+    invalidSetup: false,
+  }
+}
+
 // map a settled turn's status to why it stopped; null only for completed.
 // a status added later fails typecheck here & stops the rep at runtime
 function stopForOutcome(outcome: AgentRunOutcome): StopResult | null
@@ -176,22 +228,75 @@ function stopForOutcome(outcome: AgentRunOutcome): StopResult | null
     case 'completed':
       return null
     case 'iteration_limit':
-      return { reason: 'iteration limit reached', failed: false }
+      return {
+        kind: 'iteration_limit',
+        reason: 'iteration limit reached',
+        probe: false,
+        invalidSetup: false,
+      }
     case 'doom_loop_stopped':
-      return { reason: 'doom loop stopped', failed: false }
-    case 'stopped':
+      return {
+        kind: 'doom_loop_stopped',
+        reason: 'doom loop stopped',
+        probe: false,
+        invalidSetup: false,
+      }
     case 'cancelled':
-      return { reason: 'aborted', failed: false }
+      return {
+        kind: 'cancelled',
+        reason: 'cancelled',
+        probe: false,
+        invalidSetup: false,
+      }
+    case 'stopped':
+      return {
+        kind: 'stopped',
+        reason: 'stopped',
+        probe: false,
+        invalidSetup: false,
+      }
     case 'failed':
-      return { reason: `run failed: ${outcome.error.message}`, failed: true }
+      if (outcome.reason === 'length_limit')
+      {
+        return {
+          kind: 'length_limit',
+          reason: `length limit reached: ${outcome.error.message}`,
+          probe: false,
+          invalidSetup: false,
+        }
+      }
+      return stopForError(outcome.error)
     default:
     {
       const unknown: never = outcome
       return {
+        kind: 'unknown',
         reason: `unknown run status ${String((unknown as { status?: unknown }).status)}`,
-        failed: false,
+        probe: false,
+        invalidSetup: false,
       }
     }
+  }
+}
+
+function emptyCompaction(): RunCompaction
+{
+  return { starts: 0, changes: [], stops: [] }
+}
+
+function redactCompaction(
+  compaction: RunCompaction,
+  host: string
+): RunCompaction
+{
+  return {
+    starts: compaction.starts,
+    changes: compaction.changes.map((change) => ({ ...change })),
+    stops: compaction.stops.map((stop) =>
+      stop.status === 'failed'
+        ? { status: 'failed', error: redact(stop.error, host) }
+        : { status: stop.status }
+    ),
   }
 }
 
@@ -202,10 +307,12 @@ interface RunTally
   toolErrors: number
   turn: number
   rounds: RoundSample[]
+  compaction: RunCompaction
   lastUsage?: TokenUsage
 }
 
-// collect only the callbacks needed for the eval metrics
+// collect only the callbacks needed for the eval metrics; never record thought
+// or message text
 function evalEvents(tally: RunTally, set: TaskSet): AgentEvents
 {
   const ignore = () =>
@@ -238,7 +345,38 @@ function evalEvents(tally: RunTally, set: TaskSet): AgentEvents
         promptEvalDurationNs: usage.promptEvalDurationNs ?? null,
         evalDurationNs: usage.evalDurationNs ?? null,
         doneReason: usage.doneReason ?? null,
+        cachedPromptTokens: usage.cachedPromptTokens ?? null,
+        ...(usage.requestedThinking !== undefined
+          ? { requestedThinking: usage.requestedThinking }
+          : {}),
+        ...(usage.promptScale !== undefined
+          ? { promptScale: usage.promptScale }
+          : {}),
+        ...(usage.requestReason !== undefined
+          ? { requestReason: usage.requestReason }
+          : {}),
+        ...(usage.thinkingOmitted !== undefined
+          ? { thinkingOmitted: usage.thinkingOmitted }
+          : {}),
+        ...(usage.missingPromptTokens !== undefined
+          ? { missingPromptTokens: usage.missingPromptTokens }
+          : {}),
+        ...(usage.missingCompletionTokens !== undefined
+          ? { missingCompletionTokens: usage.missingCompletionTokens }
+          : {}),
       })
+    },
+    onCompactionStart: () =>
+    {
+      tally.compaction.starts++
+    },
+    onCompaction: (result) =>
+    {
+      tally.compaction.changes.push({ ...result })
+    },
+    onCompactionStop: (stop) =>
+    {
+      tally.compaction.stops.push({ ...stop })
     },
   }
 }
@@ -261,6 +399,16 @@ async function runTurns(
   {
     for (const prompt of [task.prompt, ...(task.followUps ?? [])])
     {
+      if (controller.signal.aborted)
+      {
+        stop = {
+          kind: 'timeout',
+          reason: `time limit reached (${timeoutMs / 1000}s)`,
+          probe: false,
+          invalidSetup: false,
+        }
+        break
+      }
       stop = stopForOutcome(await agent.run(prompt, events, controller.signal))
       if (stop) break
       tally.turn++
@@ -268,7 +416,7 @@ async function runTurns(
   }
   catch (err)
   {
-    stop = { reason: `run failed: ${toErrorMessage(err)}`, failed: true }
+    stop = stopForError(err)
   }
   finally
   {
@@ -278,8 +426,10 @@ async function runTurns(
   if (stop && controller.signal.aborted)
   {
     return {
+      kind: 'timeout',
       reason: `time limit reached (${timeoutMs / 1000}s)`,
-      failed: false,
+      probe: false,
+      invalidSetup: false,
     }
   }
   return stop
@@ -292,19 +442,25 @@ async function driveAgent(
   timeoutMs: number
 ): Promise<AgentRun>
 {
-  const tally: RunTally = { toolCalls: 0, toolErrors: 0, turn: 1, rounds: [] }
+  const tally: RunTally = {
+    toolCalls: 0,
+    toolErrors: 0,
+    turn: 1,
+    rounds: [],
+    compaction: emptyCompaction(),
+  }
   const startMs = Date.now()
   const stop = await runTurns(agent, task, timeoutMs, tally)
   const wallMs = Date.now() - startMs
 
   const reliability = agent.getReliabilityStats()
-  const { toolCalls, toolErrors, rounds, lastUsage } = tally
+  const { toolCalls, toolErrors, rounds, compaction, lastUsage } = tally
   return {
-    stop: stop?.reason ?? null,
-    failed: stop?.failed ?? false,
+    stop,
     messages: agent.getMessages(),
     contextWindow: agent.getLastRequestBudget()?.contextWindow ?? null,
     rounds,
+    compaction,
     metrics: {
       toolCallsExecuted: toolCalls,
       toolErrors,
@@ -327,10 +483,10 @@ function emptyRun(): AgentRun
 {
   return {
     stop: null,
-    failed: false,
     messages: [],
     contextWindow: null,
     rounds: [],
+    compaction: emptyCompaction(),
     metrics: {
       toolCallsExecuted: 0,
       toolErrors: 0,
@@ -353,7 +509,9 @@ async function probeChatServer(
   contextWindow: number | null
 ): Promise<boolean>
 {
-  const client = createInferenceClient(settings.host)
+  const client = createInferenceClient(settings.host, {
+    keepAlive: EVAL_KEEP_ALIVE,
+  })
   const signal = AbortSignal.timeout(
     Math.min(settings.timeoutMs, SERVER_PROBE_TIMEOUT_MS)
   )
@@ -401,6 +559,9 @@ function createEvalAgent(
 ): EvalAgent
 {
   return new Agent(model, settings.host, dir, {
+    inferenceClient: createInferenceClient(settings.host, {
+      keepAlive: EVAL_KEEP_ALIVE,
+    }),
     tools: set === 'hard' ? evalToolsForSet(set) : undefined,
     maxIterations: settings.maxIterations,
     think: settings.think,
@@ -425,14 +586,20 @@ export async function runRep(
   const settings = evalSettings(opts, task.set)
   const dir = await mkdtemp(join(tmpdir(), 'coral-eval-'))
   let run: AgentRun | undefined
-  const settle = (outcome: RunVerdict, detail: string): RunOutcome =>
+  const settle = (
+    outcome: RunVerdict,
+    detail: string,
+    stopKind: string | null
+  ): RunOutcome =>
   {
-    const { metrics, rounds, contextWindow } = run ?? emptyRun()
+    const { metrics, rounds, contextWindow, compaction } = run ?? emptyRun()
     return {
       ...metrics,
       rounds,
       contextWindow,
       outcome,
+      stopKind,
+      compaction: redactCompaction(compaction, settings.host),
       detail: redact(detail, settings.host),
     }
   }
@@ -454,25 +621,37 @@ export async function runRep(
     }
     if (run.stop)
     {
-      // an injected agent has no server behind it to ask
+      if (run.stop.invalidSetup)
+      {
+        return settle('ungraded', run.stop.reason, run.stop.kind)
+      }
+      // an injected agent without a probe override has no server behind it to ask
+      const probe =
+        dependencies.probeChatServer ??
+        (dependencies.createAgent ? undefined : probeChatServer)
       const serverDied =
-        run.failed &&
-        !dependencies.createAgent &&
-        !(await probeChatServer(model, settings, run.contextWindow))
+        run.stop.probe &&
+        probe !== undefined &&
+        !(await probe(model, settings, run.contextWindow))
       return serverDied
-        ? settle('ungraded', `server unusable after ${run.stop}`)
-        : settle('stopped', run.stop)
+        ? settle(
+            'ungraded',
+            `server unusable after ${run.stop.reason}`,
+            'infrastructure_failure'
+          )
+        : settle('stopped', run.stop.reason, run.stop.kind)
     }
 
     const { messages } = run
     const finalText = extractFinalText(messages)
     const { passed, detail } = await task.grade({ dir, messages, finalText })
-    return settle(passed ? 'passed' : 'failed', detail)
+    return settle(passed ? 'passed' : 'failed', detail, null)
   }
   catch (err)
   {
     const stage = run ? 'grading' : 'setup'
-    return settle('ungraded', `${stage} broke: ${toErrorMessage(err)}`)
+    const kind = run ? 'grading_error' : 'setup_error'
+    return settle('ungraded', `${stage} broke: ${toErrorMessage(err)}`, kind)
   }
   finally
   {
@@ -547,6 +726,28 @@ export function passScore(passes: number, scored: number): PassScore | null
   }
 }
 
+// summary requests can contribute to run totals, so use chat rounds on both sides
+function cacheShare(run: RunOutcome): number | null
+{
+  let cached = 0
+  let prompt = 0
+  for (const sample of run.rounds)
+  {
+    if (sample.missingPromptTokens || sample.cachedPromptTokens == null)
+      return null
+    cached += sample.cachedPromptTokens
+    prompt += sample.promptTokens
+  }
+  return prompt > 0 ? cached / prompt : null
+}
+
+function completeMean(values: (number | null | undefined)[]): number | null
+{
+  return values.length && values.every((value) => typeof value === 'number')
+    ? mean(values)
+    : null
+}
+
 // aggregate a task's reps using a strict majority; ungraded reps say nothing
 // about the model, so they leave every figure. counters and rates use the
 // mean, time and token totals the median so one cold rep cannot swing the task
@@ -557,6 +758,7 @@ export function aggregateTask(taskId: string, runs: RunOutcome[]): TaskResult
   // prefer the first detail that explains a miss, else the first run's detail
   const firstMiss = runs.find((r) => r.outcome !== 'passed')
   const metrics: RunMetrics = {
+    cacheShare: completeMean(scored.map(cacheShare)),
     toolCallsExecuted: mean(scored.map((r) => r.toolCallsExecuted)),
     toolErrors: mean(scored.map((r) => r.toolErrors)),
     reliability: meanReliability(scored),
@@ -613,6 +815,7 @@ export function aggregateModel(
     score: passScore(passes, scored),
     ungraded: sum(results.map((r) => r.ungraded)),
     meanCleanliness: mean(measured.map((r) => r.metrics.cleanlinessRate)),
+    meanCacheShare: completeMean(measured.map((r) => r.metrics.cacheShare)),
     meanTokensPerSecond: mean(measured.map((r) => r.metrics.tokensPerSecond)),
     firstRoundPromptTokens: median(
       measured.map((r) => r.metrics.firstRoundPromptTokens)

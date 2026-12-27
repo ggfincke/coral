@@ -94,6 +94,7 @@ function makeCommandContext(
     reopenModelPicker()
     {},
     switchModel: async () => ({ status: 'unchanged' }),
+    setThinking: async () => ({ status: 'unchanged' }),
     getCwd: () => '/tmp/project',
     async setYolo()
     {},
@@ -130,6 +131,7 @@ test('command registry preserves order, aliases, help, and dispatch', async () =
     'model',
     'permissions',
     'verify',
+    'think',
     'theme',
     'keybindings',
     'undo',
@@ -1587,4 +1589,38 @@ test('the committed transcript is cached on the blocks array and the layout equa
   assert.deepEqual(layout.lines, [...committedA.lines, ...live.lines])
   assert.equal(layout.results.length, 1)
   assert.equal(layout.results[0]!.start, committedA.results[0]!.start)
+})
+
+test('/think recovers from an unsupported launch level without inference', async (t) =>
+{
+  const { agent, streams } = makeFakeAgent(await tempDir(), [], {
+    think: 'xhigh',
+    inferenceClient: {
+      showModel: async () => ({
+        contextLength: 8192,
+        architecture: 'gemma',
+        thinkingValues: ['false', 'high'],
+      }),
+    },
+  })
+  t.after(() => agent.dispose())
+  const output: OutputBlock[] = []
+  const context = makeCommandContext(agent, output)
+  context.setThinking = async (thinking) =>
+  {
+    await agent.configureModel(
+      agent.getModel(),
+      { thinking },
+      new AbortController().signal
+    )
+    return { status: 'changed' }
+  }
+  await assert.rejects(agent.fetchContextWindow(), /Unsupported thinking/)
+  await dispatchCommand('/think', context)
+  assert.match(JSON.stringify(output), /auto, off, high/)
+  await dispatchCommand('/think high', context)
+  assert.equal(agent.getModelControls().thinking, 'high')
+  await dispatchCommand('/think auto', context)
+  assert.equal(agent.getModelControls().thinking, undefined)
+  assert.equal(streams(), 0)
 })

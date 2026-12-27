@@ -9,6 +9,12 @@ import {
 } from 'commander'
 import { createRequire } from 'node:module'
 import { DEFAULT_OLLAMA_HOST } from '../ollama/host.js'
+import {
+  OLLAMA_THINKING_LEVELS,
+  type OllamaThinkingLevel,
+} from '../ollama/metadata.js'
+import { parseModelRef } from '../providers/model-ref.js'
+
 export type ExecPermissionProfile = 'none' | 'read-only' | 'workspace-write'
 export type ExecOutputFormat = 'text' | 'json' | 'stream-json'
 
@@ -23,6 +29,7 @@ export interface CliOptions
   model?: string
   host: string
   think: boolean
+  thinking?: OllamaThinkingLevel
   cwd?: string
   prompt?: string
   yolo?: boolean
@@ -102,6 +109,11 @@ export function parseCliArgs(argv: string[]): ParsedCli
     )
     .option('--host <url>', 'Ollama host URL', nonBlank, DEFAULT_OLLAMA_HOST)
     .option('--no-think', 'disable streamed reasoning requests')
+    .addOption(
+      new Option('--thinking <level>', 'set the initial Ollama thinking level')
+        .choices(OLLAMA_THINKING_LEVELS)
+        .conflicts(['think', 'sessions'])
+    )
     .option(
       '-C, --cwd <path>',
       'workspace directory (does not change the shell directory)',
@@ -121,6 +133,17 @@ export function parseCliArgs(argv: string[]): ParsedCli
     .option('--theme <name>', 'color theme (see /theme)', nonBlank)
     .argument('[prompt]', 'initial prompt, submitted once after startup')
     .exitOverride()
+    .hook('preAction', (root, command) =>
+    {
+      const { thinking, model } = root.opts<CliOptions>()
+      if (!thinking) return
+      if (command !== root && command.name() !== 'exec')
+        command.error(
+          "error: option '--thinking' only applies to interactive Coral and coral exec"
+        )
+      if (model && parseModelRef(model).provider !== 'ollama')
+        command.error("error: option '--thinking' requires an Ollama model")
+    })
     .action((prompt: string | undefined, _opts, command: Command) =>
     {
       parsed = {
@@ -161,7 +184,7 @@ export function parseCliArgs(argv: string[]): ParsedCli
     .option('--no-mcp', 'disable configured MCP servers')
     .addHelpText(
       'after',
-      '\nShared options: -m/--model, --host, --no-think, -C/--cwd, -V/--version.\nA model is required for exec. Bare names use the Ollama host; anthropic/ and openai/ refs use ANTHROPIC_API_KEY or OPENAI_API_KEY.'
+      `\nShared options: -m/--model, --host, --no-think, -C/--cwd, -V/--version.\nUse --thinking <level> for Ollama only (${OLLAMA_THINKING_LEVELS.join(', ')}). It conflicts with --no-think.\nA model is required for exec. Bare names use the Ollama host; anthropic/ and openai/ refs use ANTHROPIC_API_KEY or OPENAI_API_KEY.`
     )
     .action((prompt: string | undefined, _opts, command: Command) =>
     {

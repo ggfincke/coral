@@ -91,10 +91,11 @@ Workers get file, search, `code_intel`, `bash`, read-only Git, `todo_write`, and
 `always_deny` (a configured `require_approval` does not override worker
 pre-approval; outside-workspace and protected-path writes are still rejected). Project config is read from the worktree and from your checkout,
 at the root and in the folder you planned from; a tool that any of them denies
-or disables stays off. Context limits come from your checkout. Like other
-surfaces, workers load `AGENTS_HOME/AGENTS.md` and the personal and project
-skills for the worktree, plus the committed instruction file of the folder you
-planned from. MCP and nested subagents are not available. Agent shell commands
+or disables stays off. Context limits come from your checkout. For Ollama,
+workers prefer [`AGENTS_HOME/AGENTS.local.md`](skills.md#prompt-and-loading)
+over `AGENTS_HOME/AGENTS.md`. They also load personal and project skills for
+the worktree and the committed instruction file of the folder you planned
+from. MCP and nested subagents are not available. Agent shell commands
 use the `bash` tool's 30-second default timeout unless the model asks for
 another, capped at the task's active-time limit; setup and check commands are
 bounded only by the task budget.

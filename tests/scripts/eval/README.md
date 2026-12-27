@@ -75,12 +75,12 @@ rank models, so its score is labelled `smoke passes` and gets no ranking:
 
 Every rep ends one of four ways:
 
-| Outcome    | Meaning                                                                                           | In the score   |
-| ---------- | ------------------------------------------------------------------------------------------------- | -------------- |
-| `passed`   | the agent finished and the grader accepted its work                                               | yes            |
-| `failed`   | the agent finished and the grader rejected its work                                               | yes, as a miss |
-| `stopped`  | the run ended early: time limit, iteration limit, doom loop, or a one-off error. It is not graded | yes, as a miss |
-| `ungraded` | setup, the grader, the sandbox, or the model server broke, which says nothing about the model     | no             |
+| Outcome    | Meaning                                                                                                                                   | In the score   |
+| ---------- | ----------------------------------------------------------------------------------------------------------------------------------------- | -------------- |
+| `passed`   | the agent finished and the grader accepted its work                                                                                       | yes            |
+| `failed`   | the agent finished and the grader rejected its work                                                                                       | yes, as a miss |
+| `stopped`  | the run ended early: time limit, iteration limit, reply length limit, doom loop, or a one-off error. It is not graded                     | yes, as a miss |
+| `ungraded` | the model or its settings were rejected, or setup, the grader, the sandbox, or the model server broke, which says nothing about the model | no             |
 
 A report with any ungraded run says `INCOMPLETE` in text and `complete: false`
 in JSON.
@@ -164,7 +164,27 @@ something when reps can differ. The smoke set pins sampling: every request sends
 by what changed, but reps of one task come out close to copies of each other.
 `--sampling <pinned|model>` overrides either. Hosted providers ignore pinning.
 
-Reports also retain per-round usage samples under each task's `runs`, in repetition order. Text output prints each rep and round (with its turn for multi-turn tasks) with prompt/decode counts, estimated context occupancy, model durations, and the completion reason. Missing durations and reasons are `null` in JSON and `unavailable` in text. Prompt-eval time is the cache signal: Ollama reports the full prompt in `prompt_eval_count` even when the prefix cache hits, so token counts cannot show a miss, while a round that re-reads earlier history takes visibly longer than one that only reads the new tail.
+Reports also retain per-round usage samples under each task's `runs`, in repetition order. Text output prints each rep and round (with its turn for multi-turn tasks) with prompt/decode counts, estimated context occupancy, model durations, and the completion reason. Missing durations and reasons are `null` in JSON and `unavailable` in text. Prompt-eval time is the cache signal: Ollama reports the full prompt in `prompt_eval_count` even when the prefix cache hits, so that count alone cannot show a miss, while a round that re-reads earlier history takes visibly longer than one that only reads the new tail. Servers that also report cached tokens give the direct figure described below.
+
+### Run evidence
+
+Under each task line, the text report adds up what its graded reps did:
+
+| Line         | Shows                                                                                                                                                                |
+| ------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `cache`      | the mean cached share of a rep's prompt tokens, then the tokens. If any round lacks a count there is no share, only the tokens and rounds that were reported         |
+| `thinking`   | rounds per requested thinking value, and rounds where Ollama refused the setting so Coral sent the request without it                                                |
+| `scale`      | the range of prompt scales the rounds were planned with, before their own counts recalibrated it                                                                     |
+| `retries`    | follow-up requests by reason: `reply-limit retry` (thinking used the whole reply), `continuation` (a cut answer), `window replan`, and `overflow retry`              |
+| `compaction` | operations started, history changes by type, and endings by status. These need not match: pruning has no start or ending, and one operation can make several changes |
+| `stopped by` | what ended reps early, across every rep including ungraded ones, so setup, server, and grader failures show here too                                                 |
+
+The cache share adds up rounds, so summary requests are in neither side of it.
+The task's prompt token total does include them. `none` and `0` mean it was
+recorded and did not happen, `unavailable` means it was not recorded, and
+`partial` gives how many rounds or reps recorded it. Each round line adds its
+own cached tokens, thinking, scale, and retry reason when it has them. Reports
+never hold thinking text.
 
 ## Usage
 
@@ -187,6 +207,9 @@ npm run --silent eval -- mistral --reps 3 --json
 # a single task against a remote host
 npm run eval -- mistral --task build-run --host http://192.168.1.50:11434
 
+# ask for a named thinking level; the model has to support it
+npm run eval -- qwen3.8:27b --think xhigh
+
 # persist each model's summed reliability across runs, then print the lifetime view
 npm run eval -- mistral qwen3-coder --reps 3 --save-telemetry
 ```
@@ -199,8 +222,23 @@ npm run eval -- mistral qwen3-coder --reps 3 --save-telemetry
 
 Flags: `--set <hard|smoke>`, `--task <id>` (repeatable, instead of `--set`; all
 from one set), `--reps <n>`, `--json`, `--host <url>`, plus
-`--max-iterations <n>`, `--timeout <ms>`, `--think <low|medium|high|on|off>`,
-`--sampling <pinned|model>`, `--save-telemetry`, and `--preflight`.
+`--max-iterations <n>`, `--timeout <ms>`,
+`--think <low|medium|high|xhigh|on|off>` (`true` and `false` also work),
+`--sampling <pinned|model>`, `--save-telemetry`, and `--preflight`. A thinking
+level the model does not support fails before the first rep, and hosted models
+do not take `xhigh` here.
+
+## Reading a saved report
+
+`report` prints a saved `--json` report as text. It works offline: it runs no
+model or preflight and contacts no server.
+
+```bash
+npm run eval -- report before.json
+```
+
+Older reports render too, with `unavailable` or `n/a` for what they did not
+record. Reports from before run metadata existed get no 95% range or ranking.
 
 ## Comparing runs
 
@@ -219,7 +257,10 @@ Other deltas are after minus before. Rates print in percentage points; wall
 time, total prompt tokens, first-round prompt tokens (the system prompt cost),
 prompt-eval time, and follow-up prefill time print as absolute and relative
 change. A figure prints `n/a` when a task lacks it, as single-turn tasks do for
-follow-up prefill.
+follow-up prefill, or when the server left out a count the figure needs.
+`cache-share` needs cached tokens from every round of both reports. The
+[run evidence](#run-evidence) follows each task, as `before -> after` where the
+two differ.
 
 `compare` measures a change to Coral, so it refuses two runs that differ in
 anything else, or that have ungraded runs, and lists what is wrong. To compare
@@ -234,7 +275,14 @@ npm run eval -- compare --models a.json b.json
 
 `--models` still needs the same Coral revision and settings. Coral sizes the
 context window per model, so two models often get different ones. Set
-`CORAL_NUM_CTX` to the smaller window for both runs.
+`CORAL_NUM_CTX` to the smaller window for both runs. No option compares runs
+with different `--think` values.
+
+The set hash covers `harness.ts`, so the update that added run evidence changed
+it for both sets, though the tasks and their checks are the same. `compare`
+refuses a report from before that update against one from after it with
+`taskSet differs`. Run the baseline again to compare; `report` still prints the
+old one.
 
 ## Run metadata
 
@@ -289,6 +337,7 @@ printed below the per-run report (suppressed under `--json`).
 - Tasks run **sequentially**, not in parallel: a single local Ollama runner serves
   every rep, so concurrent reps would contend for the host. Each per-rep Agent is
   disposed before its work is graded, while Ollama's request
-  `keep_alive` keeps the model warm across tasks. The harness does not assume
-  exclusive ownership of the configured host, so it never issues a host-global
-  model eviction; Ollama releases the model after `keep_alive` expires.
+  `keep_alive`, fixed at 10 minutes, keeps the model warm across tasks. The
+  harness does not assume exclusive ownership of the configured host, so it
+  never issues a host-global model eviction; Ollama releases the model after
+  `keep_alive` expires.

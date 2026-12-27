@@ -24,6 +24,7 @@ import {
   type AgentRunOutcome,
 } from '../agent/contracts.js'
 import type { ListModelsOptions } from '../agent/inference-client.js'
+import type { TurnInput } from '../agent/request/turn-context.js'
 import {
   isEmbeddingOnlyModel,
   resolvePreferredLocalModel,
@@ -91,7 +92,7 @@ import {
   buildProviderTurnSaveInput,
   type ProviderTurnSnapshotAgent,
 } from './persistence.js'
-import { normalizeAcpPrompt } from './prompt.js'
+import { normalizeAcpPrompt, readUserGoal, USER_GOAL_KEY } from './prompt.js'
 import {
   buildInteractionModes,
   buildRuntimeModeConfigOption,
@@ -116,7 +117,7 @@ export interface CoralAcpControllerOptions
 interface CoralAcpAgent
   extends InteractiveLifetimeAgent, ProviderTurnSnapshotAgent
   {
-  acceptTurn(input: string): AcceptedTurn
+  acceptTurn(input: string | TurnInput): AcceptedTurn
   releaseAcceptedTurn(accepted: AcceptedTurn): boolean
   runAcceptedTurn(
     accepted: AcceptedTurn,
@@ -328,6 +329,7 @@ export class CoralAcpController
   private clientSupportsCompaction = false
   private insightsEnabled = false
   private settingsEnabled = false
+  private userGoalEnabled = false
   private compactEnabled = false
   private binding?: BoundSession
   private shutdownPromise?: Promise<void>
@@ -442,6 +444,8 @@ export class CoralAcpController
     }
     this.settingsEnabled =
       request.clientCapabilities?._meta?.[SETTINGS_KEY] === 1
+    this.userGoalEnabled =
+      request.clientCapabilities?._meta?.[USER_GOAL_KEY] === 1
     this.insightsEnabled =
       request.clientCapabilities?._meta?.[INSIGHTS_KEY] === 1
     this.compactEnabled =
@@ -459,12 +463,13 @@ export class CoralAcpController
         version: CORAL_VERSION,
       },
       agentCapabilities: {
-        ...(this.insightsEnabled || this.settingsEnabled
+        ...(this.insightsEnabled || this.settingsEnabled || this.userGoalEnabled
           ? {
               _meta: {
                 ...(this.insightsEnabled ? { [INSIGHTS_KEY]: 1 } : {}),
                 ...(this.compactEnabled ? { [COMPACT_KEY]: 1 } : {}),
                 ...(this.settingsEnabled ? { [SETTINGS_KEY]: 1 } : {}),
+                ...(this.userGoalEnabled ? { [USER_GOAL_KEY]: 1 } : {}),
               },
             }
           : {}),
@@ -654,7 +659,7 @@ export class CoralAcpController
     const options = [
       buildModelConfigOption(agent.getModel(), modelNames),
       buildRuntimeModeConfigOption(runtimeMode),
-      ...controlOptions(agent.getModelControls?.()),
+      ...controlOptions(agent.getModelControls?.(), this.options.think),
       ...(effortOption ? [effortOption] : []),
     ]
     binding.shownOptions = JSON.stringify(options)
@@ -1085,7 +1090,11 @@ export class CoralAcpController
           'A Coral operation is already active'
         )
       }
-      const prompt = normalizeAcpPrompt(request.prompt)
+      const content = normalizeAcpPrompt(request.prompt)
+      const userGoal = this.userGoalEnabled
+        ? readUserGoal(request.prompt, request._meta?.[USER_GOAL_KEY])
+        : undefined
+      const prompt = userGoal ? { content, userGoal } : content
       const task = this.executePrompt(binding, prompt, client, signal)
       return await this.trackTask(binding, task, 'turn')
     }
@@ -1097,7 +1106,7 @@ export class CoralAcpController
 
   private async executePrompt(
     binding: BoundSession,
-    prompt: string,
+    prompt: string | TurnInput,
     client: acp.AgentContext,
     requestSignal: AbortSignal
   ): Promise<acp.PromptResponse>
@@ -1183,7 +1192,8 @@ export class CoralAcpController
         ...buildProviderTurnSaveInput(
           handle.agent,
           binding.session,
-          binding.lease
+          binding.lease,
+          typeof prompt === 'string' ? undefined : prompt.userGoal
         ),
         // kept on the binding, so a save that works on retry still tells it
         onNotice: (notice) => binding.notices.push(notice),
@@ -1509,7 +1519,8 @@ export class CoralAcpController
           const { names, listing } = await this.listAvailableModels(signal)
           binding.modelNames = names
           const agent = handle.agent
-          const model = isControl(request.configId)
+          const individual = isControl(request.configId)
+          const model = individual
             ? agent.getModel()
             : await this.selectedConfigModel(request, names, signal, listing)
           const changed = model !== agent.getModel()
@@ -1517,24 +1528,23 @@ export class CoralAcpController
           if (hasSettings && !this.settingsEnabled)
             throw invalidAcpParams('Model settings were not negotiated')
           // picking the current model again w/o settings changes nothing
-          if (!changed && !hasSettings && !isControl(request.configId))
+          if (!changed && !hasSettings && !individual)
           {
             await this.loadChoices(agent, signal)
             signal.throwIfAborted()
             return this.sessionOptions(binding)
           }
+          const controls = readControlChange(
+            request,
+            model,
+            individual ? agent.getModelControls?.() : undefined,
+            this.options.think
+          )
           if (
             agent.configureModel &&
-            (isControl(request.configId) ||
-              this.settingsEnabled ||
-              this.insightsEnabled)
+            (individual || this.settingsEnabled || this.insightsEnabled)
           )
           {
-            const controls = readControlChange(
-              request,
-              model,
-              agent.getModelControls?.()
-            )
             if (controls.effort) this.assertEffortApplies()
             try
             {
@@ -1562,7 +1572,7 @@ export class CoralAcpController
               agent.setEffort(controls.effort)
             }
           }
-          else if (isControl(request.configId))
+          else if (individual)
             throw invalidAcpParams('This model does not support local controls')
           else
           {

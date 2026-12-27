@@ -1959,3 +1959,105 @@ function loadSessionForTest(sessionId: string): SessionData
   assert.ok(session)
   return session
 }
+
+test('negotiated goals title only the first turn while a launch lock survives Auto settings', async () =>
+{
+  await withCoralHome(async (cwd) =>
+  {
+    const listed = [{ name: 'local', size: 0, modified_at: '' }]
+    const prompts: string[] = []
+    const instance = new CoralAcpController(
+      { host: 'http://ollama.test', model: 'local', think: false },
+      {
+        listModels: async () => listed,
+        createAgent: (model, dir) =>
+          new Agent(model, 'http://ollama.test', dir, {
+            think: false,
+            mcpMode: 'off',
+            inferenceClient: {
+              startKeepAlive()
+              {},
+              listModels: async () => listed,
+              showModel: async () => ({
+                contextLength: 8192,
+                architecture: 'gemma',
+                thinkingValues: ['true', 'false', 'xhigh'],
+              }),
+              async *chatStream(request)
+              {
+                assert.equal(request.think, false)
+                prompts.push(
+                  request.messages.findLast((m) => m.role === 'user')!.content
+                )
+                yield {
+                  message: { role: 'assistant', content: 'ok' },
+                  done: true,
+                }
+              },
+            },
+          }),
+      }
+    )
+    try
+    {
+      await client([]).connectWith(instance.createApp(), async (cx) =>
+      {
+        await initialize(cx, {
+          _meta: {
+            'coral.dev/session': 1,
+            'coral.dev/userGoal': 1,
+            'coral.dev/settings': 1,
+          },
+        })
+        const { sessionId, configOptions } = await cx.request(
+          acp.methods.agent.session.new,
+          { cwd, mcpServers: [] }
+        )
+        assert.equal(
+          configOptions?.some((option) => option.id === 'coral.thinking'),
+          false
+        )
+        const configure = (thinking: string) =>
+          cx.request(acp.methods.agent.session.setConfigOption, {
+            sessionId,
+            configId: 'model',
+            value: 'local',
+            _meta: {
+              'coral.dev/settings': { thinking, contextProfile: 'auto' },
+            },
+          })
+        await configure('auto')
+        await assert.rejects(configure('xhigh'), /--no-think/)
+        for (const goal of ['Find 🌊 here', 'Another request'])
+        {
+          const text = 'history\n' + goal + '\ncontext'
+          await cx.request(acp.methods.agent.session.prompt, {
+            sessionId,
+            prompt: [
+              { type: 'text', text: 'preface' },
+              { type: 'text', text },
+            ],
+            _meta: {
+              'coral.dev/userGoal': {
+                block: 1,
+                start: 8,
+                end: 8 + goal.length,
+              },
+            },
+          })
+          const saved = loadSessionForTest(sessionId)
+          assert.equal(saved.meta.title, 'Find 🌊 here')
+          assert.equal(
+            saved.messages.findLast((m) => m.role === 'user')!.content,
+            'preface\n\n' + text
+          )
+          assert.ok(prompts.at(-1)?.includes(text))
+        }
+      })
+    }
+    finally
+    {
+      await instance.shutdown()
+    }
+  })
+})

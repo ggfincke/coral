@@ -39,6 +39,7 @@ import type {
   RunOutcome,
   TaskResult,
 } from './eval/types.js'
+import { makeFakeAgent } from '../helpers/agent-harness.js'
 import { makeTempDirPool } from '../helpers/temp.js'
 
 const pool = makeTempDirPool()
@@ -1136,4 +1137,93 @@ describe('ranking gate, coverage, & report redaction', () =>
       redact('loopName=localhost:11434', 'http://127.0.0.1:11434')
     )
   })
+})
+
+it('measures a real Agent retry and compaction without leaking reasoning or counting summary tokens', async () =>
+{
+  const cwd = await tempDir()
+  let chats = 0
+  const { agent } = makeFakeAgent(
+    cwd,
+    async function* (request)
+    {
+      if (!request.tools)
+      {
+        yield {
+          message: { role: 'assistant', content: 'Previous work summarized.' },
+          done: true,
+          prompt_eval_count: 2000,
+          eval_count: 5,
+        }
+        return
+      }
+      chats++
+      yield {
+        message: {
+          role: 'assistant',
+          content:
+            chats === 1 ? '' : chats === 2 ? 'First part. ' : 'Second part.',
+          thinking: chats === 1 ? 'private rationale' : '',
+        },
+        done: true,
+        done_reason: chats < 3 ? 'length' : 'stop',
+        cached_prompt_count: chats === 1 ? 0 : 75,
+        prompt_eval_count: 100,
+        eval_count: 20,
+      }
+    },
+    { numCtx: 8192, mcpMode: 'off' }
+  )
+  agent.restoreMessages([
+    agent.getMessages()[0]!,
+    ...Array.from({ length: 36 }, (_, index) => ({
+      role: index % 2 ? ('assistant' as const) : ('user' as const),
+      content: 'Previous step. '.repeat(90),
+    })),
+  ])
+  const run = await runRep(
+    'fake-model',
+    {
+      id: 't',
+      set: 'smoke',
+      description: 'retry',
+      prompt: 'finish the task',
+      async setup()
+      {},
+      async grade()
+      {
+        return { passed: true, detail: 'ok' }
+      },
+    },
+    {},
+    { createAgent: () => agent }
+  )
+  assert.equal(run.outcome, 'passed', run.detail)
+  assert.deepEqual(
+    run.rounds.map((round) => round.requestReason),
+    [undefined, 'answer_only', 'continuation']
+  )
+  assert.deepEqual(
+    run.rounds.map((round) => round.requestedThinking),
+    [true, false, false]
+  )
+  assert.equal(run.rounds[0]!.promptScale, 1)
+  assert.ok(run.compaction!.starts > 0)
+  assert.ok(run.compaction!.changes.length > 0)
+  assert.doesNotMatch(JSON.stringify(run), /private rationale/)
+  const model = aggregateModel('fake-model', 'test', [
+    aggregateTask('t', [run]),
+  ])
+  assert.equal(model.meanCacheShare, 0.5)
+  const saved = join(cwd, 'report.json')
+  await writeFile(saved, reportToJson(evalReport([model])))
+  const rendered = runEvalCli(['report', saved])
+  assert.equal(rendered.code, 0, rendered.stderr)
+  run.rounds[1]!.cachedPromptTokens = null
+  const partial = aggregateTask('t', [run])
+  assert.equal(partial.metrics.cacheShare, null)
+  assert.match(
+    formatReport(evalReport([aggregateModel('fake-model', 'test', [partial])])),
+    /2\/3 rounds/
+  )
 })

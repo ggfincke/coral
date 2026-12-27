@@ -7,6 +7,7 @@ import { readFileSync } from 'node:fs'
 import { cpus, homedir, hostname, tmpdir, totalmem, userInfo } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { ModelConfigurationError } from '../../../src/agent/agent.js'
 import { resolveContextConfig } from '../../../src/config/context.js'
 import {
   resolveToolsConfig,
@@ -18,7 +19,11 @@ import { parseModelRef } from '../../../src/providers/model-ref.js'
 import { resolveRetrievalConfig } from '../../../src/retrieval/config.js'
 import { allTools } from '../../../src/tools/registry.js'
 import type { Tool } from '../../../src/tools/tool.js'
-import type { Model } from '../../../src/types/inference.js'
+import type {
+  Model,
+  ModelInfo,
+  ThinkingMode,
+} from '../../../src/types/inference.js'
 import { execFileCommand } from '../../../src/utils/process.js'
 import { escapeRegExp } from './grade.js'
 import type {
@@ -193,32 +198,110 @@ function readDigests(models: string[], installed: readonly Model[]): string[]
   })
 }
 
-// throws when a fact is unreadable, before any model time is spent
+export interface CollectMetadataDependencies
+{
+  listModels?: () => Promise<Model[]>
+  showModel?: (model: string) => Promise<Pick<ModelInfo, 'thinkingValues'>>
+  readOllamaVersion?: () => Promise<string>
+  readHardware?: () => Promise<Hardware>
+}
+
+// hosted evals keep low/medium/high working, while xhigh stays local-only
+function rejectHostedXhigh(
+  models: readonly string[],
+  think: ThinkingMode
+): void
+{
+  if (think !== 'xhigh') return
+  const hosted = models.find(
+    (model) => parseModelRef(model).provider !== 'ollama'
+  )
+  if (hosted !== undefined)
+  {
+    throw new ModelConfigurationError(
+      `${hosted} does not support --think xhigh in eval; hosted models accept low, medium, high, or boolean thinking`
+    )
+  }
+}
+
+// validate named local thinking levels against Ollama /api/show metadata before
+// any repetition runs; booleans stay allowed & hosted low/medium/high keep working
+export async function validateEvalThinking(
+  models: readonly string[],
+  think: ThinkingMode,
+  showModel: (model: string) => Promise<Pick<ModelInfo, 'thinkingValues'>>
+): Promise<void>
+{
+  if (typeof think === 'boolean') return
+  rejectHostedXhigh(models, think)
+  for (const model of models)
+  {
+    if (parseModelRef(model).provider !== 'ollama') continue
+    const info = await showModel(model)
+    const values = info.thinkingValues ?? []
+    if (!values.includes(think))
+    {
+      const detail =
+        values.length > 0
+          ? `Ollama metadata reports: ${values.join(', ')}`
+          : 'Ollama metadata reports no thinking levels'
+      throw new ModelConfigurationError(
+        `${model} does not support --think ${think} (${detail})`
+      )
+    }
+  }
+}
+
+// throws when a fact is unreadable or thinking is unsupported, before any
+// model time is spent
 export async function collectMetadata(
   models: string[],
   tasks: EvalTask[],
   settings: EvalSettings,
-  baseTools: readonly Tool[] = allTools
+  baseTools: readonly Tool[] = allTools,
+  dependencies: CollectMetadataDependencies = {}
 ): Promise<{ metadata: RunMetadata; digests: string[] }>
 {
   const { host, ...rest } = settings
   const local = isLocalServer(host)
   const { set } = tasks[0]!
-  const installed = await new OllamaClient(host).listModels()
+  rejectHostedXhigh(models, settings.think)
+  const client =
+    !dependencies.listModels ||
+    (typeof settings.think === 'string' && !dependencies.showModel)
+      ? new OllamaClient(host)
+      : undefined
+  const installed = dependencies.listModels
+    ? await dependencies.listModels()
+    : await client!.listModels()
+  const digests = readDigests(models, installed)
+  await validateEvalThinking(
+    models,
+    settings.think,
+    dependencies.showModel ?? ((model) => client!.showModel(model))
+  )
   // eval workspaces hold no project config, so any empty dir resolves the same
   const { maxPromptTokens = null } = resolveContextConfig(tmpdir())
   const toolsConfig = resolveToolsConfig(tmpdir())
+  const ollamaVersion = dependencies.readOllamaVersion
+    ? await dependencies.readOllamaVersion()
+    : await readOllamaVersion(host)
+  const hardware = local
+    ? dependencies.readHardware
+      ? await dependencies.readHardware()
+      : await readHardware()
+    : null
   return {
-    digests: readDigests(models, installed),
+    digests,
     metadata: {
       coral: {
         revision: git('rev-parse', 'HEAD').toString().trim(),
         diff: workingDiff(),
       },
-      ollamaVersion: await readOllamaVersion(host),
+      ollamaVersion,
       nodeVersion: process.version,
       server: local ? 'local' : 'remote',
-      hardware: local ? await readHardware() : null,
+      hardware,
       set,
       taskSet: taskSetHash(set),
       tasks: tasks.map((task) => task.id),

@@ -148,7 +148,7 @@ test('discovery confines project roots and packages while allowing personal syml
   assert.equal(index.get('personallink')?.root, await realpath(outsidePersonal))
   assert.equal(index.get('agentescape'), undefined)
   assert.equal(index.get('coralescape'), undefined)
-  assert.equal(loadUserInstructions(agentsHome), '')
+  assert.deepEqual(loadUserInstructions(agentsHome), { regular: '' })
   const scriptLeak = await createSkillTool(index).execute({
     name: 'PersonalLink',
     file: 'references/leak',
@@ -372,4 +372,45 @@ test('pruning keeps every active-turn skill result and only the newest completed
   assert.match(completedMessages[4]!.content, /^\[tool result pruned/)
   assert.match(completedMessages[6]!.content, /^\[tool result pruned/)
   assert.equal(completedMessages[8]!.content, activeSkillTwo)
+})
+
+test('personal rules follow provider switches and local overrides fail visibly', async (t) =>
+{
+  const home = await tempDir('coral-personal-')
+  const cwd = await tempDir('coral-switch-')
+  await writeFile(join(home, 'AGENTS.md'), 'regular-only')
+  assert.deepEqual(loadUserInstructions(home), { regular: 'regular-only' })
+  const local = join(home, 'AGENTS.local.md')
+  await writeFile(local, '  ')
+  assert.equal(loadUserInstructions(home).localIssue, 'empty')
+  await rename(local, local + '.blank')
+  await mkdir(local)
+  const fallback = makeFakeAgent(cwd, [], {
+    userInstructions: loadUserInstructions(home),
+  }).agent
+  t.after(() => fallback.dispose())
+  assert.match(fallback.getMessages()[0]!.content, /regular-only/)
+  assert.match(
+    fallback.getProjectContextNotices().join(),
+    /local\.md could not be read/
+  )
+  await rename(local, local + '.folder')
+  await writeFile(local, 'local-only\n'.repeat(4000))
+  const { agent } = makeFakeAgent(cwd, [], {
+    userInstructions: loadUserInstructions(home),
+  })
+  t.after(() => agent.dispose())
+  const prompt = () => agent.getMessages()[0]!.content
+  assert.match(prompt(), /local-only/)
+  assert.doesNotMatch(prompt(), /regular-only|�/)
+  assert.match(agent.getProjectContextNotices().join(), /AGENTS\.local\.md/)
+  await agent.switchModel('openai/test')
+  assert.match(prompt(), /regular-only/)
+  assert.doesNotMatch(prompt(), /local-only/)
+  assert.doesNotMatch(
+    agent.getProjectContextNotices().join(),
+    /AGENTS\.local\.md/
+  )
+  await agent.switchModel('fake-model')
+  assert.match(prompt(), /local-only/)
 })

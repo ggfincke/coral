@@ -5,6 +5,7 @@ import type { ToolPermissions } from '../config/permissions.js'
 import type { McpConfigResolution } from '../config/mcp.js'
 import type { ToolsConfig } from '../config/tools.js'
 import type { CodeIntelService } from '../lsp/contracts.js'
+import type { UserInstructions } from '../skills/discover.js'
 import type { SkillIndex } from '../skills/types.js'
 import type {
   ActiveMcpMode,
@@ -24,11 +25,16 @@ import type {
 } from './request/turn-context.js'
 import type { VerificationResult } from './loop/edit-verification.js'
 import type { SessionCostSnapshot } from '../types/session-cost.js'
-import type { HostedEffort } from '../types/inference.js'
+import type { HostedEffort, ThinkingMode } from '../types/inference.js'
 
 // token usage reported by the inference backend; durations use nanoseconds
 export interface TokenUsage
 {
+  requestedThinking?: ThinkingMode
+  // scale used to plan this request, before its counts recalibrate the next one
+  promptScale?: number
+  requestReason?:
+    'answer_only' | 'continuation' | 'window_replan' | 'overflow_retry'
   thinkingOmitted?: true
   doneReason?: string
   promptTokens: number
@@ -151,6 +157,7 @@ export interface AgentEvents
   onMcpLaunchApproval?: (request: McpLaunchApprovalRequest) => Promise<boolean>
   // surface MCP config issues, inactive servers, or dropped tools once per change
   onMcpNotice?: (notices: string[]) => void
+  onInstructionNotice?: (message: string) => void
   // continue or stop after a stuck loop is detected
   onDoomLoop?: (message: string) => Promise<boolean>
   // report the warn-only post-edit self-check result
@@ -195,7 +202,8 @@ export interface SamplingOverrides
 
 export interface AgentOptions
 {
-  think?: boolean | 'low' | 'medium' | 'high'
+  // false locks thinking off for this launch; a named choice is temporary
+  think?: ThinkingMode
   // override the configured hosted effort; local models ignore it
   effort?: HostedEffort
   // restrict the tool set for read-only subagents
@@ -241,8 +249,8 @@ export interface AgentOptions
   historicalUsageUnknown?: boolean
   // composition roots discover and inject skills; Agent never scans the home
   skills?: SkillIndex
-  // capped AGENTS_HOME/AGENTS.md body; omit when empty
-  userInstructions?: string
+  // capped personal instructions selected by the prompt builder per model
+  userInstructions?: string | UserInstructions
   // inject the project instruction file; read-only subagents opt out
   projectContext?: boolean
   // false when nobody can answer a question during the run

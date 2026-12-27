@@ -4,6 +4,7 @@
 import type { Agent } from '../../agent/agent.js'
 import type { ToolGrantRecord } from '../../config/tool-grants.js'
 import type { BuiltIndexer } from '../../retrieval/build.js'
+import type { ThinkingMode } from '../../types/inference.js'
 import type { CommandSummary } from '../prompt/completion.js'
 import type {
   LifecycleChangeResult,
@@ -32,6 +33,9 @@ export interface CommandContext
   resetTokenUsage: () => void
   reopenModelPicker: () => void
   switchModel: (modelName: string) => Promise<LifecycleChangeResult>
+  setThinking: (
+    thinking: ThinkingMode | undefined
+  ) => Promise<LifecycleChangeResult>
   getCwd: () => string
   signal?: AbortSignal
   buildIndexer?: (

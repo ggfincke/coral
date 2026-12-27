@@ -15,6 +15,7 @@ import { BoundedOutput, childProcessEnv } from '../utils/process.js'
 import { toErrorMessage } from '../utils/errors.js'
 import { runGitCommand } from '../utils/git.js'
 import { ItemPage } from '../utils/truncate-output.js'
+import { GrepStream } from './grep-stream.js'
 
 interface RgSearchTarget
 {
@@ -353,6 +354,8 @@ interface RipgrepOptions
   target: RgSearchTarget
   // set when a glob in args beats the ignore rules
   overridesIgnore: boolean
+  // grep emits NUL-separated fields with byte columns, glob emits paths
+  matchWindows?: boolean
   // abort kills the rg child so a cancelled run doesn't keep scanning
   signal?: AbortSignal
   // output lines shown before the Showing-N-of-M note
@@ -373,12 +376,32 @@ interface RipgrepRun
 // where rg stdout goes; end runs once after the last append
 interface OutputSink
 {
+  append(chunk: Buffer): void
+  end(): void
+}
+
+interface TextSink
+{
   append(text: string): unknown
   end?(): void
 }
 
+// file listings can decode immediately, but grep needs the original offsets
+function decodedSink(sink: TextSink): OutputSink
+{
+  const decoder = new StringDecoder('utf8')
+  return {
+    append: (chunk) => sink.append(decoder.write(chunk)),
+    end()
+    {
+      sink.append(decoder.end())
+      sink.end?.()
+    },
+  }
+}
+
 // hand whole lines of streamed text to a callback
-class LineSink implements OutputSink
+class LineSink implements TextSink
 {
   private rest = ''
 
@@ -437,10 +460,7 @@ function runRipgrep(
       timedOut = true
       child.kill()
     }, RG_TIMEOUT)
-    const decoder = new StringDecoder('utf8')
-    child.stdout!.on('data', (chunk: Buffer) =>
-      sink.append(decoder.write(chunk))
-    )
+    child.stdout!.on('data', (chunk: Buffer) => sink.append(chunk))
     const flushStderr = stderr.capture(child.stderr!)
     let settled = false
     const settle = (
@@ -452,8 +472,7 @@ function runRipgrep(
       if (settled) return
       settled = true
       clearTimeout(timer)
-      sink.append(decoder.end())
-      sink.end?.()
+      sink.end()
       flushStderr()
       resolve({ code, signal, stderr: stderr.toString(), timedOut, error })
     }
@@ -537,12 +556,14 @@ async function listSearchedFiles(
   const dirs = new Set<string>()
   const run = await runRipgrep(
     ['--files', ...rgScopeArgs(target), '--', target.searchPath],
-    new LineSink((line) =>
-    {
-      const file = plainPath(line)
-      files.add(file)
-      addParentDirs(dirs, file)
-    }),
+    decodedSink(
+      new LineSink((line) =>
+      {
+        const file = plainPath(line)
+        files.add(file)
+        addParentDirs(dirs, file)
+      })
+    ),
     { cwd: target.cwd, signal }
   )
   const errorPaths = new Set<string>()
@@ -577,18 +598,24 @@ function filterIgnoredErrors(stderr: string, listing: SearchedFiles): string
 const BINARY_NOTICE =
   /: (?:binary file matches|WARNING: stopped searching binary file)/
 
-// pass on only results in files; grep output needs --null, so that a colon in
-// a path is never taken for its end
-function ignoredResultFilter(page: ItemPage, files: Set<string>): LineSink
+function resultSink(
+  page: ItemPage,
+  matchWindows: boolean,
+  files?: Set<string>
+): OutputSink
 {
-  return new LineSink((line) =>
+  if (!matchWindows && !files) return decodedSink(page)
+
+  const emit = (line: string, path?: string) =>
   {
-    const nul = line.indexOf('\0')
-    const end = nul === -1 ? line.search(BINARY_NOTICE) : nul
-    const path = end === -1 ? line : line.slice(0, end)
-    if (!files.has(plainPath(path))) return
-    page.append(`${nul === -1 ? line : `${path}:${line.slice(nul + 1)}`}\n`)
-  })
+    if (path === undefined)
+    {
+      const end = line.search(BINARY_NOTICE)
+      path = end === -1 ? line : line.slice(0, end)
+    }
+    if (!files || files.has(plainPath(path))) page.append(`${line}\n`)
+  }
+  return matchWindows ? new GrepStream(emit) : decodedSink(new LineSink(emit))
 }
 
 // tracked files that git's own ignore rules match, relative to the folder; a
@@ -675,7 +702,7 @@ export async function execRipgrep(
   }
   const run = await runRipgrep(
     args,
-    listing ? ignoredResultFilter(page, listing.files) : page,
+    resultSink(page, options.matchWindows === true, listing?.files),
     { cwd: target.cwd, signal }
   )
   const failure = runFailure(run)

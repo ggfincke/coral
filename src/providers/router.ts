@@ -5,6 +5,7 @@ import type {
   AgentInferenceClient,
   ListModelsOptions,
 } from '../agent/inference-client.js'
+import { resolveOllamaKeepAlive } from '../config/project-config.js'
 import { OllamaClient } from '../ollama/client.js'
 import type {
   ChatRequest,
@@ -97,6 +98,7 @@ export interface RoutingInferenceClientOptions
 {
   ollama?: AgentInferenceClient
   loaders?: Partial<Record<HostedProvider, HostedClientLoader>>
+  keepAlive?: string
 }
 
 /**
@@ -118,7 +120,12 @@ export class RoutingInferenceClient implements AgentInferenceClient
     options: RoutingInferenceClientOptions = {}
   )
   {
-    this.ollama = options.ollama ?? new OllamaClient(ollamaHost)
+    this.ollama =
+      options.ollama ??
+      new OllamaClient(
+        ollamaHost,
+        options.keepAlive ?? resolveOllamaKeepAlive()
+      )
     this.loaders = { ...DEFAULT_LOADERS, ...options.loaders }
   }
 
@@ -310,8 +317,9 @@ export class RoutingInferenceClient implements AgentInferenceClient
 
 // the one production factory for chat inference; embeddings stay on Ollama
 export function createInferenceClient(
-  ollamaHost?: string
+  ollamaHost?: string,
+  options?: RoutingInferenceClientOptions
 ): RoutingInferenceClient
 {
-  return new RoutingInferenceClient(ollamaHost)
+  return new RoutingInferenceClient(ollamaHost, options)
 }
