@@ -30,6 +30,11 @@ import type { HostedEffort, ThinkingMode } from '../types/inference.js'
 // token usage reported by the inference backend; durations use nanoseconds
 export interface TokenUsage
 {
+  requestedThinking?: ThinkingMode
+  // scale used to plan this request, before its counts recalibrate the next one
+  promptScale?: number
+  requestReason?:
+    'answer_only' | 'continuation' | 'window_replan' | 'overflow_retry'
   thinkingOmitted?: true
   doneReason?: string
   promptTokens: number

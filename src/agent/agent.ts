@@ -203,6 +203,7 @@ import {
   type AgentRunOutcome,
   type ContextCap,
   type SamplingOverrides,
+  type TokenUsage,
 } from './contracts.js'
 
 // how far past the window a prompt refused w/o a count is taken to be
@@ -2711,6 +2712,7 @@ export class Agent
       let lengthRetried = false
       // one round w/o thinking after thinking spent the whole output cap
       let answerOnlyRound = false
+      let requestReason: TokenUsage['requestReason']
       // a refused or window-cut request is replanned once before it fails
       let overflowRetried = false
       // refusals since the last request the server accepted
@@ -3011,7 +3013,9 @@ export class Agent
           // capture the accepted plan right before inference so rejected attempts
           // cannot overwrite it
           this.lastAcceptedRequestBudget = requestBudget
-          const replyLimit = replyTokenLimit(requestBudget, this.promptScale)
+          const promptScale = this.promptScale
+          const requestedThinking = answerOnlyRound ? false : this.thinkMode
+          const replyLimit = replyTokenLimit(requestBudget, promptScale)
           const dispatchStartedAt = performance.now()
           let firstTokenMs: number | undefined
           let firstThinkingMs: number | undefined
@@ -3021,7 +3025,7 @@ export class Agent
               model: this.model,
               messages: requestMessages,
               tools: [...this.toolCatalog.ollamaTools],
-              think: answerOnlyRound ? false : this.thinkMode,
+              think: requestedThinking,
               effort: this.effort,
               num_ctx: this.contextWindowSize || undefined,
               num_predict: replyLimit,
@@ -3106,6 +3110,9 @@ export class Agent
               })
               events.onUsage?.({
                 doneReason,
+                requestedThinking,
+                promptScale,
+                ...(requestReason ? { requestReason } : {}),
                 promptTokens,
                 completionTokens,
                 totalPromptTokens: this.tokenUsage.promptTokens,
@@ -3164,6 +3171,7 @@ export class Agent
             refusals++
             // a counted size is exact, so it is worth one retry only
             overflowRetried = err.promptTokens !== undefined
+            requestReason = 'overflow_retry'
             continue
           }
 
@@ -3202,6 +3210,7 @@ export class Agent
 
         refusals = 0
         answerOnlyRound = false
+        requestReason = undefined
         if (doneReason === 'context_length')
         {
           savePartial(piece)
@@ -3219,6 +3228,7 @@ export class Agent
           {
             overflowRetried = true
             answerOnlyRound = cutReply.pending
+            requestReason = 'window_replan'
             continue
           }
 
@@ -3235,6 +3245,7 @@ export class Agent
           {
             lengthRetried = true
             answerOnlyRound = true
+            requestReason = 'answer_only'
             continue
           }
 
@@ -3259,6 +3270,7 @@ export class Agent
           )
           {
             answerOnlyRound = true
+            requestReason = 'continuation'
             // the continuation is a new request, so it gets its own replan
             overflowRetried = false
             continue

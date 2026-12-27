@@ -5,11 +5,17 @@ import { isDeepStrictEqual } from 'node:util'
 import {
   formatRevision,
   formatScore,
+  hasEvidence,
+  lacksCounts,
+  lacksFirstRoundCount,
   missingRuns,
   SCORE_LABELS,
   scoreVerdict,
+  taskCacheShare,
+  taskEvidence,
   taskFollowUpPrefillMs,
   taskPromptEvalMs,
+  type EvidenceTopic,
 } from './report.js'
 import type {
   EvalReport,
@@ -189,9 +195,13 @@ interface TaskFigures
   score: PassScore | null
   cleanliness: number
   wallMs: number
-  promptTokens: number
-  firstRoundPromptTokens: number
-  // prompt-eval time is the cache signal; null when rounds carry no durations
+  // both are null when the server left out a count they add up
+  promptTokens: number | null
+  firstRoundPromptTokens: number | null
+  // null unless every round reported its cached tokens
+  cacheShare: number | null
+  // tracks cache misses even w/o cached counts; null when rounds carry no
+  // durations
   promptEvalMs: number | null
   // null for single-turn tasks
   followUpPrefillMs: number | null
@@ -203,8 +213,13 @@ function taskFigures(task: TaskResult): TaskFigures
     score: task.score,
     cleanliness: task.metrics.cleanlinessRate,
     wallMs: task.metrics.wallMs,
-    promptTokens: task.metrics.promptTokens,
-    firstRoundPromptTokens: task.metrics.firstRoundPromptTokens,
+    promptTokens: lacksCounts([task], 'missingPromptTokens')
+      ? null
+      : task.metrics.promptTokens,
+    firstRoundPromptTokens: lacksFirstRoundCount([task])
+      ? null
+      : task.metrics.firstRoundPromptTokens,
+    cacheShare: taskCacheShare(task),
     promptEvalMs: taskPromptEvalMs(task),
     followUpPrefillMs: taskFollowUpPrefillMs(task),
   }
@@ -228,6 +243,17 @@ function deltaPct(before: number, after: number): string
   const points = (after - before) * 100
   const sign = points > 0 ? '+' : ''
   return `${sign}${points.toFixed(0)}pp`
+}
+
+// delta for a cached share, which needs full round coverage on both sides
+function deltaShare(
+  before: number | null | undefined,
+  after: number | null | undefined
+): string
+{
+  return typeof before === 'number' && typeof after === 'number'
+    ? deltaPct(before, after)
+    : 'n/a'
 }
 
 function deltaNum(before: number, after: number, unit: string): string
@@ -255,7 +281,24 @@ function formatScoreChange(
   return `${formatScore(before, pinned)} -> ${formatScore(after, pinned)} ${verdict}`
 }
 
-// one line per task; refused reports aside, both sides ran the same tasks
+// each topic once when both sides match, else before -> after
+function formatEvidenceChange(before: TaskResult, after: TaskResult): string[]
+{
+  if (!hasEvidence(before) && !hasEvidence(after))
+  {
+    return ['    run evidence unavailable']
+  }
+  const a = taskEvidence(before)
+  const b = taskEvidence(after)
+  return (Object.keys(a) as EvidenceTopic[]).map((topic) =>
+    a[topic] === b[topic]
+      ? `    ${topic}: ${a[topic]}`
+      : `    ${topic}: ${a[topic]} -> ${b[topic]}`
+  )
+}
+
+// figures then evidence for each task; refused reports aside, both sides ran
+// the same tasks
 function formatModelComparison(
   [before, after]: ModelPair,
   set: TaskSet,
@@ -268,27 +311,35 @@ function formatModelComparison(
     before.model === after.model
       ? before.model
       : `${before.model} -> ${after.model}`
+  const lacksDecode = lacksCounts(
+    [...before.results, ...after.results],
+    'missingCompletionTokens'
+  )
 
   const lines = [
     `${name}  ` +
       `${SCORE_LABELS[set]} ${formatScoreChange(before.score, after.score, pinned)}  ` +
       `cleanliness ${deltaPct(before.meanCleanliness, after.meanCleanliness)}  ` +
-      `tok/s ${deltaNum(before.meanTokensPerSecond, after.meanTokensPerSecond, '')}`,
+      `tok/s ${lacksDecode ? 'n/a' : deltaNum(before.meanTokensPerSecond, after.meanTokensPerSecond, '')}  ` +
+      `cache-share ${deltaShare(before.meanCacheShare, after.meanCacheShare)}`,
   ]
 
   for (const task of before.results)
   {
+    const afterTask = afterTasks.get(task.taskId)!
     const a = taskFigures(task)
-    const b = taskFigures(afterTasks.get(task.taskId)!)
+    const b = taskFigures(afterTask)
     lines.push(
       `  ${padRight(task.taskId, idWidth)}  ` +
         `pass ${formatScoreChange(a.score, b.score, pinned)}  ` +
         `clean ${deltaPct(a.cleanliness, b.cleanliness)}  ` +
         `wall ${deltaNum(a.wallMs, b.wallMs, 'ms')}  ` +
-        `prompt ${deltaNum(a.promptTokens, b.promptTokens, ' tok')}  ` +
-        `first-round ${deltaNum(a.firstRoundPromptTokens, b.firstRoundPromptTokens, ' tok')}  ` +
+        `prompt ${deltaOptional(a.promptTokens, b.promptTokens, ' tok')}  ` +
+        `first-round ${deltaOptional(a.firstRoundPromptTokens, b.firstRoundPromptTokens, ' tok')}  ` +
         `prompt-time ${deltaOptional(a.promptEvalMs, b.promptEvalMs, 'ms')}  ` +
-        `follow-up prefill ${deltaOptional(a.followUpPrefillMs, b.followUpPrefillMs, 'ms')}`
+        `follow-up prefill ${deltaOptional(a.followUpPrefillMs, b.followUpPrefillMs, 'ms')}  ` +
+        `cache-share ${deltaShare(a.cacheShare, b.cacheShare)}`,
+      ...formatEvidenceChange(task, afterTask)
     )
   }
 

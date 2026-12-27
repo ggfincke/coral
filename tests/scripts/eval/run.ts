@@ -4,7 +4,12 @@
 import { readFile, rm } from 'node:fs/promises'
 import { defaultPartialPath, runEval } from './harness.js'
 import { TASKS, taskById } from './tasks.js'
-import { formatReport, reportToJson } from './report.js'
+import {
+  formatReport,
+  reportToJson,
+  upgradeSavedReport,
+  type SavedReport,
+} from './report.js'
 import { comparisonProblems, formatComparison } from './compare.js'
 import { proveSandbox } from './check-runner.js'
 import { runPreflight } from './preflight.js'
@@ -19,6 +24,7 @@ import type { EvalOptions, EvalReport, EvalTask, TaskSet } from './types.js'
 
 const COMPARE_USAGE =
   'tsx tests/scripts/eval/run.ts compare [--models] <before.json> <after.json>'
+const REPORT_USAGE = 'tsx tests/scripts/eval/run.ts report <saved.json>'
 
 function fail(message: string): never
 {
@@ -76,7 +82,8 @@ function parseThink(value: string): EvalOptions['think']
   if (
     normalized === 'low' ||
     normalized === 'medium' ||
-    normalized === 'high'
+    normalized === 'high' ||
+    normalized === 'xhigh'
   )
   {
     return normalized
@@ -89,7 +96,9 @@ function parseThink(value: string): EvalOptions['think']
   {
     return false
   }
-  fail('--think must be one of low, medium, high, on, off, true, or false')
+  fail(
+    '--think must be one of low, medium, high, xhigh, on, off, true, or false'
+  )
 }
 
 function parsePositiveNumberFlag(
@@ -125,7 +134,8 @@ function printUsageAndExit(): never
       '[--sampling <pinned|model>] [--json] [--save-telemetry]\n' +
       '       tsx tests/scripts/eval/run.ts --preflight ' +
       '[--set <hard|smoke> | --task <id>...]\n' +
-      `       ${COMPARE_USAGE}`
+      `       ${COMPARE_USAGE}\n` +
+      `       ${REPORT_USAGE}`
   )
 }
 
@@ -162,7 +172,7 @@ function resolveTasks({ set, taskFilter }: RunArgs): EvalTask[]
 }
 
 // parse a saved --json report; fail loudly on a missing or malformed file
-async function loadReport(path: string): Promise<EvalReport>
+async function loadSavedReport(path: string): Promise<SavedReport>
 {
   let parsed: unknown
   try
@@ -173,17 +183,49 @@ async function loadReport(path: string): Promise<EvalReport>
   {
     fail(`cannot read eval report ${path}: ${toErrorMessage(err)}`)
   }
-  if (!isPlainObject(parsed) || !Array.isArray(parsed.models))
+  if (
+    !isPlainObject(parsed) ||
+    !Array.isArray(parsed.models) ||
+    !parsed.models.every(isPlainObject)
+  )
   {
     fail(`${path} is not a Coral eval --json report`)
   }
-  if (!isPlainObject(parsed.metadata))
+  return parsed as unknown as SavedReport
+}
+
+// compare also needs to know what each run measured
+async function loadReport(path: string): Promise<EvalReport>
+{
+  const report = await loadSavedReport(path)
+  if (!isPlainObject(report.metadata))
   {
     fail(
       `${path} has no run metadata, so there is no telling what it measured; run the eval again to compare it`
     )
   }
-  return parsed as unknown as EvalReport
+  return report as EvalReport
+}
+
+// `report` prints a saved run again w/o a model, a server, or a grader check
+async function reportMain(argv: string[]): Promise<void>
+{
+  const [path, ...rest] = argv
+  if (path === undefined || path.startsWith('--') || rest.length > 0)
+  {
+    fail(`usage: ${REPORT_USAGE}`)
+  }
+  const saved = await loadSavedReport(path)
+  let text: string
+  try
+  {
+    text = formatReport(upgradeSavedReport(saved))
+  }
+  catch (err)
+  {
+    fail(`cannot render ${path}: ${toErrorMessage(err)}`)
+  }
+  console.log(text)
 }
 
 // `compare` prints deltas instead of running models
@@ -344,6 +386,11 @@ async function main(): Promise<void>
   if (argv[0] === 'compare')
   {
     await compareMain(argv.slice(1))
+    return
+  }
+  if (argv[0] === 'report')
+  {
+    await reportMain(argv.slice(1))
     return
   }
   const args = parseRunArgs(argv)
