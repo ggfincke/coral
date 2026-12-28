@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **License:** Coral is now available under the MIT License.
+
 ## [0.19.0] - 2026-12-27
 
 ### Added
@@ -1554,7 +1558,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `bash` tool — execute shell commands with timeout (30s default)
   - ESM throughout with `NodeNext` module resolution
 
-[Unreleased]: https://github.com/ggfincke/coral/compare/v0.18.0...HEAD
+[Unreleased]: https://github.com/ggfincke/coral/compare/v0.19.0...HEAD
+[0.19.0]: https://github.com/ggfincke/coral/compare/v0.18.0...v0.19.0
 [0.18.0]: https://github.com/ggfincke/coral/compare/v0.17.10...v0.18.0
 [0.17.10]: https://github.com/ggfincke/coral/compare/v0.17.1...v0.17.10
 [0.17.1]: https://github.com/ggfincke/coral/compare/v0.17.0...v0.17.1
