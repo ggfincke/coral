@@ -739,4 +739,7 @@ tree.
   its own process; use only servers you trust.
 - Semantic search uses an in-process vector scan and is intended for ordinary
   project sizes, not giant monorepos.
-- The project does not currently declare a software license.
+
+## License
+
+Coral is available under the [MIT License](LICENSE).
