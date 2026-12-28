@@ -23,7 +23,7 @@ Facts that follow from that:
 
 Coral currently targets **large local models** (the startup picker prefers `ollama.defaultModel`, else `orcarouter/Qwen4-35B-A3B-abliterated:latest`, when that tag is installed). Small models can run; prompts and tools are not dumbed down for them.
 
-Package version at the time of this writing is `0.18.0`. Node.js `>=24` is required. The supported install surface is the `coral` executable (from a source checkout: `npm run dev` or `npm start` after `npm run build`). There is no supported JavaScript API.
+Package version at the time of this writing is `0.19.0`. Node.js `>=24` is required. The supported install surface is the `coral` executable (from a source checkout: `npm run dev` or `npm start` after `npm run build`). There is no supported JavaScript API.
 
 ---
 

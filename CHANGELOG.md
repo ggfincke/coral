@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-27
+
 ### Added
 
 - **Google Gemini:** set `GEMINI_API_KEY` or store the key in the Linux
