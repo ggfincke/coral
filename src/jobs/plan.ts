@@ -296,7 +296,9 @@ async function readTool(
   if (call.function.name === 'list_files')
   {
     const prefix =
-      typeof args.path === 'string' ? args.path.replace(/^\.\//, '') : ''
+      typeof args.path === 'string'
+        ? args.path.replace(/^(?:\.?\/+|\.$)/, '')
+        : ''
     const matching = files.filter((file) => file.startsWith(prefix))
     return fileListPart(matching, 2000, room) + note
   }
