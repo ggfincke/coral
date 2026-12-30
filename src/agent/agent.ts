@@ -260,40 +260,14 @@ interface TodoChangeTracker
   after: TodoItem[] | null
 }
 
-// merge streamed tool-call chunks into a stable ordered list
+// order streamed tool calls by index. every backend sends a call whole & once,
+// and some Ollama parsers leave the index at 0, so a repeat is another call
 function mergeToolCalls(
   existing: OllamaToolCall[],
   incoming: OllamaToolCall[]
 ): OllamaToolCall[]
 {
-  const merged = [...existing]
-
-  for (const call of incoming)
-  {
-    const index = call.function.index
-
-    if (typeof index === 'number')
-    {
-      const existingIndex = merged.findIndex(
-        (candidate) => candidate.function.index === index
-      )
-
-      if (existingIndex === -1)
-      {
-        merged.push(call)
-      }
-      else
-      {
-        merged[existingIndex] = call
-      }
-
-      continue
-    }
-
-    merged.push(call)
-  }
-
-  return merged.sort((a, b) =>
+  return [...existing, ...incoming].sort((a, b) =>
   {
     const left = a.function.index
     const right = b.function.index
@@ -3453,7 +3427,10 @@ export class Agent
             reprompts < MAX_REPROMPTS &&
             !this.isHostedModel() &&
             reply.content.trim() &&
-            looksLikeAttemptedToolCall(reply.content, this.toolCatalog.names)
+            looksLikeAttemptedToolCall(reply.content, [
+              ...this.toolCatalog.names,
+              ...this.toolCatalog.deniedNames,
+            ])
           )
           {
             reprompts++

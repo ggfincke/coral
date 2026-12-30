@@ -296,7 +296,7 @@ function escapeLeadingHash(glob: string): string
   return glob.startsWith('#') ? `\\${glob}` : glob
 }
 
-function expandPositiveGlobs(globs: readonly string[]): string[]
+function expandGlobs(globs: readonly string[]): string[]
 {
   const expanded = globs.flatMap((glob) =>
     bracketVariants(glob).flatMap(unicodeVariants).map(escapeLeadingHash)
@@ -311,7 +311,9 @@ export function planGlob(pattern: string, target: RgSearchTarget): GlobPlan
   if (pattern.startsWith('!'))
   {
     return {
-      args: unicodeVariants(pattern).map((glob) => `--glob=${glob}`),
+      args: expandGlobs(anchoredGlobs(pattern.slice(1), target)).map(
+        (glob) => `--glob=!${glob}`
+      ),
       overridesIgnore: false,
     }
   }
@@ -323,7 +325,7 @@ export function planGlob(pattern: string, target: RgSearchTarget): GlobPlan
   if (name)
   {
     const typeGlob = name === '**' ? '*' : name
-    const typeArgs = expandPositiveGlobs([typeGlob]).map(
+    const typeArgs = expandGlobs([typeGlob]).map(
       (glob) => `--type-add=coral:${glob}`
     )
     return {
@@ -332,7 +334,7 @@ export function planGlob(pattern: string, target: RgSearchTarget): GlobPlan
     }
   }
   return {
-    args: expandPositiveGlobs(globs).map((glob) => `--glob=${glob}`),
+    args: expandGlobs(globs).map((glob) => `--glob=${glob}`),
     overridesIgnore: true,
   }
 }

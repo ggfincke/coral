@@ -345,13 +345,14 @@ async function describeGitHooks(
   }
   else
   {
-    const gitHooks = await runGitCommand(
-      ['rev-parse', '--git-path', 'hooks'],
+    // read-only calls turn hooks off, so `--git-path hooks` says /dev/null
+    const commonDir = await runGitCommand(
+      ['rev-parse', '--git-common-dir'],
       cwd,
       { namesOnly: true }
     )
-    if (!gitHooks.error && gitHooks.output.trim())
-      hooksDir = resolve(cwd, gitHooks.output.trim())
+    if (!commonDir.error && commonDir.output.trim())
+      hooksDir = resolve(cwd, commonDir.output.trim(), 'hooks')
   }
 
   const hooks: string[] = []

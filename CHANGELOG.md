@@ -11,6 +11,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **License:** Coral is now available under the MIT License.
 
+### Fixed
+
+- **Background tasks:** a task that failed after you chose to continue without
+  replaying a command no longer replays it on the next resume.
+- **Parallel tool calls:** a local model's calls all run when Ollama gives them
+  the same index. Only the last one used to.
+- **Git approvals:** hooks in `.git/hooks` are named. Only those set through
+  `core.hooksPath` used to be.
+- **MCP servers:** an absolute `command` that is a symlink starts by that path,
+  so a virtualenv's `python` finds its packages.
+- **Repeat guard:** `git add`, `git commit` and `git push` run through `bash`
+  count as progress.
+- **Tool calls written as text:** one that names an `always_deny` tool gets a
+  retry instead of ending the turn as raw JSON.
+- **Search:** an `include` or `pattern` that starts with `!` and names a folder
+  starts at `path`, so it excludes what it says.
+- **Task planning:** `list_files` with `.` or `/` lists the whole commit.
+- **Vi mode:** `.` repeats `x`, and after a paste or an insert it no longer
+  repeats an older change.
+- **Vi mode:** `dj` and `yj` keep a blank second line for the next paste.
+
 ## [0.19.0] - 2026-12-27
 
 ### Added

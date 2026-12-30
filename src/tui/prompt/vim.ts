@@ -115,6 +115,7 @@ const SHORT_CHANGES: Record<string, ChangeSpec> = {
   D: { operator: 'd', target: '$' },
   s: { operator: 'c', target: 'l' },
   S: { operator: 'c', target: '' },
+  x: { operator: 'd', target: 'l' },
 }
 // Vim's motions & text objects Coral lacks; after `c` they still start typing
 const MISSING_MOTIONS = "WBEGHLMnN(){}*#%;,|+-_fFtTg'`[]/? \n"
@@ -448,11 +449,6 @@ function setRegister(state: VimState, text: string, linewise: boolean): void
   state.registerLinewise = linewise
 }
 
-function linewiseText(text: string): string
-{
-  return text.endsWith('\n') ? text : `${text}\n`
-}
-
 // rows a linewise operator covers: its own line (`dd`), or one more below
 // (`dj`) or above (`dk`); null when that row does not exist
 function linewiseSpan(
@@ -504,7 +500,7 @@ function applyOperator(
       }
     }
     // the register holds the line alone, whichever newline the delete takes
-    setRegister(state, linewiseText(value.slice(span.start, span.end)), true)
+    setRegister(state, `${value.slice(span.start, span.end)}\n`, true)
     if (operator === 'y')
     {
       if (target === 'k')
@@ -555,25 +551,14 @@ function applyOperator(
   return true
 }
 
-function deleteUnderCursor(state: VimState): void
-{
-  const span = lineSpanAt(state.value, state.cursor)
-  if (state.cursor >= span.end)
-  {
-    return
-  }
-  const end = nextGraphemeOffset(state.value, state.cursor)
-  setRegister(state, state.value.slice(state.cursor, end), false)
-  state.value = state.value.slice(0, state.cursor) + state.value.slice(end)
-  state.cursor = clampNormal(state.value, state.cursor)
-}
-
 function pasteRegister(state: VimState, after: boolean): void
 {
   if (state.register.length === 0)
   {
     return
   }
+  // dot cannot replay a paste, so it must not redo the change before it
+  state.lastChange = null
   const span = lineSpanAt(state.value, state.cursor)
   if (state.registerLinewise)
   {
@@ -781,6 +766,8 @@ function applyCmdlineInput(state: VimState, key: VimKey): void
 function enterInsert(state: VimState, cursor: number): void
 {
   state.changeInsert = null
+  // dot cannot replay a plain insert, so it must not redo the change before it
+  state.lastChange = null
   state.mode = 'insert'
   state.pendingOperator = null
   state.pendingObject = null
@@ -1044,9 +1031,6 @@ function applyNormalInput(state: VimState, key: VimKey): void
   {
     case 'u':
       state.undoRequested = true
-      return
-    case 'x':
-      deleteUnderCursor(state)
       return
     case 'p':
       pasteRegister(state, true)

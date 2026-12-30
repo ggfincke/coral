@@ -281,7 +281,7 @@ In order:
 - The **Git context** was gathered once before the first iteration and stored with the user message when it differs from the newest stored snapshot; every iteration resends it unchanged. If the cwd is not a git work tree, it is omitted.
 - **Compact if needed** (prune old tool results, then summarize; fail-twice trim; plus a message-count guard). See [Context](context.md).
 - `RequestPlanner.planModelRequest` builds the exact messages/tools payload. If it does not fit: compact git → drop git → hard-fit compaction (earlier history, then older rounds of the active turn) → strip project context → fit attachments. Overflow of protected history, fixed cost, or pending tool-round minimum results becomes a `RequestBudgetError` (`fixed_cost_overflow`, `history_overflow`, or `tool_round_overflow`) surfaced as `onError`.
-- `chatStream` to Ollama. `thinking` chunks → `onThinking`. `content` → `onToken`. `tool_calls` are merged by function index.
+- `chatStream` to Ollama. `thinking` chunks → `onThinking`. `content` → `onToken`. `tool_calls` are collected across chunks and ordered by function index.
 
 ### 5. Tool settlement
 

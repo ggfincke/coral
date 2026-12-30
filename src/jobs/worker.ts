@@ -429,7 +429,7 @@ export async function executeJob(
     save()
     event('phase', phase)
   }
-  const snapshot = (clearShells: boolean) =>
+  const snapshot = () =>
   {
     if (!agent) return
     const state: SessionData = {
@@ -450,7 +450,6 @@ export async function executeJob(
     job.snapshot = durable(() =>
       io.writeJobSnapshot(id, state, (notice) => event('notice', notice))
     )
-    if (clearShells) job.unsettledShells = undefined
     save()
   }
   // inspection carries out no plan, so only the writable phases name it
@@ -679,7 +678,17 @@ export async function executeJob(
     // be resumed w/o losing the owner's words
     if (phase === 'implement' && outcome.status === 'completed')
       job.continuation = undefined
-    snapshot(phase !== 'reconcile')
+    // the snapshot holds every result now, but a command w/o one stays on record
+    // until a writable turn finishes, or a later resume could replay it unasked
+    if (phase !== 'reconcile')
+    {
+      const unknown =
+        outcome.status === 'completed'
+          ? []
+          : (job.unsettledShells?.filter((shell) => !shell.result) ?? [])
+      job.unsettledShells = unknown.length ? unknown : undefined
+    }
+    snapshot()
     // the last reply sums up the turn; the stream also holds text between tools
     const lastReply = agent!
       .getMessages()
