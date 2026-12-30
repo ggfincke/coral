@@ -115,6 +115,7 @@ const SHORT_CHANGES: Record<string, ChangeSpec> = {
   D: { operator: 'd', target: '$' },
   s: { operator: 'c', target: 'l' },
   S: { operator: 'c', target: '' },
+  x: { operator: 'd', target: 'l' },
 }
 // Vim's motions & text objects Coral lacks; after `c` they still start typing
 const MISSING_MOTIONS = "WBEGHLMnN(){}*#%;,|+-_fFtTg'`[]/? \n"
@@ -555,25 +556,14 @@ function applyOperator(
   return true
 }
 
-function deleteUnderCursor(state: VimState): void
-{
-  const span = lineSpanAt(state.value, state.cursor)
-  if (state.cursor >= span.end)
-  {
-    return
-  }
-  const end = nextGraphemeOffset(state.value, state.cursor)
-  setRegister(state, state.value.slice(state.cursor, end), false)
-  state.value = state.value.slice(0, state.cursor) + state.value.slice(end)
-  state.cursor = clampNormal(state.value, state.cursor)
-}
-
 function pasteRegister(state: VimState, after: boolean): void
 {
   if (state.register.length === 0)
   {
     return
   }
+  // dot cannot replay a paste, so it must not redo the change before it
+  state.lastChange = null
   const span = lineSpanAt(state.value, state.cursor)
   if (state.registerLinewise)
   {
@@ -781,6 +771,8 @@ function applyCmdlineInput(state: VimState, key: VimKey): void
 function enterInsert(state: VimState, cursor: number): void
 {
   state.changeInsert = null
+  // dot cannot replay a plain insert, so it must not redo the change before it
+  state.lastChange = null
   state.mode = 'insert'
   state.pendingOperator = null
   state.pendingObject = null
@@ -1044,9 +1036,6 @@ function applyNormalInput(state: VimState, key: VimKey): void
   {
     case 'u':
       state.undoRequested = true
-      return
-    case 'x':
-      deleteUnderCursor(state)
       return
     case 'p':
       pasteRegister(state, true)
