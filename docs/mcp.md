@@ -112,6 +112,8 @@ On first use in **ask**, Coral resolves the executable to a real path and asks y
 - `enabledTools` and `yoloTools`
 - SHA-256 fingerprint
 
+An absolute `command` that is a symlink starts by its configured path, so a virtualenv's `python` finds its own packages. A `PATH` name starts by the resolved path.
+
 Fingerprint payload (version 1): alias, command, executable, args, launchCwd, sorted `passEnv`, sorted `enabledTools`, and sorted `yoloTools` and `env` **only if nonempty**. Empty or missing ones are omitted so older trust records stay valid. Adding, widening, narrowing, or removing yolo authority changes the hash, so Coral asks again unless that exact launch was approved before.
 
 The hash does **not** include executable file bytes or container image contents. An update at the same path or tag does not by itself force reapproval. Coral's own `write_file` and `edit_file` always ask before they change a file that a configured server names as its command or as an argument.
