@@ -3427,7 +3427,10 @@ export class Agent
             reprompts < MAX_REPROMPTS &&
             !this.isHostedModel() &&
             reply.content.trim() &&
-            looksLikeAttemptedToolCall(reply.content, this.toolCatalog.names)
+            looksLikeAttemptedToolCall(reply.content, [
+              ...this.toolCatalog.names,
+              ...this.toolCatalog.deniedNames,
+            ])
           )
           {
             reprompts++
