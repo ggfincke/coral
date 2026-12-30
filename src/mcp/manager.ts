@@ -1,7 +1,9 @@
 // src/mcp/manager.ts
 // trusted stdio MCP client management
 
+import { realpath } from 'node:fs/promises'
 import { createRequire } from 'node:module'
+import { isAbsolute } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import {
@@ -837,8 +839,14 @@ export class McpManager
   ): Promise<ConnectedServer>
   {
     const { server, executable, environment, status, secretValues } = candidate
+    // a virtualenv's python finds its packages from the path it was started by,
+    // so a configured path runs as written once it still leads to the approved
+    // executable; the fingerprint does not cover where a PATH name was found
+    const command = isAbsolute(server.command) ? server.command : executable
+    if ((await realpath(command)) !== executable)
+      throw new Error('the command changed after its launch was approved')
     const transport = new CoralStdioClientTransport({
-      command: executable,
+      command,
       args: server.args,
       env: environment,
       cwd: server.launchCwd,
