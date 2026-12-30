@@ -65,13 +65,13 @@ const TOOL_RESULT_REDACTED_OMITTED =
 
 // quoted text, escapes & comments, which can name a write w/o making one
 const SHELL_QUOTED = /'[^']*'|"(?:\\[^]|[^"\\])*"|\\[^]|(?<=^|[\s;|&(])#.*/g
-// a command line that plainly writes files; anything else, such as a test run
+// a command line that plainly writes files or git state; anything else, such as a test run
 // or a script, is no sign of progress so two commands still loop
 const SHELL_WRITE = new RegExp(
   [
     // a redirect to anything but another stream or a device
     /(?:^|[^<>-])>>?\|?\s*(?!&|\/dev\/|[\s;|)(])\S/,
-    /(?:^|[;&|({\n]|\b(?:do|then|else|sudo)\s)\s*(?:(?:tee|patch|mv|cp|rm|mkdir|touch|truncate)\s|(?:sed|perl)\s(?:[^|;&\n]*\s)?(?:-[a-zA-Z]*i|--in-place)|git\s+(?:apply|checkout|switch|restore|reset|merge|rebase|cherry-pick|revert|clean|mv|rm|stash(?!\s+(?:list|show)\b))\b)/,
+    /(?:^|[;&|({\n]|\b(?:do|then|else|sudo)\s)\s*(?:(?:tee|patch|mv|cp|rm|mkdir|touch|truncate)\s|(?:sed|perl)\s(?:[^|;&\n]*\s)?(?:-[a-zA-Z]*i|--in-place)|git\s+(?:add|commit|push|apply|checkout|switch|restore|reset|merge|rebase|cherry-pick|revert|clean|mv|rm|stash(?!\s+(?:list|show)\b))\b)/,
   ]
     .map((part) => part.source)
     .join('|')
