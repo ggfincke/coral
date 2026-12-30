@@ -449,11 +449,6 @@ function setRegister(state: VimState, text: string, linewise: boolean): void
   state.registerLinewise = linewise
 }
 
-function linewiseText(text: string): string
-{
-  return text.endsWith('\n') ? text : `${text}\n`
-}
-
 // rows a linewise operator covers: its own line (`dd`), or one more below
 // (`dj`) or above (`dk`); null when that row does not exist
 function linewiseSpan(
@@ -505,7 +500,7 @@ function applyOperator(
       }
     }
     // the register holds the line alone, whichever newline the delete takes
-    setRegister(state, linewiseText(value.slice(span.start, span.end)), true)
+    setRegister(state, `${value.slice(span.start, span.end)}\n`, true)
     if (operator === 'y')
     {
       if (target === 'k')
