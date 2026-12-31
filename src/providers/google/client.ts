@@ -160,6 +160,16 @@ async function waitToRetry(
   }
 }
 
+// Google sends these as 429s, but waiting does not clear them
+function blockedReason(message: string, model?: string)
+{
+  if (/free_tier\w*, limit: 0(?![.\d])/.test(message))
+    return `Google's free tier does not include ${model ? `"${model}"` : 'this model'} (429); turn on billing for the API key's project or choose another model`
+  if (/exceeded its monthly spending cap/i.test(message))
+    return 'This Google project has reached its monthly spend cap (429); raise it at https://aistudio.google.com/spend'
+  return undefined
+}
+
 function describeError(
   status: number,
   message: string,
@@ -215,6 +225,12 @@ async function readFailure(
     details.some((item) => item.reason === 'API_KEY_INVALID') ||
     /API key not valid/i.test(message)
   const { status } = response
+  const blocked = status === 429 ? blockedReason(message, model) : undefined
+  if (blocked)
+    return {
+      error: Object.assign(new Error(blocked), { status }),
+      retryable: false,
+    }
   const error = describeError(
     status,
     message.replaceAll(settings.apiKey, '[redacted]'),
@@ -225,7 +241,11 @@ async function readFailure(
   const wait = retryWaitMs(response.headers, details)
   if (wait !== undefined && wait > MAX_RETRY_WAIT_MS)
     error.message += `; retry in ${Math.ceil(wait / 60_000)} minutes`
-  return { error: Object.assign(error, { status }), wait }
+  return {
+    error: Object.assign(error, { status }),
+    wait,
+    retryable: RETRYABLE_STATUSES.has(status),
+  }
 }
 
 function connectionError(err: unknown, key: string)
@@ -298,7 +318,7 @@ export class GoogleClient implements AgentInferenceClient
         await waitToRetry(attempt, undefined, signal)
         continue
       }
-      const { error, wait } = await readFailure(
+      const { error, wait, retryable } = await readFailure(
         response,
         this.settings,
         model,
@@ -306,7 +326,7 @@ export class GoogleClient implements AgentInferenceClient
       )
       if (
         attempt >= MAX_RETRIES ||
-        !RETRYABLE_STATUSES.has(response.status) ||
+        !retryable ||
         (wait !== undefined && wait > MAX_RETRY_WAIT_MS)
       )
         throw error

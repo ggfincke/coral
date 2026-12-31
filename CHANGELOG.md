@@ -31,6 +31,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Vi mode:** `.` repeats `x`, and after a paste or an insert it no longer
   repeats an older change.
 - **Vi mode:** `dj` and `yj` keep a blank second line for the next paste.
+- **Google errors:** a model outside the free tier and a reached spend cap each
+  say so. Both used to read as a rate limit.
 
 ## [0.19.0] - 2026-12-27
 
